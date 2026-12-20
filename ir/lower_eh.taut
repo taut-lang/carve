@@ -513,81 +513,7 @@ impl LowerCtx {
             inv.a1 = lpad_bb
             inv.aux = if is_signed_narrow { 1 } else { 0 }
             call_id = self.emit(inv)
-
-            // Collect combined catch clauses from innermost -> outermost active `try` frames!
-            var all_catches List[Text] = []
-            var fi = len(self.eh_frames) - 1
-            while fi >= 0 {
-                let fr = self.eh_frames[fi]
-                var ci = 0
-                while ci < len(fr.catch_syms) {
-                    let cs = fr.catch_syms[ci]
-                    if cs != "null" && !is_user_defined_rtti_sym(self.cu, cs) {
-                        self.ensure_eh_extern(cs, [], [])
-                    }
-                    all_catches.push(cs)
-                    ci += 1
-                }
-                fi -= 1
-            }
-
-            let has_try = len(self.eh_frames) > 0
-            let stop_depth = if has_try { self.eh_frames[len(self.eh_frames) - 1].raii_depth } else { 0 }
-            var has_inner_raii = false
-            var si = len(self.raii_scopes) - 1
-            while si >= stop_depth && si >= 0 {
-                if len(self.raii_scopes[si]) > 0 {
-                    has_inner_raii = true
-                    break
-                }
-                si -= 1
-            }
-            // Any live RAII object in the function (including outer scopes before `try`!) or enclosing catch
-            // requires the `.cleanup` flag so `__gxx_personality_v0` enters the landing pad on unmatched throws!
-            let need_cleanup = self.total_raii_count() > 0 || len(all_catches) == 0 || self.in_catch_depth > 0
-
-            // Emit landingpad block
-            self.cur_bb = lpad_bb
-            var lp = IrInst.new(0, IrOp.LandingPad, IrTy.I64)
-            lp.aux = if need_cleanup { 1 } else { 0 }
-            lp.catch_syms = all_catches
-            let exc_v = self.emit(lp)
-
-            var sel_v = -1
-            if len(all_catches) > 0 {
-                let lps = IrInst.new(0, IrOp.LandingPadSel, IrTy.I64)
-                sel_v = self.emit(lps)
-            }
-
-            // Run LIFO RAII destructors for objects created inside the current try/function scope!
-            if has_inner_raii {
-                self.emit_raii_dtors_down_to(stop_depth)
-            }
-
-            if has_try {
-                let top = self.eh_frames[len(self.eh_frames) - 1]
-                var st_e = IrInst.new(0, IrOp.Store, IrTy.Void)
-                st_e.a0 = top.exc_slot.raw(); st_e.a1 = exc_v; st_e.aux = 8
-                discard self.emit(st_e)
-                var st_s = IrInst.new(0, IrOp.Store, IrTy.Void)
-                st_s.a0 = top.sel_slot.raw()
-                st_s.a1 = if sel_v >= 0 { sel_v } else { self.const_i64(0) }
-                st_s.aux = 8
-                discard self.emit(st_s)
-                self.jmp(top.dispatch_bb.raw())
-            } else {
-                if self.in_catch_depth > 0 {
-                    self.ensure_eh_extern("__cxa_end_catch", [], [])
-                    var ec = IrInst.new(0, IrOp.Call, IrTy.Void)
-                    ec.sym_name = "__cxa_end_catch"
-                    discard self.emit(ec)
-                }
-                var res = IrInst.new(0, IrOp.Resume, IrTy.Void)
-                res.a0 = exc_v
-                discard self.emit(res)
-            }
-
-            self.cur_bb = norm_bb
+            self.emit_invoke_landingpad(norm_bb, lpad_bb)
         }
 
         if len(ret_tys) == 0 {
@@ -620,8 +546,75 @@ impl LowerCtx {
         if len(vals) > 0 { vals[0] } else { self.const_i64(0) }
     }
 
-    /// Emits an indirect call (e.g. virtual method call or fn-ptr call); inside an active EH/RAII scope,
-    /// routes through a tiny local direct trampoline so Kova Wave 10's `invoke` can unwind through it!
+    /// Emits the Itanium LSDA landingpad, inner RAII unwind, catch-frame dispatch or resume, and resumes at `norm_bb`.
+    pure fn emit_invoke_landingpad(inout self, norm_bb Int, lpad_bb Int) {
+        var all_catches List[Text] = []
+        var fi = len(self.eh_frames) - 1
+        while fi >= 0 {
+            let fr = self.eh_frames[fi]
+            var ci = 0
+            while ci < len(fr.catch_syms) {
+                let cs = fr.catch_syms[ci]
+                if cs != "null" && !is_user_defined_rtti_sym(self.cu, cs) {
+                    self.ensure_eh_extern(cs, [], [])
+                }
+                all_catches.push(cs)
+                ci += 1
+            }
+            fi -= 1
+        }
+        let has_try = len(self.eh_frames) > 0
+        let stop_depth = if has_try { self.eh_frames[len(self.eh_frames) - 1].raii_depth } else { 0 }
+        var has_inner_raii = false
+        var si = len(self.raii_scopes) - 1
+        while si >= stop_depth && si >= 0 {
+            if len(self.raii_scopes[si]) > 0 {
+                has_inner_raii = true
+                break
+            }
+            si -= 1
+        }
+        let need_cleanup = self.total_raii_count() > 0 || len(all_catches) == 0 || self.in_catch_depth > 0
+        self.cur_bb = lpad_bb
+        var lp = IrInst.new(0, IrOp.LandingPad, IrTy.I64)
+        lp.aux = if need_cleanup { 1 } else { 0 }
+        lp.catch_syms = all_catches
+        let exc_v = self.emit(lp)
+        var sel_v = -1
+        if len(all_catches) > 0 {
+            let lps = IrInst.new(0, IrOp.LandingPadSel, IrTy.I64)
+            sel_v = self.emit(lps)
+        }
+        if has_inner_raii {
+            self.emit_raii_dtors_down_to(stop_depth)
+        }
+        if has_try {
+            let top = self.eh_frames[len(self.eh_frames) - 1]
+            var st_e = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_e.a0 = top.exc_slot.raw(); st_e.a1 = exc_v; st_e.aux = 8
+            discard self.emit(st_e)
+            var st_s = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_s.a0 = top.sel_slot.raw()
+            st_s.a1 = if sel_v >= 0 { sel_v } else { self.const_i64(0) }
+            st_s.aux = 8
+            discard self.emit(st_s)
+            self.jmp(top.dispatch_bb.raw())
+        } else {
+            if self.in_catch_depth > 0 {
+                self.ensure_eh_extern("__cxa_end_catch", [], [])
+                var ec = IrInst.new(0, IrOp.Call, IrTy.Void)
+                ec.sym_name = "__cxa_end_catch"
+                discard self.emit(ec)
+            }
+            var res = IrInst.new(0, IrOp.Resume, IrTy.Void)
+            res.a0 = exc_v
+            discard self.emit(res)
+        }
+        self.cur_bb = norm_bb
+    }
+
+    /// Emits an indirect call (e.g. virtual method call or fn-ptr call); inside an active Itanium EH/RAII scope,
+    /// emits Kova's native `invoke_indirect` directly (zero trampoline overhead!).
     pub pure fn emit_indirect_call_or_invoke(
         inout self,
         fn_ptr_val Int,
@@ -651,7 +644,27 @@ impl LowerCtx {
             return self.emit(ci)
         }
 
-        // Build tiny direct trampoline `@__carve_ind_tramp_<N>(ptr, args...) -> ret_tys`
+        // Direct native Kova `invoke_indirect` for 0/1-return indirect calls (zero trampoline!)
+        if len(ret_tys) <= 1 {
+            self.cur_f.personality_sym = "__gxx_personality_v0"
+            self.mod.uses_cxx_eh = true
+            self.ensure_eh_extern("__gxx_personality_v0", [], [])
+            let norm_bb = self.cur_f.add_block()
+            let lpad_bb = self.cur_f.add_block()
+            var inv = IrInst.new(0, IrOp.InvokeIndirect, res_ty)
+            inv.int_val = fn_ptr_val
+            inv.args = args
+            inv.arg_tys = arg_tys
+            inv.ret_tys = ret_tys
+            inv.a0 = norm_bb
+            inv.a1 = lpad_bb
+            inv.aux = if is_signed_narrow { 1 } else { 0 }
+            let call_id = self.emit(inv)
+            self.emit_invoke_landingpad(norm_bb, lpad_bb)
+            return if len(ret_tys) == 0 { self.const_i64(0) } else { call_id }
+        }
+
+        // Fallback trampoline only for multi-return indirect calls under EH
         let sc = self.static_counter.raw()
         let tname = f"__carve_ind_tramp_{sc}"
         self.static_counter = StaticSymId.from(sc + 1)
