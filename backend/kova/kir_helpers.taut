@@ -251,11 +251,16 @@ pure fn compute_needs_i64(f ir.IrFunc, reachable List[Bool]) List[Bool] {
                     && ins.op != ir.IrOp.Param && ins.op != ir.IrOp.ConstInt && ins.op != ir.IrOp.ConstFloat
                     && ins.op != ir.IrOp.SymAddr && ins.op != ir.IrOp.Trap && ins.op != ir.IrOp.Unreachable
                 {
-                    if ins.a0 >= 0 && ins.a0 < n_insts && ins.op != ir.IrOp.Invoke {
+                    if ins.a0 >= 0 && ins.a0 < n_insts && ins.op != ir.IrOp.Invoke && ins.op != ir.IrOp.InvokeIndirect {
                         needs_i64[ins.a0] = true
                     }
-                    if ins.a1 >= 0 && ins.a1 < n_insts && ins.op != ir.IrOp.Switch && ins.op != ir.IrOp.Invoke {
+                    if ins.a1 >= 0 && ins.a1 < n_insts && ins.op != ir.IrOp.Switch && ins.op != ir.IrOp.Invoke
+                        && ins.op != ir.IrOp.InvokeIndirect && ins.op != ir.IrOp.Load
+                    {
                         needs_i64[ins.a1] = true
+                    }
+                    if ins.op == ir.IrOp.InvokeIndirect && ins.int_val >= 0 && ins.int_val < n_insts {
+                        needs_i64[ins.int_val] = true
                     }
                     var ak = 0
                     while ak < len(ins.args) {
@@ -272,4 +277,240 @@ pure fn compute_needs_i64(f ir.IrFunc, reachable List[Bool]) List[Bool] {
         bi += 1
     }
     needs_i64
+}
+
+/// Finds `IrOp.Alloca`, `IrOp.Param(Ptr)`, `IrOp.SymAddr`, pointer-consumed `IrOp.Load`, and transitive
+/// `IrOp.PtrAddImm` / `IrOp.PtrAdd` values used exclusively by pointer-native ops (`Load.a0`, `Store.a0`,
+/// pointer-width `Store.a1`, `PtrAddImm.a0`, `PtrAdd.a0`, `Call`/`Invoke` `IrTy.Ptr` args, `CallIndirect.a0`,
+/// `InvokeIndirect.int_val`, `Ret` `IrTy.Ptr`, unrolled `Memcpy`/`Memset`) so they emit native `ptr<as0>` +
+/// `ptr_add.ptr<as0>` with ZERO `bitcast.i64`/`bitcast.ptr<as0>` roundtrips!
+pure fn find_direct_ptr_allocas(f ir.IrFunc, ptr_size Int) collections.Set[Int] {
+    let n_insts = len(f.insts)
+    var ptr_used = collections.Set[Int].new()
+    var i = 0
+    while i < n_insts {
+        let ins = f.insts[i]
+        match ins.op {
+            ir.IrOp.Load | ir.IrOp.Store | ir.IrOp.PtrAdd | ir.IrOp.PtrAddImm | ir.IrOp.CallIndirect
+                | ir.IrOp.V128Load | ir.IrOp.V128Store => {
+                if ins.a0 >= 0 { ptr_used.insert(ins.a0) }
+            }
+            ir.IrOp.InvokeIndirect => {
+                if ins.int_val >= 0 { ptr_used.insert(ins.int_val) }
+                var ak = 0
+                while ak < len(ins.args) {
+                    let aty = if ak < len(ins.arg_tys) { ins.arg_tys[ak] } else { ir.IrTy.I64 }
+                    if aty == ir.IrTy.Ptr && ins.args[ak] >= 0 { ptr_used.insert(ins.args[ak]) }
+                    ak += 1
+                }
+            }
+            ir.IrOp.Call | ir.IrOp.Invoke => {
+                var ak = 0
+                while ak < len(ins.args) {
+                    let aty = if ak < len(ins.arg_tys) { ins.arg_tys[ak] } else { ir.IrTy.I64 }
+                    if aty == ir.IrTy.Ptr && ins.args[ak] >= 0 { ptr_used.insert(ins.args[ak]) }
+                    ak += 1
+                }
+            }
+            ir.IrOp.Ret => {
+                var rk = 0
+                while rk < len(ins.args) {
+                    let rty = if rk < len(f.ret_tys) { f.ret_tys[rk] } else { ir.IrTy.I64 }
+                    if rty == ir.IrTy.Ptr && ins.args[rk] >= 0 { ptr_used.insert(ins.args[rk]) }
+                    rk += 1
+                }
+            }
+            ir.IrOp.Memcpy => {
+                if ins.int_val > 0 && ins.int_val <= 1024 {
+                    if ins.a0 >= 0 { ptr_used.insert(ins.a0) }
+                    if ins.a1 >= 0 { ptr_used.insert(ins.a1) }
+                }
+            }
+            ir.IrOp.Memset => {
+                if ins.int_val > 0 && ins.int_val <= 1024 && ins.a0 >= 0 { ptr_used.insert(ins.a0) }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    var prop_u = true
+    while prop_u {
+        prop_u = false
+        i = 0
+        while i < n_insts {
+            let ins = f.insts[i]
+            if (ins.op == ir.IrOp.PtrAdd || ins.op == ir.IrOp.PtrAddImm) && ins.a0 >= 0 && !ptr_used.contains(ins.a0) {
+                ptr_used.insert(ins.a0)
+                prop_u = true
+            }
+            i += 1
+        }
+    }
+
+    var direct = collections.Set[Int].new()
+    i = 0
+    while i < n_insts {
+        let ins = f.insts[i]
+        if ins.op.match(ir.IrOp.Alloca | ir.IrOp.PtrAddImm | ir.IrOp.PtrAdd | ir.IrOp.SymAddr) {
+            direct.insert(ins.id)
+        } else if ins.op == ir.IrOp.Param {
+            let pidx = ins.int_val
+            if pidx >= 0 && pidx < len(f.param_tys) && f.param_tys[pidx] == ir.IrTy.Ptr {
+                direct.insert(ins.id)
+            }
+        } else if (ins.op == ir.IrOp.Call || ins.op == ir.IrOp.CallIndirect)
+            && len(ins.ret_tys) == 1 && ins.ret_tys[0] == ir.IrTy.Ptr
+        {
+            direct.insert(ins.id)
+        } else if ins.op == ir.IrOp.Load && ins.res_ty == ir.IrTy.I64 && ptr_size == 8
+            && (ins.aux == 8 || ins.aux == 0) && ptr_used.contains(ins.id)
+        {
+            direct.insert(ins.id)
+        }
+        i += 1
+    }
+    var changed = true
+    while changed {
+        changed = false
+        var bad_slot = collections.Set[Int].new()
+        i = 0
+        while i < n_insts {
+            let ins = f.insts[i]
+            if ins.op == ir.IrOp.Load && ins.a0 >= 0 && ins.a0 < n_insts
+                && f.insts[ins.a0].op == ir.IrOp.Alloca && !direct.contains(ins.id)
+            {
+                bad_slot.insert(ins.a0)
+            } else if ins.op == ir.IrOp.Store && ins.a0 >= 0 && ins.a0 < n_insts
+                && f.insts[ins.a0].op == ir.IrOp.Alloca
+            {
+                let ok_ptr_st = ptr_size == 8 && (ins.aux == 8 || ins.aux == 0) && ins.a1 >= 0
+                    && direct.contains(ins.a1)
+                if !ok_ptr_st {
+                    bad_slot.insert(ins.a0)
+                }
+            }
+            i += 1
+        }
+        i = 0
+        while i < n_insts {
+            let ins = f.insts[i]
+            if (ins.op == ir.IrOp.PtrAddImm || ins.op == ir.IrOp.PtrAdd)
+                && direct.contains(ins.id) && !direct.contains(ins.a0)
+            {
+                direct.remove(ins.id)
+                changed = true
+            }
+            match ins.op {
+                ir.IrOp.Nop | ir.IrOp.Jump | ir.IrOp.BlockParam | ir.IrOp.V128Load => {}
+                ir.IrOp.V128Store => {
+                    if ins.a1 >= 0 && direct.contains(ins.a1) {
+                        direct.remove(ins.a1)
+                        changed = true
+                    }
+                }
+                ir.IrOp.Branch | ir.IrOp.Switch => {
+                    if ins.a0 >= 0 && direct.contains(ins.a0) {
+                        direct.remove(ins.a0)
+                        changed = true
+                    }
+                }
+                ir.IrOp.Load => {
+                    if ins.a0 >= 0 && bad_slot.contains(ins.a0) && direct.contains(ins.id) {
+                        direct.remove(ins.id)
+                        changed = true
+                    }
+                }
+                ir.IrOp.Store => {
+                    let allow_ptr_val = ptr_size == 8 && (ins.aux == 8 || ins.aux == 0)
+                        && !(ins.a0 >= 0 && bad_slot.contains(ins.a0))
+                    if !allow_ptr_val && ins.a1 >= 0 && direct.contains(ins.a1) {
+                        direct.remove(ins.a1)
+                        changed = true
+                    }
+                }
+                ir.IrOp.PtrAddImm => {
+                    if !direct.contains(ins.id) && ins.a0 >= 0 && direct.contains(ins.a0) {
+                        direct.remove(ins.a0)
+                        changed = true
+                    }
+                }
+                ir.IrOp.PtrAdd => {
+                    if !direct.contains(ins.id) && ins.a0 >= 0 && direct.contains(ins.a0) {
+                        direct.remove(ins.a0)
+                        changed = true
+                    }
+                    if ins.a1 >= 0 && direct.contains(ins.a1) {
+                        direct.remove(ins.a1)
+                        changed = true
+                    }
+                }
+                ir.IrOp.Call | ir.IrOp.Invoke | ir.IrOp.CallIndirect | ir.IrOp.InvokeIndirect => {
+                    var ak = 0
+                    while ak < len(ins.args) {
+                        let aty = if ak < len(ins.arg_tys) { ins.arg_tys[ak] } else { ir.IrTy.I64 }
+                        if aty != ir.IrTy.Ptr && ins.args[ak] >= 0 && direct.contains(ins.args[ak]) {
+                            direct.remove(ins.args[ak])
+                            changed = true
+                        }
+                        ak += 1
+                    }
+                }
+                ir.IrOp.Ret => {
+                    var rk = 0
+                    while rk < len(ins.args) {
+                        let rty = if rk < len(f.ret_tys) { f.ret_tys[rk] } else { ir.IrTy.I64 }
+                        if rty != ir.IrTy.Ptr && ins.args[rk] >= 0 && direct.contains(ins.args[rk]) {
+                            direct.remove(ins.args[rk])
+                            changed = true
+                        }
+                        rk += 1
+                    }
+                }
+                ir.IrOp.Memcpy => {
+                    if !(ins.int_val > 0 && ins.int_val <= 1024) {
+                        if ins.a0 >= 0 && direct.contains(ins.a0) {
+                            direct.remove(ins.a0)
+                            changed = true
+                        }
+                        if ins.a1 >= 0 && direct.contains(ins.a1) {
+                            direct.remove(ins.a1)
+                            changed = true
+                        }
+                    }
+                }
+                ir.IrOp.Memset => {
+                    if !(ins.int_val > 0 && ins.int_val <= 1024) {
+                        if ins.a0 >= 0 && direct.contains(ins.a0) {
+                            direct.remove(ins.a0)
+                            changed = true
+                        }
+                    }
+                    if ins.a1 >= 0 && direct.contains(ins.a1) {
+                        direct.remove(ins.a1)
+                        changed = true
+                    }
+                }
+                _ => {
+                    if ins.a0 >= 0 && direct.contains(ins.a0) {
+                        direct.remove(ins.a0)
+                        changed = true
+                    }
+                    if ins.a1 >= 0 && direct.contains(ins.a1) {
+                        direct.remove(ins.a1)
+                        changed = true
+                    }
+                    var ak = 0
+                    while ak < len(ins.args) {
+                        if ins.args[ak] >= 0 && direct.contains(ins.args[ak]) {
+                            direct.remove(ins.args[ak])
+                            changed = true
+                        }
+                        ak += 1
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    direct
 }

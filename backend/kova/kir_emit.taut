@@ -35,6 +35,7 @@ pure fn kir_ty_name(t ir.IrTy) Text {
         ir.IrTy.F32 => "f32"
         ir.IrTy.F64 => "f64"
         ir.IrTy.Ptr => "ptr<as0>"
+        ir.IrTy.V128 => "v128"
     }
 }
 
@@ -209,168 +210,6 @@ pure fn vref(id Int, aliases collections.Map[Int, Text]) Text {
     aliases.get(id) ?? f"%v{id}"
 }
 
-/// Finds `IrOp.Alloca`, `IrOp.Param(Ptr)`, `IrOp.SymAddr`, and transitive `IrOp.PtrAddImm` / `IrOp.PtrAdd`
-/// values used exclusively by pointer-native ops (`Load.a0`, `Store.a0`, `PtrAddImm.a0`, `PtrAdd.a0`,
-/// `Call`/`Invoke` `IrTy.Ptr` args, `Ret` `IrTy.Ptr`, unrolled `Memcpy`/`Memset`) so they emit
-/// native `ptr<as0>` + `ptr_add.ptr<as0>` with ZERO `bitcast.i64`/`bitcast.ptr<as0>` roundtrips —
-/// unlocking Kova Wave 15B `P1` inlining + `P4` General SROA across C/C++ structs and methods!
-pure fn find_direct_ptr_allocas(f ir.IrFunc, ptr_size Int) collections.Set[Int] {
-    var direct = collections.Set[Int].new()
-    var i = 0
-    while i < len(f.insts) {
-        let ins = f.insts[i]
-        if ins.op.match(ir.IrOp.Alloca | ir.IrOp.PtrAddImm | ir.IrOp.PtrAdd | ir.IrOp.SymAddr) {
-            direct.insert(ins.id)
-        } else if ins.op == ir.IrOp.Param {
-            let pidx = ins.int_val
-            if pidx >= 0 && pidx < len(f.param_tys) && f.param_tys[pidx] == ir.IrTy.Ptr {
-                direct.insert(ins.id)
-            }
-        } else if (ins.op == ir.IrOp.Call || ins.op == ir.IrOp.CallIndirect)
-            && len(ins.ret_tys) == 1 && ins.ret_tys[0] == ir.IrTy.Ptr
-        {
-            direct.insert(ins.id)
-        } else if ins.op == ir.IrOp.Load && ins.res_ty == ir.IrTy.I64 && ptr_size == 8
-            && (ins.aux == 8 || ins.aux == 0)
-        {
-            direct.insert(ins.id)
-        }
-        i += 1
-    }
-    var changed = true
-    while changed {
-        changed = false
-        i = 0
-        while i < len(f.insts) {
-            let ins = f.insts[i]
-            if (ins.op == ir.IrOp.PtrAddImm || ins.op == ir.IrOp.PtrAdd)
-                && direct.contains(ins.id) && !direct.contains(ins.a0)
-            {
-                direct.remove(ins.id)
-                changed = true
-            }
-            match ins.op {
-                ir.IrOp.Nop | ir.IrOp.Jump => {}
-                ir.IrOp.Branch | ir.IrOp.Switch => {
-                    if ins.a0 >= 0 && direct.contains(ins.a0) {
-                        direct.remove(ins.a0)
-                        changed = true
-                    }
-                }
-                ir.IrOp.Load => {
-                    if ins.a1 >= 0 && direct.contains(ins.a1) {
-                        direct.remove(ins.a1)
-                        changed = true
-                    }
-                }
-                ir.IrOp.Store => {
-                    if ins.a1 >= 0 && direct.contains(ins.a1) {
-                        direct.remove(ins.a1)
-                        changed = true
-                    }
-                }
-                ir.IrOp.PtrAddImm => {
-                    if !direct.contains(ins.id) && ins.a0 >= 0 && direct.contains(ins.a0) {
-                        direct.remove(ins.a0)
-                        changed = true
-                    }
-                }
-                ir.IrOp.PtrAdd => {
-                    if !direct.contains(ins.id) && ins.a0 >= 0 && direct.contains(ins.a0) {
-                        direct.remove(ins.a0)
-                        changed = true
-                    }
-                    if ins.a1 >= 0 && direct.contains(ins.a1) {
-                        direct.remove(ins.a1)
-                        changed = true
-                    }
-                }
-                ir.IrOp.Call | ir.IrOp.Invoke => {
-                    var ak = 0
-                    while ak < len(ins.args) {
-                        let aty = if ak < len(ins.arg_tys) { ins.arg_tys[ak] } else { ir.IrTy.I64 }
-                        if aty != ir.IrTy.Ptr && ins.args[ak] >= 0 && direct.contains(ins.args[ak]) {
-                            direct.remove(ins.args[ak])
-                            changed = true
-                        }
-                        ak += 1
-                    }
-                }
-                ir.IrOp.CallIndirect => {
-                    if ins.a0 >= 0 && direct.contains(ins.a0) {
-                        direct.remove(ins.a0)
-                        changed = true
-                    }
-                    var ak = 0
-                    while ak < len(ins.args) {
-                        let aty = if ak < len(ins.arg_tys) { ins.arg_tys[ak] } else { ir.IrTy.I64 }
-                        if aty != ir.IrTy.Ptr && ins.args[ak] >= 0 && direct.contains(ins.args[ak]) {
-                            direct.remove(ins.args[ak])
-                            changed = true
-                        }
-                        ak += 1
-                    }
-                }
-                ir.IrOp.Ret => {
-                    var rk = 0
-                    while rk < len(ins.args) {
-                        let rty = if rk < len(f.ret_tys) { f.ret_tys[rk] } else { ir.IrTy.I64 }
-                        if rty != ir.IrTy.Ptr && ins.args[rk] >= 0 && direct.contains(ins.args[rk]) {
-                            direct.remove(ins.args[rk])
-                            changed = true
-                        }
-                        rk += 1
-                    }
-                }
-                ir.IrOp.Memcpy => {
-                    if !(ins.int_val > 0 && ins.int_val <= 1024) {
-                        if ins.a0 >= 0 && direct.contains(ins.a0) {
-                            direct.remove(ins.a0)
-                            changed = true
-                        }
-                        if ins.a1 >= 0 && direct.contains(ins.a1) {
-                            direct.remove(ins.a1)
-                            changed = true
-                        }
-                    }
-                }
-                ir.IrOp.Memset => {
-                    if !(ins.int_val > 0 && ins.int_val <= 1024) {
-                        if ins.a0 >= 0 && direct.contains(ins.a0) {
-                            direct.remove(ins.a0)
-                            changed = true
-                        }
-                    }
-                    if ins.a1 >= 0 && direct.contains(ins.a1) {
-                        direct.remove(ins.a1)
-                        changed = true
-                    }
-                }
-                _ => {
-                    if ins.a0 >= 0 && direct.contains(ins.a0) {
-                        direct.remove(ins.a0)
-                        changed = true
-                    }
-                    if ins.a1 >= 0 && direct.contains(ins.a1) {
-                        direct.remove(ins.a1)
-                        changed = true
-                    }
-                    var ak = 0
-                    while ak < len(ins.args) {
-                        if ins.args[ak] >= 0 && direct.contains(ins.args[ak]) {
-                            direct.remove(ins.args[ak])
-                            changed = true
-                        }
-                        ak += 1
-                    }
-                }
-            }
-            i += 1
-        }
-    }
-    direct
-}
-
 pure fn emit_kir_func(
     tb text.TextBuilder,
     f ir.IrFunc,
@@ -422,7 +261,7 @@ pure fn emit_kir_func(
     var ipi = 0
     while ipi < len(f.insts) {
         let ins = f.insts[ipi]
-        if ins.op == ir.IrOp.Invoke && len(ins.ret_tys) > 0 {
+        if (ins.op == ir.IrOp.Invoke || ins.op == ir.IrOp.InvokeIndirect) && len(ins.ret_tys) > 0 {
             let rt0 = ins.ret_tys[0]
             if rt0.match(ir.IrTy.I32 | ir.IrTy.I16 | ir.IrTy.I8 | ir.IrTy.Ptr) {
                 invoke_post.set(ins.a0, ins.id)
@@ -491,7 +330,7 @@ pure fn emit_kir_func(
                         si += 1
                     }
                     break
-                } else if ins.op == ir.IrOp.Invoke {
+                } else if ins.op == ir.IrOp.Invoke || ins.op == ir.IrOp.InvokeIndirect {
                     if ins.a0 >= 0 && ins.a0 < nb && !reachable[ins.a0] {
                         reachable[ins.a0] = true
                         work.push(ins.a0)
@@ -537,6 +376,15 @@ pure fn emit_kir_func(
                 tb.push(Text.from_int(pi))
                 pi += 1
             }
+        } else if len(blk.param_ids) > 0 {
+            pi = 0
+            while pi < len(blk.param_ids) {
+                if pi > 0 { tb.push(", ") }
+                let pid = blk.param_ids[pi]
+                tb.push(kir_ty_name(f.insts[pid].res_ty))
+                tb.push(f" %v{pid}")
+                pi += 1
+            }
         }
         tb.push("):\n")
 
@@ -578,7 +426,7 @@ pure fn emit_kir_func(
         var ii = 0
         while ii < len(blk.insts) {
             let ins = f.insts[blk.insts[ii]]
-            if ins.op == ir.IrOp.Alloca || ins.op == ir.IrOp.Nop {
+            if ins.op.match(ir.IrOp.Alloca | ir.IrOp.Nop | ir.IrOp.BlockParam) {
                 ii += 1
                 continue
             }
@@ -1060,9 +908,13 @@ pure fn emit_kir_inst(
             let is_ind = ins.op == ir.IrOp.CallIndirect
             var fpt_name = ""
             if is_ind {
-                let fpt = tmp_id; tmp_id += 1
-                tb.push(f"    %t{fpt} = bitcast.ptr<as0> {vref(ins.a0, aliases)}\n")
-                fpt_name = f"%t{fpt}"
+                if direct_ptr.contains(ins.a0) {
+                    fpt_name = vref(ins.a0, aliases)
+                } else {
+                    let fpt = tmp_id; tmp_id += 1
+                    tb.push(f"    %t{fpt} = bitcast.ptr<as0> {vref(ins.a0, aliases)}\n")
+                    fpt_name = f"%t{fpt}"
+                }
             }
 
             let has_ret = len(ins.ret_tys) > 0
@@ -1108,20 +960,41 @@ pure fn emit_kir_inst(
             tb.push(f"    %v{vid} = ret_val.{rty_s} {vref(ins.a0, aliases)}, {ins.int_val}\n")
         }
         ir.IrOp.Jump => {
-            tb.push(f"    jmp bb{ins.a0}()\n")
+            tb.push(f"    jmp bb{ins.a0}(")
+            var ji = 0
+            while ji < len(ins.args) {
+                if ji > 0 { tb.push(", ") }
+                tb.push(vref(ins.args[ji], aliases))
+                ji += 1
+            }
+            tb.push(")\n")
         }
         ir.IrOp.Branch => {
+            var cond_s = ""
             match cmp_i1.get(ins.a0) {
-                Some(c_tmp) => {
-                    tb.push(f"    br %t{c_tmp}, bb{ins.a1}(), bb{ins.aux}()\n")
-                }
+                Some(c_tmp) => { cond_s = f"%t{c_tmp}" }
                 None => {
                     let z = tmp_id; let c1 = tmp_id + 1; tmp_id += 2
                     tb.push(f"    %t{z} = const.i64 0\n")
                     tb.push(f"    %t{c1} = icmp.ne.i1 {vref(ins.a0, aliases)}, %t{z}\n")
-                    tb.push(f"    br %t{c1}, bb{ins.a1}(), bb{ins.aux}()\n")
+                    cond_s = f"%t{c1}"
                 }
             }
+            tb.push(f"    br {cond_s}, bb{ins.a1}(")
+            var ti = 0
+            while ti < len(ins.args) {
+                if ti > 0 { tb.push(", ") }
+                tb.push(vref(ins.args[ti], aliases))
+                ti += 1
+            }
+            tb.push(f"), bb{ins.aux}(")
+            var fi = 0
+            while fi < len(ins.sw_vals) {
+                if fi > 0 { tb.push(", ") }
+                tb.push(vref(ins.sw_vals[fi], aliases))
+                fi += 1
+            }
+            tb.push(")\n")
         }
         ir.IrOp.Switch => {
             tb.push(f"    switch {vref(ins.a0, aliases)}, bb{ins.a1}(), [")
@@ -1322,7 +1195,7 @@ pure fn emit_kir_inst(
             tb.push(f"    %t{bp} = bitcast.ptr<as0> {vref(ins.a1, aliases)}\n")
             tb.push(f"    %v{vid} = call.i64 @__carve_builtin_memcmp(%t{ap}, %t{bp}, {len_r})\n")
         }
-        ir.IrOp.Invoke => {
+        ir.IrOp.Invoke | ir.IrOp.InvokeIndirect => {
             var cargs List[Text] = []
             var ai = 0
             while ai < len(ins.args) {
@@ -1357,6 +1230,17 @@ pure fn emit_kir_inst(
                 }
                 ai += 1
             }
+            let is_ind = ins.op == ir.IrOp.InvokeIndirect
+            var fpt_name = ""
+            if is_ind {
+                if direct_ptr.contains(ins.int_val) {
+                    fpt_name = vref(ins.int_val, aliases)
+                } else {
+                    let fpt = tmp_id; tmp_id += 1
+                    tb.push(f"    %t{fpt} = bitcast.ptr<as0> {vref(ins.int_val, aliases)}\n")
+                    fpt_name = f"%t{fpt}"
+                }
+            }
             let has_ret = len(ins.ret_tys) > 0
             let rty0 = if has_ret { ins.ret_tys[0] } else { ir.IrTy.Void }
             let need_coerce = rty0.match(ir.IrTy.I32 | ir.IrTy.I16 | ir.IrTy.I8)
@@ -1371,7 +1255,11 @@ pure fn emit_kir_inst(
                 tb.push("    ")
             }
             let rty_s = kir_ty_name(rty0)
-            tb.push(f"invoke.{rty_s} @{ins.sym_name}(")
+            if is_ind {
+                tb.push(f"invoke_indirect.{rty_s} {fpt_name}(")
+            } else {
+                tb.push(f"invoke.{rty_s} @{ins.sym_name}(")
+            }
             push_comma(tb, cargs)
             tb.push(f") to bb{ins.a0}() unwind bb{ins.a1}()\n")
         }
@@ -1413,6 +1301,33 @@ pure fn emit_kir_inst(
             tb.push(f"    %t{pt} = sym_addr.ptr<as0> @_carve_ptr_{ins.sym_name}\n")
             tb.push(f"    %t{lv} = load.ptr<as0> %t{pt}, align 8\n")
             tb.push(f"    %v{vid} = bitcast.i64 %t{lv}\n")
+        }
+        ir.IrOp.V128Load => {
+            let ptr_ref = if direct_ptr.contains(ins.a0) {
+                vref(ins.a0, aliases)
+            } else {
+                let pt = tmp_id; tmp_id += 1
+                tb.push(f"    %t{pt} = bitcast.ptr<as0> {vref(ins.a0, aliases)}\n")
+                f"%t{pt}"
+            }
+            tb.push(f"    %v{vid} = intrin.v128_load.v128 {ptr_ref}\n")
+        }
+        ir.IrOp.V128Store => {
+            let ptr_ref = if direct_ptr.contains(ins.a0) {
+                vref(ins.a0, aliases)
+            } else {
+                let pt = tmp_id; tmp_id += 1
+                tb.push(f"    %t{pt} = bitcast.ptr<as0> {vref(ins.a0, aliases)}\n")
+                f"%t{pt}"
+            }
+            tb.push(f"    intrin.v128_store {ptr_ref}, {vref(ins.a1, aliases)}\n")
+        }
+        ir.IrOp.V128SplatF64 => {
+            tb.push(f"    %v{vid} = intrin.v128_splat_f64.v128 {vref(ins.a0, aliases)}\n")
+        }
+        ir.IrOp.V128FmaF64 => {
+            let c_ref = if len(ins.args) > 0 { vref(ins.args[0], aliases) } else { "%v0" }
+            tb.push(f"    %v{vid} = intrin.v128_fma_f64.v128 {vref(ins.a0, aliases)}, {vref(ins.a1, aliases)}, {c_ref}\n")
         }
         _ => {}
     }

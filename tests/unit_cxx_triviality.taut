@@ -92,6 +92,22 @@ fn run_cxx_triviality_and_cleanup_checks() {
     assert spec.cxx_record_trivially_copyable(0, 0, 1, 0, 0, 0, 1) == 0 // no eligible copy/move op
     assert spec.cxx_record_trivially_copyable(0, 1, 1, 0, 0, 1, 1) == 0 // virtual base
 
+    // D-81 copy-elision optimality & exact-type local no-op destructor elision kernels
+    assert spec.cxx_copy_elision_copy_count(1, 0, 1, 1, 0) == 0 // prvalue guaranteed elision
+    assert spec.cxx_copy_elision_lower_bound(1, 0, 1, 1, 0) == 0
+    assert spec.cxx_copy_elision_copy_count(0, 1, 1, 1, 0) == 0 // unique unshadowed NRVO
+    assert spec.cxx_copy_elision_lower_bound(0, 1, 1, 1, 0) == 0
+    assert spec.cxx_copy_elision_copy_count(0, 0, 1, 1, 0) == 1 // neither prvalue nor NRVO -> fail-closed
+    assert spec.cxx_copy_elision_lower_bound(0, 0, 1, 1, 0) == 1
+    assert spec.cxx_copy_elision_copy_count(1, 0, 0, 1, 0) == 1 // mismatched record type -> fail-closed
+    assert spec.cxx_copy_elision_copy_count(1, 0, 1, 0, 0) == 1 // missing destination slot -> fail-closed
+    assert spec.cxx_copy_elision_copy_count(1, 0, 1, 1, 1) == 1 // coroutine frame -> fail-closed
+
+    assert spec.cxx_exact_local_dtor_elidable(1, 1, 1) == 1
+    assert spec.cxx_exact_local_dtor_elidable(0, 1, 1) == 0 // non-exact polymorphic dynamic type
+    assert spec.cxx_exact_local_dtor_elidable(1, 0, 1) == 0 // non-empty own dtor body
+    assert spec.cxx_exact_local_dtor_elidable(1, 1, 0) == 0 // side-effecting base/member dtor
+
     // 2. Live `sema` single-authority verification across all C++ edge cases
     let src = "struct DefTriv {\n"
         ++ "    int x;\n"
@@ -149,6 +165,14 @@ fn run_cxx_triviality_and_cleanup_checks() {
         ++ "int pass_def_triv(DefTriv s) { return s.x; }\n"
         ++ "DefTriv* alloc_def_triv(int n) { return new DefTriv[n]; }\n"
         ++ "void free_def_triv(DefTriv* p) { delete[] p; }\n"
+        ++ "int use_local_der_virt() { DerVirt local_dv; local_dv.y = 7; return local_dv.y; }\n"
+        ++ "struct NonCopyElide {\n"
+        ++ "    int v;\n"
+        ++ "    NonCopyElide(int x) : v(x) {}\n"
+        ++ "    NonCopyElide(const NonCopyElide&) = delete;\n"
+        ++ "};\n"
+        ++ "NonCopyElide make_elided(int x) { return NonCopyElide(x + 1); }\n"
+        ++ "int use_elided(int x) { NonCopyElide o = make_elided(x); return o.v; }\n"
         ++ "static_assert(__is_trivially_copyable(DefTriv));\n"
         ++ "static_assert(__is_trivial(DefTriv));\n"
         ++ "static_assert(__is_trivially_destructible(DefTriv));\n"
@@ -216,10 +240,14 @@ fn run_cxx_triviality_and_cleanup_checks() {
     assert cu.is_cxx_nontrivial_for_abi(ty_der)
     assert cu.resolve_cxx_dtor_target(ty_der).dtor_fid >= 0
 
-    // Verify `DerVirt` (inherited `virtual ~VirtBase() = default`)
+    // Verify `DerVirt` (inherited `virtual ~VirtBase() = default`):
+    // ABI-non-trivial & NOT trivially destructible, YET exact-local no-op dtor elidable (`L == U == 0`)!
     let ty_dv = find_global_ty_by_name(cu, "g_dv")
     assert cu.has_virtual_destructor_type(ty_dv)
     assert cu.record_needs_dtor_call(r_dv)
+    assert cu.is_cxx_nontrivial_for_abi(ty_dv)
+    assert cu.is_record_noop_complete_dtor(r_dv)
+    assert !cu.is_record_noop_complete_dtor(r_der) // `DerDefDtor` base has side-effecting dtor -> NOT elidable!
     assert cu.records[r_dv].dtor_fn_id >= 0 && cu.funcs[cu.records[r_dv].dtor_fn_id].is_virtual
 
     // Verify `VBaseHost` (virtual base)
@@ -236,10 +264,36 @@ fn run_cxx_triviality_and_cleanup_checks() {
     assert dt_arr.is_array && dt_arr.elem_count == 6 && dt_arr.dtor_fid >= 0
     assert cu.resolve_cxx_dtor_target(ty_triv2d).dtor_fid < 0
 
-    // Verify lowered IR for `DefTriv`: direct register param (not IndirectPtr) & zero cookie on `new[]`/`delete[]`
+    // Verify lowered IR for `DefTriv`, `use_local_der_virt`, and guaranteed copy-elision `use_elided`:
     let ir_mod = ir.lower_unit(cu, false)
     let kir = kova.emit_kir_module(ir_mod)
     assert !kir.contains("call @_ZN7DefTrivD1Ev")
+    var saw_local_dv_fn = false
+    var saw_elided_fn = false
+    var fi_dv = 0
+    while fi_dv < len(ir_mod.funcs) {
+        let ff = ir_mod.funcs[fi_dv]
+        if ff.name == "_Z18use_local_der_virtv" {
+            saw_local_dv_fn = true
+            for _, ins in ff.insts {
+                assert ins.op != ir.IrOp.Invoke && ins.op != ir.IrOp.InvokeIndirect
+                assert !(ins.op == ir.IrOp.Call && ins.sym_name.contains("DerVirtD"))
+            }
+        }
+        if ff.name == "_Z10use_elidedi" {
+            saw_elided_fn = true
+            // Guaranteed C++17 prvalue copy elision constructs directly into `o` (zero extra SRet temp / copy ctor)
+            var sret_calls = 0
+            for _, ins in ff.insts {
+                if ins.op == ir.IrOp.Call && ins.sym_name == "_Z11make_elidedi" {
+                    sret_calls += 1
+                }
+            }
+            assert sret_calls == 1
+        }
+        fi_dv += 1
+    }
+    assert saw_local_dv_fn && saw_elided_fn
 
     // 3. Win64 EH ctor with ONLY a virtual base having a non-trivial dtor MUST emit cleanup frame!
     let w64 = must_opts("carve++", ["-std=c++20", "--target=x86_64-pc-windows-msvc", "vb_eh.cpp"])

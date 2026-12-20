@@ -11,6 +11,7 @@
 // rule requires editing exactly ONE semantic authority.
 
 import std.collections
+import options
 import spec
 import front
 
@@ -1052,5 +1053,87 @@ impl CheckedUnit {
         if t0.kind != SemaTypeKind.Ref { return false }
         self.types_equal_unqual(lhs_raw, rhs_raw)
             || self.rank_arg_conversion(lhs_raw, rhs_ty, false, false) >= 0
+    }
+
+    /// Returns `true` iff `stmt_id` is a provably empty block (`{}`) with zero side-effecting statements.
+    pure fn is_empty_dtor_body(self, stmt_id Int) Bool {
+        if stmt_id < 0 || stmt_id >= len(self.unit.stmts) { return false }
+        let s = self.unit.stmts[stmt_id]
+        if s.kind != front.StmtKind.Block { return false }
+        for _, sid in s.stmts {
+            if sid >= 0 && sid < len(self.unit.stmts) {
+                let sub = self.unit.stmts[sid]
+                if sub.kind != front.StmtKind.Empty {
+                    return false
+                }
+            }
+        }
+        true
+    }
+
+    pure fn is_record_noop_complete_dtor_rec(self, rec_id Int, depth Int) Bool {
+        if rec_id < 0 || rec_id >= len(self.records) || depth > 16 { return false }
+        let r = self.records[rec_id]
+        var own_empty = true
+        if r.dtor_fn_id >= 0 && r.dtor_fn_id < len(self.funcs) {
+            let df = self.funcs[r.dtor_fn_id]
+            if df.is_deleted {
+                own_empty = false
+            } else if df.is_defaulted || df.is_synthesized {
+                own_empty = true
+            } else if df.has_body && self.opts.opt_level != options.OptLevel.O0 {
+                own_empty = self.is_empty_dtor_body(df.body_stmt)
+            } else {
+                // At -O0 (preserve user-provided dtor calls for debuggability) or out-of-line/external dtor -> fail closed!
+                own_empty = false
+            }
+        }
+        var sub_noop = own_empty
+        if sub_noop {
+            var bi = 0
+            while bi < len(r.bases) && sub_noop {
+                if !r.bases[bi].is_virtual
+                    && !self.is_record_noop_complete_dtor_rec(r.bases[bi].base_rec_id, depth + 1)
+                {
+                    sub_noop = false
+                }
+                bi += 1
+            }
+            var vbi = 0
+            while vbi < len(r.vbases) && sub_noop {
+                if !self.is_record_noop_complete_dtor_rec(r.vbases[vbi].base_rec_id, depth + 1) {
+                    sub_noop = false
+                }
+                vbi += 1
+            }
+            var fi = 0
+            while fi < len(r.fields) && sub_noop {
+                let fl = r.fields[fi]
+                if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
+                    let ft = self.type_of(fl.type_id)
+                    if ft.kind != SemaTypeKind.Ref && ft.kind != SemaTypeKind.RValueRef {
+                        let et = self.type_of(self.unwrap_array_elem_type(fl.type_id))
+                        if (et.kind == SemaTypeKind.Struct || et.kind == SemaTypeKind.Union)
+                            && et.rec_id >= 0 && et.rec_id < len(self.records)
+                            && !self.is_record_noop_complete_dtor_rec(et.rec_id, depth + 1)
+                        {
+                            sub_noop = false
+                        }
+                    }
+                }
+                fi += 1
+            }
+        }
+        spec.cxx_exact_local_dtor_elidable(
+            1,
+            if own_empty { 1 } else { 0 },
+            if sub_noop { 1 } else { 0 }
+        ) == 1
+    }
+
+    /// Returns `true` iff destroying an exact complete stack object of `rec_id` is provably a no-op
+    /// (backed by `spec.cxx_exact_local_dtor_elidable`). Never weakens `is_trivially_destructible` or ABI rules!
+    pub pure fn is_record_noop_complete_dtor(self, rec_id Int) Bool {
+        self.is_record_noop_complete_dtor_rec(rec_id, 0)
     }
 }
