@@ -259,3 +259,170 @@ impl TargetSpec {
         }
     }
 }
+
+/// Zero-cost nominal declarative C-ABI struct & signature descriptor IDs (`D-54`, `D-83`).
+@derive(Eq, Ord, Hash, Display)
+pub type CabiStructId = Int
+
+@derive(Eq, Ord, Hash, Display)
+pub type CabiSigId = Int
+
+pub const NO_CABI_STRUCT CabiStructId = CabiStructId.from(-1)
+pub const NO_CABI_SIG    CabiSigId    = CabiSigId.from(-1)
+
+/// Kova KIR `cabi_struct` field type tag (`kova#54` / `D-83`).
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum CabiFieldKind {
+    I1 = 0
+    I8 = 1
+    I16 = 2
+    I32 = 3
+    I64 = 4
+    F32 = 5
+    F64 = 6
+    Ptr = 7
+    StructRef = 8
+}
+
+pub record CabiField {
+    pub kind      CabiFieldKind
+    pub struct_id CabiStructId
+}
+
+pub record CabiStructDecl {
+    pub name   Text
+    pub fields List[CabiField]
+}
+
+impl CabiField {
+    pub pure fn scalar(kind CabiFieldKind) CabiField {
+        CabiField { kind, struct_id = NO_CABI_STRUCT }
+    }
+
+    pub pure fn nested(struct_id CabiStructId) CabiField {
+        CabiField { kind = CabiFieldKind.StructRef, struct_id }
+    }
+}
+
+impl CabiFieldKind {
+    @verify.checkfree
+    pub pure fn byte_size(self, ptr_bytes Int where self == 4 || self == 8) Int
+        ensures result >= 0 && result <= 8
+    {
+        match self {
+            CabiFieldKind.I1 | CabiFieldKind.I8 => 1
+            CabiFieldKind.I16 => 2
+            CabiFieldKind.I32 | CabiFieldKind.F32 => 4
+            CabiFieldKind.I64 | CabiFieldKind.F64 => 8
+            CabiFieldKind.Ptr => ptr_bytes
+            CabiFieldKind.StructRef => 0
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn byte_align(self, ptr_bytes Int where self == 4 || self == 8) Int
+        ensures result == 1 || result == 2 || result == 4 || result == 8
+    {
+        match self {
+            CabiFieldKind.I1 | CabiFieldKind.I8 | CabiFieldKind.StructRef => 1
+            CabiFieldKind.I16 => 2
+            CabiFieldKind.I32 | CabiFieldKind.F32 => 4
+            CabiFieldKind.I64 | CabiFieldKind.F64 => 8
+            CabiFieldKind.Ptr => ptr_bytes
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn is_float(self) Bool {
+        self == CabiFieldKind.F32 || self == CabiFieldKind.F64
+    }
+
+    pub pure fn kir_name(self) Text {
+        match self {
+            CabiFieldKind.I1 => "i1"
+            CabiFieldKind.I8 => "i8"
+            CabiFieldKind.I16 => "i16"
+            CabiFieldKind.I32 => "i32"
+            CabiFieldKind.I64 => "i64"
+            CabiFieldKind.F32 => "f32"
+            CabiFieldKind.F64 => "f64"
+            CabiFieldKind.Ptr => "ptr<as0>"
+            CabiFieldKind.StructRef => "struct"
+        }
+    }
+}
+
+@verify.checkfree
+pure fn cabi_align_up_pow2(
+    off Int where self >= 0 && self <= 1048576,
+    al Int where self == 1 || self == 2 || self == 4 || self == 8
+) Int
+    ensures result >= off && result < off + al
+{
+    match al {
+        1 => off
+        2 => ((off + 1) / 2) * 2
+        4 => ((off + 3) / 4) * 4
+        _ => ((off + 7) / 8) * 8
+    }
+}
+
+/// Computes exact `(total_size, total_align, max_depth)` of a declarative `CabiStructDecl`
+/// matching Kova `ir/cabi.taut::compute_cabi_layout` fail-closed (rejecting empty, cyclic,
+/// invalid nested ref, or out-of-range `>65535B` descriptors).
+pub pure fn compute_cabi_struct_size_align(
+    structs List[CabiStructDecl],
+    struct_id Int,
+    ptr_bytes Int where self == 4 || self == 8,
+    depth Int
+) Result[(Int, Int, Int), Text] {
+    if depth > 16 {
+        return Err("cabi_struct nesting depth exceeds 16 (possible cycle)")
+    }
+    if struct_id < 0 || struct_id >= len(structs) {
+        return Err(f"invalid cabi_struct index {struct_id}")
+    }
+    let sd = structs[struct_id]
+    if len(sd.fields) == 0 {
+        return Err(f"cabi_struct @{sd.name} must have at least 1 field")
+    }
+    var cur_off = 0
+    var max_align = 1
+    var max_depth = depth
+    var i = 0
+    while i < len(sd.fields) {
+        let fl = sd.fields[i]
+        if cur_off < 0 || cur_off > 1048576 {
+            return Err(f"cabi_struct @{sd.name} size exceeds bounds")
+        }
+        if fl.kind == CabiFieldKind.StructRef {
+            let sub_id = fl.struct_id.raw()
+            let (sub_sz, sub_al, sub_d) = compute_cabi_struct_size_align(structs, sub_id, ptr_bytes, depth + 1)?
+            if sub_sz <= 0 || sub_sz > 65535 {
+                return Err(f"cabi_struct @{sd.name} nested struct size out of bounds")
+            }
+            let eff_al = if sub_al.match(1 | 2 | 4 | 8) { sub_al } else { 1 }
+            if eff_al > max_align { max_align = eff_al }
+            if sub_d > max_depth { max_depth = sub_d }
+            cur_off = cabi_align_up_pow2(cur_off, eff_al)
+            cur_off += sub_sz
+        } else {
+            let fsz = fl.kind.byte_size(ptr_bytes)
+            let fal = fl.kind.byte_align(ptr_bytes)
+            if fal > max_align { max_align = fal }
+            cur_off = cabi_align_up_pow2(cur_off, fal)
+            cur_off += fsz
+        }
+        i += 1
+    }
+    if cur_off < 0 || cur_off > 1048576 {
+        return Err(f"cabi_struct @{sd.name} size exceeds bounds")
+    }
+    let final_al = if max_align.match(1 | 2 | 4 | 8) { max_align } else { 1 }
+    let total_size = cabi_align_up_pow2(cur_off, final_al)
+    if total_size <= 0 || total_size > 65535 {
+        return Err(f"cabi_struct @{sd.name} size {total_size} out of valid range (1..=65535)")
+    }
+    Ok((total_size, final_al, max_depth))
+}

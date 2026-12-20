@@ -11,6 +11,7 @@
 //   7. SSA value-ID & CFG block-ID structural validity + EH `Invoke` unwind `LandingPad` validity
 
 import std.collections
+import spec
 import layout
 
 pub record IrVerifyStats {
@@ -197,18 +198,37 @@ pure fn check_range_access(
     }
 }
 
-pure fn check_byval_params(who Text, param_tys List[IrTy], param_byval List[Int], inout errs List[Text]) {
-    if len(param_byval) > 0 && len(param_byval) != len(param_tys) {
-        errs.push(f"{who}: param_byval length {len(param_byval)} != param_tys length {len(param_tys)}")
+pure fn check_param_attrs(
+    who Text,
+    param_tys List[IrTy],
+    param_attrs List[IrParamAttr],
+    ret_tys List[IrTy],
+    n_cabi_structs Int,
+    inout errs List[Text]
+) {
+    if len(param_attrs) == 0 { return }
+    if len(param_attrs) != len(param_tys) {
+        errs.push(f"{who}: param_attrs length {len(param_attrs)} != param_tys length {len(param_tys)}")
     }
+    let ret_cnt = if len(ret_tys) <= 65535 { len(ret_tys) } else { 65535 }
     var pi = 0
-    while pi < len(param_byval) {
-        let bv = param_byval[pi]
-        if bv < 0 || bv > 65535 {
-            errs.push(f"{who}: param_byval[{pi}] size {bv} out of valid range [0, 65535]")
+    while pi < len(param_attrs) {
+        let pa = param_attrs[pi]
+        let kind_i = pa.kind.tag().as(Int)
+        let kind_c = if kind_i >= 0 && kind_i <= 7 { kind_i } else { 7 }
+        let idx_c = if pi <= 65535 { pi } else { 65535 }
+        let is_ptr = if pi < len(param_tys) && param_tys[pi] == IrTy.Ptr { 1 } else { 0 }
+        let payload_ok = match pa.kind {
+            IrParamAttrKind.ByVal => if pa.val >= 1 && pa.val <= 65535 { 1 } else { 0 }
+            IrParamAttrKind.CabiVal | IrParamAttrKind.CabiRet => {
+                if pa.val >= 0 && pa.val < n_cabi_structs { 1 } else { 0 }
+            }
+            _ => 1
         }
-        if bv > 0 && pi < len(param_tys) && param_tys[pi] != IrTy.Ptr {
-            errs.push(f"{who}: param_byval[{pi}] size {bv} requires Ptr slot")
+        if spec.cabi_param_attr_valid(kind_c, idx_c, is_ptr, ret_cnt, payload_ok) == 0 {
+            errs.push(
+                f"{who}: invalid param_attrs[{pi}] ({pa.kind.name()}, val={pa.val}) for param_ty/ret_count"
+            )
         }
         pi += 1
     }
@@ -219,6 +239,8 @@ impl IrModule {
         self,
         f IrFunc,
         fn_sigs collections.Map[Text, IrFunc],
+        cabi_sigs_map collections.Map[Text, IrCabiSig],
+        cabi_struct_sizes List[Int],
         glob_sizes collections.Map[Text, Int],
         glob_aligns collections.Map[Text, Int],
         inout errs List[Text],
@@ -226,7 +248,7 @@ impl IrModule {
         inout call_ops Int
     ) {
         check_ret_bank_capacity(self.target, f.ret_tys, f"fn @{f.name}", errs)
-        check_byval_params(f"fn @{f.name}", f.param_tys, f.param_byval, errs)
+        check_param_attrs(f"fn @{f.name}", f.param_tys, f.param_attrs, f.ret_tys, len(self.cabi_structs), errs)
         let n_insts = len(f.insts)
         let n_blks = len(f.blocks)
         if n_blks == 0 {
@@ -463,10 +485,25 @@ impl IrModule {
                                         }
                                     }
                                 }
-                                if len(callee.param_byval) > 0 {
+                                if ins.op == IrOp.Invoke && callee.has_cabi_param_attrs() {
+                                    errs.push(
+                                        f"@{f.name} %{iid}: Invoke cannot directly target cabi/cabi_ret callee @{ins.sym_name} without EH trampoline"
+                                    )
+                                }
+                                if len(callee.param_attrs) > 0 {
+                                    let is_sysv = is_sysv_x64_target(self.target.id)
                                     var bpi = 0
-                                    while bpi < len(callee.param_byval) && bpi < len(ins.args) {
-                                        let bv = callee.param_byval[bpi]
+                                    while bpi < len(callee.param_attrs) && bpi < len(ins.args) {
+                                        let pa = callee.param_attrs[bpi]
+                                        var bv = 0
+                                        if pa.kind == IrParamAttrKind.ByVal {
+                                            bv = pa.val
+                                        } else if is_sysv && pa.kind == IrParamAttrKind.CabiVal
+                                            && pa.val >= 0 && pa.val < len(cabi_struct_sizes)
+                                        {
+                                            let csz = cabi_struct_sizes[pa.val]
+                                            if csz > 16 { bv = csz }
+                                        }
                                         if bv > 0 {
                                             let arg_id = ins.args[bpi]
                                             if arg_id >= 0 && arg_id < n_insts {
@@ -515,8 +552,63 @@ impl IrModule {
                         }
                         check_ret_bank_capacity(self.target, ins.ret_tys, f"@{f.name} %{iid} CallIndirect", errs)
                         if ins.op == IrOp.InvokeIndirect {
+                            if ins.call_abi != IrCallAbi.Default {
+                                errs.push(
+                                    f"@{f.name} %{iid}: InvokeIndirect cannot carry call_abi {ins.call_abi.name()} without EH trampoline"
+                                )
+                            }
                             if ins.a0 < 0 || ins.a0 >= n_blks || ins.a1 < 0 || ins.a1 >= n_blks {
                                 errs.push(f"@{f.name} %{iid}: InvokeIndirect target block out of range")
+                            }
+                        } else if ins.call_abi == IrCallAbi.Cabi {
+                            match cabi_sigs_map.get(ins.sym_name) {
+                                Some(sig) => {
+                                    if sig.fixed_param_count >= 0 {
+                                        if len(ins.arg_tys) < sig.fixed_param_count {
+                                            errs.push(
+                                                f"@{f.name} %{iid}: call_indirect.cabi @{sig.name} missing fixed args"
+                                            )
+                                        } else {
+                                            var si = 0
+                                            while si < sig.fixed_param_count && si < len(sig.param_tys) {
+                                                if !ins.arg_tys[si].ir_ty_bank_compat(sig.param_tys[si]) {
+                                                    errs.push(
+                                                        f"@{f.name} %{iid}: call_indirect.cabi @{sig.name} arg[{si}] bank mismatch"
+                                                    )
+                                                }
+                                                si += 1
+                                            }
+                                        }
+                                    } else if len(ins.arg_tys) != len(sig.param_tys) {
+                                        errs.push(
+                                            f"@{f.name} %{iid}: call_indirect.cabi @{sig.name} arg count {len(ins.arg_tys)} != {len(sig.param_tys)}"
+                                        )
+                                    } else {
+                                        var si = 0
+                                        while si < len(sig.param_tys) {
+                                            if !ins.arg_tys[si].ir_ty_bank_compat(sig.param_tys[si]) {
+                                                errs.push(
+                                                    f"@{f.name} %{iid}: call_indirect.cabi @{sig.name} arg[{si}] bank mismatch"
+                                                )
+                                            }
+                                            si += 1
+                                        }
+                                    }
+                                    if len(ins.ret_tys) != len(sig.ret_tys) {
+                                        errs.push(
+                                            f"@{f.name} %{iid}: call_indirect.cabi @{sig.name} ret count {len(ins.ret_tys)} != {len(sig.ret_tys)}"
+                                        )
+                                    }
+                                }
+                                None => {
+                                    errs.push(
+                                        f"@{f.name} %{iid}: call_indirect.cabi references unknown cabi_sig @{ins.sym_name}"
+                                    )
+                                }
+                            }
+                        } else if ins.call_abi == IrCallAbi.SRet {
+                            if len(ins.arg_tys) == 0 || ins.arg_tys[0] != IrTy.Ptr {
+                                errs.push(f"@{f.name} %{iid}: call_indirect.sret requires Ptr arg 0")
                             }
                         }
                     }
@@ -573,15 +665,78 @@ impl IrModule {
         }
     }
 
-    /// Fail-closed post-lowering MIR verifier for Carve IR modules.
+    /// Fail-closed post-lowering MIR verifier for Carve IR modules (including declarative C-ABI descriptors).
     pub pure fn verify(self) Result[IrVerifyStats, List[Text]] {
         var errs List[Text] = []
+
+        // 0. Validate declarative `cabi_structs` & `cabi_sigs` tables fail-closed (mirrors Kova `ir/verify.taut`)
+        var seen_cs = collections.Set[Text].new()
+        var cabi_struct_sizes List[Int] = []
+        var csi = 0
+        while csi < len(self.cabi_structs) {
+            let cs = self.cabi_structs[csi]
+            if cs.name.is_empty() {
+                errs.push(f"cabi_struct[{csi}]: empty name")
+            } else if seen_cs.contains(cs.name) {
+                errs.push(f"cabi_struct @{cs.name}: duplicate declaration")
+            } else {
+                seen_cs.insert(cs.name)
+            }
+            var sz8 = 0
+            match layout.compute_cabi_struct_size_align(self.cabi_structs, csi, 8, 0) {
+                Ok((s8, a8, d8)) => {
+                    sz8 = s8
+                    let fc = if len(cs.fields) <= 65535 { len(cs.fields) } else { 65535 }
+                    let sc = if s8 >= 0 && s8 <= 1048576 { s8 } else { 1048576 }
+                    let ac = if a8 >= 0 && a8 <= 128 { a8 } else { 128 }
+                    let dc = if d8 >= 0 && d8 <= 64 { d8 } else { 64 }
+                    if spec.cabi_struct_desc_valid(fc, sc, sc, ac, dc) == 0 {
+                        errs.push(f"cabi_struct @{cs.name}: failed formal descriptor contract")
+                    }
+                }
+                Err(msg) => errs.push(f"cabi_struct @{cs.name} (64-bit): {msg}")
+            }
+            match layout.compute_cabi_struct_size_align(self.cabi_structs, csi, 4, 0) {
+                Ok(_) => {}
+                Err(msg) => errs.push(f"cabi_struct @{cs.name} (32-bit): {msg}")
+            }
+            cabi_struct_sizes.push(sz8)
+            csi += 1
+        }
+        var cabi_sigs_map = collections.Map[Text, IrCabiSig].new()
+        var csgi = 0
+        while csgi < len(self.cabi_sigs) {
+            let sig = self.cabi_sigs[csgi]
+            if sig.name.is_empty() {
+                errs.push(f"cabi_sig[{csgi}]: empty name")
+            } else if cabi_sigs_map.contains_key(sig.name) {
+                errs.push(f"cabi_sig @{sig.name}: duplicate declaration")
+            } else {
+                cabi_sigs_map.set(sig.name, sig)
+            }
+            if sig.fixed_param_count > len(sig.param_tys) {
+                errs.push(f"cabi_sig @{sig.name}: fixed_param_count {sig.fixed_param_count} > param count {len(sig.param_tys)}")
+            }
+            check_ret_bank_capacity(self.target, sig.ret_tys, f"cabi_sig @{sig.name}", errs)
+            check_param_attrs(
+                f"cabi_sig @{sig.name}",
+                sig.param_tys,
+                sig.param_attrs,
+                sig.ret_tys,
+                len(self.cabi_structs),
+                errs
+            )
+            csgi += 1
+        }
+
         var fn_sigs = collections.Map[Text, IrFunc].new()
         var fi = 0
         while fi < len(self.externs) {
             let ef = self.externs[fi]
             check_ret_bank_capacity(self.target, ef.ret_tys, f"extern @{ef.name}", errs)
-            check_byval_params(f"extern @{ef.name}", ef.param_tys, ef.param_byval, errs)
+            check_param_attrs(
+                f"extern @{ef.name}", ef.param_tys, ef.param_attrs, ef.ret_tys, len(self.cabi_structs), errs
+            )
             fn_sigs.set(ef.name, ef)
             fi += 1
         }
@@ -617,7 +772,17 @@ impl IrModule {
         while fi < len(self.funcs) {
             let f = self.funcs[fi]
             total_insts += len(f.insts)
-            self.verify_single_func(f, fn_sigs, glob_sizes, glob_aligns, errs, total_mem, total_calls)
+            self.verify_single_func(
+                f,
+                fn_sigs,
+                cabi_sigs_map,
+                cabi_struct_sizes,
+                glob_sizes,
+                glob_aligns,
+                errs,
+                total_mem,
+                total_calls
+            )
             fi += 1
         }
 

@@ -216,7 +216,7 @@ impl LowerCtx {
         var cargs List[Int] = []
         var catys List[IrTy] = []
         var sret_slot = -1
-        if abi.has_sret {
+        if abi.has_ret_slot() {
             let rt = self.cu.type_of(sf.ret_type)
             sret_slot = self.alloca(if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
             cargs.push(sret_slot)
@@ -266,6 +266,33 @@ impl LowerCtx {
         discard self.emit(call)
     }
 
+    /// Pushes `frame_ptr` as the `coroutine_handle` (8B struct via `cabi(@S)` or raw ptr/i64) for `await_suspend`.
+    pure fn coro_push_handle_arg(
+        inout self,
+        target_fid Int,
+        frame_ptr Int,
+        inout evals List[Int],
+        inout etys List[IrTy]
+    ) {
+        if target_fid >= 0 && target_fid < len(self.fn_abis) && len(self.fn_abis[target_fid].param_trs) >= 2 {
+            let htr = self.fn_abis[target_fid].param_trs[1]
+            if htr.kind.match(AbiPassKind.CabiDecl | AbiPassKind.IndirectPtr | AbiPassKind.ByValStack) {
+                let hslot = self.alloca(8, 8)
+                var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+                st.a0 = hslot; st.a1 = frame_ptr; st.aux = 8
+                discard self.emit(st)
+                evals.push(hslot)
+                etys.push(IrTy.Ptr)
+                return
+            }
+            evals.push(frame_ptr)
+            etys.push(if htr.scalar_ty == IrTy.Ptr { IrTy.Ptr } else { IrTy.I64 })
+            return
+        }
+        evals.push(frame_ptr)
+        etys.push(IrTy.I64)
+    }
+
     /// Lowers `await_suspend(coroutine_handle)` result handling (void, bool, or symmetric-transfer handle).
     pure fn emit_coro_await_suspend_call(inout self, suspend_fid Int, aw_slot Int, frame_ptr Int, resume_bb Int) {
         if suspend_fid < 0 || suspend_fid >= len(self.cu.funcs) {
@@ -276,8 +303,7 @@ impl LowerCtx {
         var evals List[Int] = []
         var etys List[IrTy] = []
         if len(sf.param_types) >= 2 {
-            evals.push(frame_ptr)
-            etys.push(IrTy.I64)
+            self.coro_push_handle_arg(suspend_fid, frame_ptr, evals, etys)
         }
         if sf.is_variadic {
             evals.push(self.const_i64(0))
@@ -676,11 +702,10 @@ impl LowerCtx {
 
         // 4. Emit entry function `@<mangled>(params...) -> RetType`
         self.coro = CoroLowerState.empty()
-        let force_local_coro = self.check_fn_cross_tu_abi_soundness(sf, abi)
         var ef = IrFunc.new_def(sf.mangled_name, abi.param_tys, abi.ret_tys)
-        ef.param_byval = abi.param_byval
-        ef.is_local = force_local_coro || sf.is_static
-        ef.is_weak = !force_local_coro && sf.is_weak
+        ef.param_attrs = abi.param_attrs
+        ef.is_local = sf.is_static
+        ef.is_weak = sf.is_weak
         ef.is_hidden = sf.is_hidden || self.cu.opts.visibility == options.Visibility.Hidden
         ef.is_stdcall = sf.is_stdcall
         ef.section_name = sf.section_name
@@ -697,7 +722,7 @@ impl LowerCtx {
         self.in_catch_depth = 0
         self.push_scope()
 
-        if abi.has_sret {
+        if abi.has_ret_slot() {
             var sp = IrInst.new(0, IrOp.Param, IrTy.Ptr)
             sp.int_val = 0
             self.cur_sret_val = self.emit(sp)
@@ -733,7 +758,7 @@ impl LowerCtx {
             let slot = self.ptr_add_imm(e_frame, param_offs[pi])
             match ptr.kind {
                 AbiPassKind.Ignore => {}
-                AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
+                AbiPassKind.CabiDecl | AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
                     if ptr.kind == AbiPassKind.ByValStack && sz > 65535 {
                         self.mod.lower_errors.push(
                             f"error[E_ABI_BYVAL_TOO_LARGE]: coroutine parameter ({sz}B) exceeds SysV `byval` 65535-byte limit"
@@ -744,22 +769,21 @@ impl LowerCtx {
                     mcp.a0 = slot; mcp.a1 = self.emit(pp); mcp.int_val = sz
                     discard self.emit(mcp)
                 }
-                AbiPassKind.DirectRegs => {
-                    var k = 0
-                    while k < len(ptr.parts) {
-                        let part = ptr.parts[k]
-                        let prty = if part.ir_ty == IrTy.F32 {
-                            IrTy.F32
-                        } else if part.ir_ty == IrTy.F64 {
-                            IrTy.F64
-                        } else {
-                            IrTy.I64
-                        }
-                        var pk = IrInst.new(0, IrOp.Param, prty); pk.int_val = pslot0 + k
-                        let vk = self.emit(pk)
-                        self.unpack_abi_part(slot, part, vk)
-                        k += 1
+                AbiPassKind.Scalar => {
+                    let prty = if ptr.scalar_ty == IrTy.F32 {
+                        IrTy.F32
+                    } else if ptr.scalar_ty == IrTy.F64 {
+                        IrTy.F64
+                    } else {
+                        IrTy.I64
                     }
+                    var pk = IrInst.new(0, IrOp.Param, prty); pk.int_val = pslot0
+                    let vk = self.emit(pk)
+                    var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+                    st.a0 = slot; st.a1 = vk
+                    st.aux = if prty == IrTy.F32 { 4 } else if prty == IrTy.F64 { 8 } else if sz.match(1 | 2 | 4 |
+                        8) { sz } else { 8 }
+                    discard self.emit(st)
                 }
             }
             pi += 1
@@ -802,8 +826,7 @@ impl LowerCtx {
                 var ev List[Int] = []
                 var et List[IrTy] = []
                 if len(sf_is.param_types) >= 2 {
-                    ev.push(e_frame)
-                    et.push(IrTy.I64)
+                    self.coro_push_handle_arg(isusp_fid, e_frame, ev, et)
                 }
                 if sf_is.is_variadic {
                     ev.push(self.const_i64(0))
@@ -818,29 +841,21 @@ impl LowerCtx {
             discard self.emit_call_or_invoke(resume_sym, [e_frame], [IrTy.Ptr], [], false, false)
         }
 
-        // Return `ret_val` per unified target-exact C-ABI (`sret`, `DirectRegs`, `DirectHfa`, or scalar — P0-02/P1.4!)
+        // Return `ret_val` per unified target-exact C-ABI (`cabi_ret(@S)`, `sret`, or scalar — D-83!)
         var rvals List[Int] = []
-        if abi.has_sret {
+        if abi.has_ret_slot() {
             var mc_ret = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
             mc_ret.a0 = self.cur_sret_val; mc_ret.a1 = ret_val; mc_ret.int_val = self.cu.type_of(sf.ret_type).size
             discard self.emit(mc_ret)
             if abi.sret_returns_ptr && self.cur_sret_val >= 0 {
                 rvals.push(self.cur_sret_val)
             }
-        } else if abi.ret_tr.kind == AbiPassKind.DirectRegs {
-            if !abi.ret_tr.is_agg {
-                if len(abi.ret_tr.parts) > 0 && abi.ret_tr.parts[0].ir_ty == IrTy.F32 {
-                    var ftr = IrInst.new(0, IrOp.Ftrunc, IrTy.F32); ftr.a0 = ret_val
-                    rvals.push(self.emit(ftr))
-                } else {
-                    rvals.push(ret_val)
-                }
+        } else if abi.ret_tr.kind == AbiPassKind.Scalar {
+            if abi.ret_tr.scalar_ty == IrTy.F32 {
+                var ftr = IrInst.new(0, IrOp.Ftrunc, IrTy.F32); ftr.a0 = ret_val
+                rvals.push(self.emit(ftr))
             } else {
-                var rk = 0
-                while rk < len(abi.ret_tr.parts) {
-                    rvals.push(self.pack_abi_part(ret_val, abi.ret_tr.parts[rk]))
-                    rk += 1
-                }
+                rvals.push(ret_val)
             }
         }
         var ret_i = IrInst.new(0, IrOp.Ret, IrTy.Void)

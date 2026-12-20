@@ -87,6 +87,14 @@ uint64_t abi_sum_s24(struct S24 x) {
     return (x.a - 1) + x.b * 3 + x.c * 7;
 }
 
+struct S24 abi_echo_s24(struct S24 x) {
+    struct S24 r;
+    r.a = x.a + 100;
+    r.b = x.b + 200;
+    r.c = x.c + 300;
+    return r;
+}
+
 uint64_t abi_sum_s25(struct S25 x) {
     uint64_t s = 0;
     for (int i = 0; i < 25; i++) s += (uint64_t)x.d[i] * (uint64_t)(i + 1);
@@ -252,8 +260,20 @@ struct S8 abi_invoke_s8(fn_s8_t fn, struct S8 x) {
     return fn(x);
 }
 
+struct S12 abi_invoke_s12(fn_s12_t fn, struct S12 x) {
+    return fn(x);
+}
+
+struct HfaF4Arr abi_invoke_hfaf4_arr(fn_hfaf4_arr_t fn, struct HfaF4Arr x) {
+    return fn(x);
+}
+
 #if !defined(__x86_64__) || defined(_WIN32)
 uint64_t abi_invoke_s24_direct(fn_s24_sum_t fn, struct S24 x) {
+    return fn(x);
+}
+
+struct S24 abi_invoke_s24_echo(fn_s24_echo_t fn, struct S24 x) {
     return fn(x);
 }
 #endif

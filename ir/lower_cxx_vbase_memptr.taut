@@ -112,28 +112,28 @@ impl LowerCtx {
 // =========================================================================
 // 2. Virtual Inheritance C1/C2 Constructor & D1/D2 Destructor Lowering
 // =========================================================================
-/// Computes unified `FnSigAbi` for a virtual-base `C2` constructor
-/// `(this_ptr, vtt_vptr, user_params...)` reusing `compute_fn_abi` so caller and callee match identically.
-pure fn compute_c2_ctor_param_abi(cu sema.CheckedUnit, sf sema.SemaFunc) FnSigAbi {
-    var c2_sf = sf
-    var c2_tys List[Int] = [cu.ty_void_ptr, cu.ty_void_ptr]
-    var k = 1
-    while k < len(sf.param_types) {
-        c2_tys.push(sf.param_types[k])
-        k += 1
-    }
-    c2_sf.param_types = c2_tys
-    c2_sf.ret_type = cu.ty_void
-    compute_fn_abi(cu, c2_sf)
-}
-
 impl LowerCtx {
+    /// Computes unified `FnSigAbi` for a virtual-base `C2` constructor
+    /// `(this_ptr, vtt_vptr, user_params...)` reusing `compute_fn_abi` so caller and callee match identically.
+    pure fn compute_c2_ctor_param_abi(inout self, sf sema.SemaFunc) FnSigAbi {
+        var c2_sf = sf
+        var c2_tys List[Int] = [self.cu.ty_void_ptr, self.cu.ty_void_ptr]
+        var k = 1
+        while k < len(sf.param_types) {
+            c2_tys.push(sf.param_types[k])
+            k += 1
+        }
+        c2_sf.param_types = c2_tys
+        c2_sf.ret_type = self.cu.ty_void
+        self.compute_fn_abi(c2_sf)
+    }
+
     /// Calls a base-subobject constructor `ctor_fid__C2(obj_addr, vtt_vptr, args...)` for a base with `vbases`.
     pub pure fn lower_call_ctor_c2(inout self, obj_addr Int, vtt_vptr Int, ctor_fid Int, arg_exprs List[Int]) {
         if ctor_fid < 0 || ctor_fid >= len(self.cu.funcs) { return }
         let cf = self.cu.funcs[ctor_fid]
         let cabi = self.fn_abis[ctor_fid]
-        let c2_abi = compute_c2_ctor_param_abi(self.cu, cf)
+        let c2_abi = self.compute_c2_ctor_param_abi(cf)
         var cargs List[Int] = [obj_addr, vtt_vptr]
         var catys List[IrTy] = [IrTy.Ptr, IrTy.Ptr]
 
@@ -162,6 +162,9 @@ impl LowerCtx {
             ai += 1
         }
         let c2_sym = f"{cf.mangled_name}__C2"
+        if c2_abi.uses_cabi_attrs {
+            self.cabi_fn_syms.insert(c2_sym)
+        }
         discard self.emit_call_or_invoke(c2_sym, cargs, catys, [], false, cf.is_noexcept)
     }
 
@@ -435,18 +438,18 @@ impl LowerCtx {
         var v_trs List[AbiTransfer] = fabi.param_trs
         var v_ptys List[IrTy] = fabi.param_tys
         var v_starts List[IrParamIdx] = fabi.param_slot_starts
-        var v_byval List[Int] = fabi.param_byval
+        var v_attrs List[IrParamAttr] = fabi.param_attrs
         if sf.is_ctor {
-            let c2_abi = compute_c2_ctor_param_abi(self.cu, sf)
+            let c2_abi = self.compute_c2_ctor_param_abi(sf)
             v_trs = c2_abi.param_trs
             v_ptys = c2_abi.param_tys
             v_starts = c2_abi.param_slot_starts
-            v_byval = c2_abi.param_byval
+            v_attrs = c2_abi.param_attrs
         }
 
         self.cur_fn_idx = fi_idx
         self.cur_f = IrFunc.new_def(variant_name, v_ptys, [])
-        self.cur_f.param_byval = v_byval
+        self.cur_f.param_attrs = v_attrs
         self.cur_f.is_local = true
         self.cur_bb = 0
         self.cur_sret_val = -1
@@ -502,10 +505,22 @@ impl LowerCtx {
                 if self.cu.opts.target.is_windows {
                     self.register_local_raii(slot, pty)
                 }
+            } else if ptr.kind == AbiPassKind.CabiDecl {
+                var pp = IrInst.new(0, IrOp.Param, IrTy.I64)
+                pp.int_val = pslot0
+                let src_ptr = self.emit(pp)
+                if al > 8 {
+                    slot = self.alloca(sz, al)
+                    var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+                    mc.a0 = slot; mc.a1 = src_ptr; mc.int_val = sz
+                    discard self.emit(mc)
+                } else {
+                    slot = src_ptr
+                }
             } else {
                 slot = self.alloca(sz, al)
                 match ptr.kind {
-                    AbiPassKind.Ignore => {}
+                    AbiPassKind.Ignore | AbiPassKind.CabiDecl => {}
                     AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
                         var pp = IrInst.new(0, IrOp.Param, IrTy.I64)
                         pp.int_val = pslot0
@@ -514,23 +529,22 @@ impl LowerCtx {
                         mc.a0 = slot; mc.a1 = src_ptr; mc.int_val = sz
                         discard self.emit(mc)
                     }
-                    AbiPassKind.DirectRegs => {
-                        var k = 0
-                        while k < len(ptr.parts) {
-                            let part = ptr.parts[k]
-                            let prty = if part.ir_ty == IrTy.F32 {
-                                IrTy.F32
-                            } else if part.ir_ty == IrTy.F64 {
-                                IrTy.F64
-                            } else {
-                                IrTy.I64
-                            }
-                            var pk = IrInst.new(0, IrOp.Param, prty)
-                            pk.int_val = pslot0 + k
-                            let vk = self.emit(pk)
-                            self.unpack_abi_part(slot, part, vk)
-                            k += 1
+                    AbiPassKind.Scalar => {
+                        let prty = if ptr.scalar_ty == IrTy.F32 {
+                            IrTy.F32
+                        } else if ptr.scalar_ty == IrTy.F64 {
+                            IrTy.F64
+                        } else {
+                            IrTy.I64
                         }
+                        var pk = IrInst.new(0, IrOp.Param, prty)
+                        pk.int_val = pslot0
+                        let vk = self.emit(pk)
+                        var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+                        st.a0 = slot; st.a1 = vk
+                        st.aux = if prty == IrTy.F32 { 4 } else if prty == IrTy.F64 { 8 } else if sz.match(1 | 2 | 4 |
+                            8) { sz } else { 8 }
+                        discard self.emit(st)
                     }
                 }
             }
@@ -866,7 +880,8 @@ impl LowerCtx {
 
         var kir_args List[Int] = [adj_this]
         var kir_arg_tys List[IrTy] = [IrTy.Ptr]
-        let r_tr = classify_abi_transfer(self.cu, ret_ty_id, true)
+        var kir_arg_attrs List[IrParamAttr] = [IrParamAttr.none()]
+        let r_tr = self.classify_abi_transfer(ret_ty_id, true)
         var full_ptys List[Int] = [self.cu.ty_void_ptr]
         var ai = 0
         while ai < len(arg_exprs) {
@@ -874,24 +889,41 @@ impl LowerCtx {
             full_ptys.push(pty)
             ai += 1
         }
-        let (p_trs, p_pads) = classify_fn_param_transfers(self.cu, r_tr.kind == AbiPassKind.SRet, full_ptys)
+        let (p_trs, p_pads) = self.classify_fn_param_transfers(r_tr, full_ptys)
+        let is_sysv = is_sysv_x64_target(self.cu.opts.target.id)
         var has_byval_arg = false
         ai = 0
         while ai < len(arg_exprs) {
             let pty = full_ptys[ai + 1]
             let tr = p_trs[ai + 1]
             let pad_n = p_pads[ai + 1]
-            if tr.kind == AbiPassKind.ByValStack { has_byval_arg = true }
+            if tr.kind == AbiPassKind.ByValStack || (is_sysv && tr.kind == AbiPassKind.CabiDecl && tr.byte_size > 16) {
+                has_byval_arg = true
+            }
             self.push_abi_reg_pads(pad_n, kir_args, kir_arg_tys)
+            while len(kir_arg_attrs) < len(kir_arg_tys) {
+                kir_arg_attrs.push(IrParamAttr.none())
+            }
+            let arg_start_n = len(kir_arg_tys)
             let pa = self.cu.classify_param_abi(pty)
             self.lower_pass_single_arg_tr(arg_exprs[ai], pty, pa, tr, kir_args, kir_arg_tys)
+            while len(kir_arg_attrs) < len(kir_arg_tys) {
+                let pattr = match tr.kind {
+                    AbiPassKind.CabiDecl => IrParamAttr.cabi_val(tr.cabi_struct)
+                    AbiPassKind.ByValStack => IrParamAttr.byval(if tr.byte_size > 0 { tr.byte_size } else { 8 })
+                    _ => IrParamAttr.none()
+                }
+                kir_arg_attrs.push(if len(kir_arg_attrs) == arg_start_n { pattr } else { IrParamAttr.none() })
+            }
             ai += 1
         }
-        self.lower_indirect_call_with_abi_to(fn_ptr, ret_ty_id, kir_args, kir_arg_tys, has_byval_arg, -1)
+        self.lower_indirect_call_with_abi_to(
+            fn_ptr, ret_ty_id, kir_args, kir_arg_tys, kir_arg_attrs, -1, has_byval_arg, -1
+        )
     }
 
-    /// Lowers a polymorphic C++ virtual function call through `vptr[slot_idx]`, using `emit_indirect_call_or_invoke`
-    /// so virtual calls inside `try` blocks unwind cleanly via Kova Wave 10!
+    /// Lowers a polymorphic C++ virtual function call through `vptr[slot_idx]`, delegating
+    /// aggregate ABI marshalling to Kova `call_indirect.cabi` / `call_indirect.sret` (`D-83`).
     pub pure fn lower_cxx_virtual_call(inout self, fid Int, vslot Int, this_ptr Int, arg_exprs List[Int]) (Int, Int) {
         self.lower_cxx_virtual_call_to(fid, vslot, this_ptr, arg_exprs, -1)
     }
@@ -924,7 +956,7 @@ impl LowerCtx {
         var kir_args List[Int] = []
         var kir_arg_tys List[IrTy] = []
         var sret_slot = -1
-        if fabi.has_sret {
+        if fabi.has_ret_slot() {
             let rt = self.cu.type_of(sf.ret_type)
             sret_slot = if elided_dst >= 0 {
                 elided_dst
@@ -937,6 +969,8 @@ impl LowerCtx {
         kir_args.push(this_ptr)
         kir_arg_tys.push(IrTy.Ptr)
 
+        let tid = self.cu.opts.target.id
+        let is_sysv = is_sysv_x64_target(tid)
         var has_byval_arg = false
         let n_fixed = len(sf.param_types) - 1
         var ai = 0
@@ -946,7 +980,10 @@ impl LowerCtx {
             let pa = fabi.param_abis[p_idx]
             let ptr = fabi.param_trs[p_idx]
             let pad_n = fabi.param_reg_pads[p_idx]
-            if ptr.kind == AbiPassKind.ByValStack { has_byval_arg = true }
+            if ptr.kind == AbiPassKind.ByValStack
+                || (is_sysv && ptr.kind == AbiPassKind.CabiDecl && ptr.byte_size > 16) {
+                has_byval_arg = true
+            }
             self.push_abi_reg_pads(pad_n, kir_args, kir_arg_tys)
             let aexpr = if ai < len(arg_exprs) {
                 arg_exprs[ai]
@@ -964,14 +1001,6 @@ impl LowerCtx {
             ai += 1
         }
 
-        let closed_tu = is_closed_single_tu_build(self.cu)
-        let has_ext_virt = self.has_external_virtual_override(vslot, fabi)
-        if !can_devirt && fabi.has_sret && is_aapcs64_target(self.cu.opts.target.id) && (!closed_tu || has_ext_virt) {
-            self.mod.lower_errors.push(
-                f"error[E_ABI_AAPCS64_SRET_VIRTUAL]: virtual call `{sf.name}` returning >16B/non-trivial aggregate requires AAPCS64 `x8` sret across TUs, which Kova 1.3.4 does not yet support"
-            )
-        }
-
         let is_signed_narrow = self.cu.type_of(sf.ret_type).is_signed
         let rvals = if can_devirt {
             self.emit_call_or_invoke_vals(
@@ -982,46 +1011,27 @@ impl LowerCtx {
                 is_signed_narrow,
                 sf.is_noexcept
             )
-        } else if len(fabi.ret_tys) > 1 || has_byval_arg {
-            if !closed_tu || has_ext_virt {
-                let code = if has_byval_arg && len(fabi.ret_tys) <= 1 {
-                    "E_ABI_KOVA_INDIRECT_BYVAL"
-                } else {
-                    "E_ABI_KOVA_INDIRECT_MULTIRET"
-                }
-                self.mod.lower_errors.push(
-                    f"error[{code}]: virtual call `{sf.name}` with {len(fabi.ret_tys)} return reg(s) / byval arg cannot dispatch across TUs (Kova 1.3.4 lacks `ret_val`/`byval` on `call_indirect`)"
-                )
-                var zeros List[Int] = []
-                var zi = 0
-                while zi < len(fabi.ret_tys) {
-                    zeros.push(
-                        if fabi.ret_tys[zi] == IrTy.F64 { self.const_f64(0) }
-                        else if fabi.ret_tys[zi] == IrTy.F32 { self.const_f32(0) }
-                        else { self.const_i64(0) }
-                    )
-                    zi += 1
-                }
-                zeros
-            } else {
-                let cands = self.collect_virtual_override_syms(sf.owner_rec_id, vslot, fabi)
-                self.emit_multiret_dispatch(
-                    fn_ptr,
-                    cands,
-                    kir_args,
-                    kir_arg_tys,
-                    fabi.ret_tys,
-                    is_signed_narrow,
-                    sf.is_noexcept,
-                    f"virtual call `{sf.name}`"
-                )
-            }
+        } else if has_byval_arg && is_sysv {
+            self.mod.lower_errors.push(
+                f"error[E_ABI_KOVA_INDIRECT_BYVAL]: virtual call `{sf.name}` with SysV AMD64 `byval` parameter is not yet supported by Kova `call_indirect`"
+            )
+            []
         } else {
-            let r0 = self.emit_indirect_call_or_invoke(
+            var call_abi = IrCallAbi.Default
+            var sig_name = ""
+            if fabi.uses_cabi_attrs {
+                sig_name = self.intern_cabi_sig(fabi.param_tys, fabi.param_attrs, fabi.ret_tys, -1, sf.is_stdcall)
+                call_abi = IrCallAbi.Cabi
+            } else if fabi.has_sret && is_aapcs64_target(tid) {
+                call_abi = IrCallAbi.SRet
+            }
+            let r0 = self.emit_indirect_call_or_invoke_abi(
                 fn_ptr,
                 kir_args,
                 kir_arg_tys,
                 fabi.ret_tys,
+                call_abi,
+                sig_name,
                 is_signed_narrow,
                 sf.is_noexcept
             )

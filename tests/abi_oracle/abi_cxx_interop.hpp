@@ -26,8 +26,17 @@ struct ImplicitNtWrap {
     NonTrivialByVal inner;
 };
 
+/* Trivial C++ 3-double HFA: MUST delegate to Kova `cabi`/`cabi_ret` (AAPCS64 d0-d2 / SysV sret / Win64 sret)! */
+struct TrivialHfaCxx {
+    double a;
+    double b;
+    double c;
+};
+
 extern "C" TrivialDefaultDtor cxx_echo_trivial_dtor(TrivialDefaultDtor t);
+extern "C" TrivialHfaCxx cxx_echo_trivial_hfa(TrivialHfaCxx h);
 extern "C" int cxx_check_nt_byval(NonTrivialByVal v);
 extern "C" int cxx_check_implicit_nt_wrap(ImplicitNtWrap w);
+extern "C" NonTrivialByVal cxx_make_nt_byval(int v);
 
 #endif

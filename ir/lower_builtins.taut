@@ -1177,26 +1177,35 @@ pub pure fn tu_has_external_interop(cu sema.CheckedUnit) Bool {
 }
 
 impl LowerCtx {
-    /// Completes an indirect function-pointer call with full C-ABI aggregate return classification
-    /// (`SRet`, `DirectInt`, `DirectPairInt`, `DirectHfa`, `DirectFp`, or scalar) and optional guaranteed-elision target.
+    /// Completes an indirect function-pointer call via Kova's declarative `call_indirect.cabi @Sig`
+    /// (for trivial aggregates/HFA/2-reg/`cabi_ret`) or native `call_indirect.sret` (C++ non-trivial).
     pub pure fn lower_indirect_call_with_abi_to(
         inout self,
         fp_val Int,
         ty_id Int,
         args_in List[Int],
         arg_tys_in List[IrTy],
+        arg_attrs_in List[IrParamAttr],
+        fixed_arg_slots Int,
         has_byval_arg Bool,
         elided_dst Int
     ) (Int, Int) {
-        let r_tr = classify_abi_transfer(self.cu, ty_id, true)
+        let r_tr = self.classify_abi_transfer(ty_id, true)
+        let has_cabi_ret = r_tr.kind == AbiPassKind.CabiDecl
         let has_sret = r_tr.kind == AbiPassKind.SRet
+        let tid = self.cu.opts.target.id
         let sret_returns_ptr = has_sret
-            && (is_sysv_x64_target(self.cu.opts.target.id) || self.cu.opts.target.id == layout.TargetId.WindowsAmd64)
+            && spec.cabi_sret_returns_ptr_flag(
+            if is_sysv_x64_target(tid) { 1 } else { 0 },
+            if tid == layout.TargetId.WindowsAmd64 { 1 } else { 0 }
+        ) == 1
         var kir_args List[Int] = []
         var kir_arg_tys List[IrTy] = []
+        var kir_arg_attrs List[IrParamAttr] = []
         var ret_tys List[IrTy] = []
+        var uses_cabi = has_cabi_ret
         var sret_slot = -1
-        if has_sret {
+        if has_cabi_ret || has_sret {
             let rt = self.cu.type_of(ty_id)
             sret_slot = if elided_dst >= 0 {
                 elided_dst
@@ -1205,70 +1214,65 @@ impl LowerCtx {
             }
             kir_args.push(sret_slot)
             kir_arg_tys.push(IrTy.Ptr)
+            kir_arg_attrs.push(if has_cabi_ret { IrParamAttr.cabi_ret(r_tr.cabi_struct) } else { IrParamAttr.sret() })
             if sret_returns_ptr {
                 ret_tys.push(IrTy.Ptr)
             }
-        } else if r_tr.kind == AbiPassKind.DirectRegs {
-            var rk = 0
-            while rk < len(r_tr.parts) {
-                ret_tys.push(r_tr.parts[rk].ir_ty)
-                rk += 1
-            }
+        } else if r_tr.kind == AbiPassKind.Scalar {
+            ret_tys.push(r_tr.scalar_ty)
         }
         var i = 0
         while i < len(args_in) && i < len(arg_tys_in) {
             kir_args.push(args_in[i])
             kir_arg_tys.push(arg_tys_in[i])
+            let pa = if i < len(arg_attrs_in) { arg_attrs_in[i] } else { IrParamAttr.none() }
+            if pa.is_cabi() { uses_cabi = true }
+            kir_arg_attrs.push(pa)
             i += 1
         }
 
-        let closed_tu = is_closed_single_tu_build(self.cu)
-        let has_ext_match = self.has_matching_extern_fn_sig(kir_arg_tys, ret_tys)
-        if has_sret && is_aapcs64_target(self.cu.opts.target.id) && (!closed_tu || has_ext_match) {
+        if has_byval_arg && is_sysv_x64_target(tid) {
             self.mod.lower_errors.push(
-                f"error[E_ABI_AAPCS64_SRET_INDIRECT]: function @{self.cur_f.name}: indirect call returning >16B/non-trivial aggregate requires AAPCS64 `x8` sret across TUs, which Kova 1.3.4 does not yet support"
+                f"error[E_ABI_KOVA_INDIRECT_BYVAL]: function @{self.cur_f.name}: indirect call with SysV AMD64 `byval` parameter is not yet supported by Kova `call_indirect`"
             )
+            return self.unpack_abi_return_vals_to(ty_id, r_tr, sret_slot, [], elided_dst)
+        }
+
+        var call_abi = IrCallAbi.Default
+        var sig_name = ""
+        if uses_cabi {
+            let eff_fixed = if fixed_arg_slots >= 0 {
+                fixed_arg_slots + (if has_cabi_ret || has_sret { 1 } else { 0 })
+            } else {
+                -1
+            }
+            var sig_ptys List[IrTy] = []
+            var sig_pattrs List[IrParamAttr] = []
+            let sig_n = if eff_fixed >= 0 && eff_fixed < len(kir_arg_tys) { eff_fixed } else { len(kir_arg_tys) }
+            var si = 0
+            while si < sig_n {
+                sig_ptys.push(kir_arg_tys[si])
+                sig_pattrs.push(kir_arg_attrs[si])
+                si += 1
+            }
+            sig_name = self.intern_cabi_sig(sig_ptys, sig_pattrs, ret_tys, eff_fixed, false)
+            call_abi = IrCallAbi.Cabi
+        } else if has_sret && is_aapcs64_target(tid) {
+            call_abi = IrCallAbi.SRet
         }
 
         let is_signed_narrow = self.cu.type_of(ty_id).is_signed
-        let rvals = if len(ret_tys) > 1 || has_byval_arg {
-            if !closed_tu || has_ext_match {
-                let code = if has_byval_arg && len(ret_tys) <= 1 {
-                    "E_ABI_KOVA_INDIRECT_BYVAL"
-                } else {
-                    "E_ABI_KOVA_INDIRECT_MULTIRET"
-                }
-                self.mod.lower_errors.push(
-                    f"error[{code}]: function @{self.cur_f.name}: cross-TU indirect call with {len(ret_tys)} return reg(s) / byval arg cannot dispatch soundly (Kova 1.3.4 lacks `ret_val`/`byval` on `call_indirect`)"
-                )
-                var zeros List[Int] = []
-                var zi = 0
-                while zi < len(ret_tys) {
-                    zeros.push(
-                        if ret_tys[zi] == IrTy.F64 { self.const_f64(0) }
-                        else if ret_tys[zi] == IrTy.F32 { self.const_f32(0) }
-                        else { self.const_i64(0) }
-                    )
-                    zi += 1
-                }
-                zeros
-            } else {
-                let cands = self.collect_sig_matching_fn_syms(kir_arg_tys, ret_tys)
-                self.emit_multiret_dispatch(
-                    fp_val,
-                    cands,
-                    kir_args,
-                    kir_arg_tys,
-                    ret_tys,
-                    is_signed_narrow,
-                    false,
-                    f"function @{self.cur_f.name}"
-                )
-            }
-        } else {
-            let r0 = self.emit_indirect_call_or_invoke(fp_val, kir_args, kir_arg_tys, ret_tys, is_signed_narrow, false)
-            if len(ret_tys) == 0 { [] } else { [r0] }
-        }
+        let r0 = self.emit_indirect_call_or_invoke_abi(
+            fp_val,
+            kir_args,
+            kir_arg_tys,
+            ret_tys,
+            call_abi,
+            sig_name,
+            is_signed_narrow,
+            false
+        )
+        let rvals = if len(ret_tys) == 0 { [] } else { [r0] }
         self.unpack_abi_return_vals_to(ty_id, r_tr, sret_slot, rvals, elided_dst)
     }
 
@@ -1278,9 +1282,12 @@ impl LowerCtx {
         ty_id Int,
         args_in List[Int],
         arg_tys_in List[IrTy],
+        arg_attrs_in List[IrParamAttr],
         has_byval_arg Bool
     ) (Int, Int) {
-        self.lower_indirect_call_with_abi_to(fp_val, ty_id, args_in, arg_tys_in, has_byval_arg, -1)
+        self.lower_indirect_call_with_abi_to(
+            fp_val, ty_id, args_in, arg_tys_in, arg_attrs_in, -1, has_byval_arg, -1
+        )
     }
 
     /// Computes the exact runtime byte size of `ty_id`, recursively supporting arbitrary fixed outer dims

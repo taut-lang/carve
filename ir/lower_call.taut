@@ -151,12 +151,12 @@ impl LowerCtx {
             return self.lower_direct_fn_call_to(target_fid, this_ptr, e.args, elided_dst)
         }
 
-        // Indirect function pointer call (`fp(a, b)`) — unified ABI packing (P0-05) + EH invoke (P0-11)
+        // Indirect function pointer call (`fp(a, b)`) — declarative Kova `call_indirect.cabi` / `sret` (`D-83`)
         let (fp_val, fp_ty_id) = self.lower_expr(e.a)
         let fp_t = self.cu.type_of(fp_ty_id)
         let fn_t = if fp_t.kind == sema.SemaTypeKind.Ptr { self.cu.type_of(fp_t.inner) } else { fp_t }
-        let ind_r_tr = classify_abi_transfer(self.cu, ty_id, true)
-        let (ind_p_trs, ind_p_pads) = classify_fn_param_transfers(self.cu, ind_r_tr.kind == AbiPassKind.SRet, fn_t.param_tys)
+        let ind_r_tr = self.classify_abi_transfer(ty_id, true)
+        let (ind_p_trs, ind_p_pads) = self.classify_fn_param_transfers(ind_r_tr, fn_t.param_tys)
         let va_kind = if fn_t.is_variadic {
             self.classify_indirect_vararg_abi(e.a, fn_t.param_tys, ty_id)
         } else {
@@ -165,23 +165,40 @@ impl LowerCtx {
 
         var kir_args List[Int] = []
         var kir_arg_tys List[IrTy] = []
+        var kir_arg_attrs List[IrParamAttr] = []
         let n_fixed = len(fn_t.param_tys)
-        var fixed_gprs = if ind_r_tr.kind == AbiPassKind.SRet
-            && is_sysv_x64_target(self.cu.opts.target.id) { 1 } else { 0 }
+        let is_sysv = is_sysv_x64_target(self.cu.opts.target.id)
+        var fixed_gprs = if is_sysv
+            && (ind_r_tr.kind == AbiPassKind.SRet
+            || (ind_r_tr.kind == AbiPassKind.CabiDecl && ind_r_tr.byte_size > 16)) { 1 } else { 0 }
         var has_byval_arg = false
         let n_non_va = if fn_t.is_variadic && n_fixed < len(e.args) { n_fixed } else { len(e.args) }
         var ai = 0
         while ai < n_non_va {
             let pty = if ai < n_fixed { fn_t.param_tys[ai] } else { self.cu.decay_type(self.cu.expr_types[e.args[ai]]) }
-            let pa_tr = if ai < len(ind_p_trs) { ind_p_trs[ai] } else { classify_abi_transfer(self.cu, pty, false) }
+            let pa_tr = if ai < len(ind_p_trs) { ind_p_trs[ai] } else { self.classify_abi_transfer(pty, false) }
             let pad_n = if ai < len(ind_p_pads) { ind_p_pads[ai] } else { 0 }
-            if pa_tr.kind == AbiPassKind.ByValStack {
+            if pa_tr.kind == AbiPassKind.ByValStack
+                || (is_sysv && pa_tr.kind == AbiPassKind.CabiDecl && pa_tr.byte_size > 16)
+            {
                 has_byval_arg = true
             }
             let before_n = len(kir_arg_tys)
             self.push_abi_reg_pads(pad_n, kir_args, kir_arg_tys)
+            while len(kir_arg_attrs) < len(kir_arg_tys) {
+                kir_arg_attrs.push(IrParamAttr.none())
+            }
+            let arg_start_n = len(kir_arg_tys)
             let pa_legacy = self.cu.classify_param_abi(pty)
             self.lower_pass_single_arg_tr(e.args[ai], pty, pa_legacy, pa_tr, kir_args, kir_arg_tys)
+            while len(kir_arg_attrs) < len(kir_arg_tys) {
+                let pattr = match pa_tr.kind {
+                    AbiPassKind.CabiDecl => IrParamAttr.cabi_val(pa_tr.cabi_struct)
+                    AbiPassKind.ByValStack => IrParamAttr.byval(if pa_tr.byte_size > 0 { pa_tr.byte_size } else { 8 })
+                    _ => IrParamAttr.none()
+                }
+                kir_arg_attrs.push(if len(kir_arg_attrs) == arg_start_n { pattr } else { IrParamAttr.none() })
+            }
             var ki = before_n
             while ki < len(kir_arg_tys) {
                 if kir_arg_tys[ki] != IrTy.F32 && kir_arg_tys[ki] != IrTy.F64 {
@@ -191,6 +208,7 @@ impl LowerCtx {
             }
             ai += 1
         }
+        let fixed_arg_slots = if fn_t.is_variadic && va_kind == 0 { len(kir_arg_tys) } else { -1 }
 
         // Handle trailing variadic args AFTER the fixed loop so 0-vararg calls STILL append `va_buf` when `va_kind == 1`!
         if fn_t.is_variadic {
@@ -256,7 +274,19 @@ impl LowerCtx {
             }
         }
 
-        self.lower_indirect_call_with_abi_to(fp_val, ty_id, kir_args, kir_arg_tys, has_byval_arg, elided_dst)
+        while len(kir_arg_attrs) < len(kir_arg_tys) {
+            kir_arg_attrs.push(IrParamAttr.none())
+        }
+        self.lower_indirect_call_with_abi_to(
+            fp_val,
+            ty_id,
+            kir_args,
+            kir_arg_tys,
+            kir_arg_attrs,
+            fixed_arg_slots,
+            has_byval_arg,
+            elided_dst
+        )
     }
 
     pure fn lower_direct_fn_call(inout self, fid Int, this_ptr Int, arg_exprs List[Int]) (Int, Int) {
@@ -270,12 +300,7 @@ impl LowerCtx {
         var kir_arg_tys List[IrTy] = []
 
         var sret_slot = -1
-        if abi.has_sret {
-            if !sf.has_body && is_aapcs64_target(self.cu.opts.target.id) {
-                self.mod.lower_errors.push(
-                    f"error[E_ABI_AAPCS64_SRET_EXTERNAL]: call to external function `{sf.name}` returning >16B/non-trivial aggregate requires AAPCS64 `x8` sret register, which Kova 1.3.4 does not yet support"
-                )
-            }
+        if abi.has_ret_slot() {
             let rt = self.cu.type_of(sf.ret_type)
             sret_slot = if elided_dst >= 0 {
                 elided_dst
@@ -327,7 +352,7 @@ impl LowerCtx {
                 } else {
                     self.lower_pass_single_arg_tr(aexpr, pty, pa, ptr, kir_args, kir_arg_tys)
                 }
-            } else if ptr.kind == AbiPassKind.IndirectPtr || ptr.kind == AbiPassKind.ByValStack {
+            } else if ptr.kind.match(AbiPassKind.CabiDecl | AbiPassKind.IndirectPtr | AbiPassKind.ByValStack) {
                 let zsz = if ptr.byte_size > 0 { ptr.byte_size } else { 8 }
                 let zslot = self.alloca(zsz, 8)
                 var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
@@ -335,28 +360,24 @@ impl LowerCtx {
                 discard self.emit(ms)
                 kir_args.push(zslot)
                 kir_arg_tys.push(IrTy.Ptr)
-            } else if ptr.kind == AbiPassKind.DirectRegs && len(ptr.parts) > 0 {
-                var pki = 0
-                while pki < len(ptr.parts) {
-                    let pt_ir = ptr.parts[pki].ir_ty
-                    if pt_ir == IrTy.Ptr {
-                        let it = self.cu.type_of(self.cu.strip_ref(pty))
-                        let zsz = if it.size > 0 { it.size } else { 8 }
-                        let zal = if it.align > 0 { it.align } else { 8 }
-                        let zslot = self.alloca(zsz, zal)
-                        var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
-                        ms.a0 = zslot; ms.a1 = self.const_i64(0); ms.int_val = zsz
-                        discard self.emit(ms)
-                        kir_args.push(zslot)
-                        kir_arg_tys.push(IrTy.Ptr)
-                    } else if pt_ir == IrTy.F64 || pt_ir == IrTy.F32 {
-                        kir_args.push(self.const_f64(0))
-                        kir_arg_tys.push(pt_ir)
-                    } else {
-                        kir_args.push(self.const_i64(0))
-                        kir_arg_tys.push(pt_ir)
-                    }
-                    pki += 1
+            } else if ptr.kind == AbiPassKind.Scalar {
+                let pt_ir = ptr.scalar_ty
+                if pt_ir == IrTy.Ptr {
+                    let it = self.cu.type_of(self.cu.strip_ref(pty))
+                    let zsz = if it.size > 0 { it.size } else { 8 }
+                    let zal = if it.align > 0 { it.align } else { 8 }
+                    let zslot = self.alloca(zsz, zal)
+                    var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
+                    ms.a0 = zslot; ms.a1 = self.const_i64(0); ms.int_val = zsz
+                    discard self.emit(ms)
+                    kir_args.push(zslot)
+                    kir_arg_tys.push(IrTy.Ptr)
+                } else if pt_ir == IrTy.F64 || pt_ir == IrTy.F32 {
+                    kir_args.push(self.const_f64(0))
+                    kir_arg_tys.push(pt_ir)
+                } else {
+                    kir_args.push(self.const_i64(0))
+                    kir_arg_tys.push(pt_ir)
                 }
             } else {
                 kir_args.push(self.const_i64(0))
@@ -477,7 +498,7 @@ impl LowerCtx {
         inout kir_args List[Int],
         inout kir_arg_tys List[IrTy]
     ) {
-        let tr = classify_abi_transfer(self.cu, pty, false)
+        let tr = self.classify_abi_transfer(pty, false)
         self.push_abi_transfer_arg(av, at, pty, tr, kir_args, kir_arg_tys)
     }
 }
