@@ -108,6 +108,7 @@ struct S16 abi_echo_s16(struct S16 x);
 uint64_t abi_sum_s17(struct S17 x);
 uint64_t abi_sum_s19(struct S19 x);
 uint64_t abi_sum_s24(struct S24 x);
+struct S24 abi_echo_s24(struct S24 x);
 uint64_t abi_sum_s25(struct S25 x);
 uint64_t abi_sum_s64(struct S64 x);
 double abi_sum_packed_unalign(struct PackedUnalign x);
@@ -146,12 +147,16 @@ typedef struct S8 (*fn_s8_t)(struct S8);
 typedef struct S12 (*fn_s12_t)(struct S12);
 typedef struct HfaF4Arr (*fn_hfaf4_arr_t)(struct HfaF4Arr);
 typedef uint64_t (*fn_s24_sum_t)(struct S24);
+typedef struct S24 (*fn_s24_echo_t)(struct S24);
 
 struct S3 abi_invoke_s3(fn_s3_t fn, struct S3 x);
 struct S7 abi_invoke_s7(fn_s7_t fn, struct S7 x);
 struct S8 abi_invoke_s8(fn_s8_t fn, struct S8 x);
+struct S12 abi_invoke_s12(fn_s12_t fn, struct S12 x);
+struct HfaF4Arr abi_invoke_hfaf4_arr(fn_hfaf4_arr_t fn, struct HfaF4Arr x);
 #if !defined(__x86_64__) || defined(_WIN32)
 uint64_t abi_invoke_s24_direct(fn_s24_sum_t fn, struct S24 x);
+struct S24 abi_invoke_s24_echo(fn_s24_echo_t fn, struct S24 x);
 #endif
 struct S12 abi_clang_invoke_s12(fn_s12_t fn, struct S12 x);
 struct HfaF4Arr abi_clang_invoke_hfaf4_arr(fn_hfaf4_arr_t fn, struct HfaF4Arr x);

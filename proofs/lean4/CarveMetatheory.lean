@@ -1393,6 +1393,152 @@ theorem cxx_exact_local_dtor_preserves_virtual_abi
     cases userCmCtor <;> cases eligCmCtor <;> cases subobjNtAbi <;>
     decide
 
+-- ============================================================================
+-- 24. D-83 Kova Declarative Multi-Arch C-ABI Convergence & Negative Controls
+-- ============================================================================
+
+/-- Partition of C/C++ aggregate ABI lowering authority (`0=Ignore, 1=CxxNonTrivial,
+    2=KovaDeclarativeCabi, 3=FallbackByValOrSRet`). -/
+def cabiAggregateMode (isEmpty isCxxNt sizeOk isSysvUnaligned : Bool) : Nat :=
+  if isEmpty then 0
+  else if isCxxNt then 1
+  else if sizeOk && !isSysvUnaligned then 2
+  else 3
+
+theorem cabi_aggregate_mode_partition
+    (isEmpty isCxxNt sizeOk isSysvUnaligned : Bool) :
+    cabiAggregateMode isEmpty isCxxNt sizeOk isSysvUnaligned ≤ 3 ∧
+    (cabiAggregateMode isEmpty isCxxNt sizeOk isSysvUnaligned = 0 ↔ isEmpty = true) ∧
+    (cabiAggregateMode isEmpty isCxxNt sizeOk isSysvUnaligned = 1 ↔
+      (isEmpty = false ∧ isCxxNt = true)) ∧
+    (cabiAggregateMode isEmpty isCxxNt sizeOk isSysvUnaligned = 2 ↔
+      (isEmpty = false ∧ isCxxNt = false ∧ sizeOk = true ∧ isSysvUnaligned = false)) ∧
+    (cabiAggregateMode isEmpty isCxxNt sizeOk isSysvUnaligned = 3 ↔
+      (isEmpty = false ∧ isCxxNt = false ∧ (sizeOk = false ∨ isSysvUnaligned = true))) := by
+  cases isEmpty <;> cases isCxxNt <;> cases sizeOk <;> cases isSysvUnaligned <;> decide
+
+/-- Soundness boundary theorem: non-empty Itanium C++ non-trivial-for-calls types NEVER delegate
+    to Kova value-copying `cabi(@S)`/`cabi_ret(@S)` (mode 2); they stay under Carve §3.1.1 (mode 1). -/
+theorem cabi_cxx_nontrivial_never_declarative
+    (sizeOk isSysvUnaligned : Bool) :
+    cabiAggregateMode false true sizeOk isSysvUnaligned = 1 ∧
+    cabiAggregateMode false true sizeOk isSysvUnaligned ≠ 2 := by
+  cases sizeOk <;> cases isSysvUnaligned <;> decide
+
+/-- Completeness convergence theorem: every non-empty trivial aggregate in `1..=65535B` without
+    SysV packed-unaligned fields delegates to Kova's declarative C-ABI engine (mode 2). -/
+theorem cabi_trivial_aligned_delegates_to_kova :
+    cabiAggregateMode false false true false = 2 := by
+  rfl
+
+/-- Parameter attribute verifier mirroring Kova `ir/verify.taut`:
+    `0=None, 1=ByVal, 2=SRet, 3=CabiVal, 4=CabiRet`. -/
+def cabiParamAttrValid
+    (attrKind paramIdx : Nat) (isPtr : Bool) (retCount : Nat) (payloadOk : Bool) : Bool :=
+  if attrKind = 0 then true
+  else if attrKind = 1 ∨ attrKind = 3 then isPtr && payloadOk
+  else if attrKind = 2 then decide (paramIdx = 0) && isPtr
+  else if attrKind = 4 then decide (paramIdx = 0) && isPtr && decide (retCount = 0) && payloadOk
+  else false
+
+theorem cabi_param_attr_valid_iff
+    (attrKind paramIdx : Nat) (isPtr : Bool) (retCount : Nat) (payloadOk : Bool) :
+    (attrKind = 0 → cabiParamAttrValid attrKind paramIdx isPtr retCount payloadOk = true) ∧
+    (attrKind = 1 → (cabiParamAttrValid attrKind paramIdx isPtr retCount payloadOk = true ↔
+      (isPtr = true ∧ payloadOk = true))) ∧
+    (attrKind = 2 → (cabiParamAttrValid attrKind paramIdx isPtr retCount payloadOk = true ↔
+      (paramIdx = 0 ∧ isPtr = true))) ∧
+    (attrKind = 3 → (cabiParamAttrValid attrKind paramIdx isPtr retCount payloadOk = true ↔
+      (isPtr = true ∧ payloadOk = true))) ∧
+    (attrKind = 4 → (cabiParamAttrValid attrKind paramIdx isPtr retCount payloadOk = true ↔
+      (paramIdx = 0 ∧ isPtr = true ∧ retCount = 0 ∧ payloadOk = true))) ∧
+    (attrKind ≥ 5 → cabiParamAttrValid attrKind paramIdx isPtr retCount payloadOk = false) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h; subst h; simp [cabiParamAttrValid]
+  · intro h; subst h; cases isPtr <;> cases payloadOk <;> simp [cabiParamAttrValid]
+  · intro h; subst h; cases isPtr <;> simp [cabiParamAttrValid]
+  · intro h; subst h; cases isPtr <;> cases payloadOk <;> simp [cabiParamAttrValid]
+  · intro h; subst h; cases isPtr <;> cases payloadOk <;> simp [cabiParamAttrValid]
+  · intro h
+    have h0 : attrKind ≠ 0 := by omega
+    have h1 : ¬ (attrKind = 1 ∨ attrKind = 3) := by omega
+    have h2 : attrKind ≠ 2 := by omega
+    have h4 : attrKind ≠ 4 := by omega
+    simp [cabiParamAttrValid, h0, h1, h2, h4]
+
+/-- Negative-control theorem: malformed `cabi_ret(@S)` (wrong param index, non-pointer, non-void
+    return tuple, or out-of-range struct id) MUST fail closed (`false`). -/
+theorem cabi_ret_rejects_malformed
+    (paramIdx : Nat) (isPtr : Bool) (retCount : Nat) (payloadOk : Bool)
+    (hbad : paramIdx ≠ 0 ∨ isPtr = false ∨ retCount ≠ 0 ∨ payloadOk = false) :
+    cabiParamAttrValid 4 paramIdx isPtr retCount payloadOk = false := by
+  cases isPtr <;> cases payloadOk <;> simp [cabiParamAttrValid] at hbad ⊢ <;> omega
+
+/-- Negative-control theorem: malformed `sret` (non-zero param index or non-pointer) fails closed. -/
+theorem cabi_sret_rejects_malformed
+    (paramIdx : Nat) (isPtr : Bool) (retCount : Nat) (payloadOk : Bool)
+    (hbad : paramIdx ≠ 0 ∨ isPtr = false) :
+    cabiParamAttrValid 2 paramIdx isPtr retCount payloadOk = false := by
+  cases isPtr <;> simp [cabiParamAttrValid] at hbad ⊢ <;> omega
+
+/-- Declarative `cabi_struct` descriptor fidelity validator. -/
+def cabiStructDescValid (fieldCount totalSize expectedSize totalAlign depth : Nat) : Bool :=
+  decide (fieldCount ≥ 1 ∧ totalSize ≥ 1 ∧ totalSize ≤ 65535 ∧ totalSize = expectedSize ∧
+    (totalAlign = 1 ∨ totalAlign = 2 ∨ totalAlign = 4 ∨ totalAlign = 8) ∧ depth ≤ 16)
+
+theorem cabi_struct_desc_valid_iff (fieldCount totalSize expectedSize totalAlign depth : Nat) :
+    cabiStructDescValid fieldCount totalSize expectedSize totalAlign depth = true ↔
+      (fieldCount ≥ 1 ∧ totalSize ≥ 1 ∧ totalSize ≤ 65535 ∧ totalSize = expectedSize ∧
+        (totalAlign = 1 ∨ totalAlign = 2 ∨ totalAlign = 4 ∨ totalAlign = 8) ∧ depth ≤ 16) := by
+  simp [cabiStructDescValid]
+
+/-- Negative-control theorem: empty, zero/oversized, size-mismatched, unaligned, or cyclic/over-deep
+    `cabi_struct` descriptors MUST fail closed (`false`). -/
+theorem cabi_struct_desc_rejects_malformed
+    (fieldCount totalSize expectedSize totalAlign depth : Nat)
+    (hbad : fieldCount = 0 ∨ totalSize = 0 ∨ totalSize > 65535 ∨ totalSize ≠ expectedSize ∨
+      (totalAlign ≠ 1 ∧ totalAlign ≠ 2 ∧ totalAlign ≠ 4 ∧ totalAlign ≠ 8) ∨ depth > 16) :
+    cabiStructDescValid fieldCount totalSize expectedSize totalAlign depth = false := by
+  unfold cabiStructDescValid
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- HFA / SRet descriptor contract validator. -/
+def cabiHfaContractOk (isHfa : Bool) (laneCount laneBytes totalSize : Nat) : Bool :=
+  if !isHfa then decide (totalSize ≥ 1)
+  else decide (laneCount ≥ 1 ∧ laneCount ≤ 4 ∧
+    ((laneBytes = 4 ∧ totalSize = laneCount * 4) ∨
+     (laneBytes = 8 ∧ totalSize = laneCount * 8)))
+
+theorem cabi_hfa_contract_iff (isHfa : Bool) (laneCount laneBytes totalSize : Nat) :
+    (isHfa = false → (cabiHfaContractOk isHfa laneCount laneBytes totalSize = true ↔ totalSize ≥ 1)) ∧
+    (isHfa = true → (cabiHfaContractOk isHfa laneCount laneBytes totalSize = true ↔
+      (laneCount ≥ 1 ∧ laneCount ≤ 4 ∧
+        ((laneBytes = 4 ∧ totalSize = laneCount * 4) ∨
+         (laneBytes = 8 ∧ totalSize = laneCount * 8))))) := by
+  cases isHfa <;> simp [cabiHfaContractOk]
+
+/-- Negative-control theorem: padded pseudo-HFAs (`totalSize ≠ laneCount * laneBytes`), >4 lanes,
+    or non-f32/f64 lanes MUST be rejected as HFAs (`false`). -/
+theorem cabi_hfa_rejects_padded_or_overwide (laneCount laneBytes totalSize : Nat)
+    (hbad : laneCount = 0 ∨ laneCount > 4 ∨
+      (laneBytes ≠ 4 ∧ laneBytes ≠ 8) ∨ totalSize ≠ laneCount * laneBytes) :
+    cabiHfaContractOk true laneCount laneBytes totalSize = false := by
+  unfold cabiHfaContractOk
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, decide_eq_false_iff_not]
+  intro ⟨hlo, hhi, hcase⟩
+  rcases hcase with ⟨hl4, hsz⟩ | ⟨hl8, hsz⟩
+  · subst hl4; omega
+  · subst hl8; omega
+
+/-- Cross-architecture `sret` return-pointer-in-`rax` rule matching Kova `ir/cabi.taut`. -/
+def cabiSretReturnsPtr (isSysvX64 isWin64 : Bool) : Bool :=
+  isSysvX64 || isWin64
+
+theorem cabi_sret_returns_ptr_iff (isSysvX64 isWin64 : Bool) :
+    cabiSretReturnsPtr isSysvX64 isWin64 = true ↔ (isSysvX64 = true ∨ isWin64 = true) := by
+  cases isSysvX64 <;> cases isWin64 <;> simp [cabiSretReturnsPtr]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -1508,5 +1654,16 @@ theorem cxx_exact_local_dtor_preserves_virtual_abi
 #print axioms cxx_copy_elision_fail_closed_invalid
 #print axioms cxx_exact_local_dtor_elidable_iff
 #print axioms cxx_exact_local_dtor_preserves_virtual_abi
+#print axioms cabi_aggregate_mode_partition
+#print axioms cabi_cxx_nontrivial_never_declarative
+#print axioms cabi_trivial_aligned_delegates_to_kova
+#print axioms cabi_param_attr_valid_iff
+#print axioms cabi_ret_rejects_malformed
+#print axioms cabi_sret_rejects_malformed
+#print axioms cabi_struct_desc_valid_iff
+#print axioms cabi_struct_desc_rejects_malformed
+#print axioms cabi_hfa_contract_iff
+#print axioms cabi_hfa_rejects_padded_or_overwide
+#print axioms cabi_sret_returns_ptr_iff
 
 end CarveMetatheory

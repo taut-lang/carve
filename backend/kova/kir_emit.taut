@@ -71,12 +71,93 @@ pure fn push_escaped_bytes(tb text.TextBuilder, raw Bytes) {
     tb.push("\"")
 }
 
+pure fn push_ir_param_attr(tb text.TextBuilder, cabi_structs List[layout.CabiStructDecl], pa ir.IrParamAttr) {
+    match pa.kind {
+        ir.IrParamAttrKind.None => {}
+        ir.IrParamAttrKind.ByVal => tb.push(f"byval({pa.val}) ")
+        ir.IrParamAttrKind.SRet => tb.push("sret ")
+        ir.IrParamAttrKind.CabiVal => {
+            tb.push("cabi(@")
+            if pa.val >= 0 && pa.val < len(cabi_structs) {
+                tb.push(cabi_structs[pa.val].name)
+            } else {
+                tb.push(Text.from_int(pa.val))
+            }
+            tb.push(") ")
+        }
+        ir.IrParamAttrKind.CabiRet => {
+            tb.push("cabi_ret(@")
+            if pa.val >= 0 && pa.val < len(cabi_structs) {
+                tb.push(cabi_structs[pa.val].name)
+            } else {
+                tb.push(Text.from_int(pa.val))
+            }
+            tb.push(") ")
+        }
+    }
+}
+
 /// Emits a complete Kova KIR v0.1 text module from `ir.IrModule`.
 pub pure fn emit_kir_module(m ir.IrModule) Text {
     let tb = text.TextBuilder.new()
     tb.push("module \"")
     tb.push(m.name)
     tb.push("\"\n")
+
+    // 0. Declarative multi-arch C-ABI `cabi_struct` & `cabi_sig` declarations (`kova#54` / `D-83`)
+    let cc_name = m.target.kova_cc_name()
+    var csi = 0
+    while csi < len(m.cabi_structs) {
+        let cs = m.cabi_structs[csi]
+        tb.push(f"cabi_struct @{cs.name} = {{ ")
+        var cfi = 0
+        while cfi < len(cs.fields) {
+            if cfi > 0 { tb.push(", ") }
+            let fl = cs.fields[cfi]
+            if fl.kind == layout.CabiFieldKind.StructRef {
+                let sid = fl.struct_id.raw()
+                tb.push("@")
+                if sid >= 0 && sid < len(m.cabi_structs) {
+                    tb.push(m.cabi_structs[sid].name)
+                } else {
+                    tb.push(Text.from_int(sid))
+                }
+            } else {
+                tb.push(fl.kind.kir_name())
+            }
+            cfi += 1
+        }
+        tb.push(" }\n")
+        csi += 1
+    }
+    var csgi = 0
+    while csgi < len(m.cabi_sigs) {
+        let sig = m.cabi_sigs[csgi]
+        tb.push(f"cabi_sig @{sig.name} = (")
+        var spi = 0
+        while spi < len(sig.param_tys) {
+            if spi > 0 { tb.push(", ") }
+            if spi < len(sig.param_attrs) {
+                push_ir_param_attr(tb, m.cabi_structs, sig.param_attrs[spi])
+            }
+            tb.push(kir_ty_name(sig.param_tys[spi]))
+            spi += 1
+        }
+        if sig.fixed_param_count >= 0 {
+            if len(sig.param_tys) > 0 { tb.push(", ") }
+            tb.push("...")
+        }
+        tb.push(") -> (")
+        var sri = 0
+        while sri < len(sig.ret_tys) {
+            if sri > 0 { tb.push(", ") }
+            tb.push(kir_ty_name(sig.ret_tys[sri]))
+            sri += 1
+        }
+        let scc = if sig.is_stdcall && m.target.is_windows { "stdcall" } else { cc_name }
+        tb.push(f") cc({scc})\n")
+        csgi += 1
+    }
 
     var defined_fns = collections.Set[Text].new()
     var fi = 0
@@ -153,7 +234,6 @@ pub pure fn emit_kir_module(m ir.IrModule) Text {
     }
 
     // 2. External function declarations
-    let cc_name = m.target.kova_cc_name()
     var ei = 0
     while ei < len(m.externs) {
         let ex = m.externs[ei]
@@ -168,8 +248,8 @@ pub pure fn emit_kir_module(m ir.IrModule) Text {
         var pi = 0
         while pi < len(ex.param_tys) {
             if pi > 0 { tb.push(", ") }
-            if pi < len(ex.param_byval) && ex.param_byval[pi] > 0 {
-                tb.push(f"byval({ex.param_byval[pi]}) ")
+            if pi < len(ex.param_attrs) {
+                push_ir_param_attr(tb, m.cabi_structs, ex.param_attrs[pi])
             }
             tb.push(kir_ty_name(ex.param_tys[pi]))
             pi += 1
@@ -200,7 +280,7 @@ pub pure fn emit_kir_module(m ir.IrModule) Text {
     fi = 0
     while fi < len(m.funcs) {
         tb.push("\n")
-        emit_kir_func(tb, m.funcs[fi], cc_name, allow_weak, m.target.is_windows, m.target.ptr_size)
+        emit_kir_func(tb, m.funcs[fi], m.cabi_structs, cc_name, allow_weak, m.target.is_windows, m.target.ptr_size)
         fi += 1
     }
     tb.finish()
@@ -213,6 +293,7 @@ pure fn vref(id Int, aliases collections.Map[Int, Text]) Text {
 pure fn emit_kir_func(
     tb text.TextBuilder,
     f ir.IrFunc,
+    cabi_structs List[layout.CabiStructDecl],
     cc_name Text,
     allow_weak Bool,
     is_win Bool,
@@ -233,8 +314,8 @@ pure fn emit_kir_func(
     var pi = 0
     while pi < len(f.param_tys) {
         if pi > 0 { tb.push(", ") }
-        if pi < len(f.param_byval) && f.param_byval[pi] > 0 {
-            tb.push(f"byval({f.param_byval[pi]}) ")
+        if pi < len(f.param_attrs) {
+            push_ir_param_attr(tb, cabi_structs, f.param_attrs[pi])
         }
         tb.push(kir_ty_name(f.param_tys[pi]))
         pi += 1
@@ -368,8 +449,8 @@ pure fn emit_kir_func(
             pi = 0
             while pi < len(f.param_tys) {
                 if pi > 0 { tb.push(", ") }
-                if pi < len(f.param_byval) && f.param_byval[pi] > 0 {
-                    tb.push(f"byval({f.param_byval[pi]}) ")
+                if pi < len(f.param_attrs) {
+                    push_ir_param_attr(tb, cabi_structs, f.param_attrs[pi])
                 }
                 tb.push(kir_ty_name(f.param_tys[pi]))
                 tb.push(" %p")
@@ -938,7 +1019,11 @@ pure fn emit_kir_inst(
             }
             let rty_s = kir_ty_name(rty0)
             if is_ind {
-                tb.push(f"call_indirect.{rty_s} {fpt_name}(")
+                match ins.call_abi {
+                    ir.IrCallAbi.Cabi => tb.push(f"call_indirect.cabi.{rty_s} @{ins.sym_name} {fpt_name}(")
+                    ir.IrCallAbi.SRet => tb.push(f"call_indirect.sret.{rty_s} {fpt_name}(")
+                    ir.IrCallAbi.Default => tb.push(f"call_indirect.{rty_s} {fpt_name}(")
+                }
             } else {
                 tb.push(f"call.{rty_s} @{ins.sym_name}(")
             }

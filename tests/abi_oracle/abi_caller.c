@@ -38,6 +38,25 @@ static uint64_t caller_cb_s24_sum(struct S24 x) {
     return x.a + x.b * 2ULL + x.c * 3ULL;
 }
 
+static struct S12 caller_cb_s12(struct S12 x) {
+    struct S12 r = { x.a + 11, x.b + 22, x.c + 33 };
+    return r;
+}
+
+static struct HfaF4Arr caller_cb_hfaf4_arr(struct HfaF4Arr x) {
+    struct HfaF4Arr r;
+    r.v[0] = x.v[0] * 2.0f;
+    r.v[1] = x.v[1] * 2.0f;
+    r.v[2] = x.v[2] * 2.0f;
+    r.v[3] = x.v[3] * 2.0f;
+    return r;
+}
+
+static struct S24 caller_cb_s24_echo(struct S24 x) {
+    struct S24 r = { x.a + 1000, x.b + 2000, x.c + 3000 };
+    return r;
+}
+
 static int check_canary(const uint8_t *buf, int n, uint8_t expect, const char *label) {
     for (int i = 0; i < n; i++) {
         if (buf[i] != expect) {
@@ -153,8 +172,10 @@ int main(void) {
 
     struct S24 s24 = { 10, 20, 30 };
     uint64_t sum24 = abi_sum_s24(s24);
-    printf("S24=%llu,%llu\n", (unsigned long long)sum24, (unsigned long long)s24.a);
-    if (sum24 != 280 || s24.a != 10) fails++;
+    struct S24 e24 = abi_echo_s24(s24);
+    printf("S24=%llu,%llu|%llu,%llu,%llu\n", (unsigned long long)sum24, (unsigned long long)s24.a,
+           (unsigned long long)e24.a, (unsigned long long)e24.b, (unsigned long long)e24.c);
+    if (sum24 != 280 || s24.a != 10 || e24.a != 110 || e24.b != 220 || e24.c != 330) fails++;
 
     struct S25 s25;
     for (int i = 0; i < 25; i++) s25.d[i] = (uint8_t)(i + 1);
@@ -259,19 +280,27 @@ int main(void) {
     struct S3 ir3 = abi_invoke_s3(caller_cb_s3, c3_in.v);
     struct S7 ir7 = abi_invoke_s7(caller_cb_s7, s7);
     struct S8 ir8 = abi_invoke_s8(caller_cb_s8, s8);
+    struct S12 ir12_cb = abi_invoke_s12(caller_cb_s12, s12);
+    struct HfaF4Arr irfa_cb = abi_invoke_hfaf4_arr(caller_cb_hfaf4_arr, (struct HfaF4Arr){ { 2.0f, 4.0f, 6.0f, 8.0f } });
     struct S12 ir12 = abi_clang_invoke_s12(abi_echo_s12, s12);
     struct HfaF4Arr irfa = abi_clang_invoke_hfaf4_arr(abi_echo_hfaf4_arr, (struct HfaF4Arr){ { 2.0f, 4.0f, 6.0f, 8.0f } });
     uint64_t ir24 = abi_clang_invoke_s24_sum(abi_sum_s24, s24);
 #if !defined(__x86_64__) || defined(_WIN32)
     uint64_t ir24d = abi_invoke_s24_direct(caller_cb_s24_sum, s24);
+    struct S24 ir24e = abi_invoke_s24_echo(caller_cb_s24_echo, s24);
 #else
     uint64_t ir24d = caller_cb_s24_sum(s24);
+    struct S24 ir24e = caller_cb_s24_echo(s24);
 #endif
-    printf("IND=%u,%u,%u|%u,%u|%u,%u|%u,%u,%u|%.1f,%.1f|%llu,%llu\n",
+    printf("IND=%u,%u,%u|%u,%u|%u,%u|%u,%u,%u|%.1f,%.1f|%llu,%llu|%u,%u,%u|%.1f,%.1f|%llu,%llu,%llu\n",
            ir3.a, ir3.b, ir3.c, (unsigned)ir7.d[0], (unsigned)ir7.d[6],
            ir8.a, ir8.b, ir12.a, ir12.b, ir12.c,
-           irfa.v[0], irfa.v[3], (unsigned long long)ir24, (unsigned long long)ir24d);
-    if (ir3.c != 39 || ir7.d[6] != 90 || ir8.b != 800 || ir12.c != 303 || irfa.v[3] != 48.0f || ir24 != 280 || ir24d != 140) fails++;
+           irfa.v[0], irfa.v[3], (unsigned long long)ir24, (unsigned long long)ir24d,
+           ir12_cb.a, ir12_cb.b, ir12_cb.c, irfa_cb.v[0], irfa_cb.v[3],
+           (unsigned long long)ir24e.a, (unsigned long long)ir24e.b, (unsigned long long)ir24e.c);
+    if (ir3.c != 39 || ir7.d[6] != 90 || ir8.b != 800 || ir12.c != 303 || irfa.v[3] != 48.0f
+        || ir24 != 280 || ir24d != 140 || ir12_cb.c != 36 || irfa_cb.v[3] != 16.0f
+        || ir24e.a != 1010 || ir24e.c != 3030) fails++;
 
     /* Hardware PROT_NONE page-guard read-overrun probe: ANY 1-byte overread (caller OR callee copy) triggers immediate SIGSEGV! */
 #if !defined(_WIN32)

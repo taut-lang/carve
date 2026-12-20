@@ -3,6 +3,7 @@
 // Each invariant is verified in its OWN isolated IrModule or translation unit so no test can
 // spuriously pass due to an unrelated violation bundled into the same module.
 
+import spec
 import layout
 import options
 import preproc
@@ -32,6 +33,8 @@ fn make_test_ir_mod(name Text, target layout.TargetSpec) ir.IrModule {
         uses_rtti_abi = false,
         ext_data_syms = [],
         lower_errors = [],
+        cabi_structs = [],
+        cabi_sigs = [],
         globals = [],
         funcs = [],
         externs = [],
@@ -51,7 +54,7 @@ fn lower_unit_for_test(name Text, src Text, opts options.LangOptions, reloc Bool
 fn make_byval_check_module(target layout.TargetSpec, alloc_bytes Int, byval_bytes Int) ir.IrModule {
     var m = make_test_ir_mod("bv_check.c", target)
     var ext = ir.IrFunc.new_extern("take_bv", [ir.IrTy.Ptr], [], -1)
-    ext.param_byval = [byval_bytes]
+    ext.param_attrs = [ir.IrParamAttr.byval(byval_bytes)]
     m.externs.push(ext)
     var f = ir.IrFunc.new_def("caller_bv", [], [])
     var a0 = ir.IrInst.new(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
@@ -311,33 +314,118 @@ fn run_isolated_verifier_and_soundness_checks() {
     mm_wrap8.funcs.push(mf_w8)
     assert verify_err_contains(mm_wrap8, "OOB")
 
-    // 4. External native interop fail-closed: `extern B *open();`, `extern "C" B *open();`,
-    //    `extern "C" B *__carve_external_factory();`, `extern B *stdin;`, and libc fn-ptr return ALL rejected!
+    // 4. D-83 Kova declarative C-ABI cross-TU virtual & indirect `S24` (`cabi_ret` -> AAPCS64 `x8` sret)
+    //    NOW SUCCEED cleanly with verified `cabi_struct` + `cabi_sig` + `call_indirect.cabi`!
     let arm_exe = must_opts("carve++", ["-std=c++20", "--target=aarch64-apple-darwin", "ext_open.cpp"])
     let ext_cpp_open = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern B *open();\nint main() { return (int)open()->get().a; }\n"
-    let (eopen1, _) = lower_unit_for_test("ext_open1.cpp", ext_cpp_open, arm_exe, false)
-    assert len(eopen1.lower_errors) > 0 && eopen1.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+    let (eopen1, eo1_d) = lower_unit_for_test("ext_open1.cpp", ext_cpp_open, arm_exe, false)
+    assert !eo1_d.has_errors() && len(eopen1.lower_errors) == 0 && len(eopen1.cabi_structs) >= 1
+        && len(eopen1.cabi_sigs) >= 1
+    assert eopen1.verify().is_ok()
 
     let ext_c_open = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern \"C\" B *open();\nint main() { return (int)open()->get().a; }\n"
-    let (eopen2, _) = lower_unit_for_test("ext_open2.cpp", ext_c_open, arm_exe, false)
-    assert len(eopen2.lower_errors) > 0 && eopen2.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
-
-    let ext_carve_pfx = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern \"C\" B *__carve_external_factory();\nint main() { return (int)__carve_external_factory()->get().a; }\n"
-    let (ecp_ir, _) = lower_unit_for_test("ext_carve_pfx.cpp", ext_carve_pfx, arm_exe, false)
-    assert len(ecp_ir.lower_errors) > 0 && ecp_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
-
-    let ext_stdin_b = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern B *stdin;\nint main() { return (int)stdin->get().a; }\n"
-    let (estdin_ir, _) = lower_unit_for_test("ext_stdin_b.cpp", ext_stdin_b, arm_exe, false)
-    assert len(estdin_ir.lower_errors) > 0 && estdin_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+    let (eopen2, eo2_d) = lower_unit_for_test("ext_open2.cpp", ext_c_open, arm_exe, false)
+    assert !eo2_d.has_errors() && len(eopen2.lower_errors) == 0 && eopen2.verify().is_ok()
 
     let ext_fnptr_ret = "struct S24 { long long a, b, c; };\nextern \"C\" S24 (*malloc(unsigned long))(void);\nint main() { return (int)malloc(8)().a; }\n"
-    let (efpr_ir, _) = lower_unit_for_test("ext_fnptr_ret.cpp", ext_fnptr_ret, arm_exe, false)
-    assert len(efpr_ir.lower_errors) > 0 && efpr_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_INDIRECT")
+    let (efpr_ir, efpr_d) = lower_unit_for_test("ext_fnptr_ret.cpp", ext_fnptr_ret, arm_exe, false)
+    assert !efpr_d.has_errors() && len(efpr_ir.lower_errors) == 0 && len(efpr_ir.cabi_sigs) >= 1
+    assert efpr_ir.verify().is_ok()
+
+    // Non-trivial C++ virtual return stays under Carve Itanium §3.1.1 native `sret` + `call_indirect.sret`!
+    let ext_nt_virt = "struct Nt { int v; ~Nt() {} };\nstruct B { virtual Nt make() { return Nt{7}; } };\nextern B *ext_b();\nint main() { return ext_b()->make().v; }\n"
+    let (ent_ir, ent_d) = lower_unit_for_test("ext_nt_virt.cpp", ext_nt_virt, arm_exe, false)
+    assert !ent_d.has_errors() && len(ent_ir.lower_errors) == 0 && len(ent_ir.cabi_structs) == 0
+    assert ent_ir.verify().is_ok()
+
+    // 4b. D-83 Formal Kernels & Fail-Closed Declarative C-ABI Negative Controls!
+    let host_t = layout.TargetSpec.host()
+    // Authority partition: empty->0, C++ non-trivial->1 (never 2!), trivial aligned 1..65535->2, SysV unaligned/oversized->3
+    assert spec.cabi_aggregate_lowering_mode(1, 0, 1, 0) == 0
+    assert spec.cabi_aggregate_lowering_mode(0, 1, 1, 0) == 1
+    assert spec.cabi_aggregate_lowering_mode(0, 0, 1, 0) == 2
+    assert spec.cabi_aggregate_lowering_mode(0, 0, 1, 1) == 3
+    assert spec.cabi_aggregate_lowering_mode(0, 0, 0, 0) == 3
+    // HFA / SRet contract: valid HFA passes; padded pseudo-HFA & >4 lanes fail closed!
+    assert spec.cabi_hfa_sret_contract_ok(1, 4, 4, 16) == 1
+    assert spec.cabi_hfa_sret_contract_ok(1, 3, 8, 24) == 1
+    assert spec.cabi_hfa_sret_contract_ok(1, 2, 4, 16) == 0 // padded pseudo-HFA rejected!
+    assert spec.cabi_hfa_sret_contract_ok(1, 5, 4, 20) == 0 // >4 lanes rejected!
+    assert spec.cabi_hfa_sret_contract_ok(1, 2, 2, 4) == 0  // non-f32/f64 lane rejected!
+    // Negative control 1: empty `cabi_struct` rejected fail-closed!
+    var m_empty_cs = make_test_ir_mod("neg_empty_cs.c", host_t)
+    m_empty_cs.cabi_structs.push(layout.CabiStructDecl { name = "BadEmpty", fields = [] })
+    assert verify_err_contains(m_empty_cs, "at least 1 field")
+    // Negative control 2: cyclic `cabi_struct` (`@Cyc = { @Cyc }`) rejected fail-closed!
+    var m_cyc_cs = make_test_ir_mod("neg_cyc_cs.c", host_t)
+    m_cyc_cs.cabi_structs.push(layout.CabiStructDecl {
+            name = "Cyc",
+            fields = [layout.CabiField.nested(layout.CabiStructId.from(0))],
+    })
+    assert verify_err_contains(m_cyc_cs, "nesting depth")
+    // Negative control 3: `cabi_ret` on non-zero param index OR non-void return tuple rejected!
+    var m_bad_cret = make_test_ir_mod("neg_cret.c", host_t)
+    m_bad_cret.cabi_structs.push(layout.CabiStructDecl {
+            name = "S8",
+            fields = [layout.CabiField.scalar(layout.CabiFieldKind.I64)],
+    })
+    var f_bad_cret = ir.IrFunc.new_extern("bad_cret", [ir.IrTy.Ptr], [ir.IrTy.I64], -1)
+    f_bad_cret.param_attrs = [ir.IrParamAttr.cabi_ret(layout.CabiStructId.from(0))]
+    m_bad_cret.externs.push(f_bad_cret)
+    assert verify_err_contains(m_bad_cret, "invalid param_attrs[0]")
+    // Negative control 4: `cabi(@99)` referencing out-of-range struct index rejected!
+    var m_oob_cs = make_test_ir_mod("neg_oob_cs.c", host_t)
+    var f_oob_cs = ir.IrFunc.new_extern("bad_idx", [ir.IrTy.Ptr], [], -1)
+    f_oob_cs.param_attrs = [ir.IrParamAttr.cabi_val(layout.CabiStructId.from(99))]
+    m_oob_cs.externs.push(f_oob_cs)
+    assert verify_err_contains(m_oob_cs, "invalid param_attrs[0]")
+    // Negative control 5: `sret` on non-pointer param rejected!
+    var m_bad_sret = make_test_ir_mod("neg_sret.c", host_t)
+    var f_bad_sret = ir.IrFunc.new_extern("bad_sret", [ir.IrTy.I64], [], -1)
+    f_bad_sret.param_attrs = [ir.IrParamAttr.sret()]
+    m_bad_sret.externs.push(f_bad_sret)
+    assert verify_err_contains(m_bad_sret, "invalid param_attrs[0]")
+    // Negative control 6: `call_indirect.cabi` referencing unknown `@missing_sig` rejected!
+    var m_bad_ind = make_test_ir_mod("neg_ind.c", host_t)
+    var f_bad_ind = ir.IrFunc.new_def("caller_bad_ind", [ir.IrTy.Ptr], [])
+    var p_fp = ir.IrInst.new(0, ir.IrOp.Param, ir.IrTy.Ptr); p_fp.int_val = 0
+    let fp_v = f_bad_ind.emit_in(0, p_fp)
+    var ci_bad = ir.IrInst.new(0, ir.IrOp.CallIndirect, ir.IrTy.Void)
+    ci_bad.call_abi = ir.IrCallAbi.Cabi
+    ci_bad.sym_name = "missing_sig"
+    ci_bad.a0 = fp_v
+    discard f_bad_ind.emit_in(0, ci_bad)
+    discard f_bad_ind.emit_in(0, ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void))
+    m_bad_ind.funcs.push(f_bad_ind)
+    assert verify_err_contains(m_bad_ind, "unknown cabi_sig")
+    // Negative control 7: direct `Invoke` targeting a `cabi` callee without EH trampoline rejected!
+    var m_bad_inv = make_test_ir_mod("neg_inv.c", host_t)
+    m_bad_inv.cabi_structs.push(layout.CabiStructDecl {
+            name = "S8",
+            fields = [layout.CabiField.scalar(layout.CabiFieldKind.I64)],
+    })
+    var ext_cabi = ir.IrFunc.new_extern("cabi_callee", [ir.IrTy.Ptr], [], -1)
+    ext_cabi.param_attrs = [ir.IrParamAttr.cabi_val(layout.CabiStructId.from(0))]
+    m_bad_inv.externs.push(ext_cabi)
+    var f_bad_inv = ir.IrFunc.new_def("caller_bad_inv", [ir.IrTy.Ptr], [])
+    let nbb = f_bad_inv.add_block()
+    let ubb = f_bad_inv.add_block()
+    var p_arg = ir.IrInst.new(0, ir.IrOp.Param, ir.IrTy.Ptr); p_arg.int_val = 0
+    let arg_v = f_bad_inv.emit_in(0, p_arg)
+    var inv_c = ir.IrInst.new(0, ir.IrOp.Invoke, ir.IrTy.Void)
+    inv_c.sym_name = "cabi_callee"
+    inv_c.args = [arg_v]; inv_c.arg_tys = [ir.IrTy.Ptr]
+    inv_c.a0 = nbb; inv_c.a1 = ubb
+    discard f_bad_inv.emit_in(0, inv_c)
+    discard f_bad_inv.emit_in(nbb, ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void))
+    discard f_bad_inv.emit_in(ubb, ir.IrInst.new(0, ir.IrOp.Unreachable, ir.IrTy.Void))
+    m_bad_inv.funcs.push(f_bad_inv)
+    assert verify_err_contains(m_bad_inv, "without EH trampoline")
 
     // Purely local virtual >16B SRet alongside ordinary `extern "C" int puts(const char*)` STILL passes!
     let local_puts_src = "extern \"C\" int puts(const char*);\nstruct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nint main() { B b; puts(\"ok\"); B *p = &b; return (int)p->get().a; }\n"
     let (lputs_ir, lputs_d) = lower_unit_for_test("local_puts.cpp", local_puts_src, arm_exe, false)
-    assert !lputs_d.has_errors() && len(lputs_ir.lower_errors) == 0
+    assert !lputs_d.has_errors() && len(lputs_ir.lower_errors) == 0 && lputs_ir.verify().is_ok()
 
     // 5. Win64 destruction ownership (normal fn, explicit-return & fallthrough C1/C2 ctors) +
     //    Itanium EH-enabled ctor subobject survival on normal return vs destruction on unwind!
@@ -477,8 +565,8 @@ fn run_isolated_verifier_and_soundness_checks() {
     let (ns_ir, ns_d) = lower_unit_for_test("ns_stream_ok.cpp", ns_stream_ok, arm_exe, false)
     assert !ns_d.has_errors() && len(ns_ir.lower_errors) == 0
     let ns_stream_bad = "struct S24 { long long a, b, c; };\nstruct Base { virtual S24 get() { return S24{1,2,3}; } };\nnamespace io { extern \"C\" { extern Base *__stdoutp; } }\nlong long use_bad(Base *b) { S24 s = b->get(); return s.a + (io::__stdoutp != 0 ? 1 : 0); }\n"
-    let (nsb_ir, _) = lower_unit_for_test("ns_stream_bad.cpp", ns_stream_bad, arm_exe, false)
-    assert len(nsb_ir.lower_errors) > 0 && nsb_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+    let (nsb_ir, nsb_d) = lower_unit_for_test("ns_stream_bad.cpp", ns_stream_bad, arm_exe, false)
+    assert !nsb_d.has_errors() && len(nsb_ir.lower_errors) == 0 && nsb_ir.verify().is_ok()
 
     let r6_traits_src = "struct RvalOrder1 { RvalOrder1(const int&) noexcept; RvalOrder1(const int&&); };\nstruct RvalOrder2 { RvalOrder2(const int&&); RvalOrder2(const int&) noexcept; };\nstatic_assert(__is_constructible(RvalOrder1, int), \"rval1\");\nstatic_assert(!__is_nothrow_constructible(RvalOrder1, int), \"rval1_nt\");\nstatic_assert(__is_constructible(RvalOrder2, int), \"rval2\");\nstatic_assert(!__is_nothrow_constructible(RvalOrder2, int), \"rval2_nt\");\nstatic_assert(__is_nothrow_constructible(RvalOrder1, const int&), \"lval1_nt\");\nstruct MutCopyM { MutCopyM(MutCopyM&); };\nstruct MutCopyWrap { MutCopyM m; };\nstatic_assert(__is_constructible(MutCopyWrap, MutCopyWrap&), \"mut_copy_lval\");\nstatic_assert(!__is_constructible(MutCopyWrap, const MutCopyWrap&), \"mut_copy_const\");\nstatic_assert(!__is_constructible(MutCopyWrap, MutCopyWrap), \"mut_copy_rval\");\nstruct PrivSelfR6 { private: PrivSelfR6(); public: static_assert(!__is_constructible(PrivSelfR6), \"priv_self\"); };\nstruct ProtBaseR6 { protected: ProtBaseR6() noexcept = default; ProtBaseR6(const ProtBaseR6&) noexcept = default; };\nstruct PubDerR6 : ProtBaseR6 {};\nstatic_assert(!__is_constructible(ProtBaseR6), \"prot_top\");\nstatic_assert(__is_constructible(PubDerR6), \"prot_der\");\nstatic_assert(__is_nothrow_constructible(PubDerR6), \"prot_der_nt\");\nstatic_assert(__is_nothrow_constructible(PubDerR6, const PubDerR6&), \"prot_der_copy_nt\");\nint boom_r6();\nint f_def_r6(int = boom_r6()) noexcept;\nstruct DefArgDmiR6 { int x = f_def_r6(); };\nstatic_assert(__is_constructible(DefArgDmiR6), \"defarg_dmi\");\nstatic_assert(!__is_nothrow_constructible(DefArgDmiR6), \"defarg_dmi_nt\");\nstruct DefArgCtorR6 { DefArgCtorR6(int = boom_r6()) noexcept; };\nstatic_assert(__is_constructible(DefArgCtorR6), \"defarg_ctor\");\nstatic_assert(!__is_nothrow_constructible(DefArgCtorR6), \"defarg_ctor_nt\");\n"
     let (rt_ir, rt_d) = lower_unit_for_test("r6_traits.cpp", r6_traits_src, cxx20, false)

@@ -25,10 +25,12 @@ record LocalSlot {
 
 record FnSigAbi {
     param_tys         List[IrTy]
-    param_byval       List[Int]
+    param_attrs       List[IrParamAttr]
     ret_tys           List[IrTy]
-    has_sret          Bool
-    sret_returns_ptr  Bool
+    has_sret          Bool // Native `sret ptr<as0>` (Itanium C++ non-trivial or SysV unaligned)
+    has_cabi_ret      Bool // Kova declarative `cabi_ret(@S) ptr<as0>` (void return tuple `-> ()`)
+    sret_returns_ptr  Bool // True ONLY for native `sret` on SysV/Win64 (Kova handles `cabi_ret`!)
+    uses_cabi_attrs   Bool // True iff any parameter carries `CabiVal` or `CabiRet`
     ret_abi           layout.ClassifiedValue
     param_abis        List[layout.ClassifiedValue]
     ret_tr            AbiTransfer
@@ -40,6 +42,12 @@ record FnSigAbi {
     internal_va_sym   Text             // non-empty for defined variadics (strictly local private ABI!)
 }
 
+impl FnSigAbi {
+    pub pure fn has_ret_slot(self) Bool {
+        self.has_sret || self.has_cabi_ret
+    }
+}
+
 record SwitchCtx {
     case_bbs   collections.Map[Int, Int]
     case_vals  List[Int]
@@ -49,17 +57,21 @@ record SwitchCtx {
 }
 
 record LowerCtx {
-    cu                 sema.CheckedUnit
-    mod                IrModule
-    str_counter        StrSymId
-    static_counter     StaticSymId
-    str_map            collections.Map[Text, Text]
-    extern_set         collections.Set[Text]
-    win_extern_globals collections.Set[Text]
-    uses_stdio         Bool
-    has_glob_init      Bool
-    has_fs_arena       Bool
-    fn_abis            List[FnSigAbi]
+    cu                   sema.CheckedUnit
+    mod                  IrModule
+    str_counter          StrSymId
+    static_counter       StaticSymId
+    str_map              collections.Map[Text, Text]
+    extern_set           collections.Set[Text]
+    win_extern_globals   collections.Set[Text]
+    uses_stdio           Bool
+    has_glob_init        Bool
+    has_fs_arena         Bool
+    cabi_struct_cache    collections.Map[Int, layout.CabiStructId]
+    cabi_struct_by_key   collections.Map[Text, layout.CabiStructId]
+    cabi_sig_by_key      collections.Map[Text, Text]
+    cabi_fn_syms         collections.Set[Text]
+    fn_abis              List[FnSigAbi]
     // Active function state
     cur_fn_idx         Int
     cur_f              IrFunc
@@ -122,107 +134,123 @@ pure fn scalar_ir_ty(cu sema.CheckedUnit, ty_id Int) IrTy {
     }
 }
 
-pure fn compute_fn_abi(cu sema.CheckedUnit, sf sema.SemaFunc) FnSigAbi {
-    let r_abi = cu.classify_return_abi(sf.ret_type)
-    let r_tr = classify_abi_transfer(cu, sf.ret_type, true)
-    let has_sret = r_tr.kind == AbiPassKind.SRet
-    let sret_returns_ptr = has_sret
-        && (is_sysv_x64_target(cu.opts.target.id) || cu.opts.target.id == layout.TargetId.WindowsAmd64)
-    var param_tys List[IrTy] = []
-    var param_byval List[Int] = []
-    var ret_tys List[IrTy] = []
+impl LowerCtx {
+    pure fn compute_fn_abi(inout self, sf sema.SemaFunc) FnSigAbi {
+        let cu = self.cu
+        let r_abi = cu.classify_return_abi(sf.ret_type)
+        let r_tr = self.classify_abi_transfer(sf.ret_type, true)
+        let has_sret = r_tr.kind == AbiPassKind.SRet
+        let has_cabi_ret = r_tr.kind == AbiPassKind.CabiDecl
+        let tid = cu.opts.target.id
+        let sret_returns_ptr = has_sret
+            && spec.cabi_sret_returns_ptr_flag(
+            if is_sysv_x64_target(tid) { 1 } else { 0 },
+            if tid == layout.TargetId.WindowsAmd64 { 1 } else { 0 }
+        ) == 1
+        var uses_cabi_attrs = has_cabi_ret
+        var any_attr = has_sret || has_cabi_ret
+        var param_tys List[IrTy] = []
+        var param_attrs List[IrParamAttr] = []
+        var ret_tys List[IrTy] = []
 
-    if has_sret {
-        param_tys.push(IrTy.Ptr)
-        param_byval.push(0)
-        if sret_returns_ptr {
-            ret_tys.push(IrTy.Ptr)
+        if has_cabi_ret {
+            param_tys.push(IrTy.Ptr)
+            param_attrs.push(IrParamAttr.cabi_ret(r_tr.cabi_struct))
+        } else if has_sret {
+            param_tys.push(IrTy.Ptr)
+            param_attrs.push(IrParamAttr.sret())
+            if sret_returns_ptr {
+                ret_tys.push(IrTy.Ptr)
+            }
+        } else if r_tr.kind == AbiPassKind.Scalar {
+            ret_tys.push(r_tr.scalar_ty)
         }
-    } else if r_tr.kind == AbiPassKind.DirectRegs {
-        var rk = 0
-        while rk < len(r_tr.parts) {
-            ret_tys.push(r_tr.parts[rk].ir_ty)
-            rk += 1
-        }
-    }
 
-    var p_abis List[layout.ClassifiedValue] = []
-    let (p_trs, p_pads) = classify_fn_param_transfers(cu, has_sret, sf.param_types)
-    var p_starts List[IrParamIdx] = []
-    var pi = 0
-    while pi < len(sf.param_types) {
-        let pt = sf.param_types[pi]
-        let pa = cu.classify_param_abi(pt)
-        let ptr = p_trs[pi]
-        let pad_n = p_pads[pi]
-        p_abis.push(pa)
-        if pad_n > 0 {
-            var pk = 0
-            while pk < pad_n {
-                param_tys.push(IrTy.I64)
-                param_byval.push(0)
-                pk += 1
-            }
-        } else if pad_n < 0 {
-            var pk = 0
-            let cnt = 0 - pad_n
-            while pk < cnt {
-                param_tys.push(IrTy.F64)
-                param_byval.push(0)
-                pk += 1
-            }
-        }
-        p_starts.push(IrParamIdx.from(len(param_tys)))
-        match ptr.kind {
-            AbiPassKind.Ignore => {}
-            AbiPassKind.DirectRegs => {
-                var k = 0
-                while k < len(ptr.parts) {
-                    param_tys.push(ptr.parts[k].ir_ty)
-                    param_byval.push(0)
-                    k += 1
+        var p_abis List[layout.ClassifiedValue] = []
+        let (p_trs, p_pads) = self.classify_fn_param_transfers(r_tr, sf.param_types)
+        var p_starts List[IrParamIdx] = []
+        var pi = 0
+        while pi < len(sf.param_types) {
+            let pt = sf.param_types[pi]
+            let pa = cu.classify_param_abi(pt)
+            let ptr = p_trs[pi]
+            let pad_n = p_pads[pi]
+            p_abis.push(pa)
+            if pad_n > 0 {
+                var pk = 0
+                while pk < pad_n {
+                    param_tys.push(IrTy.I64)
+                    param_attrs.push(IrParamAttr.none())
+                    pk += 1
+                }
+            } else if pad_n < 0 {
+                var pk = 0
+                let cnt = 0 - pad_n
+                while pk < cnt {
+                    param_tys.push(IrTy.F64)
+                    param_attrs.push(IrParamAttr.none())
+                    pk += 1
                 }
             }
-            AbiPassKind.ByValStack => {
-                param_tys.push(IrTy.Ptr)
-                param_byval.push(if ptr.byte_size > 0 { ptr.byte_size } else { 8 })
+            p_starts.push(IrParamIdx.from(len(param_tys)))
+            match ptr.kind {
+                AbiPassKind.Ignore => {}
+                AbiPassKind.Scalar => {
+                    param_tys.push(ptr.scalar_ty)
+                    param_attrs.push(IrParamAttr.none())
+                }
+                AbiPassKind.CabiDecl => {
+                    uses_cabi_attrs = true
+                    any_attr = true
+                    param_tys.push(IrTy.Ptr)
+                    param_attrs.push(IrParamAttr.cabi_val(ptr.cabi_struct))
+                    if ptr.post_i32_pad {
+                        param_tys.push(IrTy.I32)
+                        param_attrs.push(IrParamAttr.none())
+                    }
+                }
+                AbiPassKind.ByValStack => {
+                    any_attr = true
+                    param_tys.push(IrTy.Ptr)
+                    param_attrs.push(IrParamAttr.byval(if ptr.byte_size > 0 { ptr.byte_size } else { 8 }))
+                }
+                AbiPassKind.IndirectPtr | AbiPassKind.SRet => {
+                    param_tys.push(IrTy.Ptr)
+                    param_attrs.push(IrParamAttr.none())
+                }
             }
-            AbiPassKind.IndirectPtr | AbiPassKind.SRet => {
-                param_tys.push(IrTy.Ptr)
-                param_byval.push(0)
-            }
+            pi += 1
         }
-        pi += 1
-    }
 
-    // Defined variadic functions receive a hidden pointer to caller's promoted vararg buffer
-    // under a strictly local private symbol (`__carve_va_<name>`) so external C callers can NEVER
-    // silently link against an incompatible private calling convention (P0-07)!
-    var va_idx = NO_IR_PARAM
-    let is_ext_var = sf.is_variadic && !sf.has_body
-    var int_va_sym = ""
-    if sf.is_variadic && sf.has_body {
-        va_idx = IrParamIdx.from(len(param_tys))
-        param_tys.push(IrTy.Ptr)
-        param_byval.push(0)
-        int_va_sym = f"__carve_va_{sf.mangled_name}"
-    }
+        var va_idx = NO_IR_PARAM
+        let is_ext_var = sf.is_variadic && !sf.has_body
+        var int_va_sym = ""
+        if sf.is_variadic && sf.has_body {
+            va_idx = IrParamIdx.from(len(param_tys))
+            param_tys.push(IrTy.Ptr)
+            param_attrs.push(IrParamAttr.none())
+            int_va_sym = f"__carve_va_{sf.mangled_name}"
+        }
 
-    FnSigAbi {
-        param_tys,
-        param_byval,
-        ret_tys,
-        has_sret,
-        sret_returns_ptr,
-        ret_abi = r_abi,
-        param_abis = p_abis,
-        ret_tr = r_tr,
-        param_trs = p_trs,
-        param_reg_pads = p_pads,
-        param_slot_starts = p_starts,
-        va_buf_param_idx = va_idx,
-        is_extern_var = is_ext_var,
-        internal_va_sym = int_va_sym,
+        let eff_attrs = if any_attr { param_attrs } else { [] }
+        FnSigAbi {
+            param_tys,
+            param_attrs = eff_attrs,
+            ret_tys,
+            has_sret,
+            has_cabi_ret,
+            sret_returns_ptr,
+            uses_cabi_attrs,
+            ret_abi = r_abi,
+            param_abis = p_abis,
+            ret_tr = r_tr,
+            param_trs = p_trs,
+            param_reg_pads = p_pads,
+            param_slot_starts = p_starts,
+            va_buf_param_idx = va_idx,
+            is_extern_var = is_ext_var,
+            internal_va_sym = int_va_sym,
+        }
     }
 }
 
@@ -947,6 +975,8 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             uses_rtti_abi = false,
             ext_data_syms = [],
             lower_errors = [],
+            cabi_structs = [],
+            cabi_sigs = [],
             globals = [],
             funcs = [],
             externs = [],
@@ -959,6 +989,10 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         uses_stdio = false,
         has_glob_init = false,
         has_fs_arena = false,
+        cabi_struct_cache = collections.Map[Int, layout.CabiStructId].new(),
+        cabi_struct_by_key = collections.Map[Text, layout.CabiStructId].new(),
+        cabi_sig_by_key = collections.Map[Text, Text].new(),
+        cabi_fn_syms = collections.Set[Text].new(),
         fn_abis = [],
         cur_fn_idx = -1,
         cur_f = IrFunc.new_def("", [], []),
@@ -1006,7 +1040,13 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
     var fi = 0
     while fi < len(lc.cu.funcs) {
         let sf = lc.cu.funcs[fi]
-        let abi = compute_fn_abi(lc.cu, sf)
+        let abi = lc.compute_fn_abi(sf)
+        if abi.uses_cabi_attrs {
+            lc.cabi_fn_syms.insert(sf.mangled_name)
+            if !abi.internal_va_sym.is_empty() {
+                lc.cabi_fn_syms.insert(abi.internal_va_sym)
+            }
+        }
         lc.fn_abis.push(abi)
         if !sf.has_body && !sf.is_pure_virtual && !sf.is_deleted {
             if sf.mangled_name.match("printf" | "puts" | "putchar" | "fprintf" | "fwrite" | "fputs") {
@@ -1016,7 +1056,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
                 lc.extern_set.insert(sf.mangled_name)
                 let fpc = if sf.is_variadic { len(abi.param_tys) } else { -1 }
                 var ef = IrFunc.new_extern(sf.mangled_name, abi.param_tys, abi.ret_tys, fpc)
-                ef.param_byval = abi.param_byval
+                ef.param_attrs = abi.param_attrs
                 ef.is_stdcall = sf.is_stdcall
                 lc.mod.externs.push(ef)
             }
@@ -1150,11 +1190,10 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             None => {}
         }
         let abi = lc.fn_abis[fi]
-        let force_local_sret = lc.check_fn_cross_tu_abi_soundness(sf, abi)
         lc.cur_fn_idx = fi
         let emit_fn_name = if !abi.internal_va_sym.is_empty() { abi.internal_va_sym } else { sf.mangled_name }
         lc.cur_f = IrFunc.new_def(emit_fn_name, abi.param_tys, abi.ret_tys)
-        lc.cur_f.param_byval = abi.param_byval
+        lc.cur_f.param_attrs = abi.param_attrs
         // ISO C99 bare `inline` & GNU/SDK `extern __inline` (e.g. macOS `__header_always_inline __sputc`)
         // use local/weak linkage so shared system headers never clash across TUs; in single-TU standalone
         // executables, C++ inline/template functions also use `local` linkage so Kova Wave 16 can inline them!
@@ -1167,9 +1206,9 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             && !lc.cu.records[sf.owner_rec_id].orig_tpl_name.is_empty()
         let hdr_inline = (sf.is_inline || is_tpl_mem_fn) && !sf.is_static && sf.mangled_name != "main"
         let c_extern_inline = !lc.cu.opts.is_cxx && sf.is_inline && sf.is_extern && sf.mangled_name != "main"
-        lc.cur_f.is_local = force_local_sret || !abi.internal_va_sym.is_empty() || sf.is_static || c_extern_inline
+        lc.cur_f.is_local = !abi.internal_va_sym.is_empty() || sf.is_static || c_extern_inline
             || is_lambda_fn || (hdr_inline && (lc.cu.opts.target.is_windows || single_tu_exe))
-        lc.cur_f.is_weak = !force_local_sret && abi.internal_va_sym.is_empty() && !is_lambda_fn && (sf.is_weak
+        lc.cur_f.is_weak = abi.internal_va_sym.is_empty() && !is_lambda_fn && (sf.is_weak
             || (hdr_inline && !c_extern_inline && !lc.cu.opts.target.is_windows && !single_tu_exe))
         lc.cur_f.is_hidden = !sf.is_static && sf.mangled_name != "main"
             && (sf.is_hidden || lc.cu.opts.visibility == options.Visibility.Hidden)
@@ -1220,8 +1259,8 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
 
         lc.push_scope()
 
-        // Bind hidden `sret` parameter
-        if abi.has_sret {
+        // Bind hidden return slot (`sret` or declarative `cabi_ret(@S)`)
+        if abi.has_ret_slot() {
             var sp = IrInst.new(0, IrOp.Param, IrTy.I64)
             sp.int_val = 0
             lc.cur_sret_val = lc.emit(sp)
@@ -1234,7 +1273,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             lc.cur_va_ptr = lc.emit(vp)
         }
 
-        // Bind C parameters to local stack slots (unified bounded exact-byte unpacking — P0-02/P0-03/P0-04!)
+        // Bind C/C++ parameters to local stack slots (declarative `cabi(@S)` reuses Kova's private slot when al <= 8!)
         var pi = 0
         while pi < len(sf.param_types) {
             let pty = sf.param_types[pi]
@@ -1255,10 +1294,22 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
                 if lc.cu.opts.target.is_windows {
                     lc.register_local_raii(slot, pty)
                 }
+            } else if ptr.kind == AbiPassKind.CabiDecl {
+                var pp = IrInst.new(0, IrOp.Param, IrTy.I64)
+                pp.int_val = pslot0
+                let src_ptr = lc.emit(pp)
+                if al > 8 {
+                    slot = lc.alloca(sz, al)
+                    var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+                    mc.a0 = slot; mc.a1 = src_ptr; mc.int_val = sz
+                    discard lc.emit(mc)
+                } else {
+                    slot = src_ptr
+                }
             } else {
                 slot = lc.alloca(sz, al)
                 match ptr.kind {
-                    AbiPassKind.Ignore => {}
+                    AbiPassKind.Ignore | AbiPassKind.CabiDecl => {}
                     AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
                         if ptr.kind == AbiPassKind.ByValStack && sz > 65535 {
                             lc.mod.lower_errors.push(
@@ -1272,23 +1323,22 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
                         mc.a0 = slot; mc.a1 = src_ptr; mc.int_val = sz
                         discard lc.emit(mc)
                     }
-                    AbiPassKind.DirectRegs => {
-                        var k = 0
-                        while k < len(ptr.parts) {
-                            let part = ptr.parts[k]
-                            let prty = if part.ir_ty == IrTy.F32 {
-                                IrTy.F32
-                            } else if part.ir_ty == IrTy.F64 {
-                                IrTy.F64
-                            } else {
-                                IrTy.I64
-                            }
-                            var pk = IrInst.new(0, IrOp.Param, prty)
-                            pk.int_val = pslot0 + k
-                            let vk = lc.emit(pk)
-                            lc.unpack_abi_part(slot, part, vk)
-                            k += 1
+                    AbiPassKind.Scalar => {
+                        let prty = if ptr.scalar_ty == IrTy.F32 {
+                            IrTy.F32
+                        } else if ptr.scalar_ty == IrTy.F64 {
+                            IrTy.F64
+                        } else {
+                            IrTy.I64
                         }
+                        var pk = IrInst.new(0, IrOp.Param, prty)
+                        pk.int_val = pslot0
+                        let vk = lc.emit(pk)
+                        var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+                        st.a0 = slot; st.a1 = vk
+                        st.aux = if prty == IrTy.F32 { 4 } else if prty == IrTy.F64 { 8 } else if sz.match(1 | 2 | 4 |
+                            8) { sz } else { 8 }
+                        discard lc.emit(st)
                     }
                 }
             }
