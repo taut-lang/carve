@@ -65,10 +65,10 @@ int main() {
     alignas(32) int l_cxx_al32 = 890;
     int *sp_cxx_al32 = get_cxx_static_al32();
     int al_ok = ((reinterpret_cast<std::uintptr_t>(&g_cxx_bss_al32) % 32u) == 0u)
-             && ((reinterpret_cast<std::uintptr_t>(&g_cxx_al32) % 8u) == 0u)
-             && (((reinterpret_cast<std::uintptr_t>(sp_cxx_al32)
-                  ^ reinterpret_cast<std::uintptr_t>(&g_cxx_al32)) & 31u) == 0u)
+             && ((reinterpret_cast<std::uintptr_t>(&g_cxx_al32) % 32u) == 0u)
+             && ((reinterpret_cast<std::uintptr_t>(sp_cxx_al32) % 32u) == 0u)
              && ((reinterpret_cast<std::uintptr_t>(&l_cxx_al16) % 16u) == 0u)
+             && ((reinterpret_cast<std::uintptr_t>(&l_cxx_al32) % 32u) == 0u)
              && (g_cxx_al32 == 123) && (*sp_cxx_al32 == 456)
              && (l_cxx_al16 == 789) && (l_cxx_al32 == 890);
 
