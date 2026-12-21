@@ -1539,6 +1539,84 @@ theorem cabi_sret_returns_ptr_iff (isSysvX64 isWin64 : Bool) :
     cabiSretReturnsPtr isSysvX64 isWin64 = true ↔ (isSysvX64 = true ∨ isWin64 = true) := by
   cases isSysvX64 <;> cases isWin64 <;> simp [cabiSretReturnsPtr]
 
+-- ============================================================================
+-- 16. Memory Semantics: Volatile Propagation, Optimizer Barrier, Effective Alignment & Atomic Order Join
+-- ============================================================================
+
+/-- Member access `volatile` propagation (`ISO C 6.5.2.3p3`, `C++ [expr.ref]`). -/
+def volatileMemberQual (recVol fieldVol : Bool) : Bool :=
+  recVol || fieldVol
+
+theorem volatile_member_qual_iff (recVol fieldVol : Bool) :
+    volatileMemberQual recVol fieldVol = true ↔ (recVol = true ∨ fieldVol = true) := by
+  cases recVol <;> cases fieldVol <;> simp [volatileMemberQual]
+
+theorem volatile_member_qual_absorbing (recVol fieldVol : Bool) :
+    (recVol = true → volatileMemberQual recVol fieldVol = true) ∧
+    (fieldVol = true → volatileMemberQual recVol fieldVol = true) := by
+  cases recVol <;> cases fieldVol <;> simp [volatileMemberQual]
+
+/-- Fail-closed optimizer eligibility gate: neither `volatile` nor `atomic` memory ops may be elided. -/
+def memOpOptElidable (isVolatile isAtomic : Bool) : Bool :=
+  !isVolatile && !isAtomic
+
+theorem mem_op_opt_elidable_iff (isVolatile isAtomic : Bool) :
+    memOpOptElidable isVolatile isAtomic = true ↔ (isVolatile = false ∧ isAtomic = false) := by
+  cases isVolatile <;> cases isAtomic <;> simp [memOpOptElidable]
+
+theorem mem_op_volatile_or_atomic_never_elidable (isVolatile isAtomic : Bool)
+    (h : isVolatile = true ∨ isAtomic = true) :
+    memOpOptElidable isVolatile isAtomic = false := by
+  cases isVolatile <;> cases isAtomic <;> simp [memOpOptElidable] at h ⊢
+
+/-- Conservative effective scalar memory-access alignment (`min(baseAlign, typeAlign, accessWidth)`). -/
+def memAccessEffectiveAlign (baseAlign typeAlign accessWidth : Nat) : Nat :=
+  Nat.min (Nat.min baseAlign typeAlign) accessWidth
+
+theorem mem_access_effective_align_bounds (baseAlign typeAlign accessWidth : Nat)
+    (hb : baseAlign ≥ 1) (ht : typeAlign ≥ 1) (hw : accessWidth ≥ 1) :
+    let r := memAccessEffectiveAlign baseAlign typeAlign accessWidth
+    r ≥ 1 ∧ r ≤ baseAlign ∧ r ≤ typeAlign ∧ r ≤ accessWidth := by
+  dsimp only [memAccessEffectiveAlign]
+  simp only [Nat.min_def]
+  split <;> split <;> omega
+
+theorem mem_access_effective_align_packed_forces_1 (baseAlign accessWidth : Nat)
+    (hb : baseAlign ≥ 1) (hw : accessWidth ≥ 1) :
+    memAccessEffectiveAlign baseAlign 1 accessWidth = 1 := by
+  dsimp only [memAccessEffectiveAlign]
+  simp only [Nat.min_def]
+  split <;> (try split) <;> omega
+
+/-- Lattice join of Kova atomic memory orders (`0=relaxed, 1=acquire, 2=release, 3=acq_rel, 4=seq_cst`). -/
+def atomicOrderJoin (a b : Nat) : Nat :=
+  if a = 4 ∨ b = 4 then 4
+  else if a = 3 ∨ b = 3 then 3
+  else if (a = 1 ∧ b = 2) ∨ (a = 2 ∧ b = 1) then 3
+  else Nat.max a b
+
+theorem atomic_cas_order_join_upper_bound (a b : Nat) (ha : a ≤ 4) (hb : b ≤ 4) :
+    let r := atomicOrderJoin a b
+    r ≤ 4 ∧ a ≤ r ∧ b ≤ r ∧
+    ((a = 1 ∧ b = 2) ∨ (a = 2 ∧ b = 1) → r = 3) ∧
+    (a = 4 ∨ b = 4 → r = 4) := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 ∨ a = 4 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 ∨ b = 4 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl | rfl <;>
+  rcases hb' with rfl | rfl | rfl | rfl | rfl <;>
+  decide
+
+theorem atomic_cas_order_join_comm_assoc (a b c : Nat) (ha : a ≤ 4) (hb : b ≤ 4) (hc : c ≤ 4) :
+    atomicOrderJoin a b = atomicOrderJoin b a ∧
+    atomicOrderJoin (atomicOrderJoin a b) c = atomicOrderJoin a (atomicOrderJoin b c) := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 ∨ a = 4 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 ∨ b = 4 := by omega
+  have hc' : c = 0 ∨ c = 1 ∨ c = 2 ∨ c = 3 ∨ c = 4 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl | rfl <;>
+  rcases hb' with rfl | rfl | rfl | rfl | rfl <;>
+  rcases hc' with rfl | rfl | rfl | rfl | rfl <;>
+  decide
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -1665,5 +1743,13 @@ theorem cabi_sret_returns_ptr_iff (isSysvX64 isWin64 : Bool) :
 #print axioms cabi_hfa_contract_iff
 #print axioms cabi_hfa_rejects_padded_or_overwide
 #print axioms cabi_sret_returns_ptr_iff
+#print axioms volatile_member_qual_iff
+#print axioms volatile_member_qual_absorbing
+#print axioms mem_op_opt_elidable_iff
+#print axioms mem_op_volatile_or_atomic_never_elidable
+#print axioms mem_access_effective_align_bounds
+#print axioms mem_access_effective_align_packed_forces_1
+#print axioms atomic_cas_order_join_upper_bound
+#print axioms atomic_cas_order_join_comm_assoc
 
 end CarveMetatheory

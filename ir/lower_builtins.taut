@@ -28,13 +28,17 @@ pub pure fn map_c11_mem_order(c_ord Int) Int {
 }
 
 impl LowerCtx {
-    pure fn eval_mem_order_arg(inout self, args List[Int], idx Int) Int {
-        if idx < 0 || idx >= len(args) { return 4 }
+    pure fn eval_mem_order_arg_opt(inout self, args List[Int], idx Int, fallback MemOrder) MemOrder {
+        if idx < 0 || idx >= len(args) { return fallback }
         let empty_c = collections.Map[Text, Int].new()
         match self.cu.eval_const_int(args[idx], empty_c) {
-            Some(v) => map_c11_mem_order(v)
-            None => 4
+            Some(v) => MemOrder.from_kova_ord(map_c11_mem_order(v))
+            None => MemOrder.SeqCst
         }
+    }
+
+    pure fn eval_mem_order_arg(inout self, args List[Int], idx Int) MemOrder {
+        self.eval_mem_order_arg_opt(args, idx, MemOrder.SeqCst)
     }
 
     pure fn pointee_width_signed(self, ptr_ty_id Int) (Int, Bool, Int) {
@@ -213,19 +217,34 @@ impl LowerCtx {
             let (ptr_v, ptr_t) = self.lower_expr(args[0])
             let ord = self.eval_mem_order_arg(args, 1)
             let (w, is_sgn, elem_ty) = self.pointee_width_signed(ptr_t)
+            let et = self.cu.type_of(elem_ty)
+            if !et.size.match(1 | 2 | 4 | 8) {
+                self.mod.lower_errors.push(f"error[E_ATOMIC_UNSUPPORTED_SIZE]: atomic load of unsupported size {et.size}")
+                return Some((self.const_i64(0), elem_ty))
+            }
             var ins = IrInst.new(0, IrOp.AtomicLoad, IrTy.I64)
-            ins.a0 = ptr_v; ins.aux = w; ins.int_val = ord
-            ins.sw_vals = [if is_sgn { 1 } else { 0 }]
-            return Some((self.emit(ins), elem_ty))
+            ins.a0 = ptr_v; ins.aux = w; ins.mem = MemQual.atomic_vol(et.is_volatile, ord, w)
+            ins.sw_vals = [if is_sgn && !self.cu.is_float(elem_ty) { 1 } else { 0 }]
+            let raw_v = self.emit(ins)
+            if self.cu.is_float(elem_ty) {
+                return Some((self.bits_to_f64(raw_v, w), elem_ty))
+            }
+            return Some((raw_v, elem_ty))
         }
         if (name == "__carve_atomic_store" || name == "__atomic_store_n") && len(args) >= 2 {
             let (ptr_v, ptr_t) = self.lower_expr(args[0])
             let (val_v, val_t) = self.lower_expr(args[1])
             let ord = self.eval_mem_order_arg(args, 2)
             let (w, _, elem_ty) = self.pointee_width_signed(ptr_t)
-            let cv = self.lower_coerce(val_v, val_t, elem_ty)
+            let et = self.cu.type_of(elem_ty)
+            if !et.size.match(1 | 2 | 4 | 8) {
+                self.mod.lower_errors.push(f"error[E_ATOMIC_UNSUPPORTED_SIZE]: atomic store of unsupported size {et.size}")
+                return Some((self.const_i64(0), self.cu.ty_void))
+            }
+            let cv0 = self.lower_coerce(val_v, val_t, elem_ty)
+            let cv = if self.cu.is_float(elem_ty) { self.f64_to_bits(cv0, w) } else { cv0 }
             var ins = IrInst.new(0, IrOp.AtomicStore, IrTy.Void)
-            ins.a0 = ptr_v; ins.a1 = cv; ins.aux = w; ins.int_val = ord
+            ins.a0 = ptr_v; ins.a1 = cv; ins.aux = w; ins.mem = MemQual.atomic_vol(et.is_volatile, ord, w)
             return Some((self.emit(ins), self.cu.ty_void))
         }
         if name.match(
@@ -253,8 +272,9 @@ impl LowerCtx {
                 "__carve_atomic_fetch_or" | "__atomic_fetch_or" | "__atomic_or_fetch" => IrOp.AtomicOr
                 _ => IrOp.AtomicAdd
             }
+            let et_vol = self.cu.type_of(elem_ty).is_volatile
             var ins = IrInst.new(0, op, IrTy.I64)
-            ins.a0 = ptr_v; ins.a1 = cv; ins.aux = w; ins.int_val = ord
+            ins.a0 = ptr_v; ins.a1 = cv; ins.aux = w; ins.mem = MemQual.atomic_vol(et_vol, ord, w)
             ins.sw_vals = [if is_sgn { 1 } else { 0 }]
             let old_v = self.emit(ins)
             if name.match("__atomic_add_fetch" | "__atomic_sub_fetch" | "__atomic_and_fetch" | "__atomic_or_fetch") {
@@ -285,15 +305,17 @@ impl LowerCtx {
             let done_bb = self.cur_f.add_block()
             self.jmp(loop_bb)
             self.cur_bb = loop_bb
+            let et_vol = self.cu.type_of(elem_ty).is_volatile
             var ld = IrInst.new(0, IrOp.AtomicLoad, IrTy.I64)
-            ld.a0 = ptr_v; ld.aux = w; ld.int_val = ord
+            ld.a0 = ptr_v; ld.aux = w; ld.mem = MemQual.atomic_vol(et_vol, ord, w)
             ld.sw_vals = [if is_sgn { 1 } else { 0 }]
             let cur = self.emit(ld)
             var xr = IrInst.new(0, IrOp.BitXor, IrTy.I64)
             xr.a0 = cur; xr.a1 = cv
             let des = self.emit(xr)
             var cas = IrInst.new(0, IrOp.AtomicCas, IrTy.I64)
-            cas.a0 = ptr_v; cas.a1 = cur; cas.args = [des]; cas.aux = w; cas.int_val = ord
+            cas.a0 = ptr_v; cas.a1 = cur; cas.args = [des]; cas.aux = w
+            cas.mem = MemQual.atomic_vol(et_vol, ord, w)
             cas.sw_vals = [if is_sgn { 1 } else { 0 }]
             let got = self.emit(cas)
             var st_o = IrInst.new(0, IrOp.Store, IrTy.Void)
@@ -312,14 +334,21 @@ impl LowerCtx {
         }
         if (name == "__carve_atomic_cas" || name == "__atomic_compare_exchange_n") && len(args) >= 3 {
             let (obj_v, obj_t) = self.lower_expr(args[0])
-            let (exp_ptr, _) = self.lower_expr(args[1])
+            let (exp_ptr, exp_ptr_t) = self.lower_expr(args[1])
             let (des_v, des_t) = self.lower_expr(args[2])
-            let ord = self.eval_mem_order_arg(args, if name == "__atomic_compare_exchange_n" { 4 } else { 3 })
+            let succ_idx = if name == "__atomic_compare_exchange_n" { 4 } else { 3 }
+            let succ_ord = self.eval_mem_order_arg(args, succ_idx)
+            let fail_ord = self.eval_mem_order_arg_opt(args, succ_idx + 1, MemOrder.Relaxed)
+            let ord = succ_ord.join_cas(fail_ord)
             let (w, is_sgn, elem_ty) = self.pointee_width_signed(obj_t)
-            let exp_val = self.load_ty(exp_ptr, elem_ty)
+            let (_, _, exp_elem_ty) = self.pointee_width_signed(exp_ptr_t)
+            let exp_val_raw = self.load_ty(exp_ptr, exp_elem_ty)
+            let exp_val = self.lower_coerce(exp_val_raw, exp_elem_ty, elem_ty)
             let des_c = self.lower_coerce(des_v, des_t, elem_ty)
+            let et_vol = self.cu.type_of(elem_ty).is_volatile
             var cas = IrInst.new(0, IrOp.AtomicCas, IrTy.I64)
-            cas.a0 = obj_v; cas.a1 = exp_val; cas.args = [des_c]; cas.aux = w; cas.int_val = ord
+            cas.a0 = obj_v; cas.a1 = exp_val; cas.args = [des_c]; cas.aux = w
+            cas.mem = MemQual.atomic_vol(et_vol, ord, w)
             cas.sw_vals = [if is_sgn { 1 } else { 0 }]
             let got = self.emit(cas)
             let c_exp = self.trunc_extend_i64(exp_val, w * 8, is_sgn)
@@ -335,7 +364,7 @@ impl LowerCtx {
             let fail_bb = self.cur_f.add_block()
             self.br(eq_v, ok_bb, fail_bb)
             self.cur_bb = fail_bb
-            self.store_ty(exp_ptr, got, elem_ty, elem_ty)
+            self.store_ty(exp_ptr, got, elem_ty, exp_elem_ty)
             self.jmp(ok_bb)
             self.cur_bb = ok_bb
             var ld_r = IrInst.new(0, IrOp.Load, IrTy.I64)
@@ -345,7 +374,7 @@ impl LowerCtx {
         if name.match("__carve_atomic_fence" | "__atomic_thread_fence" | "__atomic_signal_fence") {
             let ord = self.eval_mem_order_arg(args, 0)
             var fn_i = IrInst.new(0, IrOp.AtomicFence, IrTy.Void)
-            fn_i.int_val = ord
+            fn_i.mem = MemQual.atomic(ord, 0)
             return Some((self.emit(fn_i), self.cu.ty_void))
         }
 

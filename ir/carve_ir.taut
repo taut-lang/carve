@@ -8,6 +8,7 @@
 //     and `Memcpy`/`Memset` aggregate operations
 
 import std.ffi
+import spec
 import layout
 
 /// Zero-cost nominal IR instruction, basic-block, param, reloc & symbol handle IDs (`D-54`).
@@ -66,10 +67,10 @@ pub enum IrOp {
     Alloca = 5       // int_val = byte size, aux = align -> I64 address
     PtrAdd = 6       // a0 + a1 (i64)
     PtrAddImm = 7    // a0 + int_val (i64)
-    Load = 8         // addr=a0, aux=byte_width (1/2/4/8), int_val=is_signed, res_ty=I64/F32/F64
-    Store = 9        // addr=a0, val=a1, aux=byte_width (1/2/4/8)
-    Memcpy = 10      // dst=a0, src=a1, int_val=byte_len
-    Memset = 11      // dst=a0, byte_val=a1, int_val=byte_len
+    Load = 8         // addr=a0, aux=byte_width (1/2/4/8), int_val=is_signed, mem=MemQual, res_ty=I64/F32/F64
+    Store = 9        // addr=a0, val=a1, aux=byte_width (1/2/4/8), mem=MemQual
+    Memcpy = 10      // dst=a0, src=a1, int_val=byte_len, mem=MemQual
+    Memset = 11      // dst=a0, byte_val=a1, int_val=byte_len, mem=MemQual
 
     // Integer arithmetic & bitwise (all operate in I64)
     Add = 12
@@ -133,15 +134,15 @@ pub enum IrOp {
     Trap = 62        // int_val = trap code
     Unreachable = 63
 
-    // C11 Atomics (lowered directly to native Kova `atomic_*` KIR instructions!)
-    AtomicLoad = 64  // a0=addr, aux=width(1/2/4/8), int_val=kova_ord(0..4), sw_vals=[is_signed]
-    AtomicStore = 65 // a0=addr, a1=val, aux=width(1/2/4/8), int_val=kova_ord(0..4)
-    AtomicAdd = 66   // a0=addr, a1=val, aux=width(1/2/4/8), int_val=kova_ord(0..4)
-    AtomicXchg = 67  // a0=addr, a1=val, aux=width(1/2/4/8), int_val=kova_ord(0..4)
-    AtomicAnd = 68   // a0=addr, a1=val, aux=width(1/2/4/8), int_val=kova_ord(0..4)
-    AtomicOr = 69    // a0=addr, a1=val, aux=width(1/2/4/8), int_val=kova_ord(0..4)
-    AtomicCas = 70   // a0=addr, a1=expected, args=[desired], aux=width(1/2/4/8), int_val=kova_ord(0..4)
-    AtomicFence = 71 // int_val=kova_ord(0..4)
+    // C11 Atomics (lowered directly to native Kova `atomic_*` KIR instructions; ordering carried in `mem.order`!)
+    AtomicLoad = 64  // a0=addr, aux=width(1/2/4/8), mem=MemQual(vol, order, w), sw_vals=[is_signed]
+    AtomicStore = 65 // a0=addr, a1=val, aux=width(1/2/4/8), mem=MemQual(vol, order, w)
+    AtomicAdd = 66   // a0=addr, a1=val, aux=width(1/2/4/8), mem=MemQual(vol, order, w)
+    AtomicXchg = 67  // a0=addr, a1=val, aux=width(1/2/4/8), mem=MemQual(vol, order, w)
+    AtomicAnd = 68   // a0=addr, a1=val, aux=width(1/2/4/8), mem=MemQual(vol, order, w)
+    AtomicOr = 69    // a0=addr, a1=val, aux=width(1/2/4/8), mem=MemQual(vol, order, w)
+    AtomicCas = 70   // a0=addr, a1=expected, args=[desired], aux=width(1/2/4/8), mem=MemQual(vol, order, w)
+    AtomicFence = 71 // mem=MemQual(false, order, 0)
 
     // Native Bit & Dynamic Memory Intrinsics (Kova `intrin.*`)
     IntrinClz = 72        // a0=x, aux=bits(32|64)
@@ -168,23 +169,137 @@ pub enum IrOp {
     BlockParam = 91       // SSA block parameter (`res_ty` = param type, referenced by `IrBlock.param_ids`)
 }
 
-impl IrInst {
-    /// Returns the exact emitted byte alignment (`1`, `2`, `4`, or `8`) for a `Load` or `Store` MIR instruction.
-    /// Encodes optional weakened alignment (e.g. `1` for packed structs or exact-byte ABI packing) in
-    /// `ins.a1` (for `Load`) or `ins.int_val` (for `Store`), defaulting to natural `eff_w` when `0`.
-    pub pure fn mem_align(self, eff_w Int) Int {
-        let raw_al = match self.op {
-            IrOp.Load => self.a1
-            IrOp.Store => self.int_val
-            _ => eff_w
+/// Explicit memory ordering for Carve IR memory ops (`NonAtomic` for plain/volatile, `Relaxed..SeqCst` for atomics).
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum MemOrder {
+    NonAtomic = 0
+    Relaxed = 1
+    Acquire = 2
+    Release = 3
+    AcqRel = 4
+    SeqCst = 5
+}
+
+impl MemOrder {
+    /// Parses a Kova KIR atomic order code (`0..=4`), failing closed with `None` out of range.
+    pub pure fn try_from_kova_ord(ord Int) Option[MemOrder] {
+        if ord == 0 {
+            Some(MemOrder.Relaxed)
+        } else if ord == 1 {
+            Some(MemOrder.Acquire)
+        } else if ord == 2 {
+            Some(MemOrder.Release)
+        } else if ord == 3 {
+            Some(MemOrder.AcqRel)
+        } else if ord == 4 {
+            Some(MemOrder.SeqCst)
+        } else {
+            None
         }
-        if raw_al.match(1 | 2 | 4 | 8) && raw_al <= eff_w {
-            raw_al
+    }
+
+    /// Converts a Kova KIR atomic order code (`0..=4`) to `MemOrder`, defaulting conservatively to `SeqCst`.
+    pub pure fn from_kova_ord(ord Int) MemOrder {
+        MemOrder.try_from_kova_ord(ord).unwrap_or(MemOrder.SeqCst)
+    }
+
+    /// Exhaustive conversion to Kova KIR numeric ordering (`0..=4`, or `-1` for `NonAtomic`).
+    pub pure fn to_kova_ord(self) Int {
+        match self {
+            MemOrder.NonAtomic => -1
+            MemOrder.Relaxed => 0
+            MemOrder.Acquire => 1
+            MemOrder.Release => 2
+            MemOrder.AcqRel => 3
+            MemOrder.SeqCst => 4
+        }
+    }
+
+    /// Exhaustive Kova KIR ordering mnemonic.
+    pub pure fn kir_name(self) Text {
+        match self {
+            MemOrder.NonAtomic => "non_atomic"
+            MemOrder.Relaxed => "relaxed"
+            MemOrder.Acquire => "acquire"
+            MemOrder.Release => "release"
+            MemOrder.AcqRel => "acq_rel"
+            MemOrder.SeqCst => "seq_cst"
+        }
+    }
+
+    pub pure fn is_atomic(self) Bool {
+        self != MemOrder.NonAtomic
+    }
+
+    /// Conservative order join for single-order CAS lowering backed by verified `spec.atomic_cas_effective_order`.
+    pub pure fn join_cas(self, fail MemOrder) MemOrder {
+        let s_k = self.to_kova_ord()
+        let f_k = fail.to_kova_ord()
+        let s_c = if s_k >= 0 && s_k <= 4 { s_k } else { 4 }
+        let f_c = if f_k >= 0 && f_k <= 4 { f_k } else { 4 }
+        MemOrder.from_kova_ord(spec.atomic_cas_effective_order(s_c, f_c))
+    }
+}
+
+/// Single explicit memory-access qualifier bundle (`volatile`, atomic `MemOrder`, byte `align`)
+/// propagated end-to-end across Carve IR, optimizers, verifier, and `kir_emit`.
+pub record MemQual {
+    pub is_volatile Bool
+    pub order       MemOrder
+    pub align       Int // 0 = natural access alignment; otherwise explicit 1/2/4/8 byte alignment
+}
+
+impl MemQual {
+    pub pure fn plain() MemQual {
+        MemQual { is_volatile = false, order = MemOrder.NonAtomic, align = 0 }
+    }
+
+    pub pure fn access(is_volatile Bool, align Int) MemQual {
+        MemQual { is_volatile, order = MemOrder.NonAtomic, align }
+    }
+
+    pub pure fn atomic(order MemOrder, align Int) MemQual {
+        MemQual { is_volatile = false, order, align }
+    }
+
+    pub pure fn atomic_vol(is_volatile Bool, order MemOrder, align Int) MemQual {
+        MemQual { is_volatile, order, align }
+    }
+
+    pub pure fn is_atomic(self) Bool {
+        self.order.is_atomic()
+    }
+
+    /// Formally verified optimizer-elision gate (`spec.mem_op_opt_elidable`):
+    /// returns `false` whenever `is_volatile` OR `is_atomic()` is set.
+    pub pure fn may_opt_elide(self) Bool {
+        spec.mem_op_opt_elidable(
+            if self.is_volatile { 1 } else { 0 },
+            if self.is_atomic() { 1 } else { 0 }
+        ) == 1
+    }
+
+    /// Returns the exact emitted byte alignment (`1`, `2`, `4`, or `8`), clamping explicit `align` to `eff_w`.
+    pub pure fn effective_align(self, eff_w Int) Int {
+        if self.align.match(1 | 2 | 4 | 8) && self.align <= eff_w {
+            self.align
         } else if eff_w.match(1 | 2 | 4 | 8) {
             eff_w
         } else {
             1
         }
+    }
+
+    pub pure fn kir_volatile_suffix(self) Text {
+        if self.is_volatile { ".volatile" } else { "" }
+    }
+}
+
+impl IrInst {
+    /// Returns the exact emitted byte alignment (`1`, `2`, `4`, or `8`) from `self.mem`.
+    pub pure fn mem_align(self, eff_w Int) Int {
+        self.mem.effective_align(eff_w)
     }
 }
 
@@ -195,6 +310,13 @@ impl IrOp {
                 | IrOp.Unreachable | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Resume => true
             _ => false
         }
+    }
+
+    pub pure fn is_atomic_op(self) Bool {
+        self.match(
+            IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg
+            | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas | IrOp.AtomicFence
+        )
     }
 }
 
@@ -261,6 +383,7 @@ pub record IrInst {
     pub op         IrOp
     pub res_ty     IrTy
     pub call_abi   IrCallAbi
+    pub mem        MemQual
     pub a0         Int
     pub a1         Int
     pub aux        Int
@@ -356,6 +479,7 @@ impl IrInst {
             op,
             res_ty,
             call_abi = IrCallAbi.Default,
+            mem = MemQual.plain(),
             a0 = -1,
             a1 = -1,
             aux = 0,

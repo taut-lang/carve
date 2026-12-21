@@ -98,8 +98,8 @@ pub record SemaType {
     pub size        Int
     pub align       Int
     pub is_signed    Bool
-    is_const     Bool
-    is_volatile  Bool
+    is_const         Bool
+    pub is_volatile  Bool
     pub ref_qual front.RefQual
     pub is_atomic    Bool
     pub is_init_list Bool
@@ -214,7 +214,8 @@ pub record SemaFunc {
     pub is_ctor         Bool
     pub is_dtor         Bool
     pub is_friend       Bool
-    is_const_method Bool
+    is_const_method    Bool
+    is_volatile_method Bool
     pub ref_qual    front.RefQual
     pub is_virtual      Bool
     pub vtable_slot     Int
@@ -1023,11 +1024,53 @@ impl CheckedUnit {
         }
     }
 
-    /// Exact C++ type equality (`__is_same(T, U)` — preserves `const` & ref qualifiers).
+    /// Propagates `const`/`volatile` qualifiers onto a `SemaType` (and recursively onto element types of arrays
+    /// per ISO C 6.7.3p9 / C++ `[basic.type.qualifier]/3`).
+    pub pure fn qualify_sema_type_cv(inout self, tid Int, add_const Bool, add_volatile Bool) Int {
+        if !add_const && !add_volatile { return tid }
+        let t = self.type_of(tid)
+        let need_c = add_const && !t.is_const
+        let need_v = add_volatile && !t.is_volatile
+        let need_arr = t.kind == SemaTypeKind.Array && t.inner >= 0
+        if !need_c && !need_v && !need_arr { return tid }
+        var cp = t
+        if add_const { cp.is_const = true }
+        if add_volatile { cp.is_volatile = true }
+        if need_arr {
+            cp.inner = self.qualify_sema_type_cv(cp.inner, add_const, add_volatile)
+        }
+        self.add_type(cp)
+    }
+
+    /// Applies enclosing record `volatile` qualifier and packed sub-alignment to a member field type
+    /// (`ISO C 6.5.2.3p3`, `C++ [expr.ref]`).
+    pub pure fn qualify_member_field_type(inout self, rec_t SemaType, f SemaField) Int {
+        let base_id = self.strip_ref(f.type_id)
+        let ft = self.type_of(base_id)
+        let res_vol = spec.volatile_member_qual(
+            if rec_t.is_volatile { 1 } else { 0 },
+            if ft.is_volatile { 1 } else { 0 }
+        ) == 1
+        let need_vol = res_vol && !ft.is_volatile
+        let need_pack_al = rec_t.align > 0 && rec_t.align < ft.align
+        let need_arr = ft.kind == SemaTypeKind.Array && need_vol && ft.inner >= 0
+        if !need_vol && !need_pack_al && !need_arr {
+            return base_id
+        }
+        var cp = ft
+        if need_vol { cp.is_volatile = true }
+        if need_pack_al { cp.align = rec_t.align }
+        if need_arr {
+            cp.inner = self.qualify_sema_type_cv(cp.inner, false, need_vol)
+        }
+        self.add_type(cp)
+    }
+
+    /// Exact C++ type equality (`__is_same(T, U)` — preserves `const`, `volatile` & ref qualifiers).
     pub pure fn types_equal_exact(self, a Int, b Int) Bool {
         let ta = self.type_of(a)
         let tb = self.type_of(b)
-        if ta.kind != tb.kind || ta.is_const != tb.is_const { return false }
+        if ta.kind != tb.kind || ta.is_const != tb.is_const || ta.is_volatile != tb.is_volatile { return false }
         if ta.kind.match(SemaTypeKind.Ref | SemaTypeKind.RValueRef | SemaTypeKind.Ptr) {
             return self.types_equal_exact(ta.inner, tb.inner)
         }
@@ -1043,7 +1086,8 @@ impl CheckedUnit {
             SemaTypeKind.Ptr => {
                 let tai = self.type_of(ta.inner)
                 let tbi = self.type_of(tb.inner)
-                tai.is_const == tbi.is_const && self.types_equal_unqual(ta.inner, tb.inner)
+                tai.is_const == tbi.is_const && tai.is_volatile == tbi.is_volatile
+                    && self.types_equal_unqual(ta.inner, tb.inner)
             }
             SemaTypeKind.Array => ta.array_len == tb.array_len && self.types_equal_unqual(ta.inner, tb.inner)
             SemaTypeKind.Struct | SemaTypeKind.Union => ta.rec_id == tb.rec_id
@@ -1102,15 +1146,15 @@ impl CheckedUnit {
             SemaTypeKind.NullPtr => abi.MangledPrim.NullPtr.code()
             SemaTypeKind.Ptr => {
                 let pt = self.type_of(t.inner)
-                abi.mangle_ptr_type(self.mangle_type(t.inner), pt.is_const)
+                abi.mangle_ptr_type_cv(self.mangle_type(t.inner), pt.is_const, pt.is_volatile)
             }
             SemaTypeKind.Ref => {
                 let pt = self.type_of(t.inner)
-                abi.mangle_ref_type(self.mangle_type(t.inner), false, pt.is_const)
+                abi.mangle_ref_type_cv(self.mangle_type(t.inner), false, pt.is_const, pt.is_volatile)
             }
             SemaTypeKind.RValueRef => {
                 let pt = self.type_of(t.inner)
-                abi.mangle_ref_type(self.mangle_type(t.inner), true, pt.is_const)
+                abi.mangle_ref_type_cv(self.mangle_type(t.inner), true, pt.is_const, pt.is_volatile)
             }
             SemaTypeKind.Struct | SemaTypeKind.Union => {
                 if t.rec_id >= 0 && t.rec_id < len(self.records) {

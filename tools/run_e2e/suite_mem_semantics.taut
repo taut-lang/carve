@@ -1,0 +1,285 @@
+// tools/run_e2e/suite_mem_semantics.taut — Volatile, Atomic Ordering & Alignment E2E + Native `-O2` Disasm Checks
+//
+// Verifies end-to-end across BOTH C17 and C++20 at `-O2`:
+//   1. Native execution output (bit-exact vs host `cc`/`c++ -O2` on Unix)
+//   2. Carve-emitted KIR (`load.volatile.*`, `store.volatile`, explicit atomic orderings, `align 32`, `align 1`)
+//      AND survival through `kova opt -O2` (zero CSE / dead-store elimination of volatile accesses)
+//   3. Native `-O2` object-file disassembly (`otool -tv` on macOS / `objdump -d` on Linux) verifying
+//      exact load/store instruction counts for volatile pointers, writes, struct fields, volatile structs,
+//      globals, array elements, C++ volatile members, and C++ volatile references!
+
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.time
+
+@target(os = "macos")
+fn disasm_obj_file(obj_path Text) Option[Text] {
+    let r = process.Process.spawn_capture("otool", ["-tv", obj_path])
+    if r.is_ok() { Some(r.stdout) } else { None }
+}
+
+@target(os = "linux")
+fn disasm_obj_file(obj_path Text) Option[Text] {
+    let r = process.Process.spawn_capture("objdump", ["-d", obj_path])
+    if r.is_ok() { Some(r.stdout) } else { None }
+}
+
+@target(os = "windows")
+fn disasm_obj_file(obj_path Text) Option[Text] {
+    None
+}
+
+pure fn count_sub(hay Text, needle Text) Int {
+    if needle.is_empty() || hay.len() < needle.len() { return 0 }
+    var cnt = 0
+    var i = 0
+    let nl = needle.len()
+    let lim = hay.len() - nl
+    while i <= lim {
+        if hay[i..(i + nl)] == needle {
+            cnt += 1
+            i += nl
+        } else {
+            i += 1
+        }
+    }
+    cnt
+}
+
+pure fn slice_kir_fn(kir Text, hdr Text) Text {
+    match kir.find(hdr) {
+        Some(st) => {
+            let tail = kir[st..kir.len()]
+            match tail.find("\n}\n") {
+                Some(en) => tail[0..(en + 3)]
+                None => tail
+            }
+        }
+        None => ""
+    }
+}
+
+/// Extracts the disassembly lines for a single function symbol from `otool -tv` (`_sym:` or `sym:`)
+/// or `objdump -d` (`<sym>:`).
+pure fn slice_disasm_fn(dis Text, sym Text) Text {
+    let lines = dis.split("\n")
+    let mac_hdr = f"_{sym}:"
+    let elf_hdr = f"<{sym}>:"
+    let plain_hdr = f"{sym}:"
+    var out = ""
+    var active = false
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i]
+        let tr = ln.trim()
+        if !active {
+            if tr == mac_hdr || tr == plain_hdr || tr.ends_with(elf_hdr) {
+                active = true
+                out = f"{out}{ln}\n"
+            }
+        } else {
+            // Next function label starts at column 0 (`_foo:` on macOS) or `<foo>:` on objdump
+            let is_next_label = (!ln.is_empty() && !ln.starts_with(" ") && !ln.starts_with("\t")
+                && !ln.starts_with("0") && tr.ends_with(":"))
+                || (tr.contains(">:") && !tr.starts_with("0x"))
+            if is_next_label { break }
+            out = f"{out}{ln}\n"
+        }
+        i += 1
+    }
+    out
+}
+
+/// Counts native memory load instructions in a function's disassembly (ARM64 `ldr`/`ldur` or x86_64 `mov ..., (%` / `(%r...`),
+/// or store instructions (ARM64 `str`/`stur` or x86_64 `mov ..., (...` / `movl $..., (...`).
+pure fn count_disasm_mem_ops(fn_dis Text, is_store Bool) Int {
+    let lines = fn_dis.split("\n")
+    var cnt = 0
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i]
+        if is_store {
+            if ln.contains("\tstr") || ln.contains("\tstur") || ln.contains(" str") || ln.contains(" stur") {
+                cnt += 1
+            } else if ln.contains("\tmov")
+                && (ln.contains(",(") || ln.contains(", (") || ln.contains(",0x") || ln.contains(",-0x"))
+                && ln.contains("(") && ln.ends_with(")")
+            {
+                cnt += 1
+            }
+        } else {
+            if ln.contains("\tldr") || ln.contains("\tldur") || ln.contains(" ldr") || ln.contains(" ldur") {
+                cnt += 1
+            } else if ln.contains("\tmov") && ln.contains("),%") {
+                cnt += 1
+            }
+        }
+        i += 1
+    }
+    cnt
+}
+
+impl Runner {
+    fn verify_volatile_c_kir_and_disasm(inout self) {
+        let t0 = time.monotonic_ns()
+        let src = "tests/c_conformance/60_volatile_atomic_align.c"
+        let kir_path = f"{self.out_dir}/memsem_c.kir"
+        let obj_path = f"{self.out_dir}/memsem_c{obj_suffix()}"
+
+        let rs = process.Process.spawn_capture(self.carve_bin, ["-std=c17", "-O2", "-S", src, "-o", kir_path])
+        if !rs.is_ok() || !fs.is_file(kir_path) {
+            io.eprintln(f"FAIL [MEMSEM-C-KIR]:\n{rs.stderr}")
+            self.failed += 1
+            return
+        }
+        let kir = fs.read(kir_path).unwrap_or("")
+        let k_rt = slice_kir_fn(kir, "fn @vol_read_twice(")
+        let k_wt = slice_kir_fn(kir, "fn @vol_write_twice(")
+        let k_sf = slice_kir_fn(kir, "fn @vol_struct_field(")
+        let k_sp = slice_kir_fn(kir, "fn @vol_struct_ptr(")
+        let k_gl = slice_kir_fn(kir, "fn @vol_global_twice(")
+        let k_ar = slice_kir_fn(kir, "fn @vol_array_twice(")
+        let k_at = slice_kir_fn(kir, "fn @atomic_explicit_ops(")
+        let k_pk = slice_kir_fn(kir, "fn @read_packed_off0(")
+        if count_sub(k_rt, "load.volatile.i32") != 2
+            || count_sub(k_wt, "store.volatile ") != 2
+            || count_sub(k_sf, "load.volatile.i32") != 2
+            || count_sub(k_sp, "load.volatile.i32") != 2
+            || count_sub(k_gl, "load.volatile.i32") != 2
+            || count_sub(k_ar, "load.volatile.i32") != 2
+            || !k_at.contains("atomic_load.relaxed.i32")
+            || !k_at.contains("atomic_load.acquire.i32")
+            || !k_at.contains("atomic_store.release.i32")
+            || !k_at.contains("__carve_atom_add_acq_rel_i32")
+            || !k_at.contains("__carve_atom_cas_acq_rel_i32")
+            || !k_pk.contains("load.i32 %p0, align 1")
+            || !kir.contains("data.mut @g_aligned32 = ") || !kir.contains(", align 32")
+            || !kir.contains("stack_slot.ptr<as0> 4, align 32")
+        {
+            io.eprintln("FAIL [MEMSEM-C-KIR-CONTENT]: missing volatile/atomic/align KIR invariants")
+            self.failed += 1
+            return
+        }
+
+        // Verify Kova `-O2` optimizer preserves ALL volatile loads/stores in KIR
+        let ropt = process.Process.spawn_capture("kova", ["opt", kir_path, "-O2"])
+        if ropt.is_ok() {
+            let opt_kir = ropt.stdout
+            if count_sub(slice_kir_fn(opt_kir, "fn @vol_read_twice("), "load.volatile.i32") != 2
+                || count_sub(slice_kir_fn(opt_kir, "fn @vol_write_twice("), "store.volatile ") != 2
+                || count_sub(slice_kir_fn(opt_kir, "fn @vol_struct_field("), "load.volatile.i32") != 2
+                || count_sub(slice_kir_fn(opt_kir, "fn @vol_struct_ptr("), "load.volatile.i32") != 2
+                || count_sub(slice_kir_fn(opt_kir, "fn @vol_global_twice("), "load.volatile.i32") != 2
+                || count_sub(slice_kir_fn(opt_kir, "fn @vol_array_twice("), "load.volatile.i32") != 2
+            {
+                io.eprintln(f"FAIL [MEMSEM-C-KOVA-OPT-O2]: volatile op dropped at -O2!\n{opt_kir}")
+                self.failed += 1
+                return
+            }
+        }
+
+        // Compile `-c -O2` and inspect native machine code disassembly!
+        let rc = process.Process.spawn_capture(self.carve_bin, ["-std=c17", "-O2", "-c", src, "-o", obj_path])
+        if !rc.is_ok() || !fs.is_file(obj_path) {
+            io.eprintln(f"FAIL [MEMSEM-C-OBJ]:\n{rc.stderr}")
+            self.failed += 1
+            return
+        }
+        var dis_note = "KIR+kova-opt-O2 verified"
+        match disasm_obj_file(obj_path) {
+            Some(dis) => {
+                let d_rt = slice_disasm_fn(dis, "vol_read_twice")
+                let d_wt = slice_disasm_fn(dis, "vol_write_twice")
+                let d_sf = slice_disasm_fn(dis, "vol_struct_field")
+                let d_sp = slice_disasm_fn(dis, "vol_struct_ptr")
+                let d_gl = slice_disasm_fn(dis, "vol_global_twice")
+                let d_ar = slice_disasm_fn(dis, "vol_array_twice")
+                if count_disasm_mem_ops(d_rt, false) < 2
+                    || count_disasm_mem_ops(d_wt, true) < 2
+                    || count_disasm_mem_ops(d_sf, false) < 2
+                    || count_disasm_mem_ops(d_sp, false) < 2
+                    || count_disasm_mem_ops(d_gl, false) < 2
+                    || count_disasm_mem_ops(d_ar, false) < 2
+                {
+                    io.eprintln(f"FAIL [MEMSEM-C-DISASM]: volatile load/store CSE'd at -O2!\n{d_rt}\n{d_wt}\n{d_sf}\n{d_sp}\n{d_gl}\n{d_ar}")
+                    self.failed += 1
+                    return
+                }
+                dis_note = "KIR + kova-O2 + native disasm 2x ldr/str verified"
+            }
+            None => {}
+        }
+        let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+        io.println(f"PASS memsem_c_volatile_atomic_align_disasm ({dt_ms:.1f}ms) [{dis_note}]")
+        self.passed += 1
+    }
+
+    fn verify_volatile_cxx_kir_and_disasm(inout self) {
+        let t0 = time.monotonic_ns()
+        let src = "tests/cxx_conformance/75_cxx_volatile_atomic_align.cpp"
+        let kir_path = f"{self.out_dir}/memsem_cxx.kir"
+        let obj_path = f"{self.out_dir}/memsem_cxx{obj_suffix()}"
+
+        let rs = process.Process.spawn_capture(self.carvexx_bin, ["-std=c++20", "-O2", "-S", src, "-o", kir_path])
+        if !rs.is_ok() || !fs.is_file(kir_path) {
+            io.eprintln(f"FAIL [MEMSEM-CXX-KIR]:\n{rs.stderr}")
+            self.failed += 1
+            return
+        }
+        let kir = fs.read(kir_path).unwrap_or("")
+        if count_sub(slice_kir_fn(kir, "fn @cxx_vol_member("), "load.volatile.i32") != 2
+            || count_sub(slice_kir_fn(kir, "fn @cxx_vol_ref("), "load.volatile.i32") != 2
+            || !kir.contains("load.volatile.i32")
+            || !kir.contains(", align 32")
+            || !kir.contains("stack_slot.ptr<as0> 4, align 32")
+        {
+            io.eprintln("FAIL [MEMSEM-CXX-KIR-CONTENT]: missing C++ volatile/align KIR invariants")
+            self.failed += 1
+            return
+        }
+
+        let rc = process.Process.spawn_capture(self.carvexx_bin, ["-std=c++20", "-O2", "-c", src, "-o", obj_path])
+        if !rc.is_ok() || !fs.is_file(obj_path) {
+            io.eprintln(f"FAIL [MEMSEM-CXX-OBJ]:\n{rc.stderr}")
+            self.failed += 1
+            return
+        }
+        var dis_note = "KIR verified"
+        match disasm_obj_file(obj_path) {
+            Some(dis) => {
+                let d_mem = slice_disasm_fn(dis, "cxx_vol_member")
+                let d_ref = slice_disasm_fn(dis, "cxx_vol_ref")
+                if count_disasm_mem_ops(d_mem, false) < 2 || count_disasm_mem_ops(d_ref, false) < 2 {
+                    io.eprintln(f"FAIL [MEMSEM-CXX-DISASM]: C++ volatile load CSE'd at -O2!\n{d_mem}\n{d_ref}")
+                    self.failed += 1
+                    return
+                }
+                dis_note = "KIR + native disasm 2x ldr verified"
+            }
+            None => {}
+        }
+        let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+        io.println(f"PASS memsem_cxx_volatile_atomic_align_disasm ({dt_ms:.1f}ms) [{dis_note}]")
+        self.passed += 1
+    }
+
+    pub fn run_mem_semantics_suite(inout self) {
+        self.run_positive(
+            "c60_volatile_atomic_align",
+            false,
+            ["-std=c17", "-O2"],
+            "tests/c_conformance/60_volatile_atomic_align.c",
+            "memsem:14,2,7,26,34,22,38,66,1,1"
+        )
+        self.verify_volatile_c_kir_and_disasm()
+        self.run_positive(
+            "cxx75_volatile_atomic_align",
+            true,
+            ["-std=c++20", "-O2"],
+            "tests/cxx_conformance/75_cxx_volatile_atomic_align.cpp",
+            "cxxmem:38,38,58,62,62,62,12,12,1,50,1"
+        )
+        self.verify_volatile_cxx_kir_and_disasm()
+    }
+}

@@ -6,17 +6,34 @@ import std.collections
 import std.text
 import ir
 
-pure fn kir_mem_ord(ord Int) Text {
-    match ord {
-        0 => "relaxed"
-        1 => "acquire"
-        2 => "release"
-        3 => "acq_rel"
-        _ => "seq_cst"
-    }
+/// Centralized KIR load emitter taking `ir.MemQual` so `volatile` and `align` can NEVER be silently dropped.
+pure fn emit_kir_load(
+    tb text.TextBuilder,
+    dst_ref Text,
+    ty_s Text,
+    ptr_ref Text,
+    mq ir.MemQual,
+    width Int
+) {
+    let vflag = mq.kir_volatile_suffix()
+    let al = mq.effective_align(width)
+    tb.push(f"    {dst_ref} = load{vflag}.{ty_s} {ptr_ref}, align {al}\n")
 }
 
-pure fn push_atomic_helper_name(tb text.TextBuilder, op ir.IrOp, ord Int, w Int) {
+/// Centralized KIR store emitter taking `ir.MemQual` so `volatile` and `align` can NEVER be silently dropped.
+pure fn emit_kir_store(
+    tb text.TextBuilder,
+    ptr_ref Text,
+    val_ref Text,
+    mq ir.MemQual,
+    width Int
+) {
+    let vflag = mq.kir_volatile_suffix()
+    let al = mq.effective_align(width)
+    tb.push(f"    store{vflag} {ptr_ref}, {val_ref}, align {al}\n")
+}
+
+pure fn push_atomic_helper_name(tb text.TextBuilder, op ir.IrOp, ord ir.MemOrder, w Int) {
     let op_s = match op {
         ir.IrOp.AtomicXchg => "xchg"
         ir.IrOp.AtomicAnd => "and"
@@ -24,7 +41,7 @@ pure fn push_atomic_helper_name(tb text.TextBuilder, op ir.IrOp, ord Int, w Int)
         ir.IrOp.AtomicCas => "cas"
         _ => "add"
     }
-    let ord_s = kir_mem_ord(ord)
+    let ord_s = ord.kir_name()
     let it = if w == 1 { "i8" } else if w == 2 { "i16" } else if w == 4 { "i32" } else { "i64" }
     tb.push("__carve_atom_")
     tb.push(op_s)
@@ -34,7 +51,7 @@ pure fn push_atomic_helper_name(tb text.TextBuilder, op ir.IrOp, ord Int, w Int)
     tb.push(it)
 }
 
-pure fn atomic_helper_key(op ir.IrOp, ord Int, w Int) Int {
+pure fn atomic_helper_key(op ir.IrOp, ord ir.MemOrder, w Int) Int {
     let tag = match op {
         ir.IrOp.AtomicXchg => 1
         ir.IrOp.AtomicAnd => 2
@@ -42,7 +59,8 @@ pure fn atomic_helper_key(op ir.IrOp, ord Int, w Int) Int {
         ir.IrOp.AtomicCas => 4
         _ => 0
     }
-    tag * 256 + ord * 16 + w
+    let ord_k = if ord.to_kova_ord() >= 0 { ord.to_kova_ord() } else { 4 }
+    tag * 256 + ord_k * 16 + w
 }
 
 pure fn emit_atomic_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
@@ -52,16 +70,17 @@ pure fn emit_atomic_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
             match ins.op {
                 ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd
                     | ir.IrOp.AtomicOr | ir.IrOp.AtomicCas => {
-                    let hkey = atomic_helper_key(ins.op, ins.int_val, ins.aux)
+                    let ord = ins.mem.order
+                    let hkey = atomic_helper_key(ins.op, ord, ins.aux)
                     if !emitted.contains(hkey) {
                         emitted.insert(hkey)
-                        let ord_s = kir_mem_ord(ins.int_val)
+                        let ord_s = ord.kir_name()
                         let w = ins.aux
                         let it = if w == 1 { "i8" } else if w == 2 { "i16" } else if w == 4 { "i32" } else { "i64" }
                         if ins.op == ir.IrOp.AtomicCas {
                             // Dual return `-> (it, it)` preserves clean `%p0/%p1/%p2` ABI registers!
                             tb.push("\nlocal fn @")
-                            push_atomic_helper_name(tb, ins.op, ins.int_val, w)
+                            push_atomic_helper_name(tb, ins.op, ord, w)
                             tb.push(f"(ptr<as0>, {it}, {it}) -> ({it}, {it}) cc({cc_name}) {{\n")
                             tb.push(f"bb0(ptr<as0> %p0, {it} %p1, {it} %p2):\n")
                             tb.push(f"    %r0 = atomic_cas.{ord_s}.{it} %p0, %p1, %p2\n")
@@ -74,7 +93,7 @@ pure fn emit_atomic_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
                                 _ => "atomic_add"
                             }
                             tb.push("\nlocal fn @")
-                            push_atomic_helper_name(tb, ins.op, ins.int_val, w)
+                            push_atomic_helper_name(tb, ins.op, ord, w)
                             tb.push(f"(ptr<as0>, {it}) -> ({it}, {it}) cc({cc_name}) {{\n")
                             tb.push(f"bb0(ptr<as0> %p0, {it} %p1):\n")
                             tb.push(f"    %r0 = {op_s}.{ord_s}.{it} %p0, %p1\n")
@@ -94,6 +113,8 @@ pure fn emit_mem_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
     var need_mov = false
     var need_set = false
     var need_cmp = false
+    var need_vcpy = false
+    var need_vset = false
     for _, f in m.funcs {
         for _, ins in f.insts {
             match ins.op {
@@ -101,6 +122,12 @@ pure fn emit_mem_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
                 ir.IrOp.IntrinMemmoveDyn => { need_mov = true }
                 ir.IrOp.IntrinMemsetDyn => { need_set = true }
                 ir.IrOp.IntrinMemcmpDyn => { need_cmp = true }
+                ir.IrOp.Memcpy => {
+                    if ins.mem.is_volatile && ins.int_val > 1024 { need_vcpy = true }
+                }
+                ir.IrOp.Memset => {
+                    if ins.mem.is_volatile && ins.int_val > 1024 { need_vset = true }
+                }
                 _ => {}
             }
         }
@@ -201,6 +228,43 @@ pure fn emit_mem_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
         tb.push("    jmp bb1(%ni)\n")
         tb.push("bb4():\n")
         tb.push("    ret %z0\n}\n")
+    }
+    if need_vcpy {
+        tb.push(f"\nlocal fn @__carve_volatile_memcpy(ptr<as0>, ptr<as0>, i64) -> () cc({cc_name}) {{\n")
+        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
+        tb.push("    %z0 = const.i64 0\n")
+        tb.push("    jmp bb1(%z0)\n")
+        tb.push("bb1(i64 %i):\n")
+        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
+        tb.push("    br %c, bb2(), bb3()\n")
+        tb.push("bb2():\n")
+        tb.push("    %sp = ptr_add.ptr<as0> %p1, %i\n")
+        tb.push("    %b = load.volatile.i8 %sp, align 1\n")
+        tb.push("    %dp = ptr_add.ptr<as0> %p0, %i\n")
+        tb.push("    store.volatile %dp, %b, align 1\n")
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %ni = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp bb1(%ni)\n")
+        tb.push("bb3():\n")
+        tb.push("    ret\n}\n")
+    }
+    if need_vset {
+        tb.push(f"\nlocal fn @__carve_volatile_memset(ptr<as0>, i64, i64) -> () cc({cc_name}) {{\n")
+        tb.push("bb0(ptr<as0> %p0, i64 %p1, i64 %p2):\n")
+        tb.push("    %bv = trunc.i8 %p1\n")
+        tb.push("    %z0 = const.i64 0\n")
+        tb.push("    jmp bb1(%z0)\n")
+        tb.push("bb1(i64 %i):\n")
+        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
+        tb.push("    br %c, bb2(), bb3()\n")
+        tb.push("bb2():\n")
+        tb.push("    %dp = ptr_add.ptr<as0> %p0, %i\n")
+        tb.push("    store.volatile %dp, %bv, align 1\n")
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %ni = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp bb1(%ni)\n")
+        tb.push("bb3():\n")
+        tb.push("    ret\n}\n")
     }
 }
 
