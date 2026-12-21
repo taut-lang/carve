@@ -13,6 +13,7 @@
 //        register-blocked accumulators across the outer `k` loop (0-trip safe, zero `c` memory traffic inside `k`).
 
 import std.collections
+import spec
 import layout
 
 pure fn strip_sext32(f IrFunc, id Int) Int {
@@ -54,12 +55,19 @@ pure fn single_store_for_slot(f IrFunc, slot_id Int) (Bool, Int, Int) {
                 IrOp.Store => {
                     if ins.a1 == slot_id { return (false, -1, -1) }
                     if ins.a0 == slot_id {
+                        if !ins.mem.may_opt_elide() {
+                            return (false, -1, -1)
+                        }
                         st_cnt += 1
                         st_id = iid
                         st_bb = bi
                     }
                 }
-                IrOp.Load => {}
+                IrOp.Load => {
+                    if ins.a0 == slot_id && !ins.mem.may_opt_elide() {
+                        return (false, -1, -1)
+                    }
+                }
                 IrOp.Jump | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr
                     | IrOp.BlockParam => {}
                 _ => {
@@ -157,7 +165,7 @@ pure fn block_dominates(f IrFunc, dom_bb Int, target_bb Int) Bool {
 pure fn match_const_or_single_store_const(f IrFunc, id Int, at_bb Int) (Bool, Int) {
     let (ok0, v0) = f.is_const_int(id)
     if ok0 { return (true, v0) }
-    if id >= 0 && id < len(f.insts) && f.insts[id].op == IrOp.Load {
+    if id >= 0 && id < len(f.insts) && f.insts[id].op == IrOp.Load && f.insts[id].mem.may_opt_elide() {
         let slot = f.insts[id].a0
         let (ok_s, st_id, st_bb) = single_store_for_slot(f, slot)
         if ok_s && st_id >= 0 {
@@ -189,7 +197,8 @@ pure fn match_const_or_single_store_const(f IrFunc, id Int, at_bb Int) (Bool, In
 
 pure fn match_load_of_slot(f IrFunc, id Int, slot_id Int) Bool {
     let cid = strip_sext32(f, id)
-    cid >= 0 && cid < len(f.insts) && f.insts[cid].op == IrOp.Load && f.insts[cid].a0 == slot_id
+    cid >= 0 && cid < len(f.insts) && f.insts[cid].op == IrOp.Load && f.insts[cid].mem.may_opt_elide()
+        && f.insts[cid].a0 == slot_id
 }
 
 pure fn match_scaled8_idx(f IrFunc, id Int, j_slot Int) Bool {
@@ -216,7 +225,8 @@ pure fn match_slot_plus_const(f IrFunc, id Int) (Bool, Int, Int) {
     let (ok1, c1) = f.is_const_int(ins.a1)
     if ok1 {
         let a0 = strip_sext32(f, ins.a0)
-        if a0 >= 0 && a0 < len(f.insts) && f.insts[a0].op == IrOp.Load && f.insts[a0].a0 >= 0
+        if a0 >= 0 && a0 < len(f.insts) && f.insts[a0].op == IrOp.Load && f.insts[a0].mem.may_opt_elide()
+            && f.insts[a0].a0 >= 0
             && f.insts[f.insts[a0].a0].op == IrOp.Alloca
         {
             return (true, f.insts[a0].a0, c1)
@@ -225,7 +235,8 @@ pure fn match_slot_plus_const(f IrFunc, id Int) (Bool, Int, Int) {
     let (ok0, c0) = f.is_const_int(ins.a0)
     if ok0 {
         let a1 = strip_sext32(f, ins.a1)
-        if a1 >= 0 && a1 < len(f.insts) && f.insts[a1].op == IrOp.Load && f.insts[a1].a0 >= 0
+        if a1 >= 0 && a1 < len(f.insts) && f.insts[a1].op == IrOp.Load && f.insts[a1].mem.may_opt_elide()
+            && f.insts[a1].a0 >= 0
             && f.insts[f.insts[a1].a0].op == IrOp.Alloca
         {
             return (true, f.insts[a1].a0, c0)
@@ -270,6 +281,9 @@ pure fn check_slot_counted_step1(f IrFunc, iv_slot Int, max_lim Int) Bool {
             IrOp.Store => {
                 if ins.a1 == iv_slot { return false }
                 if ins.a0 == iv_slot {
+                    if !ins.mem.may_opt_elide() {
+                        return false
+                    }
                     let (ok_c, cv) = f.is_const_int(ins.a1)
                     if ok_c && cv >= 0 && cv <= max_lim {
                         init_cnt += 1
@@ -283,7 +297,11 @@ pure fn check_slot_counted_step1(f IrFunc, iv_slot Int, max_lim Int) Bool {
                     }
                 }
             }
-            IrOp.Load => {}
+            IrOp.Load => {
+                if ins.a0 == iv_slot && !ins.mem.may_opt_elide() {
+                    return false
+                }
+            }
             IrOp.Jump | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr
                 | IrOp.BlockParam => {}
             _ => {
@@ -343,7 +361,9 @@ impl IrFunc {
                             ncmp.a0 = ld_id
                             ncmp.a1 = clim_id
                             self.insts[cid] = ncmp
-                        } else if cmp.a0 >= 0 && cmp.a0 < len(self.insts) && self.insts[cmp.a0].op == IrOp.Load {
+                        } else if cmp.a0 >= 0 && cmp.a0 < len(self.insts)
+                            && self.insts[cmp.a0].op == IrOp.Load && self.insts[cmp.a0].mem.may_opt_elide()
+                        {
                             // Case B: `iv <u const_L` -> `iv <s const_L`
                             let iv_s2 = self.insts[cmp.a0].a0
                             if check_slot_counted_step1(self, iv_s2, lim_v) {
@@ -441,8 +461,8 @@ impl IrFunc {
             }
             let j_cmp = self.insts[j_cond_id]
             let j_lhs = strip_sext32(self, j_cmp.a0)
-            if j_lhs < 0 || self.insts[j_lhs].op != IrOp.Load || self.insts[j_lhs].a0 < 0
-                || self.insts[self.insts[j_lhs].a0].op != IrOp.Alloca
+            if j_lhs < 0 || self.insts[j_lhs].op != IrOp.Load || !self.insts[j_lhs].mem.may_opt_elide()
+                || self.insts[j_lhs].a0 < 0 || self.insts[self.insts[j_lhs].a0].op != IrOp.Alloca
             {
                 j_hdr += 1
                 continue
@@ -465,16 +485,20 @@ impl IrFunc {
                 j_hdr += 1
                 continue
             }
-            // Verify j_latch increments j_slot by +1
+            // Verify j_latch increments j_slot by +1 (and contains no volatile/atomic memory ops!)
             var j_step_ok = false
+            var j_latch_clean = true
             for _, iid in self.blocks[j_latch].insts {
                 let ins = self.insts[iid]
+                if !ins.mem.may_opt_elide() || ins.op.is_atomic_op() {
+                    j_latch_clean = false
+                }
                 if ins.op == IrOp.Store && ins.a0 == j_slot {
                     let (okp, sl, dv) = match_slot_plus_const(self, ins.a1)
                     if okp && sl == j_slot && dv == 1 { j_step_ok = true }
                 }
             }
-            if !j_step_ok {
+            if !j_step_ok || !j_latch_clean {
                 j_hdr += 1
                 continue
             }
@@ -502,13 +526,15 @@ impl IrFunc {
                 j_hdr += 1
                 continue
             }
-            // Verify `j_body` matches `c[j] = c[j] + s_inv * b[j]` (single f64 store, zero calls!)
+            // Verify `j_body` matches `c[j] = c[j] + s_inv * b[j]` (single f64 store, zero calls/volatile/atomics!)
             var st_cnt = 0
             var st_id = -1
             var jb_clean = true
             for _, iid in self.blocks[j_body].insts {
                 let ins = self.insts[iid]
-                if ins.op == IrOp.Store {
+                if !ins.mem.may_opt_elide() || ins.op.is_atomic_op() {
+                    jb_clean = false
+                } else if ins.op == IrOp.Store {
                     st_cnt += 1
                     st_id = iid
                 } else if ins.op.match(IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Memcpy |
@@ -615,7 +641,10 @@ impl IrFunc {
             for _, kbb in k_bbs {
                 for _, iid in self.blocks[kbb].insts {
                     let ins = self.insts[iid]
-                    if ins.op.match(IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Memcpy |
+                    if !ins.mem.may_opt_elide() || ins.op.is_atomic_op() {
+                        k_safe = false
+                    } else if ins.op.match(IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect |
+                        IrOp.Memcpy |
                         IrOp.Memset) {
                         k_safe = false
                     } else if ins.op == IrOp.Store {

@@ -1,0 +1,422 @@
+// tests/unit_mem_semantics.taut — Volatile, Atomic Ordering & Alignment Memory-Semantics Unit Checks
+//
+// Verifies end-to-end propagation across front-end, sema, Carve IR, Carve IR optimizers,
+// and Kova KIR emission:
+//   - Volatile loads/stores across pointers, locals, params, globals, arrays, typedef arrays,
+//     struct fields, volatile structs/unions, bitfields, casts, compound assign, float/double,
+//     complex, 128-bit ints, C++ references, C++ volatile members & volatile member functions
+//   - Optimizer non-elimination (`promote_readonly_param_slots`, `opt_loop_block`)
+//   - Atomic explicit memory ordering (`relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`, CAS join)
+//   - Alignment propagation (`_Alignas`/`alignas` on locals, static locals, globals, fields, structs, packed structs)
+
+import std.os.io
+import spec
+import options
+import ir
+import backend.kova
+
+fn check_eq_int(label Text, got Int, exp Int, kir_fn Text) {
+    if got != exp {
+        io.eprintln(f"FAIL [{label}]: got={got}, exp={exp}\n{kir_fn}")
+        assert false
+    }
+}
+
+fn check_ge_int(label Text, got Int, min_exp Int, kir_fn Text) {
+    if got < min_exp {
+        io.eprintln(f"FAIL [{label}]: got={got} < min={min_exp}\n{kir_fn}")
+        assert false
+    }
+}
+
+fn check_true(label Text, cond Bool, kir_fn Text) {
+    if !cond {
+        io.eprintln(f"FAIL [{label}]: condition false\n{kir_fn}")
+        assert false
+    }
+}
+
+fn count_substr(hay Text, needle Text) Int {
+    if needle.is_empty() || hay.len() < needle.len() { return 0 }
+    var cnt = 0
+    var i = 0
+    let nlen = needle.len()
+    let lim = hay.len() - nlen
+    while i <= lim {
+        if hay[i..(i + nlen)] == needle {
+            cnt += 1
+            i += nlen
+        } else {
+            i += 1
+        }
+    }
+    cnt
+}
+
+fn emit_opt_kir_for_test(name Text, src Text, opts options.LangOptions) Text {
+    let (m0, d) = lower_unit_for_test(name, src, opts, false)
+    assert !d.has_errors()
+    assert len(m0.lower_errors) == 0
+    var m = m0
+    m.optimize(false)
+    assert m.verify().is_ok()
+    kova.emit_kir_module(m)
+}
+
+fn extract_kir_fn(kir Text, fn_hdr Text) Text {
+    match kir.find(fn_hdr) {
+        Some(st) => {
+            let tail = kir[st..kir.len()]
+            match tail.find("\n}\n") {
+                Some(en) => tail[0..(en + 3)]
+                None => tail
+            }
+        }
+        None => ""
+    }
+}
+
+pub fn run_mem_semantics_unit_checks() {
+    // 0. Formally verified spec kernels
+    assert spec.volatile_member_qual(0, 0) == 0
+    assert spec.volatile_member_qual(1, 0) == 1
+    assert spec.volatile_member_qual(0, 1) == 1
+    assert spec.volatile_member_qual(1, 1) == 1
+    assert spec.mem_op_opt_elidable(0, 0) == 1
+    assert spec.mem_op_opt_elidable(1, 0) == 0
+    assert spec.mem_op_opt_elidable(0, 1) == 0
+    assert spec.mem_op_opt_elidable(1, 1) == 0
+    assert spec.mem_access_effective_align(8, 4, 4) == 4
+    assert spec.mem_access_effective_align(8, 1, 4) == 1
+    assert spec.mem_access_effective_align(2, 4, 4) == 2
+    assert spec.atomic_cas_effective_order(1, 2) == 3
+    assert spec.atomic_cas_effective_order(2, 1) == 3
+    assert spec.atomic_cas_effective_order(0, 4) == 4
+    assert spec.atomic_cas_effective_order(2, 0) == 2
+
+    // 0b. Explicit `MemOrder` & `MemQual` invariants
+    assert ir.MemQual.plain().may_opt_elide()
+    assert !ir.MemQual.access(true, 4).may_opt_elide()
+    assert !ir.MemQual.atomic(ir.MemOrder.Relaxed, 4).may_opt_elide()
+    assert !ir.MemQual.atomic_vol(true, ir.MemOrder.Acquire, 4).may_opt_elide()
+    assert ir.MemOrder.Release.join_cas(ir.MemOrder.Acquire) == ir.MemOrder.AcqRel
+    assert ir.MemOrder.Acquire.join_cas(ir.MemOrder.Release) == ir.MemOrder.AcqRel
+    assert ir.MemOrder.try_from_kova_ord(9).is_none()
+    assert ir.MemQual.access(true, 1).effective_align(4) == 1
+    assert ir.MemQual.access(false, 0).effective_align(4) == 4
+
+    let c17_o2 = must_opts("carve", ["-std=c17", "-O2", "vol.c"])
+    let c23_o2 = must_opts("carve", ["-std=c23", "-O2", "vol23.c"])
+    let cxx20_o2 = must_opts("carve++", ["-std=c++20", "-O2", "vol.cpp"])
+
+    // 1. P0-6 core regression: two volatile reads (`*p + *p`) & two volatile writes (`*p = 1; *p = 2;`)
+    let p06_src = "unsigned read_twice(volatile unsigned *p) { unsigned a = *p; unsigned b = *p; return a + b; }\n"
+        ++ "void write_twice(volatile unsigned *p) { *p = 1; *p = 2; }\n"
+        ++ "int read_vol_param(volatile int x) { return x + x; }\n"
+        ++ "int read_vol_local(int v) { volatile int x = v; return x + x; }\n"
+        ++ "volatile int g_vol = 7;\n"
+        ++ "int read_vol_global(void) { return g_vol + g_vol; }\n"
+        ++ "void inc_vol_ptr(volatile int *p) { (*p)++; *p += 3; }\n"
+        ++ "int read_vol_cast(void *raw) { return *(volatile int *)raw + *(volatile int *)raw; }\n"
+        ++ "double read_vol_f64(volatile double *p) { return *p + *p; }\n"
+        ++ "int * volatile g_vptr;\n"
+        ++ "int read_vol_ptr_itself(void) { return *g_vptr + *g_vptr; }\n"
+    let p06_kir = emit_opt_kir_for_test("p06.c", p06_src, c17_o2)
+    let fn_rt = extract_kir_fn(p06_kir, "fn @read_twice(")
+    check_eq_int("read_twice", count_substr(fn_rt, "load.volatile.i32"), 2, fn_rt)
+    let fn_wt = extract_kir_fn(p06_kir, "fn @write_twice(")
+    check_eq_int("write_twice", count_substr(fn_wt, "store.volatile "), 2, fn_wt)
+    let fn_vp = extract_kir_fn(p06_kir, "fn @read_vol_param(")
+    check_eq_int("read_vol_param_ld", count_substr(fn_vp, "load.volatile.i32"), 2, fn_vp)
+    check_ge_int("read_vol_param_st", count_substr(fn_vp, "store.volatile "), 1, fn_vp)
+    let fn_vl = extract_kir_fn(p06_kir, "fn @read_vol_local(")
+    check_eq_int("read_vol_local_ld", count_substr(fn_vl, "load.volatile.i32"), 2, fn_vl)
+    check_eq_int("read_vol_local_st", count_substr(fn_vl, "store.volatile "), 1, fn_vl)
+    let fn_vg = extract_kir_fn(p06_kir, "fn @read_vol_global(")
+    check_eq_int("read_vol_global", count_substr(fn_vg, "load.volatile.i32"), 2, fn_vg)
+    let fn_inc = extract_kir_fn(p06_kir, "fn @inc_vol_ptr(")
+    check_eq_int("inc_vol_ptr_ld", count_substr(fn_inc, "load.volatile.i32"), 2, fn_inc)
+    check_eq_int("inc_vol_ptr_st", count_substr(fn_inc, "store.volatile "), 2, fn_inc)
+    let fn_cast = extract_kir_fn(p06_kir, "fn @read_vol_cast(")
+    check_eq_int("read_vol_cast", count_substr(fn_cast, "load.volatile.i32"), 2, fn_cast)
+    let fn_f64 = extract_kir_fn(p06_kir, "fn @read_vol_f64(")
+    check_eq_int("read_vol_f64", count_substr(fn_f64, "load.volatile.f64"), 2, fn_f64)
+    let fn_vptr = extract_kir_fn(p06_kir, "fn @read_vol_ptr_itself(")
+    check_true(
+        "read_vol_ptr_itself",
+        count_substr(fn_vptr, "load.volatile.ptr<as0>") == 2 || count_substr(fn_vptr, "load.volatile.i64") == 2,
+        fn_vptr
+    )
+
+    // 2. Volatile struct fields, volatile structs, volatile arrays, typedef arrays & volatile bitfields
+    let agg_src = "struct Regs { volatile unsigned ctrl; unsigned plain; unsigned bits : 5; };\n"
+        ++ "unsigned read_vol_field(struct Regs *r) { return r->ctrl + r->ctrl; }\n"
+        ++ "unsigned read_vol_struct(volatile struct Regs *r) { return r->plain + r->plain; }\n"
+        ++ "unsigned read_vol_bf(volatile struct Regs *r) { return r->bits + r->bits; }\n"
+        ++ "typedef int Arr4[4];\n"
+        ++ "int read_vol_td_arr(volatile Arr4 a, int i) { return a[i] + a[i]; }\n"
+        ++ "int read_vol_arr(volatile int *a, int i) { return a[i] + a[i]; }\n"
+        ++ "struct Pair { int a; int b; };\n"
+        ++ "void copy_vol_struct(volatile struct Pair *dst, const volatile struct Pair *src) { *dst = *src; }\n"
+    let agg_kir = emit_opt_kir_for_test("vol_agg.c", agg_src, c17_o2)
+    let fn_rf = extract_kir_fn(agg_kir, "fn @read_vol_field(")
+    check_eq_int("read_vol_field", count_substr(fn_rf, "load.volatile.i32"), 2, fn_rf)
+    let fn_rs = extract_kir_fn(agg_kir, "fn @read_vol_struct(")
+    check_eq_int("read_vol_struct", count_substr(fn_rs, "load.volatile.i32"), 2, fn_rs)
+    let fn_rbf = extract_kir_fn(agg_kir, "fn @read_vol_bf(")
+    check_eq_int("read_vol_bf", count_substr(fn_rbf, "load.volatile."), 2, fn_rbf)
+    let fn_rta = extract_kir_fn(agg_kir, "fn @read_vol_td_arr(")
+    check_eq_int("read_vol_td_arr", count_substr(fn_rta, "load.volatile.i32"), 2, fn_rta)
+    let fn_ra = extract_kir_fn(agg_kir, "fn @read_vol_arr(")
+    check_eq_int("read_vol_arr", count_substr(fn_ra, "load.volatile.i32"), 2, fn_ra)
+    let fn_cpy = extract_kir_fn(agg_kir, "fn @copy_vol_struct(")
+    check_true("copy_vol_struct", fn_cpy.contains("load.volatile.") && fn_cpy.contains("store.volatile "), fn_cpy)
+
+    // 3. C23 `typeof_unqual` MUST strip `volatile` (whereas `typeof` preserves it)
+    let c23_src = "int test_typeof(volatile int *p) {\n"
+        ++ "  typeof(*p) v = 1;\n"
+        ++ "  typeof_unqual(*p) u = 2;\n"
+        ++ "  return (v + v) + (u + u);\n"
+        ++ "}\n"
+    let c23_kir = emit_opt_kir_for_test("vol23.c", c23_src, c23_o2)
+    let fn_tu = extract_kir_fn(c23_kir, "fn @test_typeof(")
+    check_eq_int("typeof_vol_ld", count_substr(fn_tu, "load.volatile.i32"), 2, fn_tu)
+    check_eq_int("typeof_vol_st", count_substr(fn_tu, "store.volatile "), 1, fn_tu)
+
+    // 4. Carve IR loop optimizer (`opt_loop_block`) MUST NOT hoist/vectorize volatile or atomic loops
+    let loop_src = "volatile double vc[16];\n"
+        ++ "double vb[16];\n"
+        ++ "void vol_accum(int K, double s) {\n"
+        ++ "  int j0 = 0;\n"
+        ++ "  for (int k = 0; k < K; ++k) {\n"
+        ++ "    for (int j = j0; j < j0 + 8; ++j) { vc[j] += s * vb[j]; }\n"
+        ++ "  }\n"
+        ++ "}\n"
+        ++ "int vol_iv_loop(void) {\n"
+        ++ "  int s = 0;\n"
+        ++ "  for (volatile unsigned long long i = 0; i < 8; ++i) { s += (int)i; }\n"
+        ++ "  return s;\n"
+        ++ "}\n"
+    let loop_kir = emit_opt_kir_for_test("vol_loop.c", loop_src, c17_o2)
+    let fn_va = extract_kir_fn(loop_kir, "fn @vol_accum(")
+    check_true("vol_accum_no_v128", !fn_va.contains("v128_fma_f64"), fn_va)
+    check_true("vol_accum_vol", fn_va.contains("load.volatile.f64") && fn_va.contains("store.volatile "), fn_va)
+    let fn_iv = extract_kir_fn(loop_kir, "fn @vol_iv_loop(")
+    check_true("vol_iv_loop", fn_iv.contains("load.volatile.i64") && fn_iv.contains("store.volatile "), fn_iv)
+    // Also verify Win64 LLP64 cross-target (`unsigned long long` = 64-bit on LLP64 & LP64)
+    let win64_o2 = must_opts("carve", ["-std=c17", "-O2", "--target=x86_64-pc-windows-msvc", "vol_loop_w64.c"])
+    let loop_kir_w64 = emit_opt_kir_for_test("vol_loop_w64.c", loop_src, win64_o2)
+    let fn_iv_w64 = extract_kir_fn(loop_kir_w64, "fn @vol_iv_loop(")
+    check_true(
+        "vol_iv_loop_win64",
+        fn_iv_w64.contains("load.volatile.i64") && fn_iv_w64.contains("store.volatile "),
+        fn_iv_w64
+    )
+
+    // 5. C++ volatile member, volatile reference, volatile method, `auto` vs `auto&`, template roundtrip
+    let cxx_src = "struct HwReg {\n"
+        ++ "  volatile unsigned reg;\n"
+        ++ "  unsigned plain;\n"
+        ++ "  unsigned read_field() const { return reg + reg; }\n"
+        ++ "  unsigned read_plain_vol() volatile { return plain + plain; }\n"
+        ++ "};\n"
+        ++ "extern \"C\" unsigned cxx_read_member_direct(HwReg *r) { return r->reg + r->reg; }\n"
+        ++ "extern \"C\" unsigned cxx_read_member(HwReg *r) { return r->read_field(); }\n"
+        ++ "extern \"C\" unsigned cxx_read_vol_meth(volatile HwReg *r) { return r->read_plain_vol(); }\n"
+        ++ "extern \"C\" int cxx_read_vol_ref(volatile int& r) { return r + r; }\n"
+        ++ "extern \"C\" int cxx_auto_ref(volatile int *p) { auto& r = *p; return r + r; }\n"
+        ++ "extern \"C\" int cxx_auto_val(volatile int *p) { auto x = *p; return x + x; }\n"
+        ++ "template<typename T> T tpl_read_twice(T *p) { return *p + *p; }\n"
+        ++ "extern \"C\" int cxx_tpl_vol(volatile int *p) { return tpl_read_twice<volatile int>(p); }\n"
+    let cxx_kir = emit_opt_kir_for_test("vol_cxx.cpp", cxx_src, cxx20_o2)
+    let fn_cmd = extract_kir_fn(cxx_kir, "fn @cxx_read_member_direct(")
+    check_eq_int("cxx_read_member_direct", count_substr(fn_cmd, "load.volatile.i32"), 2, fn_cmd)
+    let fn_cm = extract_kir_fn(cxx_kir, "fn @cxx_read_member(")
+    let fn_rf_m = extract_kir_fn(cxx_kir, "fn @_ZNK5HwReg10read_fieldEv(")
+    check_eq_int(
+        "cxx_read_member",
+        count_substr(fn_cm, "load.volatile.i32") + count_substr(fn_rf_m, "load.volatile.i32"),
+        2,
+        f"{fn_cm}\n{fn_rf_m}"
+    )
+    let fn_cvm = extract_kir_fn(cxx_kir, "fn @cxx_read_vol_meth(")
+    let fn_rpv = extract_kir_fn(cxx_kir, "fn @_ZNV5HwReg14read_plain_volEv(")
+    check_eq_int(
+        "cxx_read_vol_meth",
+        count_substr(fn_cvm, "load.volatile.i32") + count_substr(fn_rpv, "load.volatile.i32"),
+        2,
+        f"{fn_cvm}\n{fn_rpv}"
+    )
+    let fn_cvr = extract_kir_fn(cxx_kir, "fn @cxx_read_vol_ref(")
+    check_eq_int("cxx_read_vol_ref", count_substr(fn_cvr, "load.volatile.i32"), 2, fn_cvr)
+    let fn_car = extract_kir_fn(cxx_kir, "fn @cxx_auto_ref(")
+    check_eq_int("cxx_auto_ref", count_substr(fn_car, "load.volatile.i32"), 2, fn_car)
+    let fn_cav = extract_kir_fn(cxx_kir, "fn @cxx_auto_val(")
+    check_eq_int("cxx_auto_val", count_substr(fn_cav, "load.volatile.i32"), 1, fn_cav)
+    let fn_ctv = extract_kir_fn(cxx_kir, "fn @cxx_tpl_vol(")
+    let fn_tpl = extract_kir_fn(cxx_kir, "fn @_Z14tpl_read_twiceI")
+    check_eq_int(
+        "cxx_tpl_vol",
+        count_substr(fn_ctv, "load.volatile.i32") + count_substr(fn_tpl, "load.volatile.i32"),
+        2,
+        f"{fn_ctv}\n{fn_tpl}"
+    )
+
+    // 6. C11 explicit atomic memory orderings + CAS order join + float atomic explicit load/store
+    let atom_src = "#include <stdatomic.h>\n"
+        ++ "int ld_rlx(_Atomic int *p) { return atomic_load_explicit(p, memory_order_relaxed); }\n"
+        ++ "int ld_acq(_Atomic int *p) { return atomic_load_explicit(p, memory_order_acquire); }\n"
+        ++ "void st_rel(_Atomic int *p, int v) { atomic_store_explicit(p, v, memory_order_release); }\n"
+        ++ "int fa_ar(_Atomic int *p, int v) { return atomic_fetch_add_explicit(p, v, memory_order_acq_rel); }\n"
+        ++ "bool cas_join(_Atomic int *p, int *e, int d) {\n"
+        ++ "  return atomic_compare_exchange_strong_explicit(p, e, d, memory_order_release, memory_order_acquire);\n"
+        ++ "}\n"
+        ++ "float ld_f32(_Atomic float *p) { return atomic_load_explicit(p, memory_order_acquire); }\n"
+        ++ "void st_f32(_Atomic float *p, float v) { atomic_store_explicit(p, v, memory_order_release); }\n"
+    let atom_kir = emit_opt_kir_for_test("atom_ord.c", atom_src, c17_o2)
+    let fn_rlx = extract_kir_fn(atom_kir, "fn @ld_rlx(")
+    check_true("ld_rlx", fn_rlx.contains("atomic_load.relaxed.i32"), fn_rlx)
+    let fn_acq = extract_kir_fn(atom_kir, "fn @ld_acq(")
+    check_true("ld_acq", fn_acq.contains("atomic_load.acquire.i32"), fn_acq)
+    let fn_rel = extract_kir_fn(atom_kir, "fn @st_rel(")
+    check_true("st_rel", fn_rel.contains("atomic_store.release.i32"), fn_rel)
+    let fn_fa = extract_kir_fn(atom_kir, "fn @fa_ar(")
+    check_true("fa_ar", fn_fa.contains("__carve_atom_add_acq_rel_i32"), fn_fa)
+    let fn_cas = extract_kir_fn(atom_kir, "fn @cas_join(")
+    check_true("cas_join_ord", fn_cas.contains("__carve_atom_cas_acq_rel_i32"), fn_cas)
+    check_true("cas_join_exp_nonatomic", !fn_cas.contains("atomic_load.") && !fn_cas.contains("atomic_store."), fn_cas)
+    let fn_lf = extract_kir_fn(atom_kir, "fn @ld_f32(")
+    check_true("ld_f32", fn_lf.contains("atomic_load.acquire.i32"), fn_lf)
+    let fn_sf = extract_kir_fn(atom_kir, "fn @st_f32(")
+    check_true("st_f32", fn_sf.contains("atomic_store.release.i32"), fn_sf)
+
+    // 7. Alignment propagation: `_Alignas` on locals, static locals, globals, packed struct pointer deref
+    let align_src = "#include <stdalign.h>\n"
+        ++ "_Alignas(32) int g_al32 = 1;\n"
+        ++ "_Static_assert(__alignof__(g_al32) == 32, \"global alignof\");\n"
+        ++ "int *get_static_al32(void) { static _Alignas(32) int s_al32 = 2; return &s_al32; }\n"
+        ++ "int use_local_al32(void) { _Alignas(32) int l_al32 = 3; return l_al32; }\n"
+        ++ "struct __attribute__((packed)) Pk0 { int x; };\n"
+        ++ "int read_packed_off0(struct Pk0 *p) { return p->x; }\n"
+    let align_kir = emit_opt_kir_for_test("align_prop.c", align_src, c17_o2)
+    check_true("g_al32", align_kir.contains("data.mut @g_al32 = \"\\x01\\x00\\x00\\x00\", align 32"), align_kir)
+    check_true("s_al32", align_kir.contains("s_al32_0 = \"\\x02\\x00\\x00\\x00\", align 32"), align_kir)
+    let fn_la = extract_kir_fn(align_kir, "fn @use_local_al32(")
+    check_true("l_al32", fn_la.contains("stack_slot.ptr<as0> 4, align 32"), fn_la)
+    let fn_pk = extract_kir_fn(align_kir, "fn @read_packed_off0(")
+    check_true("read_packed_off0", fn_pk.contains("load.i32 %p0, align 1"), fn_pk)
+
+    // 8. Volatile _Complex, volatile __int128, large volatile struct (>1024B), C11 _Generic(volatile int*)
+    let extra_src = "double read_vol_cplx(volatile double _Complex *z) { return __real__(*z) + __imag__(*z); }\n"
+        ++ "long long read_vol_i128(volatile __int128 *p) { return (long long)(*p) + (long long)(*p); }\n"
+        ++ "struct BigVol { unsigned char buf[1200]; };\n"
+        ++ "void copy_big_vol(volatile struct BigVol *d, const volatile struct BigVol *s) { *d = *s; }\n"
+        ++ "int gen_vol_ptr(int *p, volatile int *vp) {\n"
+        ++ "  int a = _Generic(p, int *: 1, volatile int *: 2, default: 0);\n"
+        ++ "  int b = _Generic(vp, int *: 1, volatile int *: 2, default: 0);\n"
+        ++ "  return a * 10 + b;\n"
+        ++ "}\n"
+    let extra_kir = emit_opt_kir_for_test("vol_extra.c", extra_src, c17_o2)
+    let fn_vc = extract_kir_fn(extra_kir, "fn @read_vol_cplx(")
+    check_eq_int("read_vol_cplx", count_substr(fn_vc, "load.volatile.f64"), 2, fn_vc)
+    let fn_v128 = extract_kir_fn(extra_kir, "fn @read_vol_i128(")
+    check_ge_int("read_vol_i128", count_substr(fn_v128, "load.volatile.i64"), 4, fn_v128)
+    let fn_bv = extract_kir_fn(extra_kir, "fn @copy_big_vol(")
+    check_true("copy_big_vol_call", fn_bv.contains("call @__carve_volatile_memcpy("), fn_bv)
+    check_true("copy_big_vol_helper", extra_kir.contains("load.volatile.i8 %sp, align 1"), extra_kir)
+
+    // 9. C++ <atomic> explicit memory_order + 4-arg compare_exchange + atomic_thread_fence
+    let cxx_atom_src = "#include <atomic>\n"
+        ++ "extern \"C\" int test_std_atom(std::atomic<int> *a, int *exp) {\n"
+        ++ "  a->store(10, std::memory_order_release);\n"
+        ++ "  int v = a->load(std::memory_order_acquire);\n"
+        ++ "  bool ok = a->compare_exchange_strong(*exp, 20, std::memory_order_acq_rel, std::memory_order_acquire);\n"
+        ++ "  std::atomic_thread_fence(std::memory_order_seq_cst);\n"
+        ++ "  return v + (ok ? 1 : 0);\n"
+        ++ "}\n"
+    let cxx_atom_kir = emit_opt_kir_for_test("cxx_atom.cpp", cxx_atom_src, cxx20_o2)
+    check_true("cxx_std_atom_store", cxx_atom_kir.contains("atomic_store."), cxx_atom_kir)
+    check_true("cxx_std_atom_load", cxx_atom_kir.contains("atomic_load."), cxx_atom_kir)
+    check_true("cxx_std_atom_cas", cxx_atom_kir.contains("atomic_cas."), cxx_atom_kir)
+    check_true("cxx_std_atom_fence", cxx_atom_kir.contains("barrier"), cxx_atom_kir)
+
+    // 10. `volatile _Atomic int` carries BOTH `is_volatile` & `MemOrder` inside `IrInst.mem`
+    let vol_atom_src = "#include <stdatomic.h>\n"
+        ++ "int read_vol_atom(volatile _Atomic int *p) { return atomic_load_explicit(p, memory_order_acquire); }\n"
+        ++ "void write_vol_atom(volatile _Atomic int *p, int v) { atomic_store_explicit(p, v, memory_order_release); }\n"
+    let (va_m, va_d) = lower_unit_for_test("vol_atom.c", vol_atom_src, c17_o2, false)
+    assert !va_d.has_errors() && len(va_m.lower_errors) == 0 && va_m.verify().is_ok()
+    var saw_vol_atom_ld = false
+    var saw_vol_atom_st = false
+    for _, vf in va_m.funcs {
+        for _, vins in vf.insts {
+            if vins.op == ir.IrOp.AtomicLoad && vins.mem.is_volatile && vins.mem.order == ir.MemOrder.Acquire {
+                saw_vol_atom_ld = true
+            }
+            if vins.op == ir.IrOp.AtomicStore && vins.mem.is_volatile && vins.mem.order == ir.MemOrder.Release {
+                saw_vol_atom_st = true
+            }
+        }
+    }
+    assert saw_vol_atom_ld && saw_vol_atom_st
+    let va_kir = kova.emit_kir_module(va_m)
+    check_true(
+        "vol_atom_kir",
+        va_kir.contains("atomic_load.acquire.i32") && va_kir.contains("atomic_store.release.i32"),
+        va_kir
+    )
+
+    // 11. Negative fail-closed `MemQual` MIR verifier checks (zero silent qualifier drop!)
+    // 11a. AtomicLoad with MemOrder.NonAtomic MUST fail closed
+    var bad_m1 = make_test_ir_mod("bad_atom_ord.c", c17_o2.target)
+    var bf1 = ir.IrFunc.new_def("bad_ord", [ir.IrTy.Ptr], [ir.IrTy.I64])
+    var bp1 = ir.IrInst.new(0, ir.IrOp.Param, ir.IrTy.Ptr)
+    bp1.int_val = 0
+    let pid1 = bf1.emit_in(0, bp1)
+    var bad_ld1 = ir.IrInst.new(0, ir.IrOp.AtomicLoad, ir.IrTy.I64)
+    bad_ld1.a0 = pid1; bad_ld1.aux = 4
+    let lid1 = bf1.emit_in(0, bad_ld1)
+    var bret1 = ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void)
+    bret1.args = [lid1]
+    discard bf1.emit_in(0, bret1)
+    bad_m1.funcs.push(bf1)
+    assert verify_err_contains(bad_m1, "missing explicit atomic MemOrder")
+
+    // 11b. AtomicFence with MemOrder.NonAtomic MUST fail closed
+    var bad_m2 = make_test_ir_mod("bad_fence_ord.c", c17_o2.target)
+    var bf2 = ir.IrFunc.new_def("bad_fence", [], [])
+    discard bf2.emit_in(0, ir.IrInst.new(0, ir.IrOp.AtomicFence, ir.IrTy.Void))
+    discard bf2.emit_in(0, ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void))
+    bad_m2.funcs.push(bf2)
+    assert verify_err_contains(bad_m2, "AtomicFence missing explicit atomic MemOrder")
+
+    // 11c. Non-atomic Load carrying atomic MemOrder MUST fail closed (no silent atomic qualifier drop!)
+    var bad_m3 = make_test_ir_mod("bad_load_atomic_qual.c", c17_o2.target)
+    var bf3 = ir.IrFunc.new_def("bad_ld_qual", [ir.IrTy.Ptr], [ir.IrTy.I64])
+    var bp3 = ir.IrInst.new(0, ir.IrOp.Param, ir.IrTy.Ptr)
+    bp3.int_val = 0
+    let pid3 = bf3.emit_in(0, bp3)
+    var bad_ld3 = ir.IrInst.new(0, ir.IrOp.Load, ir.IrTy.I64)
+    bad_ld3.a0 = pid3; bad_ld3.aux = 4; bad_ld3.mem = ir.MemQual.atomic(ir.MemOrder.Acquire, 4)
+    let lid3 = bf3.emit_in(0, bad_ld3)
+    var bret3 = ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void)
+    bret3.args = [lid3]
+    discard bf3.emit_in(0, bret3)
+    bad_m3.funcs.push(bf3)
+    assert verify_err_contains(bad_m3, "non-atomic Load cannot carry atomic MemOrder")
+
+    // 11d. Load carrying non-power-of-two mem.align=3 MUST fail closed
+    var bad_m4 = make_test_ir_mod("bad_load_align.c", c17_o2.target)
+    var bf4 = ir.IrFunc.new_def("bad_ld_align", [ir.IrTy.Ptr], [ir.IrTy.I64])
+    var bp4 = ir.IrInst.new(0, ir.IrOp.Param, ir.IrTy.Ptr)
+    bp4.int_val = 0
+    let pid4 = bf4.emit_in(0, bp4)
+    var bad_ld4 = ir.IrInst.new(0, ir.IrOp.Load, ir.IrTy.I64)
+    bad_ld4.a0 = pid4; bad_ld4.aux = 4; bad_ld4.mem = ir.MemQual.access(false, 3)
+    let lid4 = bf4.emit_in(0, bad_ld4)
+    var bret4 = ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void)
+    bret4.args = [lid4]
+    discard bf4.emit_in(0, bret4)
+    bad_m4.funcs.push(bf4)
+    assert verify_err_contains(bad_m4, "invalid mem.align 3")
+}
