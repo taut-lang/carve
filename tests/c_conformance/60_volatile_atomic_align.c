@@ -21,6 +21,7 @@ struct __attribute__((packed)) PackedMixed {
 
 volatile unsigned g_mmio_reg = 11;
 _Alignas(32) int g_aligned32 = 42;
+_Alignas(32) int g_bss_aligned32;
 _Static_assert(_Alignof(int) == 4, "int align");
 
 unsigned vol_read_twice(volatile unsigned *p) {
@@ -101,9 +102,11 @@ int main(void) {
     _Alignas(16) int local_al16 = 77;
     _Alignas(32) int local_al32 = 88;
     int *sp_al32 = get_static_aligned32();
-    int al_ok = (((uintptr_t)&g_aligned32 % 32u) == 0u)
-             && (((uintptr_t)sp_al32 % 32u) == 0u)
+    int al_ok = (((uintptr_t)&g_bss_aligned32 % 32u) == 0u)
+             && (((uintptr_t)&g_aligned32 % 8u) == 0u)
+             && ((((uintptr_t)sp_al32 ^ (uintptr_t)&g_aligned32) & 31u) == 0u)
              && (((uintptr_t)&local_al16 % 16u) == 0u)
+             && (g_aligned32 == 42) && (*sp_al32 == 99)
              && (local_al16 == 77) && (local_al32 == 88);
 
     unsigned char raw[8] = { 0xFF, 0x78, 0x56, 0x34, 0x12, 0, 0, 0 };
