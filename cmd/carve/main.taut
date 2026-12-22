@@ -79,6 +79,7 @@ pure fn strip_ext(path Text) Text {
     if last_dot > last_sep { path[..last_dot] } else { path }
 }
 
+@deny(wildcard_match)
 pure fn default_output_name(in_path Text, opts options.LangOptions) Text {
     if opts.precompile_pcm {
         return f"{strip_ext(in_path)}.pcm"
@@ -89,7 +90,9 @@ pure fn default_output_name(in_path Text, opts options.LangOptions) Text {
             let ext = if opts.target.is_windows { "obj" } else { "o" }
             f"{strip_ext(in_path)}.{ext}"
         }
-        _ => if opts.target.is_windows { "a.exe" } else { "a.out" }
+        options.PipelineStop.LinkExe | options.PipelineStop.Preprocess | options.PipelineStop.SyntaxOnly => {
+            if opts.target.is_windows { "a.exe" } else { "a.out" }
+        }
     }
 }
 
@@ -375,7 +378,10 @@ fn compile_single_unit(
     let needs_obj_link = ir_mod.has_tls || ir_mod.has_weak || ir_mod.has_custom_section
         || len(ir_mod.cabi_structs) > 0 || len(ir_mod.cabi_sigs) > 0
         || ir_mod.uses_cxx_eh || ir_mod.uses_rtti_abi || len(ir_mod.ext_data_syms) > 0
-    let kir_text = kova.emit_kir_module(ir_mod)
+    let kir_text = match kova.try_emit_kir_module(ir_mod) {
+        Ok(k) => k
+        Err(msg) => { return Err(f"carve: internal KIR emission failed: {msg}\n") }
+    }
     let out_mod = if keep_ir_mod { ir_mod } else { empty_mod }
     Ok(CompiledUnit { kir_text, ir_mod = out_mod, has_externs, needs_obj_link, deps })
 }
@@ -487,6 +493,122 @@ pure fn resolve_windows_multitu_weak(inout mods List[ir.IrModule]) {
     }
 }
 
+@target(os = "macos")
+fn discover_host_cxx_isystems(opts options.LangOptions) List[Text] {
+    var auto_isys List[Text] = []
+    var has_v1 = false
+    for _, d in opts.isystem_dirs {
+        if d.contains("c++/v1") { has_v1 = true }
+    }
+    if !has_v1 {
+        let v1_cands List[Text] = [
+            "/opt/homebrew/opt/llvm/include/c++/v1",
+            "/usr/local/opt/llvm/include/c++/v1",
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1",
+        ]
+        for _, vc in v1_cands {
+            if fs.exists(f"{vc}/__config") {
+                auto_isys.push(vc)
+                has_v1 = true
+                break
+            }
+        }
+    }
+    if has_v1 {
+        let sdk_cands List[Text] = [
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include",
+            "/usr/include",
+        ]
+        for _, sc in sdk_cands {
+            if fs.exists(f"{sc}/stdio.h") {
+                auto_isys.push(sc)
+                break
+            }
+        }
+    }
+    auto_isys
+}
+
+@target(os = "linux")
+fn discover_host_cxx_isystems(opts options.LangOptions) List[Text] {
+    var auto_isys List[Text] = []
+    var has_v1 = false
+    for _, d in opts.isystem_dirs {
+        if d.contains("c++/v1") { has_v1 = true }
+    }
+    if !has_v1 {
+        let v1_cands List[Text] = [
+            "/usr/local/opt/llvm/include/c++/v1",
+            "/usr/include/c++/v1",
+        ]
+        for _, vc in v1_cands {
+            if fs.exists(f"{vc}/__config") {
+                auto_isys.push(vc)
+                has_v1 = true
+                break
+            }
+        }
+    }
+    if has_v1 {
+        let multiarch_cands List[Text] = [
+            "/usr/include/x86_64-linux-gnu",
+            "/usr/include/aarch64-linux-gnu",
+        ]
+        for _, ma in multiarch_cands {
+            if fs.exists(f"{ma}/bits/libc-header-start.h") {
+                auto_isys.push(ma)
+            }
+        }
+        if fs.exists("/usr/include/stdio.h") {
+            auto_isys.push("/usr/include")
+        }
+    }
+    auto_isys
+}
+
+@target(os = "windows")
+fn discover_host_cxx_isystems(opts options.LangOptions) List[Text] {
+    var auto_isys List[Text] = []
+    let inc_env = env.Env.get("INCLUDE").unwrap_or("")
+    let vc_dir = env.Env.get("VCToolsInstallDir").unwrap_or("")
+    let sdk_dir = env.Env.get("WindowsSdkDir").unwrap_or("")
+    var sdk_ver = env.Env.get("WindowsSDKVersion").unwrap_or("")
+    let mingw_pfx = env.Env.get("MINGW_PREFIX").unwrap_or("")
+
+    // If `WindowsSdkDir` is set without `WindowsSDKVersion`, probe `<WindowsSdkDir>\Include\*` for latest UCRT SDK.
+    if !sdk_dir.is_empty() && sdk_ver.trim().is_empty() {
+        let inc_root = f"{sdk_dir}\\Include"
+        if fs.exists(inc_root) {
+            var best = ""
+            for _, entry in fs.read_dir(inc_root) {
+                if fs.exists(f"{inc_root}\\{entry}\\ucrt\\stdio.h") && entry > best {
+                    best = entry
+                }
+            }
+            sdk_ver = best
+        }
+    }
+
+    let cands = options.build_windows_sdk_candidates(inc_env, vc_dir, sdk_dir, sdk_ver, mingw_pfx)
+    for _, cand in cands {
+        if fs.exists(cand) {
+            var already = false
+            for _, ex in opts.isystem_dirs {
+                if ex == cand {
+                    already = true
+                    break
+                }
+            }
+            if !already {
+                auto_isys.push(cand)
+            }
+        }
+    }
+    auto_isys
+}
+
 pub fn main() Int {
     let raw_argv = args.argv()
     let argv0 = if len(raw_argv) > 0 { raw_argv[0] } else { "carve" }
@@ -505,57 +627,17 @@ pub fn main() Int {
         }
     }
     // F7: detect whether ANY input translation unit requires C++ includes & C++ runtime linking,
-    // keeping auto-discovered libc++ include directories strictly isolated to C++ TUs (never polluting C TUs!).
+    // keeping auto-discovered host C++/SDK include directories strictly isolated to C++ TUs (never polluting C TUs!).
     var any_cxx_input = opts.is_cxx
     for _, inp in opts.input_files {
         if opts.for_input_file(inp).is_cxx {
             any_cxx_input = true
         }
     }
-    var auto_cxx_isystems List[Text] = []
-    if any_cxx_input && opts.cxx_stdlib == "libc++" && !opts.nostdinc && !opts.nostdincxx {
-        var has_v1 = false
-        for _, d in opts.isystem_dirs {
-            if d.contains("c++/v1") { has_v1 = true }
-        }
-        if !has_v1 {
-            let v1_cands List[Text] = [
-                "/opt/homebrew/opt/llvm/include/c++/v1",
-                "/usr/local/opt/llvm/include/c++/v1",
-                "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1",
-                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1",
-                "/usr/include/c++/v1",
-            ]
-            for _, vc in v1_cands {
-                if fs.exists(f"{vc}/__config") {
-                    auto_cxx_isystems.push(vc)
-                    has_v1 = true
-                    break
-                }
-            }
-        }
-        if has_v1 {
-            let multiarch_cands List[Text] = [
-                "/usr/include/x86_64-linux-gnu",
-                "/usr/include/aarch64-linux-gnu",
-            ]
-            for _, ma in multiarch_cands {
-                if fs.exists(f"{ma}/bits/libc-header-start.h") {
-                    auto_cxx_isystems.push(ma)
-                }
-            }
-            let sdk_cands List[Text] = [
-                "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include",
-                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include",
-                "/usr/include",
-            ]
-            for _, sc in sdk_cands {
-                if fs.exists(f"{sc}/stdio.h") {
-                    auto_cxx_isystems.push(sc)
-                    break
-                }
-            }
-        }
+    let auto_cxx_isystems = if any_cxx_input && opts.cxx_stdlib == "libc++" && !opts.nostdinc && !opts.nostdincxx {
+        discover_host_cxx_isystems(opts)
+    } else {
+        []
     }
 
     if opts.show_version {
@@ -934,7 +1016,13 @@ pub fn main() Int {
         while mi < len(compiled) {
             var c = compiled[mi]
             c.ir_mod = mods[mi]
-            c.kir_text = kova.emit_kir_module(mods[mi])
+            c.kir_text = match kova.try_emit_kir_module(mods[mi]) {
+                Ok(k) => k
+                Err(msg) => {
+                    io.eprintln(f"carve: internal KIR emission failed: {msg}")
+                    return 1
+                }
+            }
             compiled[mi] = c
             mi += 1
         }
