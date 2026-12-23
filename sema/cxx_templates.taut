@@ -254,7 +254,7 @@ impl CheckedUnit {
             var sci = 0
             while sci < len(e.scopes) {
                 let seg = e.scopes[sci]
-                let is_tpl_id_seg = len(e.template_args) > 0 && sci == len(e.scopes) - 1
+                let is_tpl_id_seg = (len(e.template_args) > 0 || e.int_val == 1) && sci == len(e.scopes) - 1
                 if !is_tpl_id_seg {
                     match sm.type_map.get(seg) {
                         Some(rep_ty) => {
@@ -324,7 +324,13 @@ impl CheckedUnit {
         ne.b = self.subst_ast_expr(e.b, sm)
         ne.c = self.subst_ast_expr(e.c, sm)
         if e.type_id >= 0 { ne.type_id = self.subst_ast_type(e.type_id, sm) }
-        if e.stmt_id >= 0 { ne.stmt_id = self.subst_ast_stmt(e.stmt_id, sm) }
+        var body_sm = sm
+        if len(e.lambda_params) > 0 {
+            let (nlps, lsm) = self.subst_lambda_params_and_sm(e.lambda_params, sm)
+            ne.lambda_params = nlps
+            body_sm = lsm
+        }
+        if e.stmt_id >= 0 { ne.stmt_id = self.subst_ast_stmt(e.stmt_id, body_sm) }
 
         // Call args (with variadic `PackExpand` expansion — simultaneously binds pack var AND pack type element!)
         var nargs List[Int] = []
@@ -409,22 +415,6 @@ impl CheckedUnit {
             ti += 1
         }
         ne.template_args = ntargs
-
-        // Lambda params
-        var nlps List[front.ParamItem] = []
-        var lpi = 0
-        while lpi < len(e.lambda_params) {
-            let lp = e.lambda_params[lpi]
-            nlps.push(front.ParamItem {
-                    name = lp.name,
-                    type_id = self.subst_ast_type(lp.type_id, sm),
-                    default_expr = self.subst_ast_expr(lp.default_expr, sm),
-                    is_pack = lp.is_pack,
-                    is_explicit_this = lp.is_explicit_this,
-            })
-            lpi += 1
-        }
-        ne.lambda_params = nlps
 
         let id = self.unit.add_expr(ne)
         self.sync_expr_arrays()
@@ -744,6 +734,7 @@ impl CheckedUnit {
             Some(rid) => { return self.make_record_sema_type(rid) }
             None => {}
         }
+        if self.tpl.active_tpl_records.contains(f"m:{canon_tpl_key}") { return self.tys.ty_int }
         if self.tpl.template_depth.raw() >= MAX_TEMPLATE_DEPTH {
             self.diags.error(
                 "E_CXX_TPL_DEPTH",
@@ -770,39 +761,15 @@ impl CheckedUnit {
         var di = 0
         while di < len(decl_ids) {
             let cand = self.unit.decls[decl_ids[di]]
-            if cand.is_template_spec && len(cand.template_params) == 0 && len(cand.spec_targs) == len(key_codes) {
-                let prev_sc = self.state.cur_eval_scopes
-                self.state.cur_eval_scopes = cand.scopes
-                var match_all = true
-                var k = 0
-                while k < len(cand.spec_targs) {
-                    let st = cand.spec_targs[k]
-                    var arg_ok = 1
-                    let scode = if st.is_type {
-                        let resolved = self.resolve_ast_type(st.type_id)
-                        arg_ok = self.spec_targ_type_resolved_ok(st.type_id, resolved)
-                        self.mangle_tpl_type_arg(resolved)
-                    } else {
-                        let cv = self.eval_const_int(st.expr_id, collections.Map[Text, Int].new()).unwrap_or(0)
-                        abi.mangle_nontype_int_arg(cv)
-                    }
-                    if spec.explicit_spec_arg_matches(arg_ok, if scode == key_codes[k] { 1 } else { 0 }) == 0 {
-                        match_all = false
-                        break
-                    }
-                    k += 1
+            if self.explicit_spec_matches_key_codes(cand, prim_tparams, key_codes) {
+                let cdef = record_decl_has_def(cand)
+                if !found_full_spec || (cdef && !full_has_def) {
+                    chosen_id = decl_ids[di]
+                    use_sm = SubstMap.empty()
+                    found_full_spec = true
+                    full_has_def = cdef
                 }
-                self.state.cur_eval_scopes = prev_sc
-                if match_all {
-                    let cdef = record_decl_has_def(cand)
-                    if !found_full_spec || (cdef && !full_has_def) {
-                        chosen_id = decl_ids[di]
-                        use_sm = SubstMap.empty()
-                        found_full_spec = true
-                        full_has_def = cdef
-                    }
-                    if full_has_def { break }
-                }
+                if full_has_def { break }
             }
             di += 1
         }
@@ -993,8 +960,9 @@ impl CheckedUnit {
         self.finalize_record_decl(nr_copy, nr_id)
         self.attach_out_of_line_nested_tpl_classes(chosen, rid, conc_name, use_sm)
 
-        // Register concrete methods of instantiated class (ISO C++ [temp.inst]/2: non-virtual methods
-        // are lazily checked/emitted only when odr-used!)
+        // Register concrete methods of instantiated class (ISO C++ [temp.inst]/2: lazy method checking/lowering)
+        let m_guard = f"m:{canon_tpl_key}"
+        self.tpl.active_tpl_records.insert(m_guard)
         mi = 0
         while mi < len(conc_mdecl_ids) {
             let md_id = conc_mdecl_ids[mi]
@@ -1026,6 +994,7 @@ impl CheckedUnit {
             }
             mi += 1
         }
+        discard self.tpl.active_tpl_records.remove(m_guard)
         self.build_class_vtable_and_specials(rid)
         let restored_sf = spec.class_tpl_body_isolates_sfinae(
             if prev_cls_sf_fail { 1 } else { 0 },
@@ -1034,6 +1003,7 @@ impl CheckedUnit {
         self.tpl.sfinae_failed = restored_sf == 1
         self.state.cur_eval_scopes = prev_inst_sc
         self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() - 1)
+        if self.tpl.template_depth.raw() == 0 { self.drain_pending_vtables() }
 
         self.make_record_sema_type(rid)
     }
@@ -1196,6 +1166,27 @@ impl CheckedUnit {
         line Int,
         col Int
     ) Int {
+        self.instantiate_func_template_cv(
+            decl_ids, owner_rec_id, explicit_targs, arg_tys, arg_lvals, arg_xvals, false, file, line, col
+        )
+    }
+
+    /// CV-aware function/method template instantiation (ISO C++ `[over.ics.rank]/3.2.6`):
+    /// on a `const` receiver, non-`const` member function templates are rejected; on a non-`const`
+    /// receiver, non-`const` overloads strictly beat `const` overloads (`+1` rank penalty).
+    pub pure fn instantiate_func_template_cv(
+        inout self,
+        decl_ids List[Int],
+        owner_rec_id Int,
+        explicit_targs List[front.TemplateArg],
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+        this_is_const Bool,
+        file Text,
+        line Int,
+        col Int
+    ) Int {
         if len(decl_ids) == 0 { return -1 }
         if self.tpl.template_depth.raw() >= MAX_TEMPLATE_DEPTH {
             self.diags.error(
@@ -1218,13 +1209,15 @@ impl CheckedUnit {
         var di = 0
         while di < len(decl_ids) {
             let cand = self.unit.decls[decl_ids[di]]
-            if !cand.is_template_spec {
+            let cv_ok = owner_rec_id < 0 || cand.is_static || !this_is_const || cand.is_const_meth
+            if !cand.is_template_spec && cv_ok {
                 let (
                     ok,
-                    sc,
+                    sc_raw,
                     cand_sm,
                     cand_codes
                 ) = self.probe_func_template_sfinae(cand, explicit_targs, arg_tys, arg_lvals, arg_xvals)
+                let sc = sc_raw + (if owner_rec_id >= 0 && !cand.is_static && !this_is_const && cand.is_const_meth { 1 } else { 0 })
                 if ok
                     && (sc < best_score
                     || (sc == best_score && cand.has_body && best_did >= 0 && !self.unit.decls[best_did].has_body))
@@ -1403,17 +1396,10 @@ impl CheckedUnit {
             while j < len(pnames) {
                 if !pnames[j].is_empty() {
                     self.state.cur_local_tys.set(pnames[j], ptys[j])
-                    fctx.define(pnames[j], LocalVarInfo {
-                            type_id = ptys[j],
-                            is_const = false,
-                            has_cval = false,
-                            cval = 0,
-                            used = true,
-                            name = pnames[j],
-                            file,
-                            line,
-                            col,
-                    })
+                    fctx.define(
+                        pnames[j],
+                        LocalVarInfo { type_id = ptys[j], is_const = false, has_cval = false, cval = 0, used = true, name = pnames[j], file, line, col }
+                    )
                 }
                 j += 1
             }

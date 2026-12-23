@@ -341,9 +341,27 @@ impl CheckedUnit {
         if spec.quick_ident_checks_member_field(0, has_or, if mty >= 0 { 1 } else { 0 }) == 1 {
             return mty
         }
+        var plen = len(self.state.cur_eval_scopes)
+        while plen > 0 {
+            var psc List[Text] = []
+            var pi = 0
+            while pi < plen {
+                psc.push(self.state.cur_eval_scopes[pi])
+                pi += 1
+            }
+            match self.syms.global_by_name.get(join_scopes(psc, name)) {
+                Some(gid) => { return self.syms.globals[gid].type_id }
+                None => {}
+            }
+            plen -= 1
+        }
         match self.syms.global_by_name.get(name) {
             Some(gid) => self.syms.globals[gid].type_id
-            None => if expr_id < len(self.cxx.expr_types) { self.cxx.expr_types[expr_id] } else { self.tys.ty_int }
+            None => {
+                let et = if expr_id >= 0
+                    && expr_id < len(self.cxx.expr_types) { self.cxx.expr_types[expr_id] } else { -1 }
+                if et >= 0 { et } else { self.tys.ty_int }
+            }
         }
     }
 
@@ -594,22 +612,37 @@ impl CheckedUnit {
         }
         let prev_a_sf = self.tpl.sfinae_failed
         let prev_d = self.tpl.template_depth
+        let prev_a_orid = self.state.cur_owner_rec_id
         self.tpl.template_depth = TemplateDepth.from(prev_d.raw() + 1)
         let (sm, a_codes) = self.bind_explicit_template_args(ad.template_params, targs, ad.scopes)
-        let a_key = f"{self.tpl.concept_cache_epoch}:{self.state.cur_owner_rec_id.raw()}:{ad_id}:{abi.mangle_template_args(a_codes)}"
+        // ISO C++ [temp.res]: namespace-scope alias templates (`!ad.is_template_spec`) never depend
+        // on the caller's enclosing class `cur_owner_rec_id` — isolating it prevents O(2^N) cache misses!
+        let key_orid = if ad.is_template_spec { prev_a_orid.raw() } else { -1 }
+        if !ad.is_template_spec { self.state.cur_owner_rec_id = NO_RECORD }
+        let a_key = f"{self.tpl.concept_cache_epoch}:{key_orid}:{ad_id}:{abi.mangle_template_args(a_codes)}"
         let cached_a = self.tpl.instantiated_aliases.get(a_key)
         if spec.tpl_alias_cache_hit_valid(
             if cached_a.is_some() && !prev_a_sf && !self.tpl.sfinae_failed { 1 } else { 0 },
             if a_has_dep { 1 } else { 0 }
         ) == 1 {
+            self.state.cur_owner_rec_id = prev_a_orid
             self.tpl.template_depth = prev_d
             return cached_a.unwrap_or(self.tys.ty_int)
         }
+        let cyc_key = f"alias:{a_key}"
+        if self.tpl.active_tpl_records.contains(cyc_key) {
+            self.state.cur_owner_rec_id = prev_a_orid
+            self.tpl.template_depth = prev_d
+            return self.tys.ty_int
+        }
+        self.tpl.active_tpl_records.insert(cyc_key)
         let conc_ast = self.subst_ast_type(ad.type_id, sm)
         let prev_sc = self.state.cur_eval_scopes
         self.state.cur_eval_scopes = ad.scopes
         let res = self.resolve_ast_type(conc_ast)
+        discard self.tpl.active_tpl_records.remove(cyc_key)
         self.state.cur_eval_scopes = prev_sc
+        self.state.cur_owner_rec_id = prev_a_orid
         self.tpl.template_depth = prev_d
         if !a_has_dep && !prev_a_sf && !self.tpl.sfinae_failed {
             self.tpl.instantiated_aliases.set(a_key, res)
@@ -719,10 +752,14 @@ impl CheckedUnit {
             while walk_rid >= 0 && walk_rid < len(self.syms.records) && wd < 8 {
                 match self.lookup_member_typedef_with_bases(walk_rid, scopes[0], 0) {
                     Some(mt_ty) => {
-                        let trid = self.type_of(self.strip_ref(mt_ty)).rec_id
-                        if trid >= 0 && trid < len(self.syms.records) {
-                            let r = self.syms.records[trid]
+                        let mt = self.type_of(self.strip_ref(mt_ty))
+                        if mt.rec_id >= 0 && mt.rec_id < len(self.syms.records) {
+                            let r = self.syms.records[mt.rec_id]
                             return append_text(r.scopes, r.name)
+                        }
+                        if mt.enum_id >= 0 && mt.enum_id < len(self.syms.enums) {
+                            let en = self.syms.enums[mt.enum_id]
+                            return append_text(en.scopes, en.name)
                         }
                     }
                     None => {}
@@ -739,15 +776,69 @@ impl CheckedUnit {
         }
         match self.resolve_scoped_typedef(pref, scopes[n - 1]) {
             Some(td_ty) => {
-                let trid = self.type_of(self.strip_ref(td_ty)).rec_id
-                if trid >= 0 && trid < len(self.syms.records) {
-                    let r = self.syms.records[trid]
+                let tt = self.type_of(self.strip_ref(td_ty))
+                if tt.rec_id >= 0 && tt.rec_id < len(self.syms.records) {
+                    let r = self.syms.records[tt.rec_id]
                     return append_text(r.scopes, r.name)
+                }
+                if tt.enum_id >= 0 && tt.enum_id < len(self.syms.enums) {
+                    let en = self.syms.enums[tt.enum_id]
+                    return append_text(en.scopes, en.name)
                 }
             }
             None => {}
         }
         scopes
+    }
+
+    /// Resolves a scoped or unqualified enum name (`ns::E` or `E`), expanding inline namespaces & enclosing scopes.
+    pub pure fn resolve_scoped_enum(self, scopes List[Text], name Text) Option[Int] {
+        if len(scopes) > 0 {
+            let cands = self.expand_inline_ns_candidates(scopes)
+            var ci = 0
+            while ci < len(cands) {
+                match self.syms.enum_by_name.get(join_scopes(cands[ci], name)) {
+                    Some(eid) => { return Some(eid) }
+                    None => {}
+                }
+                ci += 1
+            }
+            var plen = len(self.state.cur_eval_scopes)
+            while plen > 0 {
+                var full List[Text] = []
+                var pi = 0
+                while pi < plen {
+                    full.push(self.state.cur_eval_scopes[pi])
+                    pi += 1
+                }
+                pi = 0
+                while pi < len(scopes) {
+                    full.push(scopes[pi])
+                    pi += 1
+                }
+                match self.syms.enum_by_name.get(join_scopes(full, name)) {
+                    Some(eid) => { return Some(eid) }
+                    None => {}
+                }
+                plen -= 1
+            }
+        } else if len(self.state.cur_eval_scopes) > 0 {
+            var plen = len(self.state.cur_eval_scopes)
+            while plen > 0 {
+                var pref List[Text] = []
+                var pi = 0
+                while pi < plen {
+                    pref.push(self.state.cur_eval_scopes[pi])
+                    pi += 1
+                }
+                match self.syms.enum_by_name.get(join_scopes(pref, name)) {
+                    Some(eid) => { return Some(eid) }
+                    None => {}
+                }
+                plen -= 1
+            }
+        }
+        self.syms.enum_by_name.get(name)
     }
 
     /// Substitutes a non-type `TemplateArg` in `subst_ast_type`, expanding `PackExpand` when it
@@ -947,19 +1038,66 @@ impl CheckedUnit {
         let q_local = join_scopes(fn_scopes, name)
         match self.syms.fn_by_name.get(q_local) {
             Some(fid) => {
-                self.mark_func_odr_used(fid)
-                return self.func_sema_type(fid)
+                if !(self.tpl.in_sfinae_probe
+                    && (self.syms.funcs[fid].is_deleted || self.syms.funcs[fid].is_friend)) {
+                    self.mark_func_odr_used(fid)
+                    return self.func_sema_type(fid)
+                }
             }
             None => {}
         }
         match self.syms.fn_by_name.get(name) {
             Some(fid) => {
-                self.mark_func_odr_used(fid)
-                return self.func_sema_type(fid)
+                if !(self.tpl.in_sfinae_probe
+                    && (self.syms.funcs[fid].is_deleted || self.syms.funcs[fid].is_friend)) {
+                    self.mark_func_odr_used(fid)
+                    return self.func_sema_type(fid)
+                }
             }
             None => {}
         }
         -1
+    }
+
+    /// ISO C++ `[basic.lookup.unqual]`: collects non-friend function overloads from `fn_scopes` and
+    /// enclosing namespaces, stopping at the innermost scope declaring `name` (preserving poison-pill shadowing).
+    pub pure fn append_enclosing_ns_fn_cands(
+        self,
+        fn_scopes List[Text],
+        name Text,
+        inout seen collections.Set[Int],
+        inout out List[(Int, Int)]
+    ) {
+        var d = len(fn_scopes)
+        while d > 0 {
+            var pref List[Text] = []
+            var pi = 0
+            while pi < d {
+                pref.push(fn_scopes[pi])
+                pi += 1
+            }
+            let ql = join_scopes(pref, name)
+            match self.syms.fn_overloads.get(ql) {
+                Some(lst) => {
+                    var found_non_friend = false
+                    var i = 0
+                    while i < len(lst) {
+                        let fid = lst[i]
+                        if !self.syms.funcs[fid].is_friend {
+                            found_non_friend = true
+                            if !seen.contains(fid) {
+                                seen.insert(fid)
+                                out.push((fid, 0))
+                            }
+                        }
+                        i += 1
+                    }
+                    if found_non_friend { return }
+                }
+                None => {}
+            }
+            d -= 1
+        }
     }
 
     /// Resolves a functional type-construction call parsed as `Call(ScopedIdent, args)` where the
@@ -1017,5 +1155,291 @@ impl CheckedUnit {
             plen -= 1
         }
         -1
+    }
+
+    /// Substitutes lambda parameters inside a template instantiation, expanding any variadic pack
+    /// parameter (`_Args&&... __args2`) referencing `sm.pack_ty_name` and returning an updated
+    /// `SubstMap` whose `pack_var_name`/`pack_var_names` map the lambda's pack parameter name!
+    pub pure fn subst_lambda_params_and_sm(
+        inout self,
+        lps List[front.ParamItem],
+        sm SubstMap
+    ) (List[front.ParamItem], SubstMap) {
+        var nlps List[front.ParamItem] = []
+        var body_sm = sm
+        var lpi = 0
+        while lpi < len(lps) {
+            let lp = lps[lpi]
+            if lp.is_pack && !sm.pack_ty_name.is_empty()
+                && self.ast_type_uses_active_pack(lp.type_id, sm, 0)
+            {
+                let base_tid = if lp.type_id >= 0 && lp.type_id < len(self.unit.types)
+                    && self.unit.types[lp.type_id].kind == front.AstTypeKind.PackExpansion
+                {
+                    self.unit.types[lp.type_id].inner
+                } else {
+                    lp.type_id
+                }
+                var lpk_names List[Text] = []
+                var k = 0
+                while k < len(sm.pack_ast_tys) {
+                    let pname = if lp.name.is_empty() { f"__lpk_{k}" } else { f"{lp.name}__lpk_{k}" }
+                    lpk_names.push(pname)
+                    var sm_k = sm
+                    var tm = sm.type_map
+                    tm.set(sm.pack_ty_name, sm.pack_ast_tys[k])
+                    sm_k.type_map = tm
+                    nlps.push(front.ParamItem {
+                            name = pname,
+                            type_id = self.subst_ast_type(base_tid, sm_k),
+                            default_expr = self.subst_ast_expr(lp.default_expr, sm_k),
+                            is_pack = false,
+                            is_explicit_this = false,
+                    })
+                    k += 1
+                }
+                if !lp.name.is_empty() {
+                    body_sm.pack_var_name = lp.name
+                    body_sm.pack_var_names = lpk_names
+                }
+            } else {
+                nlps.push(front.ParamItem {
+                        name = lp.name,
+                        type_id = self.subst_ast_type(lp.type_id, sm),
+                        default_expr = self.subst_ast_expr(lp.default_expr, sm),
+                        is_pack = lp.is_pack,
+                        is_explicit_this = lp.is_explicit_this,
+                })
+            }
+            lpi += 1
+        }
+        (nlps, body_sm)
+    }
+
+    /// ISO C++ `[temp.param]/14`: merges default template arguments from prior redeclarations
+    /// of the same function template into a subsequent redeclaration/definition that omits them
+    /// (e.g. `<complex>` forward-declaring `template<class _Tp, __enable_if_t<..., int> = 0> operator*`
+    /// and defining it later without repeating `= 0`).
+    pub pure fn merge_func_tpl_defaults(inout self, di Int, prior_ids List[Int]) {
+        if di < 0 || di >= len(self.unit.decls) || len(prior_ids) == 0 { return }
+        var d = self.unit.decls[di]
+        let nt = len(d.template_params)
+        if nt == 0 { return }
+        var needs_any = false
+        var k = 0
+        while k < nt {
+            let tp = d.template_params[k]
+            if !tp.is_pack && tp.default_ty < 0 && tp.default_expr < 0 {
+                needs_any = true
+                break
+            }
+            k += 1
+        }
+        if !needs_any { return }
+        var changed = false
+        var pi = 0
+        while pi < len(prior_ids) {
+            let pid = prior_ids[pi]
+            if pid >= 0 && pid < len(self.unit.decls) {
+                let prev = self.unit.decls[pid]
+                if len(prev.template_params) == nt && len(prev.params) == len(d.params) {
+                    var shape_ok = true
+                    k = 0
+                    while k < nt {
+                        if prev.template_params[k].is_type != d.template_params[k].is_type
+                            || prev.template_params[k].is_pack != d.template_params[k].is_pack
+                        {
+                            shape_ok = false
+                            break
+                        }
+                        k += 1
+                    }
+                    if shape_ok {
+                        k = 0
+                        while k < nt {
+                            var tp = d.template_params[k]
+                            let ptp = prev.template_params[k]
+                            if !tp.is_pack && tp.default_ty < 0 && tp.default_expr < 0
+                                && (ptp.default_ty >= 0 || ptp.default_expr >= 0)
+                            {
+                                tp.default_ty = ptp.default_ty
+                                tp.default_expr = ptp.default_expr
+                                d.template_params[k] = tp
+                                changed = true
+                            }
+                            k += 1
+                        }
+                    }
+                }
+            }
+            pi += 1
+        }
+        if changed {
+            self.unit.decls[di] = d
+        }
+    }
+
+    /// ISO C++ `[temp.arg.explicit]`: resolves a function-template-id used as a function-pointer
+    /// value (e.g. `std::__sign_combinator(__first, __last, __value, __from_chars_atoi<__t>)`),
+    /// instantiating the SFINAE-viable overload, recording `call_target_fn`, and returning its `Func` type!
+    pub pure fn try_instantiate_tpl_fn_value(
+        inout self,
+        expr_id Int,
+        cands List[Int],
+        explicit_targs List[front.TemplateArg],
+        file Text,
+        line Int,
+        col Int
+    ) Int {
+        if len(cands) == 0 || len(explicit_targs) == 0 { return self.tys.ty_int }
+        var best_did = -1
+        var best_ptys List[Int] = []
+        var best_lvs List[Bool] = []
+        var best_xvs List[Bool] = []
+        let prev_probe = self.tpl.in_sfinae_probe
+        let prev_fail = self.tpl.sfinae_failed
+        let prev_sc = self.state.cur_eval_scopes
+        let empty_c = collections.Map[Text, Int].new()
+        var ci = 0
+        while ci < len(cands) {
+            let did = cands[ci]
+            let cand = self.unit.decls[did]
+            if !cand.is_template_spec && len(explicit_targs) <= len(cand.template_params) {
+                self.tpl.in_sfinae_probe = true
+                self.tpl.sfinae_failed = false
+                if len(cand.scopes) > 0 { self.state.cur_eval_scopes = cand.scopes }
+                var sm = SubstMap.empty()
+                var ok = true
+                var ti = 0
+                while ti < len(cand.template_params) {
+                    let tp = cand.template_params[ti]
+                    if tp.is_pack {
+                        ok = false
+                        break
+                    }
+                    if ti < len(explicit_targs) {
+                        if tp.is_type && explicit_targs[ti].is_type {
+                            let st = self.resolve_ast_type(explicit_targs[ti].type_id)
+                            if !tp.name.is_empty() { sm.type_map.set(tp.name, self.sema_type_to_ast_type(st)) }
+                        } else if !tp.is_type && !explicit_targs[ti].is_type {
+                            discard self.bind_nontype_template_arg(tp, explicit_targs[ti].expr_id, empty_c, sm)
+                        } else {
+                            ok = false
+                            break
+                        }
+                    } else if tp.is_type && tp.default_ty >= 0 {
+                        let sub_dt = self.subst_ast_type(tp.default_ty, sm)
+                        let st = self.resolve_ast_type(sub_dt)
+                        if !tp.name.is_empty() { sm.type_map.set(tp.name, self.sema_type_to_ast_type(st)) }
+                    } else if !tp.is_type && tp.default_expr >= 0 {
+                        if tp.non_type_ty >= 0 {
+                            let sub_nt = self.subst_ast_type(tp.non_type_ty, sm)
+                            discard self.resolve_ast_type(sub_nt)
+                        }
+                        let sub_de = self.subst_ast_expr(tp.default_expr, sm)
+                        let cv = self.eval_const_int(sub_de, empty_c).unwrap_or(0)
+                        if !tp.name.is_empty() { sm.val_map.set(tp.name, cv) }
+                    } else {
+                        ok = false
+                        break
+                    }
+                    if self.tpl.sfinae_failed {
+                        ok = false
+                        break
+                    }
+                    ti += 1
+                }
+                if ok {
+                    let (csat, _) = self.check_template_constraints(cand, sm)
+                    if !csat || self.tpl.sfinae_failed { ok = false }
+                }
+                if ok {
+                    var d_ptys List[Int] = []
+                    var d_lvs List[Bool] = []
+                    var d_xvs List[Bool] = []
+                    var pi = 0
+                    while pi < len(cand.params) {
+                        if cand.params[pi].is_pack {
+                            ok = false
+                            break
+                        }
+                        let sub_pt = self.subst_ast_type(cand.params[pi].type_id, sm)
+                        let pt = self.resolve_ast_type(sub_pt)
+                        if self.tpl.sfinae_failed {
+                            ok = false
+                            break
+                        }
+                        let ptk = self.type_of(pt).kind
+                        d_ptys.push(self.strip_ref(pt))
+                        d_lvs.push(ptk == SemaTypeKind.Ref)
+                        d_xvs.push(ptk == SemaTypeKind.RValueRef)
+                        pi += 1
+                    }
+                    if ok && (best_did < 0 || (cand.has_body && !self.unit.decls[best_did].has_body)) {
+                        best_did = did
+                        best_ptys = d_ptys
+                        best_lvs = d_lvs
+                        best_xvs = d_xvs
+                    }
+                }
+            }
+            ci += 1
+        }
+        self.tpl.in_sfinae_probe = prev_probe
+        self.tpl.sfinae_failed = prev_fail
+        self.state.cur_eval_scopes = prev_sc
+        if best_did < 0 { return self.tys.ty_int }
+        let fid = self.instantiate_func_template(
+            [best_did], -1, explicit_targs, best_ptys, best_lvs, best_xvs, file, line, col
+        )
+        if fid >= 0 {
+            self.set_call_target(expr_id, fid)
+            self.mark_func_odr_used(fid)
+            return self.func_sema_type(fid)
+        }
+        self.tys.ty_int
+    }
+
+    /// Records IEEE-754 `f64` bits for floating-point variable templates (`std::numbers::pi_v<double>`).
+    pub pure fn record_var_tpl_float_if_lit(inout self, cache_k Text, sub_e Int) {
+        self.state.last_var_tpl_f64_bits = None
+        if sub_e < 0 || sub_e >= len(self.unit.exprs) { return }
+        let se = self.unit.exprs[sub_e]
+        if se.kind == front.ExprKind.FloatLit {
+            let bits = if se.is_f32 {
+                match Float.parse(se.text_val) {
+                    Ok(v) => v.to_bits()
+                    Err(_) => se.float_bits
+                }
+            } else {
+                se.float_bits
+            }
+            self.tpl.var_tpl_f64_cache.set(cache_k, bits)
+            self.state.last_var_tpl_f64_bits = Some(bits)
+        }
+    }
+
+    /// Evaluates a concept-id or constexpr variable template expression (`C<T>`, `pi_v<double>`)
+    /// recording exact `f64` bits for floating-point variable templates and boolean/int values otherwise.
+    pub pure fn check_concept_or_var_tpl_expr(
+        inout self,
+        expr_id Int,
+        cname Text,
+        cscopes List[Text],
+        targs List[front.TemplateArg]
+    ) Int {
+        self.state.last_var_tpl_f64_bits = None
+        let iv = self.eval_concept_or_var_tpl_int(cname, cscopes, targs)
+        match self.state.last_var_tpl_f64_bits {
+            Some(bits) => {
+                self.cxx.expr_const_f64_bits.set(expr_id, bits)
+                self.cxx.expr_types[expr_id] = self.tys.ty_double
+                return self.tys.ty_double
+            }
+            None => {}
+        }
+        self.cxx.expr_const_bool.set(expr_id, if iv != 0 { 1 } else { 0 })
+        self.cxx.expr_types[expr_id] = self.tys.ty_bool
+        self.tys.ty_bool
     }
 }

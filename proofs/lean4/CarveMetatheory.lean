@@ -1708,6 +1708,141 @@ theorem verify_c_compound_ub_arith_wrapv_iff (isSigned wrapv : Bool) :
     verifyCCompoundUbKind 0 isSigned wrapv = 1 ↔ (isSigned = true ∧ wrapv = false) := by
   cases isSigned <;> cases wrapv <;> simp [verifyCCompoundUbKind]
 
+-- =========================================================================
+-- 11. Upstream C++ UDL/Atomic/Fn-Type Qualifiers & `--verify-c` Struct/N-D/Ptr-Slice Theorems
+-- =========================================================================
+
+/-- ISO C++11 `[over.literal]` UDL suffix token predicate (`operator""if`, `operator""s`). -/
+def udlSuffixTokenAllowed (isIdent isIdentKw : Bool) : Bool :=
+  isIdent || isIdentKw
+
+theorem udl_suffix_token_allowed_iff (isIdent isIdentKw : Bool) :
+    udlSuffixTokenAllowed isIdent isIdentKw = true ↔ (isIdent = true ∨ isIdentKw = true) := by
+  cases isIdent <;> cases isIdentKw <;> simp [udlSuffixTokenAllowed]
+
+/-- Hardware lock-free atomic size classifier (`1`, `2`, `4`, or `8` bytes). -/
+def atomicSizeAlwaysLockFree (sz : Nat) : Bool :=
+  decide (sz = 1 ∨ sz = 2 ∨ sz = 4 ∨ sz = 8)
+
+theorem atomic_size_always_lock_free_iff (sz : Nat) :
+    atomicSizeAlwaysLockFree sz = true ↔ (sz = 1 ∨ sz = 2 ∨ sz = 4 ∨ sz = 8) := by
+  simp [atomicSizeAlwaysLockFree]
+
+theorem atomic_size_non_word_not_lock_free (sz : Nat) (h : sz = 0 ∨ sz = 3 ∨ sz > 8) :
+    atomicSizeAlwaysLockFree sz = false := by
+  unfold atomicSizeAlwaysLockFree
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Abstract function declarator trailing qualifier predicate (`[dcl.fct]`). -/
+def cxxFnTypeAllowsQuals (isCxx hasInner inTargs isAbstract : Bool) : Bool :=
+  isCxx && (hasInner || inTargs || isAbstract)
+
+theorem cxx_fn_type_allows_quals_iff (isCxx hasInner inTargs isAbstract : Bool) :
+    cxxFnTypeAllowsQuals isCxx hasInner inTargs isAbstract = true ↔
+      (isCxx = true ∧ (hasInner = true ∨ inTargs = true ∨ isAbstract = true)) := by
+  cases isCxx <;> cases hasInner <;> cases inTargs <;> cases isAbstract <;>
+    simp [cxxFnTypeAllowsQuals]
+
+theorem cxx_fn_type_c_mode_forbids_quals (hasInner inTargs isAbstract : Bool) :
+    cxxFnTypeAllowsQuals false hasInner inTargs isAbstract = false := by
+  cases hasInner <;> cases inTargs <;> cases isAbstract <;> simp [cxxFnTypeAllowsQuals]
+
+/-- Pre-optimization 2D / nested array out-of-bounds predicate (`a[i0][i1]` on `T a[d0][d1]`). -/
+def verifyCNdArrayIndexOob (i0 d0 i1 d1 : Int) : Bool :=
+  decide (i0 < 0 ∨ i0 ≥ d0 ∨ i1 < 0 ∨ i1 ≥ d1)
+
+theorem verify_c_nd_array_index_oob_iff (i0 d0 i1 d1 : Int) :
+    verifyCNdArrayIndexOob i0 d0 i1 d1 = true ↔ (i0 < 0 ∨ i0 ≥ d0 ∨ i1 < 0 ∨ i1 ≥ d1) := by
+  simp [verifyCNdArrayIndexOob]
+
+/-- Row-major 2D flattening soundness: when `verifyCNdArrayIndexOob` is false on positive bounds,
+    the flattened offset `i0 * d1 + i1` lies strictly within `[0, d0 * d1)`. -/
+theorem verify_c_nd_array_flat_offset_in_bounds (i0 d0 i1 d1 : Nat)
+    (h0 : i0 < d0) (h1 : i1 < d1) :
+    i0 * d1 + i1 < d0 * d1 := by
+  have hle : i0 + 1 ≤ d0 := h0
+  have hmul : (i0 + 1) * d1 ≤ d0 * d1 := Nat.mul_le_mul_right d1 hle
+  rw [Nat.add_mul, Nat.one_mul] at hmul
+  omega
+
+/-- Row-major 2D flattening injectivity: distinct in-bounds `(i0, i1)` pairs map to distinct flat slots. -/
+theorem verify_c_nd_array_flat_offset_injective (i0 j0 i1 j1 d1 : Nat)
+    (hi1 : i1 < d1) (hj1 : j1 < d1) (heq : i0 * d1 + i1 = j0 * d1 + j1) :
+    i0 = j0 ∧ i1 = j1 := by
+  have hd : d1 > 0 := by omega
+  have hq : i0 = j0 := by
+    have h1 := congrArg (· / d1) heq
+    rw [Nat.mul_comm i0 d1, Nat.mul_comm j0 d1, Nat.mul_add_div hd, Nat.mul_add_div hd,
+      Nat.div_eq_of_lt hi1, Nat.div_eq_of_lt hj1] at h1
+    omega
+  subst hq
+  exact ⟨rfl, by omega⟩
+
+/-- Struct field slot bounds predicate (`0 ≤ fieldIdx < numFields`). -/
+def verifyCStructFieldSlotOk (fieldIdx numFields : Int) : Bool :=
+  decide (fieldIdx ≥ 0 ∧ fieldIdx < numFields)
+
+theorem verify_c_struct_field_slot_ok_iff (fieldIdx numFields : Int) :
+    verifyCStructFieldSlotOk fieldIdx numFields = true ↔ (0 ≤ fieldIdx ∧ fieldIdx < numFields) := by
+  simp [verifyCStructFieldSlotOk]
+
+/-- Pointer-slice dereference UB classifier (`0=safe, 1=ub_null_deref, 2=ub_array_oob`). -/
+def verifyCPtrDerefUbKind (isNonnull : Bool) (off sliceLen : Int) : Nat :=
+  if !isNonnull then 1
+  else if off < 0 ∨ sliceLen ≤ 0 ∨ off ≥ sliceLen then 2
+  else 0
+
+theorem verify_c_ptr_deref_null_always_ub (off sliceLen : Int) :
+    verifyCPtrDerefUbKind false off sliceLen = 1 := by
+  simp [verifyCPtrDerefUbKind]
+
+theorem verify_c_ptr_deref_safe_iff (isNonnull : Bool) (off sliceLen : Int) :
+    verifyCPtrDerefUbKind isNonnull off sliceLen = 0 ↔
+      (isNonnull = true ∧ 0 ≤ off ∧ sliceLen > 0 ∧ off < sliceLen) := by
+  cases isNonnull
+  · simp [verifyCPtrDerefUbKind]
+  · unfold verifyCPtrDerefUbKind
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    split
+    · rename_i h
+      constructor
+      · intro h2; cases h2
+      · intro ⟨_, hlo, hpos, hhi⟩; omega
+    · rename_i h
+      constructor
+      · intro _; exact ⟨trivial, by omega, by omega, by omega⟩
+      · intro _; rfl
+
+theorem verify_c_ptr_deref_ub_partition (isNonnull : Bool) (off sliceLen : Int) :
+    verifyCPtrDerefUbKind isNonnull off sliceLen ≤ 2 ∧
+    (verifyCPtrDerefUbKind isNonnull off sliceLen = 1 ↔ isNonnull = false) ∧
+    (verifyCPtrDerefUbKind isNonnull off sliceLen = 2 ↔
+      (isNonnull = true ∧ (off < 0 ∨ sliceLen ≤ 0 ∨ off ≥ sliceLen))) := by
+  cases isNonnull
+  · simp [verifyCPtrDerefUbKind]
+  · unfold verifyCPtrDerefUbKind
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    split
+    · rename_i h; exact ⟨by omega, by simp, by simp [h]⟩
+    · rename_i h; exact ⟨by omega, by simp, by simp [h]⟩
+
+/-- Pointer-arithmetic provenance predicate (`0 ≤ baseOff + delta ≤ sliceLen`). -/
+def verifyCPtrArithInBounds (baseOff delta sliceLen : Int) : Bool :=
+  decide (0 ≤ baseOff + delta ∧ baseOff + delta ≤ sliceLen)
+
+theorem verify_c_ptr_arith_in_bounds_iff (baseOff delta sliceLen : Int) :
+    verifyCPtrArithInBounds baseOff delta sliceLen = true ↔
+      (0 ≤ baseOff + delta ∧ baseOff + delta ≤ sliceLen) := by
+  simp [verifyCPtrArithInBounds]
+
+theorem verify_c_ptr_arith_deref_implies_in_bounds (baseOff delta sliceLen : Int)
+    (h : verifyCPtrDerefUbKind true (baseOff + delta) sliceLen = 0) :
+    verifyCPtrArithInBounds baseOff delta sliceLen = true := by
+  rw [verify_c_ptr_deref_safe_iff] at h
+  rw [verify_c_ptr_arith_in_bounds_iff]
+  omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -1854,5 +1989,19 @@ theorem verify_c_compound_ub_arith_wrapv_iff (isSigned wrapv : Bool) :
 #print axioms verify_c_loop_verdict_bound_never_proved
 #print axioms verify_c_compound_ub_div_and_shift_always_active
 #print axioms verify_c_compound_ub_arith_wrapv_iff
+#print axioms udl_suffix_token_allowed_iff
+#print axioms atomic_size_always_lock_free_iff
+#print axioms atomic_size_non_word_not_lock_free
+#print axioms cxx_fn_type_allows_quals_iff
+#print axioms cxx_fn_type_c_mode_forbids_quals
+#print axioms verify_c_nd_array_index_oob_iff
+#print axioms verify_c_nd_array_flat_offset_in_bounds
+#print axioms verify_c_nd_array_flat_offset_injective
+#print axioms verify_c_struct_field_slot_ok_iff
+#print axioms verify_c_ptr_deref_null_always_ub
+#print axioms verify_c_ptr_deref_safe_iff
+#print axioms verify_c_ptr_deref_ub_partition
+#print axioms verify_c_ptr_arith_in_bounds_iff
+#print axioms verify_c_ptr_arith_deref_implies_in_bounds
 
 end CarveMetatheory

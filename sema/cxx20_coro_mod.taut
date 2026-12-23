@@ -289,6 +289,7 @@ impl CheckedUnit {
                 } else {
                     var cp = st
                     cp.is_const = false
+                    cp.is_volatile = false
                     self.add_type(cp)
                 }
             }
@@ -454,10 +455,7 @@ impl CheckedUnit {
                 && self.syms.records[t0.rec_id].is_abstract
             "__is_polymorphic" => t0.rec_id >= 0 && t0.rec_id < len(self.syms.records)
                 && self.syms.records[t0.rec_id].is_polymorphic
-            "__is_empty" => {
-                t0.kind == SemaTypeKind.Struct && t0.rec_id >= 0 && t0.rec_id < len(self.syms.records)
-                    && len(self.syms.records[t0.rec_id].fields) == 0 && !self.syms.records[t0.rec_id].is_polymorphic
-            }
+            "__is_empty" => t0.kind == SemaTypeKind.Struct && self.is_empty_cxx_record(t0.rec_id)
             "__is_final" => t0.rec_id >= 0 && t0.rec_id < len(self.syms.records)
                 && self.syms.records[t0.rec_id].is_final
             "__is_standard_layout" => {
@@ -950,12 +948,14 @@ impl CheckedUnit {
             let d = self.unit.decls[di]
             match d.kind {
                 front.DeclKind.Record => {
+                    let is_tpl_rec = len(d.template_params) > 0 || d.is_template_spec
                     var mki = 0
                     while mki < len(d.method_decls) {
                         in_class_mids.insert(d.method_decls[mki])
+                        if is_tpl_rec { self.state.tpl_record_mids.insert(d.method_decls[mki]) }
                         mki += 1
                     }
-                    if len(d.template_params) > 0 || d.is_template_spec {
+                    if is_tpl_rec {
                         self.register_template_record_decl(d, di)
                     } else if self.opts.is_cxx && !d.name.is_empty() {
                         discard self.ensure_scoped_record_slot(d.scopes, d.name, d.is_union)
@@ -990,6 +990,18 @@ impl CheckedUnit {
                         var bl = self.tpl.out_of_line_tpl_methods.get(d.owner_record).unwrap_or([])
                         bl.push(di)
                         self.tpl.out_of_line_tpl_methods.set(d.owner_record, bl)
+                        if d.owner_record.contains("::") {
+                            let flat_own = replace_colons_dunder(d.owner_record)
+                            if len(parent_sc) > 0 {
+                                let fqn = join_scopes(parent_sc, flat_own)
+                                var fql = self.tpl.out_of_line_tpl_methods.get(fqn).unwrap_or([])
+                                fql.push(di)
+                                self.tpl.out_of_line_tpl_methods.set(fqn, fql)
+                            }
+                            var fbl = self.tpl.out_of_line_tpl_methods.get(flat_own).unwrap_or([])
+                            fbl.push(di)
+                            self.tpl.out_of_line_tpl_methods.set(flat_own, fbl)
+                        }
                     }
                 }
                 front.DeclKind.GlobalVar => {
@@ -1262,6 +1274,65 @@ impl CheckedUnit {
         }
     }
 
+    pure fn infer_quick_builtin_call_ty(self, name Text) Int {
+        if name == "__builtin_source_location" { return self.tys.ty_void_ptr }
+        if name == "__atomic_always_lock_free" || name == "__atomic_is_lock_free" { return self.tys.ty_bool }
+        -1
+    }
+
+    /// Resolves `ScopedIdent` type during Pass 2 `auto` deduction (`inline constexpr auto x = Enum::Val;`),
+    /// never returning uninitialized `-1` from `expr_types`!
+    pub pure fn infer_quick_scoped_ident_ty(inout self, expr_id Int, e front.ExprNode) Int {
+        match self.resolve_scoped_global_id(e.scopes, e.text_val) {
+            Some(gid) => {
+                let gt = self.syms.globals[gid].type_id
+                if gt >= 0 { return gt }
+            }
+            None => {}
+        }
+        if len(e.scopes) >= 1 {
+            let enum_nm = e.scopes[len(e.scopes) - 1]
+            var esc List[Text] = []
+            var ei = 0
+            while ei + 1 < len(e.scopes) {
+                esc.push(e.scopes[ei])
+                ei += 1
+            }
+            var cands = self.expand_inline_ns_candidates(esc)
+            if len(esc) == 0 {
+                cands = [[]]
+                var plen = len(self.state.cur_eval_scopes)
+                while plen > 0 {
+                    var psc List[Text] = []
+                    var pi = 0
+                    while pi < plen {
+                        psc.push(self.state.cur_eval_scopes[pi])
+                        pi += 1
+                    }
+                    cands.push(psc)
+                    plen -= 1
+                }
+            }
+            var ci = 0
+            while ci < len(cands) {
+                let qen = join_scopes(cands[ci], enum_nm)
+                match self.syms.enum_by_name.get(qen) {
+                    Some(eid) => {
+                        if eid >= 0 && eid < len(self.syms.enums) {
+                            return self.make_enum_sema_type(eid)
+                        }
+                    }
+                    None => {}
+                }
+                ci += 1
+            }
+        }
+        if expr_id >= 0 && expr_id < len(self.cxx.expr_types) && self.cxx.expr_types[expr_id] >= 0 {
+            return self.cxx.expr_types[expr_id]
+        }
+        self.tys.ty_int
+    }
+
     pure fn check_builtin_call_type(inout self, name Text, args List[Int]) Int {
         match name {
             "__carve_atomic_load" | "__carve_atomic_xchg"
@@ -1282,14 +1353,17 @@ impl CheckedUnit {
                 self.tys.ty_int
             }
             "__carve_atomic_store" | "__carve_atomic_fence"
-                | "__atomic_store_n" | "__atomic_thread_fence" | "__atomic_signal_fence"
+                | "__atomic_store_n" | "__atomic_load" | "__atomic_store" | "__atomic_exchange"
+                | "__atomic_thread_fence" | "__atomic_signal_fence"
                 | "__builtin_operator_delete"
                 | "__carve_coro_resume" | "__carve_coro_destroy"
                 | "__builtin_unreachable" | "__builtin_trap" => self.tys.ty_void
-            "__carve_atomic_cas" | "__atomic_compare_exchange_n"
+            "__carve_atomic_cas" | "__atomic_compare_exchange_n" | "__atomic_compare_exchange"
+                | "__atomic_always_lock_free" | "__atomic_is_lock_free"
                 | "__carve_coro_done" | "__builtin_add_overflow"
                 | "__builtin_sub_overflow" | "__builtin_mul_overflow"
                 | "__builtin_is_constant_evaluated" => self.tys.ty_bool
+            "__builtin_source_location" => self.tys.ty_void_ptr
             "__builtin_constant_p" => self.tys.ty_int
             "__builtin_strlen" => self.tys.ty_ulong
             "__builtin_addressof" => if len(args) > 0 { self.make_ptr(self.strip_ref(self.cxx.expr_types[args[0]])) } else { self.tys.ty_void_ptr }

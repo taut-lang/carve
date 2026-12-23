@@ -1096,6 +1096,7 @@ impl CheckedUnit {
                 if mfid >= 0 { return (mfid, true) }
             }
         }
+        if op_name == "operator=" { return (-1, false) }
         var tpl_cands List[Int] = self.tpl.template_funcs.get(op_name).unwrap_or([])
         self.append_adl_tpl_fns(op_name, [lhs_ty, rhs_ty], tpl_cands)
         if len(tpl_cands) > 0 {
@@ -1110,6 +1111,43 @@ impl CheckedUnit {
                 line,
                 col
             )
+            if ffid >= 0 { return (ffid, false) }
+        }
+        (-1, false)
+    }
+
+    /// Fallback template unary operator overload resolution (supports SFINAE-constrained member
+    /// operator templates like `std::unique_ptr::operator*()` in unmodified LLVM `libc++`).
+    pub pure fn try_resolve_template_unary_op(
+        inout self,
+        op_name Text,
+        sub_ty Int,
+        sub_lv Bool,
+        is_unary_op Bool,
+        file Text,
+        line Int,
+        col Int
+    ) (Int, Bool) {
+        let st = self.type_of(self.strip_ref(sub_ty))
+        if st.rec_id >= 0 {
+            let (tm_cands, tm_own) = self.collect_template_methods_with_bases(st.rec_id, op_name)
+            if len(tm_cands) > 0 {
+                let atys = if is_unary_op { [] } else { [self.tys.ty_int] }
+                let alvs = if is_unary_op { [] } else { [false] }
+                let axvs = if is_unary_op { [] } else { [false] }
+                let mfid = self.instantiate_func_template_cv(
+                    tm_cands, tm_own, [], atys, alvs, axvs, st.is_const, file, line, col
+                )
+                if mfid >= 0 { return (mfid, true) }
+            }
+        }
+        var tpl_cands List[Int] = self.tpl.template_funcs.get(op_name).unwrap_or([])
+        let fatys = if is_unary_op { [sub_ty] } else { [sub_ty, self.tys.ty_int] }
+        self.append_adl_tpl_fns(op_name, fatys, tpl_cands)
+        if len(tpl_cands) > 0 {
+            let falvs = if is_unary_op { [sub_lv] } else { [sub_lv, false] }
+            let faxvs = if is_unary_op { [false] } else { [false, false] }
+            let ffid = self.instantiate_func_template(tpl_cands, -1, [], fatys, falvs, faxvs, file, line, col)
             if ffid >= 0 { return (ffid, false) }
         }
         (-1, false)
@@ -1140,5 +1178,77 @@ impl CheckedUnit {
             ci += 1
         }
         -1
+    }
+
+    /// Checks if source record `arg_rec_id` has a conversion operator (`operator Target()`) matching `param_rec_id`.
+    pub pure fn rank_conv_op_conv(self, arg_rec_id Int, param_rec_id Int) Int {
+        if arg_rec_id < 0 || param_rec_id < 0 { return -1 }
+        let conv_list = self.syms.conv_op_methods.get(arg_rec_id).unwrap_or([])
+        var ci = 0
+        while ci < len(conv_list) {
+            let mf = self.syms.funcs[conv_list[ci]]
+            if !mf.is_deleted && len(mf.param_types) == 1 {
+                let rty = self.type_of(self.strip_ref(mf.ret_type))
+                if rty.rec_id == param_rec_id { return 20 }
+            }
+            ci += 1
+        }
+        -1
+    }
+
+    /// Type-checks a C++ `new` / placement-`new` / array-`new` expression and resolves any constructor overload.
+    pure fn check_new_expr(inout self, inout ctx CheckCtx, expr_id Int) Int {
+        let e = self.unit.exprs[expr_id]
+        let elem_ty = self.resolve_ast_type(e.type_id)
+        if e.a >= 0 { discard self.check_expr(ctx, e.a) }
+        if e.b >= 0 { discard self.check_expr(ctx, e.b) }
+        var arg_tys List[Int] = []
+        var arg_lvals List[Bool] = []
+        var arg_xvals List[Bool] = []
+        var ai = 0
+        while ai < len(e.args) {
+            arg_tys.push(self.check_expr(ctx, e.args[ai]))
+            arg_lvals.push(self.is_lvalue_expr(e.args[ai]))
+            arg_xvals.push(self.is_xvalue_expr(e.args[ai]))
+            ai += 1
+        }
+        let et = self.type_of(elem_ty)
+        if et.rec_id >= 0 && et.rec_id < len(self.syms.records) {
+            let rec = self.syms.records[et.rec_id]
+            if rec.is_abstract {
+                self.diags.error(
+                    "E_CXX_ABSTRACT",
+                    e.file,
+                    e.line,
+                    e.col,
+                    f"cannot allocate abstract class `{rec.name}` with `new`"
+                )
+            }
+            if len(rec.ctor_ids) > 0 || self.tpl.template_methods.contains_key(f"{et.rec_id}:<ctor>") {
+                let cfid = self.resolve_ctor_overload(
+                    et.rec_id,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    false,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+                if cfid >= 0 {
+                    if self.syms.funcs[cfid].is_deleted {
+                        self.diags.error(
+                            "E_CXX_DELETED_FN",
+                            e.file,
+                            e.line,
+                            e.col,
+                            f"call to deleted constructor of `{rec.name}`"
+                        )
+                    }
+                    self.cxx.expr_new_ctor.set(expr_id, cfid)
+                }
+            }
+        }
+        self.make_ptr(elem_ty)
     }
 }

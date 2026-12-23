@@ -347,6 +347,87 @@ impl LowerCtx {
         }
         (self.lower_coerce(v, vt, ty_id), ty_id)
     }
+
+    /// Returns true iff constructor `fid` can validly accept `nargs` explicit arguments
+    /// (preventing a 1-arg copy/move ctor fallback from truncating a 2-arg aggregate init!).
+    pub pure fn ctor_fn_accepts_arity(self, fid Int, nargs Int) Bool {
+        if fid < 0 || fid >= len(self.cu.syms.funcs) { return false }
+        let cf = self.cu.syms.funcs[fid]
+        let max_a = if len(cf.param_types) > 0 { len(cf.param_types) - 1 } else { 0 }
+        if nargs > max_a { return false }
+        if nargs == max_a { return true }
+        let def_idx = nargs + 1
+        def_idx < len(cf.param_defaults) && cf.param_defaults[def_idx] >= 0
+    }
+
+    /// Initializes a C++ reference-typed slot or aggregate field (`T&` / `T&&`) by storing the
+    /// referent's address (`lower_lval_addr` for lvalues, materialized temporary for prvalues).
+    pub pure fn lower_ref_slot_init(inout self, slot Int, ty_id Int, init_expr Int) {
+        let addr = if self.cu.is_lvalue_expr(init_expr) {
+            self.lower_lval_addr(init_expr)
+        } else {
+            let (v0, vt0) = self.lower_expr(init_expr)
+            if self.cu.is_ref(vt0) || self.cu.is_aggregate(vt0) {
+                v0
+            } else {
+                let inner = self.cu.strip_ref(ty_id)
+                let it = self.cu.type_of(inner)
+                let tmp = self.alloca(if it.size > 0 { it.size } else { 8 }, if it.align > 0 { it.align } else { 8 })
+                self.store_ty(tmp, v0, vt0, inner)
+                tmp
+            }
+        }
+        var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+        st.a0 = slot; st.a1 = addr; st.aux = 8
+        discard self.emit(st)
+    }
+
+    /// Writes a constant IEEE-754 float literal or `constexpr` float variable template (`std::numbers::pi_v<double>`)
+    /// into static `.data`/`.rodata` bytes.
+    pub pure fn write_static_float_init(
+        self,
+        inout buf Bytes,
+        base_off Int,
+        kind sema.SemaTypeKind,
+        e front.ExprNode,
+        expr_id Int
+    ) Bool {
+        match self.cu.cxx.expr_const_f64_bits.get(expr_id) {
+            Some(bits) => {
+                if kind == sema.SemaTypeKind.Float {
+                    let f32_b = Float.from_bits(bits).as!(Float32).to_bits().as(Int)
+                    write_le_bytes(buf, base_off, f32_b, 4)
+                } else {
+                    write_le_bytes(buf, base_off, bits, 8)
+                }
+                return true
+            }
+            None => {}
+        }
+        if e.kind != front.ExprKind.FloatLit { return false }
+        if kind == sema.SemaTypeKind.Float {
+            let bits = if e.is_f32 {
+                e.float_bits
+            } else {
+                match Float.parse(e.text_val) {
+                    Ok(v) => v.as!(Float32).to_bits().as(Int)
+                    Err(_) => e.float_bits
+                }
+            }
+            write_le_bytes(buf, base_off, bits, 4)
+        } else {
+            let bits = if !e.is_f32 {
+                e.float_bits
+            } else {
+                match Float.parse(e.text_val) {
+                    Ok(v) => v.to_bits()
+                    Err(_) => e.float_bits
+                }
+            }
+            write_le_bytes(buf, base_off, bits, 8)
+        }
+        true
+    }
 }
 
 pure fn collect_return_ident_rec(cu sema.CheckedUnit, stmt_id Int, inout ret_name Text, inout ok Bool, depth Int) {

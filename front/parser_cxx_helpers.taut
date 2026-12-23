@@ -100,7 +100,12 @@ impl Parser {
             var targs List[TemplateArg] = []
             if self.match_tok(TokKind.KwDecltype) {
                 if self.match_tok(TokKind.LParen) {
-                    self.skip_balanced_parens()
+                    let prev_req = self.in_requires_clause
+                    self.in_requires_clause = false
+                    let d_expr = self.parse_expr()
+                    self.in_requires_clause = prev_req
+                    discard self.expect(TokKind.RParen, "`)` after `decltype` base")
+                    targs.push(TemplateArg { is_type = false, type_id = -1, expr_id = d_expr })
                 }
                 bname = "__decltype_base"
                 while self.match_tok(TokKind.ColonColon) {
@@ -276,7 +281,13 @@ impl Parser {
         if after == TokKind.LParen {
             let inn_k = self.peek_at(off + 1).kind
             if inn_k == TokKind.RParen { return true }
-            let inn_pr = if inn_k.match(TokKind.Star | TokKind.Amp | TokKind.AmpAmp) { 1 } else { 0 }
+            let inn_pr = if inn_k.match(TokKind.Star | TokKind.Amp | TokKind.AmpAmp)
+                && !self.is_cxx_call_with_deref_arg(off)
+            {
+                1
+            } else {
+                0
+            }
             if spec.qualified_member_call_is_expr(
                 if saw_colon_colon { 1 } else { 0 },
                 if last_ident_is_td { 1 } else { 0 },
@@ -337,7 +348,15 @@ impl Parser {
                 si += 1
             }
             let bkey_full = join_scope_list(full_sc)
-            let keys List[Text] = [bkey_full, bkey_rel, b.name]
+            var keys List[Text] = [bkey_full, bkey_rel, b.name]
+            match self.typedef_base_class.get(bkey_full) {
+                Some(tb) => { keys.push(tb) }
+                None => {}
+            }
+            match self.typedef_base_class.get(b.name) {
+                Some(tb) => { keys.push(tb) }
+                None => {}
+            }
             var ki = 0
             while ki < len(keys) {
                 match self.owner_member_cxx_tags.get(keys[ki]) {
@@ -676,8 +695,13 @@ impl Parser {
         off = self.skip_opt_angle_lookahead(off + 1)
         var is_ctor = false
         var is_dtor = false
+        var is_conv_op = false
         while self.peek_at(off).kind == TokKind.ColonColon {
             off += 1
+            if self.peek_at(off).kind == TokKind.KwOperator {
+                is_conv_op = true
+                break
+            }
             if self.peek_at(off).kind == TokKind.Tilde && self.peek_at(off + 1).kind == TokKind.Ident
                 && self.peek_at(off + 2).kind == TokKind.LParen
             {
@@ -696,7 +720,7 @@ impl Parser {
                 return false
             }
         }
-        if !is_ctor && !is_dtor { return false }
+        if !is_ctor && !is_dtor && !is_conv_op { return false }
 
         let start_tok = self.peek()
         var is_ce = false
@@ -725,7 +749,11 @@ impl Parser {
             spec_targs = self.parse_template_arg_list()
         }
         var extra_scopes List[Text] = []
+        var conv_name = ""
         while self.match_tok(TokKind.ColonColon) {
+            if self.check(TokKind.KwOperator) {
+                break
+            }
             if self.match_tok(TokKind.Tilde) {
                 if self.check(TokKind.Ident) { discard self.advance() }
                 break
@@ -744,11 +772,34 @@ impl Parser {
                 break
             }
         }
-        self.push_out_of_line_owner_scope(owner)
+        var full_owner = owner
+        if len(extra_scopes) > 0 {
+            var qown = extra_scopes[0]
+            var qi = 1
+            while qi < len(extra_scopes) {
+                qown = f"{qown}::{extra_scopes[qi]}"
+                qi += 1
+            }
+            full_owner = f"{qown}::{owner}"
+        }
+        self.push_out_of_line_owner_scope(full_owner)
+        var conv_tid = -1
+        if is_conv_op {
+            let op_st = self.pos
+            conv_name = self.parse_cxx_operator_name()
+            let op_en = self.pos
+            if conv_name.starts_with("operator ") && op_en.raw() > op_st.raw() + 1 {
+                let d_n = len(self.diags.items)
+                self.pos = TokPos.from(op_st.raw() + 1)
+                let pt = self.parse_type_name()
+                if len(self.diags.items) == d_n && self.pos.raw() == op_en.raw() { conv_tid = pt }
+                self.pos = op_en
+            }
+        }
         let (params, is_var) = self.parse_param_list()
         var md = DeclNode.empty(DeclKind.Func, start_tok.file, start_tok.line, start_tok.col)
-        md.name = if is_ctor { "<ctor>" } else { "<dtor>" }
-        md.owner_record = owner
+        md.name = if is_conv_op { conv_name } else if is_ctor { "<ctor>" } else { "<dtor>" }
+        md.owner_record = full_owner
         var full_sc = self.scopes
         var ei = 0
         while ei < len(extra_scopes) {
@@ -756,7 +807,8 @@ impl Parser {
             ei += 1
         }
         md.scopes = append_scope(full_sc, owner)
-        md.type_id = self.unit.add_type(AstType.simple(AstTypeKind.Void))
+        md.type_id = if is_conv_op
+            && conv_tid >= 0 { conv_tid } else { self.unit.add_type(AstType.simple(AstTypeKind.Void)) }
         md.params = params
         md.is_variadic = is_var
         md.is_method = true
@@ -905,7 +957,13 @@ impl Parser {
             }
             let after_k = self.peek_at(after_mem).kind
             let inn_k = if after_k == TokKind.LParen { self.peek_at(after_mem + 1).kind } else { TokKind.Eof }
-            let inn_pr = if inn_k.match(TokKind.Star | TokKind.Amp | TokKind.AmpAmp) { 1 } else { 0 }
+            let inn_pr = if inn_k.match(TokKind.Star | TokKind.Amp | TokKind.AmpAmp)
+                && !self.is_cxx_call_with_deref_arg(after_mem)
+            {
+                1
+            } else {
+                0
+            }
             if spec.qualified_member_call_is_expr(
                 1,
                 mem_is_td,
@@ -1315,23 +1373,51 @@ impl Parser {
                 | TokKind.KwAuto | TokKind.KwDecltype | TokKind.KwTypename => true
             TokKind.ColonColon if self.opts.is_cxx => {
                 var off = s_off + 1
-                while self.peek_at(off).kind == TokKind.Ident && self.peek_at(off + 1).kind == TokKind.ColonColon {
-                    off += 2
+                var scs List[Text] = []
+                while self.peek_at(off).kind == TokKind.Ident {
+                    let next_off = self.skip_opt_angle_lookahead(off + 1)
+                    if self.peek_at(next_off).kind == TokKind.ColonColon {
+                        scs.push(self.peek_at(off).text)
+                        off = next_off + 1
+                        if self.peek_at(off).kind == TokKind.KwTemplate { off += 1 }
+                    } else {
+                        break
+                    }
                 }
-                self.peek_at(off).kind == TokKind.Ident && self.is_typedef_name(self.peek_at(off).text)
+                if self.peek_at(off).kind == TokKind.Ident {
+                    let tnm = self.peek_at(off).text
+                    self.is_qual_type_name(scs, tnm) || self.is_typedef_name(tnm)
+                        || self.is_alias_qual_type_member(scs, off)
+                } else {
+                    false
+                }
             }
             TokKind.Ident => {
-                if self.opts.is_cxx && self.peek_at(s_off + 1).kind == TokKind.ColonColon {
+                if self.opts.is_cxx && (self.peek_at(s_off + 1).kind == TokKind.ColonColon
+                    || (self.peek_at(s_off + 1).kind == TokKind.Lt
+                        && self.peek_at(self.skip_opt_angle_lookahead(s_off + 1)).kind == TokKind.ColonColon))
+                {
                     var off = s_off
-                    while self.peek_at(off).kind == TokKind.Ident && self.peek_at(off + 1).kind == TokKind.ColonColon {
-                        off += 2
+                    var scs List[Text] = []
+                    while self.peek_at(off).kind == TokKind.Ident {
+                        let next_off = self.skip_opt_angle_lookahead(off + 1)
+                        if self.peek_at(next_off).kind == TokKind.ColonColon {
+                            scs.push(self.peek_at(off).text)
+                            off = next_off + 1
+                            if self.peek_at(off).kind == TokKind.KwTemplate { off += 1 }
+                        } else {
+                            break
+                        }
                     }
                     if self.peek_at(off).kind == TokKind.Star {
                         return false
                     }
                     if self.peek_at(off).kind == TokKind.Ident {
                         let tnm = self.peek_at(off).text
-                        if self.is_typedef_name(tnm) || (self.opts.cxx_concepts && self.is_concept_name(tnm)) {
+                        if self.is_qual_type_name(scs, tnm) || self.is_typedef_name(tnm)
+                            || self.is_alias_qual_type_member(scs, off)
+                            || (self.opts.cxx_concepts && self.is_concept_name(tnm))
+                        {
                             return !self.looks_like_cxx_temp_ctor_after_type(off + 1)
                         }
                         return false

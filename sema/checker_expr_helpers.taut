@@ -64,7 +64,7 @@ impl CheckedUnit {
             }
             front.IntSuffix.None | front.IntSuffix.Long | front.IntSuffix.LLong
                 | front.IntSuffix.Size | front.IntSuffix.CharPlain | front.IntSuffix.ImagF64
-                | front.IntSuffix.ImagF32 => self.make_array(self.tys.ty_char, text_val.len() + 1)
+                | front.IntSuffix.ImagF32 | front.IntSuffix.Udl => self.make_array(self.tys.ty_char, text_val.len() + 1)
         }
     }
 
@@ -115,12 +115,7 @@ impl CheckedUnit {
                 }
             }
             front.ExprKind.Ident => self.infer_quick_ident_ty(expr_id, e.text_val)
-            front.ExprKind.ScopedIdent => {
-                match self.resolve_scoped_global_id(e.scopes, e.text_val) {
-                    Some(gid) => self.syms.globals[gid].type_id
-                    None => if expr_id < len(self.cxx.expr_types) { self.cxx.expr_types[expr_id] } else { self.tys.ty_int }
-                }
-            }
+            front.ExprKind.ScopedIdent => self.infer_quick_scoped_ident_ty(expr_id, e)
             front.ExprKind.Member => {
                 let cur_t = if expr_id < len(self.cxx.expr_types) { self.cxx.expr_types[expr_id] } else { -1 }
                 if cur_t >= 0 && cur_t != self.tys.ty_int { return cur_t }
@@ -234,11 +229,13 @@ impl CheckedUnit {
                         let dt = self.resolve_ast_type(e.template_args[0].type_id)
                         return self.make_ref(dt, true)
                     }
-                    if (ce.kind == front.ExprKind.Ident || ce.kind == front.ExprKind.ScopedIdent)
-                        && ce.text_val == "move" && len(e.args) == 1
-                    {
-                        let mt = self.infer_expr_type_quick(e.args[0])
-                        return self.make_ref(self.strip_ref(mt), true)
+                    if ce.kind == front.ExprKind.Ident || ce.kind == front.ExprKind.ScopedIdent {
+                        let qbt = self.infer_quick_builtin_call_ty(ce.text_val)
+                        if qbt >= 0 { return qbt }
+                        if ce.text_val == "move" && len(e.args) == 1 {
+                            let mt = self.infer_expr_type_quick(e.args[0])
+                            return self.make_ref(self.strip_ref(mt), true)
+                        }
                     }
                     if self.state.infer_quick_depth < 24 && ce.kind == front.ExprKind.Member {
                         let base_raw = self.infer_expr_type_quick(ce.a)
@@ -725,23 +722,8 @@ impl CheckedUnit {
     pure fn collect_visible_fn_cands(self, ctx CheckCtx, name Text) List[(Int, Int)] {
         var out List[(Int, Int)] = []
         var seen = collections.Set[Int].new()
-        // 1. Current namespace scopes
-        if len(ctx.fn_scopes) > 0 {
-            let ql = join_scopes(ctx.fn_scopes, name)
-            match self.syms.fn_overloads.get(ql) {
-                Some(lst) => {
-                    var i = 0
-                    while i < len(lst) {
-                        if !seen.contains(lst[i]) {
-                            seen.insert(lst[i])
-                            out.push((lst[i], 0))
-                        }
-                        i += 1
-                    }
-                }
-                None => {}
-            }
-        }
+        // 1. Current and enclosing namespace scopes (ISO C++ [basic.lookup.unqual] with innermost shadowing)
+        self.append_enclosing_ns_fn_cands(ctx.fn_scopes, name, seen, out)
         // 2. Implicit `this->method(...)` inside class methods (or lambdas capturing outer `this`)
         if ctx.cur_rec_id >= 0 {
             let eff_rid = self.effective_this_rec_id(ctx.cur_rec_id)
@@ -869,7 +851,9 @@ impl CheckedUnit {
     pub pure fn effective_this_rec_id(self, cur_rec_id Int) Int {
         if cur_rec_id >= 0 && cur_rec_id < len(self.syms.records) {
             let r = self.syms.records[cur_rec_id]
-            if r.is_lambda && r.enclosing_rec_id >= 0 && r.enclosing_rec_id < len(self.syms.records) {
+            if r.is_lambda && r.enclosing_rec_id >= 0 && r.enclosing_rec_id < len(self.syms.records)
+                && self.find_field(cur_rec_id, "__carve_outer_this").is_some()
+            {
                 return r.enclosing_rec_id
             }
         }
@@ -942,11 +926,13 @@ impl CheckedUnit {
         arg_tys List[Int],
         arg_lvals List[Bool],
         arg_xvals List[Bool],
+        this_is_const Bool,
         file Text,
         line Int,
         col Int
     ) Int {
-        if cur_rec_id < 0 { return -1 }
+        if cur_rec_id < 0 || cur_rec_id >= len(self.syms.records) { return -1 }
+        let eff_const = this_is_const && !self.syms.records[cur_rec_id].is_lambda
         let eff_rid = self.effective_this_rec_id(cur_rec_id)
         var rids List[Int] = [cur_rec_id]
         if eff_rid >= 0 && eff_rid != cur_rec_id { rids.push(eff_rid) }
@@ -954,13 +940,14 @@ impl CheckedUnit {
         while ri < len(rids) {
             let tm_key = f"{rids[ri]}:{name}"
             if self.tpl.template_methods.contains_key(tm_key) {
-                let tfid = self.instantiate_func_template(
+                let tfid = self.instantiate_func_template_cv(
                     self.tpl.template_methods.get(tm_key).unwrap_or([]),
                     rids[ri],
                     targs,
                     arg_tys,
                     arg_lvals,
                     arg_xvals,
+                    eff_const,
                     file,
                     line,
                     col

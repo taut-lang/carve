@@ -501,7 +501,9 @@ impl CheckedUnit {
             if at.is_init_list { return 1 }
             let d_c = if udc_depth < 0 { 0 } else if udc_depth > 4 { 4 } else { udc_depth }
             if spec.user_defined_conv_allowed(d_c) == 1 {
-                return self.rank_converting_ctor_conv(pt.rec_id, raw_at_id, arg_is_lval, arg_is_xval)
+                let ctor_r = self.rank_converting_ctor_conv(pt.rec_id, raw_at_id, arg_is_lval, arg_is_xval)
+                if ctor_r >= 0 { return ctor_r }
+                if at.rec_id >= 0 { return self.rank_conv_op_conv(at.rec_id, pt.rec_id) }
             }
             return -1
         }
@@ -755,8 +757,43 @@ impl CheckedUnit {
     /// Enforces `override`, `final`, and pure virtual (`= 0`) abstract class rules.
     pub pure fn build_class_vtable_and_specials(inout self, rid Int) {
         if rid < 0 || rid >= len(self.syms.records) { return }
+        if self.state.in_pass1_types || self.state.in_pass2_funcs || self.tpl.template_depth.raw() > 1 {
+            self.state.pending_vtable_rids.push(rid)
+            return
+        }
+        let rec0 = self.syms.records[rid]
+        if !rec0.is_complete || rec0.is_union || !rec0.vtable_sym.is_empty() { return }
+        // Guard against any recursive base cycles before recursing into base vtables!
+        var r_mark = self.syms.records[rid]
+        r_mark.vtable_sym = "__carve_vtable_in_progress"
+        self.syms.records[rid] = r_mark
+
+        // Ensure all complete non-union direct & virtual base classes have their vtables built FIRST
+        // (essential when a derived class template is instantiated in Pass 2 before Pass 2.5 visits non-template bases!).
+        var pre_bi = 0
+        while pre_bi < len(rec0.bases) {
+            let brid = rec0.bases[pre_bi].base_rec_id
+            if brid >= 0 && brid != rid && brid < len(self.syms.records)
+                && self.syms.records[brid].is_complete && !self.syms.records[brid].is_union
+                && self.syms.records[brid].vtable_sym.is_empty()
+            {
+                self.build_class_vtable_and_specials(brid)
+            }
+            pre_bi += 1
+        }
+        var pre_vbi = 0
+        while pre_vbi < len(rec0.vbases) {
+            let vbrid = rec0.vbases[pre_vbi].base_rec_id
+            if vbrid >= 0 && vbrid != rid && vbrid < len(self.syms.records)
+                && self.syms.records[vbrid].is_complete && !self.syms.records[vbrid].is_union
+                && self.syms.records[vbrid].vtable_sym.is_empty()
+            {
+                self.build_class_vtable_and_specials(vbrid)
+            }
+            pre_vbi += 1
+        }
         let rec = self.syms.records[rid]
-        if !rec.is_complete || rec.is_union { return }
+        if !rec.vtable_sym.is_empty() && rec.vtable_sym != "__carve_vtable_in_progress" { return }
 
         // Set Itanium vtable & RTTI symbol names for EVERY complete C++ class/struct
         var qparts = rec.scopes
@@ -1254,4 +1291,89 @@ pure fn collect_idents_in_stmt(u front.AstUnit, sid Int, inout out List[Text], i
         collect_idents_in_expr(u, s.decls[d].init_expr, out, seen)
         d += 1
     }
+}
+
+impl CheckedUnit {
+    pub pure fn drain_pending_vtables(inout self) {
+        if self.state.in_pass1_types || self.state.in_pass2_funcs || self.tpl.template_depth.raw() > 0 {
+            return
+        }
+        var i = 0
+        while i < len(self.state.pending_vtable_rids) {
+            let prid = self.state.pending_vtable_rids[i]
+            self.build_class_vtable_and_specials(prid)
+            i += 1
+        }
+        self.state.pending_vtable_rids = []
+    }
+
+    /// ISO C++ `[temp.expl.spec]`: matches explicit specialization `cand.spec_targs` against
+    /// `key_codes`, automatically filling omitted trailing default arguments from `prim_tparams`.
+    pub pure fn explicit_spec_matches_key_codes(
+        inout self,
+        cand front.DeclNode,
+        prim_tparams List[front.TemplateParam],
+        key_codes List[Text]
+    ) Bool {
+        if !cand.is_template_spec || len(cand.template_params) != 0 || len(cand.spec_targs) > len(key_codes) {
+            return false
+        }
+        let prev_sc = self.state.cur_eval_scopes
+        self.state.cur_eval_scopes = cand.scopes
+        var match_all = true
+        var k = 0
+        while k < len(cand.spec_targs) {
+            let st = cand.spec_targs[k]
+            var arg_ok = 1
+            let scode = if st.is_type {
+                let resolved = self.resolve_ast_type(st.type_id)
+                arg_ok = self.spec_targ_type_resolved_ok(st.type_id, resolved)
+                self.mangle_tpl_type_arg(resolved)
+            } else {
+                let cv = self.eval_const_int(st.expr_id, collections.Map[Text, Int].new()).unwrap_or(0)
+                abi.mangle_nontype_int_arg(cv)
+            }
+            if spec.explicit_spec_arg_matches(arg_ok, if scode == key_codes[k] { 1 } else { 0 }) == 0 {
+                match_all = false
+                break
+            }
+            k += 1
+        }
+        while match_all && k < len(key_codes) {
+            if k >= len(prim_tparams) {
+                match_all = false
+                break
+            }
+            let ptp = prim_tparams[k]
+            if ptp.is_type && ptp.default_ty >= 0 {
+                let resolved = self.resolve_ast_type(ptp.default_ty)
+                let scode = self.mangle_tpl_type_arg(resolved)
+                if scode != key_codes[k] { match_all = false }
+            } else if !ptp.is_type && ptp.default_expr >= 0 {
+                let cv = self.eval_const_int(ptp.default_expr, collections.Map[Text, Int].new()).unwrap_or(0)
+                if abi.mangle_nontype_int_arg(cv) != key_codes[k] { match_all = false }
+            } else {
+                match_all = false
+            }
+            k += 1
+        }
+        self.state.cur_eval_scopes = prev_sc
+        match_all
+    }
+}
+
+pure fn replace_colons_dunder(s Text) Text {
+    var out = ""
+    let n = s.len()
+    var i = 0
+    while i < n {
+        if i + 1 < n && s.byte_at(i) == 58 && s.byte_at(i + 1) == 58 {
+            out = f"{out}__"
+            i += 2
+        } else {
+            out = f"{out}{s[i..i + 1]}"
+            i += 1
+        }
+    }
+    out
 }

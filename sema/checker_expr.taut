@@ -40,10 +40,7 @@ impl CheckedUnit {
             }
             front.ExprKind.Ident => {
                 if self.opts.cxx_concepts && len(e.template_args) > 0 && self.is_concept_ref_name(e.text_val, []) {
-                    let ok = self.eval_concept_id(e.text_val, [], e.template_args)
-                    self.cxx.expr_const_bool.set(expr_id, if ok { 1 } else { 0 })
-                    self.cxx.expr_types[expr_id] = self.tys.ty_bool
-                    return self.tys.ty_bool
+                    return self.check_concept_or_var_tpl_expr(expr_id, e.text_val, [], e.template_args)
                 }
                 match ctx.lookup_mark_used(e.text_val) {
                     Some(lv) => self.strip_ref(lv.type_id)
@@ -114,7 +111,14 @@ impl CheckedUnit {
                             if found_ty >= 0 {
                                 found_ty
                             } else if len(self.collect_visible_tpl_fns(ctx, e.text_val)) > 0 {
-                                self.tys.ty_int
+                                self.try_instantiate_tpl_fn_value(
+                                    expr_id,
+                                    self.collect_visible_tpl_fns(ctx, e.text_val),
+                                    e.template_args,
+                                    e.file,
+                                    e.line,
+                                    e.col
+                                )
                             } else {
                                 self.diags.error(
                                     "E_SEMA_UNDEF",
@@ -132,13 +136,10 @@ impl CheckedUnit {
             front.ExprKind.ScopedIdent => {
                 if self.opts.cxx_concepts && len(e.template_args) > 0
                     && self.is_concept_ref_name(e.text_val, e.scopes) {
-                    let ok = self.eval_concept_id(e.text_val, e.scopes, e.template_args)
-                    self.cxx.expr_const_bool.set(expr_id, if ok { 1 } else { 0 })
-                    self.cxx.expr_types[expr_id] = self.tys.ty_bool
-                    return self.tys.ty_bool
+                    return self.check_concept_or_var_tpl_expr(expr_id, e.text_val, e.scopes, e.template_args)
                 }
                 var eff_scopes = e.scopes
-                if len(e.template_args) > 0 && len(e.scopes) >= 1 {
+                if (len(e.template_args) > 0 || e.int_val == 1) && len(e.scopes) >= 1 {
                     let tpl_name = e.scopes[len(e.scopes) - 1]
                     let ts_ty = self.instantiate_template_spec_type(tpl_name, e.template_args, e.file, e.line, e.col)
                     let trid = self.type_of(ts_ty).rec_id
@@ -213,7 +214,8 @@ impl CheckedUnit {
                                     if self.tpl.template_funcs.contains_key(qn)
                                         && len(self.filter_qualified_tpl_cands(self.tpl.template_funcs.get(qn).unwrap_or([]))) > 0
                                     {
-                                        found_ty = self.tys.ty_int
+                                        let qcands = self.filter_qualified_tpl_cands(self.tpl.template_funcs.get(qn).unwrap_or([]))
+                                        found_ty = if e.int_val == 0 { self.try_instantiate_tpl_fn_value(expr_id, qcands, e.template_args, e.file, e.line, e.col) } else { self.tys.ty_int }
                                         found_scopes = cand_scopes[ci]
                                     } else if len(cand_scopes[ci]) >= 1 {
                                         match self.resolve_record_from_scope_path(cand_scopes[ci]) {
@@ -281,7 +283,20 @@ impl CheckedUnit {
                     }
                     let is_post = if e.op == "++post" || e.op == "--post" { 1 } else { 0 }
                     let is_unary_op = spec.postfix_incdec_takes_dummy_int(is_post) == 0
-                    let (op_fid, is_mem) = self.resolve_operator_overload(op_nm, sub, self.tys.ty_int, self.is_lvalue_expr(e.a), false, false, is_unary_op)
+                    let (op_fid0, is_mem0) = self.resolve_operator_overload(op_nm, sub, self.tys.ty_int, self.is_lvalue_expr(e.a), false, false, is_unary_op)
+                    let (op_fid, is_mem) = if op_fid0 >= 0 {
+                        (op_fid0, is_mem0)
+                    } else {
+                        self.try_resolve_template_unary_op(
+                            op_nm,
+                            sub,
+                            self.is_lvalue_expr(e.a),
+                            is_unary_op,
+                            e.file,
+                            e.line,
+                            e.col
+                        )
+                    }
                     if op_fid >= 0 {
                         if self.syms.funcs[op_fid].is_deleted {
                             self.diags.error(
@@ -429,7 +444,23 @@ impl CheckedUnit {
                 let rt = self.check_expr(ctx, e.b)
                 if self.opts.is_cxx && self.is_aggregate(lt) {
                     let op_nm = f"operator{e.op}"
-                    let (op_fid, is_mem) = self.resolve_operator_overload(op_nm, lt, rt, true, self.is_lvalue_expr(e.b), self.is_xvalue_expr(e.b), false)
+                    let (op_fid0, is_mem0) = self.resolve_operator_overload(op_nm, lt, rt, true, self.is_lvalue_expr(e.b), self.is_xvalue_expr(e.b), false)
+                    let (op_fid, is_mem) = if op_fid0 >= 0
+                        || (e.op == "=" && self.types_equal_unqual(lt, self.strip_ref(rt))) {
+                        (op_fid0, is_mem0)
+                    } else {
+                        self.try_resolve_template_binary_op(
+                            op_nm,
+                            lt,
+                            rt,
+                            true,
+                            self.is_lvalue_expr(e.b),
+                            self.is_xvalue_expr(e.b),
+                            e.file,
+                            e.line,
+                            e.col
+                        )
+                    }
                     if op_fid >= 0 {
                         if self.syms.funcs[op_fid].is_deleted {
                             self.diags.error(
@@ -642,13 +673,14 @@ impl CheckedUnit {
                         // Try member function template first if explicit template args given (including inherited base templates!)
                         let (tm_all_cands, tm_owner) = self.collect_template_methods_with_bases(target_rid, mname)
                         if len(e.template_args) > 0 && len(tm_all_cands) > 0 {
-                            resolved_fid = self.instantiate_func_template(
+                            resolved_fid = self.instantiate_func_template_cv(
                                 tm_all_cands,
                                 tm_owner,
                                 e.template_args,
                                 arg_tys,
                                 arg_lvals,
                                 arg_xvals,
+                                rec_t.is_const,
                                 e.file,
                                 e.line,
                                 e.col
@@ -689,13 +721,14 @@ impl CheckedUnit {
                                 0
                             }
                             if resolved_fid < 0 || tpl_score < best_ord_score {
-                                let tfid = self.instantiate_func_template(
+                                let tfid = self.instantiate_func_template_cv(
                                     tm_all_cands,
                                     tm_owner,
                                     e.template_args,
                                     arg_tys,
                                     arg_lvals,
                                     arg_xvals,
+                                    rec_t.is_const,
                                     e.file,
                                     e.line,
                                     e.col
@@ -857,6 +890,7 @@ impl CheckedUnit {
                                 arg_tys,
                                 arg_lvals,
                                 arg_xvals,
+                                ctx.cur_is_const_meth,
                                 e.file,
                                 e.line,
                                 e.col
@@ -1128,6 +1162,11 @@ impl CheckedUnit {
                 let callee_raw = self.check_expr(ctx, e.a)
                 let callee_ty_id = self.strip_ref(callee_raw)
                 let callee_ty = self.type_of(callee_ty_id)
+                if self.tpl.in_sfinae_probe && ce.kind == front.ExprKind.Ident
+                    && ctx.vars.get(ce.text_val).is_none() && callee_ty.kind == SemaTypeKind.Func
+                {
+                    self.tpl.sfinae_failed = true
+                }
                 if self.opts.is_cxx && callee_ty.rec_id >= 0 {
                     let rid = callee_ty.rec_id
                     let mcands = self.collect_method_candidates(rid, "operator()")
@@ -1331,59 +1370,7 @@ impl CheckedUnit {
             }
             front.ExprKind.TypeidType | front.ExprKind.TypeidExpr => self.check_cxx_typeid(ctx, expr_id)
             front.ExprKind.DynamicCast => self.check_cxx_dynamic_cast(ctx, expr_id)
-            front.ExprKind.NewExpr => {
-                let elem_ty = self.resolve_ast_type(e.type_id)
-                if e.a >= 0 { discard self.check_expr(ctx, e.a) }
-                if e.b >= 0 { discard self.check_expr(ctx, e.b) }
-                var arg_tys List[Int] = []
-                var arg_lvals List[Bool] = []
-                var arg_xvals List[Bool] = []
-                var ai = 0
-                while ai < len(e.args) {
-                    arg_tys.push(self.check_expr(ctx, e.args[ai]))
-                    arg_lvals.push(self.is_lvalue_expr(e.args[ai]))
-                    arg_xvals.push(self.is_xvalue_expr(e.args[ai]))
-                    ai += 1
-                }
-                let et = self.type_of(elem_ty)
-                if et.rec_id >= 0 && et.rec_id < len(self.syms.records) {
-                    let rec = self.syms.records[et.rec_id]
-                    if rec.is_abstract {
-                        self.diags.error(
-                            "E_CXX_ABSTRACT",
-                            e.file,
-                            e.line,
-                            e.col,
-                            f"cannot allocate abstract class `{rec.name}` with `new`"
-                        )
-                    }
-                    if len(rec.ctor_ids) > 0 || self.tpl.template_methods.contains_key(f"{et.rec_id}:<ctor>") {
-                        let cfid = self.resolve_ctor_overload(
-                            et.rec_id,
-                            arg_tys,
-                            arg_lvals,
-                            arg_xvals,
-                            false,
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                        if cfid >= 0 {
-                            if self.syms.funcs[cfid].is_deleted {
-                                self.diags.error(
-                                    "E_CXX_DELETED_FN",
-                                    e.file,
-                                    e.line,
-                                    e.col,
-                                    f"call to deleted constructor of `{rec.name}`"
-                                )
-                            }
-                            self.cxx.expr_new_ctor.set(expr_id, cfid)
-                        }
-                    }
-                }
-                self.make_ptr(elem_ty)
-            }
+            front.ExprKind.NewExpr => self.check_new_expr(ctx, expr_id)
             front.ExprKind.DeleteExpr => {
                 let del_ty = self.check_expr(ctx, e.a)
                 let pt = self.type_of(self.strip_ref(del_ty))

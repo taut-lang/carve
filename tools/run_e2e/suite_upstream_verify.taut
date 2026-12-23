@@ -1,0 +1,344 @@
+// tools/run_e2e/suite_upstream_verify.taut — Upstream `libc++` Runtime/Header Depth,
+// Multi-TU C17 & C++23 Real-World Workloads & Deep Struct/N-D/Pointer-Slice `--verify-c` E2E Suite
+//
+// Verifies:
+//   - Multi-TU ISO C17 B+Tree + WAL CRC32C storage engine (`rw09_btree_wal_engine`: 3 separate `-c` TUs
+//     + native link, bit-exact vs `cc -std=c17 -O2` + Win64 PE-COFF `.obj` cross-compilation).
+//   - ISO C++20/23 DAG graph scheduler (`rw09_cxx20_23_graph_scheduler.cpp`: UDL `operator""if`,
+//     brace-designated inits, conversion-op overload resolution, out-of-line nested class template
+//     methods & conversion ops, pointer-based `__atomic_*`, diamond virtual-base RAII `live == 0`,
+//     bit-exact vs `c++ -std=c++23 -O2` + Win64 PE-COFF `.obj` cross-compilation).
+//   - 30 newly-passing unmodified upstream LLVM `libc++` C++20 headers + 3 C++23 headers (`<flat_map>`,
+//     `<flat_set>`, `<print>`) under `-stdlib=libc++ -fsyntax-only` (host-guarded).
+//   - 2 new unmodified upstream LLVM `libc++` native runtime parity suites (`libcxx_containers_runtime.cpp`
+//     & `libcxx_atomic_complex_runtime.cpp`), bit-exact vs host `c++ -stdlib=libc++ -std=c++20 -O2`.
+//   - Deep `--verify-c` Z3 proofs & fail-closed refutations (`vc16`–`vc29`): struct field access,
+//     2D/3D nested arrays (`ub_array_oob` / `ub_signed_overflow`), and C++26 P2900 pointer-arithmetic /
+//     slice-length contracts (`ub_null_deref [p=nullptr]` / `ub_array_oob`).
+
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.time
+
+impl Runner {
+    fn run_rw09_c_multitu_btree_wal(inout self) {
+        let t0 = time.monotonic_ns()
+        let dir = "tests/c_realworld/rw09_btree_wal_engine"
+        let srcs List[Text] = [
+            f"{dir}/wal_codec.c",
+            f"{dir}/btree.c",
+            f"{dir}/main.c",
+        ]
+        let objs List[Text] = [
+            f"{self.out_dir}/rw09_wal{obj_suffix()}",
+            f"{self.out_dir}/rw09_btree{obj_suffix()}",
+            f"{self.out_dir}/rw09_main{obj_suffix()}",
+        ]
+        let out_exe = f"{self.out_dir}/rw09_btree_wal_engine{exe_suffix()}"
+        var i = 0
+        while i < len(srcs) {
+            let co = process.Process.spawn_capture(
+                self.carve_bin,
+                ["-std=c17", "-O2", "-I", dir, "-c", srcs[i], "-o", objs[i]]
+            )
+            if !co.is_ok() {
+                io.eprintln(f"FAIL [RW09-C-OBJ] {srcs[i]}:\n{co.stderr}")
+                self.failed += 1
+                return
+            }
+            i += 1
+        }
+        let lk = process.Process.spawn_capture(
+            self.carve_bin,
+            [objs[0], objs[1], objs[2], "-o", out_exe]
+        )
+        i = 0
+        while i < len(objs) {
+            discard fs.remove_file(objs[i])
+            i += 1
+        }
+        if !lk.is_ok() {
+            io.eprintln(f"FAIL [RW09-C-LINK]:\n{lk.stderr}")
+            self.failed += 1
+            return
+        }
+        let rr = process.Process.spawn_capture(out_exe, [])
+        discard fs.remove_file(out_exe)
+        let carve_out = rr.stdout.trim()
+        let expected = "rw09_c:keys=138,h=4,sp=50,eq=1,crc=bf9d974f,wal=206/0,corrupt=1,scan=35/66921,probe=0:0,inv=1"
+        if !rr.is_ok() || carve_out != expected {
+            io.eprintln(f"FAIL [RW09-C-RUN] (exit={rr.exit_code}): expected `{expected}`, got `{carve_out}`")
+            self.failed += 1
+            return
+        }
+        var diff_tag = ""
+        if exe_suffix().is_empty() {
+            let ref_exe = f"{self.out_dir}/rw09_btree_cc_ref"
+            let cc = process.Process.spawn_capture(
+                "cc",
+                ["-std=c17", "-O2", "-I", dir, srcs[0], srcs[1], srcs[2], "-o", ref_exe]
+            )
+            if cc.is_ok() {
+                let ref_r = process.Process.spawn_capture(ref_exe, [])
+                discard fs.remove_file(ref_exe)
+                if !ref_r.is_ok() || ref_r.stdout.trim() != carve_out {
+                    io.eprintln(f"FAIL [RW09-C-DIFF]: carve=`{carve_out}` vs cc=`{ref_r.stdout.trim()}`")
+                    self.failed += 1
+                    return
+                }
+                diff_tag = " [3-TU -c + link == cc -O2]"
+            }
+        }
+        let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+        io.println(f"PASS rw09_btree_wal_engine ({dt_ms:.1f}ms){diff_tag} {carve_out}")
+        self.passed += 1
+    }
+
+    fn run_win64_rw09_xcompile(inout self) {
+        let t0 = time.monotonic_ns()
+        let dir = "tests/c_realworld/rw09_btree_wal_engine"
+        let obj_c = f"{self.out_dir}/win64_rw09_btree.obj"
+        let obj_cxx = f"{self.out_dir}/win64_rw09_cxx.obj"
+        let r_c = process.Process.spawn_capture(
+            self.carve_bin,
+            ["--target", "windows-x86_64", "-std=c17", "-O2", "-I", dir, "-c", f"{dir}/btree.c", "-o", obj_c]
+        )
+        let r_cxx = process.Process.spawn_capture(
+            self.carvexx_bin,
+            ["--target", "windows-x86_64", "-std=c++23", "-O2", "-c", "tests/cxx_realworld/rw09_cxx20_23_graph_scheduler.cpp", "-o", obj_cxx]
+        )
+        let sz_c = fs.read_bytes(obj_c).unwrap_or(Bytes.new(0)).len()
+        let sz_cxx = fs.read_bytes(obj_cxx).unwrap_or(Bytes.new(0)).len()
+        discard fs.remove_file(obj_c)
+        discard fs.remove_file(obj_cxx)
+        if !r_c.is_ok() || !r_cxx.is_ok() || sz_c < 512 || sz_cxx < 512 {
+            io.eprintln(f"FAIL [WIN64-RW09]: c={r_c.is_ok()}({sz_c}B) cxx={r_cxx.is_ok()}({sz_cxx}B)\n{r_c.stderr}\n{r_cxx.stderr}")
+            self.failed += 1
+            return
+        }
+        let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+        io.println(f"PASS win64_pecoff_rw09_c_and_cxx23_xcompile ({dt_ms:.1f}ms) [C .obj={sz_c}B, C++23 .obj={sz_cxx}B]")
+        self.passed += 1
+    }
+
+    fn run_upstream_libcxx_ext33_headers(inout self) {
+        let t0 = time.monotonic_ns()
+        let v1_dir = find_host_libcxx_v1()
+        if v1_dir.is_empty() || !exe_suffix().is_empty() {
+            let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+            io.println(f"PASS upstream_libcxx_ext33_headers ({dt_ms:.1f}ms) [no host LLVM libc++ v1; skipped]")
+            self.passed += 1
+            return
+        }
+        let cxx20_hdrs List[Text] = [
+            "any",
+            "atomic",
+            "codecvt",
+            "complex",
+            "condition_variable",
+            "coroutine",
+            "filesystem",
+            "format",
+            "fstream",
+            "future",
+            "iomanip",
+            "ios",
+            "iostream",
+            "istream",
+            "latch",
+            "locale",
+            "memory_resource",
+            "ostream",
+            "print",
+            "random",
+            "regex",
+            "semaphore",
+            "source_location",
+            "sstream",
+            "stop_token",
+            "streambuf",
+            "strstream",
+            "syncstream",
+            "thread",
+            "valarray",
+        ]
+        var i = 0
+        while i < len(cxx20_hdrs) {
+            let h = cxx20_hdrs[i]
+            let tmp = f"{self.out_dir}/libcxx20_ext_{h}.cpp"
+            discard fs.write(tmp, f"#include <{h}>\nint main() {{ return 0; }}\n")
+            let cr = process.Process.spawn_capture(
+                self.carvexx_bin,
+                ["-stdlib=libc++", "-isystem", v1_dir, "-std=c++20", "-fsyntax-only", tmp]
+            )
+            discard fs.remove_file(tmp)
+            if !cr.is_ok() {
+                io.eprintln(f"FAIL [LIBCXX20-EXT-HDR] <{h}>:\n{cr.stderr}")
+                self.failed += 1
+                return
+            }
+            i += 1
+        }
+        let cxx23_hdrs List[Text] = ["flat_map", "flat_set", "print"]
+        i = 0
+        while i < len(cxx23_hdrs) {
+            let h = cxx23_hdrs[i]
+            let tmp = f"{self.out_dir}/libcxx23_ext_{h}.cpp"
+            discard fs.write(tmp, f"#include <{h}>\nint main() {{ return 0; }}\n")
+            let cr = process.Process.spawn_capture(
+                self.carvexx_bin,
+                ["-stdlib=libc++", "-isystem", v1_dir, "-std=c++23", "-fsyntax-only", tmp]
+            )
+            discard fs.remove_file(tmp)
+            if !cr.is_ok() {
+                io.eprintln(f"FAIL [LIBCXX23-EXT-HDR] <{h}>:\n{cr.stderr}")
+                self.failed += 1
+                return
+            }
+            i += 1
+        }
+        let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+        io.println(f"PASS upstream_libcxx_ext33_headers ({dt_ms:.1f}ms) [30 C++20 + 3 C++23 unmodified upstream libc++ headers OK]")
+        self.passed += 1
+    }
+
+    pub fn run_upstream_and_verify_depth_suite(inout self) {
+        self.run_rw09_c_multitu_btree_wal()
+        self.run_cxx23_realworld_diff(
+            "rw09_cxx20_23_graph_scheduler",
+            "tests/cxx_realworld/rw09_cxx20_23_graph_scheduler.cpp",
+            "rw09_cxx:udl=10,4|conv=60,30|cell=89,23|sb=17|dag=-855755776,143|atom=10,10,1,99|vb=100,0,1"
+        )
+        self.run_win64_rw09_xcompile()
+        self.run_upstream_libcxx_ext33_headers()
+        self.run_upstream_libcxx_case(
+            "upstream_libcxx_containers_runtime",
+            "tests/cxx_conformance/libcxx_containers_runtime.cpp",
+            "containers:10203040,1050,1,0|4,25,2050711|25,16,3|42,29,15|75,13"
+        )
+        self.run_upstream_libcxx_case(
+            "upstream_libcxx_atomic_complex_runtime",
+            "tests/cxx_conformance/libcxx_atomic_complex_runtime.cpp",
+            "ext:11,-2,5,2,5|42,0|-7,99|3,31|3141,48291,48291|10,25,1,77|0,1,0"
+        )
+
+        let has_z3 = process.Process.spawn_capture("z3", ["--version"]).is_ok()
+        if exe_suffix().is_empty() || has_z3 {
+            self.run_verify_c_case(
+                "vc16_struct_multidim_4_proved",
+                ["--verify-c", "-std=c17", "tests/verify_c/struct_multidim_bounds.c"],
+                true,
+                "Summary: proved=4, refuted=0, unknown=0, unsupported=0",
+                "safe_mat3_trace (ok)"
+            )
+            self.run_verify_c_case(
+                "vc17_struct_rect_perimeter_contract_proved",
+                [
+                    "--verify-c",
+                    "-std=c17",
+                    "--fn",
+                    "safe_rect_perimeter",
+                    "--contract",
+                    "result >= 0 && result <= 40000",
+                    "tests/verify_c/struct_multidim_bounds.c",
+                ],
+                true,
+                "safe_rect_perimeter (ok)",
+                "Summary: proved=1, refuted=0, unknown=0, unsupported=0"
+            )
+            self.run_verify_c_case(
+                "vc18_struct_mat3_trace_contract_proved",
+                [
+                    "--verify-c",
+                    "-std=c17",
+                    "--fn",
+                    "safe_mat3_trace",
+                    "--contract",
+                    "result >= 0 && result <= 303",
+                    "tests/verify_c/struct_multidim_bounds.c",
+                ],
+                true,
+                "safe_mat3_trace (ok)",
+                "Summary: proved=1, refuted=0, unknown=0, unsupported=0"
+            )
+            self.run_verify_c_case(
+                "vc19_mat_row_oob_refuted",
+                ["--verify-c", "-std=c17", "--fn", "buggy_mat_row_oob", "tests/verify_c/struct_multidim_negatives.c"],
+                false,
+                "buggy_mat_row_oob (ub_array_oob)",
+                "Summary: proved=0, refuted=1, unknown=0, unsupported=0"
+            )
+            self.run_verify_c_case(
+                "vc20_mat_col_oob_refuted",
+                ["--verify-c", "-std=c17", "--fn", "buggy_mat_col_oob", "tests/verify_c/struct_multidim_negatives.c"],
+                false,
+                "buggy_mat_col_oob (ub_array_oob)",
+                "Summary: proved=0, refuted=1, unknown=0, unsupported=0"
+            )
+            self.run_verify_c_case(
+                "vc21_struct_arr_oob_refuted",
+                ["--verify-c", "-std=c17", "--fn", "buggy_struct_arr_oob", "tests/verify_c/struct_multidim_negatives.c"],
+                false,
+                "buggy_struct_arr_oob (ub_array_oob)",
+                "Summary: proved=0, refuted=1, unknown=0, unsupported=0"
+            )
+            self.run_verify_c_case(
+                "vc22_struct_field_ovf_refuted",
+                ["--verify-c", "-std=c17", "--fn", "buggy_struct_field_ovf", "tests/verify_c/struct_multidim_negatives.c"],
+                false,
+                "buggy_struct_field_ovf (ub_signed_overflow)",
+                "Summary: proved=0, refuted=1, unknown=0, unsupported=0"
+            )
+            self.run_verify_cxx_case(
+                "vc23_ptr_slice_get_proved",
+                ["--verify-c", "-std=c++26", "--fn", "slice_get_ok", "tests/verify_c/ptr_slice_contracts.cpp"],
+                true,
+                "slice_get_ok (ok)",
+                "Summary: proved=1, refuted=0, unknown=0, unsupported=0"
+            )
+            self.run_verify_cxx_case(
+                "vc24_ptr_slice_tail_last_proved",
+                ["--verify-c", "-std=c++26", "--fn", "slice_tail_last_ok", "tests/verify_c/ptr_slice_contracts.cpp"],
+                true,
+                "slice_tail_last_ok (ok)",
+                "Summary: proved=1, refuted=0, unknown=0, unsupported=0"
+            )
+            self.run_verify_cxx_case(
+                "vc25_ptr_slice_write_read_post_proved",
+                ["--verify-c", "-std=c++26", "--fn", "slice_write_read_ok", "tests/verify_c/ptr_slice_contracts.cpp"],
+                true,
+                "slice_write_read_ok (ok)",
+                "Summary: proved=1, refuted=0, unknown=0, unsupported=0"
+            )
+            self.run_verify_cxx_case(
+                "vc26_ptr_slice_runtime_null_guard_proved",
+                ["--verify-c", "-std=c++26", "--fn", "slice_runtime_null_guard_ok", "tests/verify_c/ptr_slice_contracts.cpp"],
+                true,
+                "slice_runtime_null_guard_ok (ok)",
+                "Summary: proved=1, refuted=0, unknown=0, unsupported=0"
+            )
+            self.run_verify_cxx_case(
+                "vc27_ptr_slice_missing_null_refuted",
+                ["--verify-c", "-std=c++26", "--fn", "slice_missing_null_bad", "tests/verify_c/ptr_slice_contracts.cpp"],
+                false,
+                "slice_missing_null_bad (ub_null_deref)",
+                "p=nullptr"
+            )
+            self.run_verify_cxx_case(
+                "vc28_ptr_slice_neg_offset_refuted",
+                ["--verify-c", "-std=c++26", "--fn", "slice_neg_offset_bad", "tests/verify_c/ptr_slice_contracts.cpp"],
+                false,
+                "slice_neg_offset_bad (ub_array_oob)",
+                "Summary: proved=0, refuted=1, unknown=0, unsupported=0"
+            )
+            self.run_verify_cxx_case(
+                "vc29_ptr_slice_oob_arith_refuted",
+                ["--verify-c", "-std=c++26", "--fn", "slice_oob_ptr_arith_bad", "tests/verify_c/ptr_slice_contracts.cpp"],
+                false,
+                "slice_oob_ptr_arith_bad (ub_array_oob)",
+                "Summary: proved=0, refuted=1, unknown=0, unsupported=0"
+            )
+        }
+    }
+}

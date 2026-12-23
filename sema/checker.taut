@@ -351,7 +351,10 @@ impl CheckedUnit {
                             match self.lookup_member_tpl_alias_with_bases(bt.rec_id, at.tag_name, 0) {
                                 Some(mak) => {
                                     let mfn = self.unit.filename
+                                    let prev_mtpl_orid = self.state.cur_owner_rec_id
+                                    self.state.cur_owner_rec_id = RecordId.from(bt.rec_id)
                                     m_res = self.instantiate_template_spec_type(mak, at.template_args, mfn, 1, 1)
+                                    self.state.cur_owner_rec_id = prev_mtpl_orid
                                 }
                                 None => {
                                     match self.tpl.member_tpl_classes.get(f"{bt.rec_id}:{at.tag_name}") {
@@ -468,13 +471,8 @@ impl CheckedUnit {
                 self.add_type(rt)
             }
             front.AstTypeKind.EnumRef => {
-                match self.syms.enum_by_name.get(at.tag_name) {
-                    Some(eid) => {
-                        let en = self.syms.enums[eid]
-                        var et = SemaType.new(SemaTypeKind.Enum, en.size, en.align, en.is_signed)
-                        et.enum_id = eid
-                        self.add_type(et)
-                    }
+                match self.resolve_scoped_enum(at.scopes, at.tag_name) {
+                    Some(eid) => self.make_enum_sema_type(eid)
                     None => self.tys.ty_int
                 }
             }
@@ -515,13 +513,8 @@ impl CheckedUnit {
                         None => {
                             match self.resolve_scoped_record(at.scopes, at.tag_name) {
                                 Some(rid) => self.make_record_sema_type(rid)
-                                None => match self.syms.enum_by_name.get(at.tag_name) {
-                                    Some(eid) => {
-                                        let en = self.syms.enums[eid]
-                                        var et = SemaType.new(SemaTypeKind.Enum, en.size, en.align, en.is_signed)
-                                        et.enum_id = eid
-                                        self.add_type(et)
-                                    }
+                                None => match self.resolve_scoped_enum(at.scopes, at.tag_name) {
+                                    Some(eid) => self.make_enum_sema_type(eid)
                                     None => self.tys.ty_int
                                 }
                             }
@@ -1034,6 +1027,7 @@ impl CheckedUnit {
                     ud.is_method = false
                     self.unit.decls[di] = ud
                 }
+                self.merge_func_tpl_defaults(di, lst)
                 lst.push(di)
                 self.tpl.template_methods.set(mkey, lst)
                 if is_static_mem {
@@ -1045,6 +1039,7 @@ impl CheckedUnit {
             } else {
                 let qn = join_scopes(d.scopes, d.name)
                 var lst = self.tpl.template_funcs.get(qn).unwrap_or([])
+                self.merge_func_tpl_defaults(di, lst)
                 lst.push(di)
                 self.tpl.template_funcs.set(qn, lst)
                 if len(d.scopes) == 0 && qn != d.name {
@@ -1062,7 +1057,9 @@ impl CheckedUnit {
             owner_rid = self.resolve_func_owner_record(d, eff_scopes)
         }
         let prev_owner_rid = self.state.cur_owner_rec_id
+        let prev_fn_eval_sc = self.state.cur_eval_scopes
         if owner_rid >= 0 { self.state.cur_owner_rec_id = RecordId.from(owner_rid) }
+        if len(eff_scopes) > 0 { self.state.cur_eval_scopes = eff_scopes }
         var ptys List[Int] = []
         var pnames List[Text] = []
         var pdefs List[Int] = []
@@ -1244,6 +1241,7 @@ impl CheckedUnit {
             }
         }
         self.state.cur_owner_rec_id = prev_owner_rid
+        self.state.cur_eval_scopes = prev_fn_eval_sc
     }
 }
 
@@ -1257,9 +1255,12 @@ pub pure fn check_unit(
     let empty_c = collections.Map[Text, Int].new()
 
     // Pass 1: Two-phase type, template, inline-namespace & namespace-alias registration
+    cu.state.in_pass1_types = true
     cu.run_pass1_types()
+    cu.state.in_pass1_types = false
 
     // Pass 2: Globals, functions, C++ methods & top-level `static_assert`
+    cu.state.in_pass2_funcs = true
     let initial_decl_count = len(cu.unit.decls)
     var di = 0
     while di < initial_decl_count {
@@ -1368,7 +1369,9 @@ pub pure fn check_unit(
                     }
                 }
             }
-            front.DeclKind.Func => cu.register_func_decl(d, di)
+            front.DeclKind.Func => {
+                if !cu.state.tpl_record_mids.contains(di) { cu.register_func_decl(d, di) }
+            }
             front.DeclKind.UsingDir if !d.name.is_empty() => cu.apply_using_symbol_decl(d)
             front.DeclKind.Record | front.DeclKind.Enum | front.DeclKind.Typedef
                 | front.DeclKind.StaticAssert | front.DeclKind.UsingDir | front.DeclKind.UsingAlias
@@ -1379,7 +1382,9 @@ pub pure fn check_unit(
     }
 
     // Pass 2.5: Build Itanium vtables, check `override`/`final`/abstract, synthesize implicit ctor/dtor!
+    cu.state.in_pass2_funcs = false
     if opts.is_cxx {
+        cu.state.pending_vtable_rids = []
         var rid = 0
         while rid < len(cu.syms.records) {
             cu.build_class_vtable_and_specials(rid)
@@ -1391,29 +1396,12 @@ pub pure fn check_unit(
         cu.refresh_cxx_const_globals(empty_c)
     }
 
-    // Pass 2.75: Top-level `static_assert` (runs AFTER constexpr functions & vtables are registered!)
+    // Pass 2.75: Top-level & class-body `static_assert` (runs AFTER constexpr functions & vtables are registered!)
     di = 0
     while di < initial_decl_count {
         let d = cu.unit.decls[di]
         if d.kind == front.DeclKind.StaticAssert {
-            match cu.eval_const_int(d.init_expr, empty_c) {
-                Some(v) => {
-                    if v == 0 {
-                        let emsg = cu.eval_static_assert_msg_text(d.msg, d.msg_expr)
-                        let m = if emsg.is_empty() { "static assertion failed" } else { f"static assertion failed: {emsg}" }
-                        cu.diags.error("E_STATIC_ASSERT", d.file, d.line, d.col, m)
-                    }
-                }
-                None => {
-                    cu.diags.error(
-                        "E_STATIC_ASSERT",
-                        d.file,
-                        d.line,
-                        d.col,
-                        "`static_assert` condition is not an integer constant expression"
-                    )
-                }
-            }
+            cu.check_top_level_static_assert(d, empty_c)
         }
         di += 1
     }

@@ -21,6 +21,7 @@ pub record BvArr {
     elem_width  BitWidth
     elem_signed Bool
     arr_len     Int
+    dims        List[Int]
     elems       List[Text]
 }
 
@@ -38,7 +39,13 @@ pure fn clone_arr_envs(m collections.Map[Text, BvArr]) collections.Map[Text, BvA
                     cp.push(a.elems[j])
                     j += 1
                 }
-                out.set(k, BvArr { elem_width = a.elem_width, elem_signed = a.elem_signed, arr_len = a.arr_len, elems = cp })
+                var dp List[Int] = []
+                var dj = 0
+                while dj < len(a.dims) {
+                    dp.push(a.dims[dj])
+                    dj += 1
+                }
+                out.set(k, BvArr { elem_width = a.elem_width, elem_signed = a.elem_signed, arr_len = a.arr_len, dims = dp, elems = cp })
             }
             None => {}
         }
@@ -132,6 +139,7 @@ impl EncCtx {
                             elem_width = ba0.elem_width,
                             elem_signed = ba0.elem_signed,
                             arr_len = ba0.arr_len,
+                            dims = ba0.dims,
                             elems = mel,
                         }
                     )
@@ -166,87 +174,23 @@ impl EncCtx {
         }
     }
 
-    /// Declares a fixed-size 1D local integer array `T name[N]` (`1 <= N <= 64`) in pure QF_BV.
+    /// Declares a fixed-size 1D/2D/N-D local integer array `T name[N]...` (`total <= 64`) in pure QF_BV.
     pub pure fn encode_local_array_decl(
         inout self,
         u front.AstUnit,
         d front.LocalVarItem,
-        vt sema.SemaType,
+        vty Int,
         path_cond Text
     ) {
-        if vt.array_len < 1 || vt.array_len > MAX_VERIFY_ARRAY_LEN {
-            self.fail(
-                f"unsupported array `{d.name}` of length {vt.array_len} (fixed arrays 1..={MAX_VERIFY_ARRAY_LEN} only)"
-            )
-            return
-        }
-        let (e_ok, ew, es) = type_bv_spec(self.cu, vt.inner)
-        if !e_ok {
-            self.fail(f"unsupported non-integer array element type for `{d.name}`")
-            return
-        }
-        let n = vt.array_len
-        var elems List[Text] = []
-        if d.init_expr >= 0 {
-            if d.init_expr >= len(u.exprs) || u.exprs[d.init_expr].kind != front.ExprKind.InitList {
-                self.fail(f"unsupported non-brace initializer for local array `{d.name}`")
-                return
-            }
-            // ISO C99/C11/C23: elements omitted from brace-initializer are zero-initialized!
-            var zi = 0
-            while zi < n {
-                elems.push(bv_const(0, ew))
-                zi += 1
-            }
-            let il = u.exprs[d.init_expr]
-            var cur_idx = 0
-            var ii = 0
-            while ii < len(il.init_elems) && self.supported {
-                let ie = il.init_elems[ii]
-                if len(ie.desigs) > 0 {
-                    if len(ie.desigs) != 1 || ie.desigs[0].is_field || ie.desigs[0].idx_hi_expr >= 0 {
-                        self.fail(f"unsupported complex array designator on `{d.name}`")
-                        return
-                    }
-                    match self.cu.eval_const_int(ie.desigs[0].idx_expr, collections.Map[Text, Int].new()) {
-                        Some(di) if di >= 0 && di < n => { cur_idx = di }
-                        _ => {
-                            self.fail(f"invalid or out-of-range array designator on `{d.name}`")
-                            return
-                        }
-                    }
-                }
-                if cur_idx < 0 || cur_idx >= n {
-                    self.fail(f"excess initializer element at index {cur_idx} on `{d.name}[{n}]`")
-                    return
-                }
-                let ev_raw = self.encode_expr_u(u, ie.value, path_cond, false)
-                let ev = self.bv_cast(ev_raw, ew, es)
-                elems[cur_idx] = ev.term
-                cur_idx += 1
-                ii += 1
-            }
-        } else {
-            // Uninitialized local array: fresh unconstrained symbolic constants (100% sound!).
-            var ui = 0
-            while ui < n {
-                let sc = self.sym_counter.raw()
-                self.sym_counter = SmtSymIdx.from(sc + 1)
-                let nm = f"uninit_{d.name}_{ui}_{sc}"
-                self.decls.push(f"(declare-const {nm} (_ BitVec {ew.raw()}))")
-                elems.push(nm)
-                ui += 1
-            }
-        }
-        self.arr_envs.set(d.name, BvArr { elem_width = ew, elem_signed = es, arr_len = n, elems })
+        self.declare_nd_array_slot(u, d.name, vty, d.init_expr, path_cond)
     }
 
-    /// Emits pre-optimization array out-of-bounds UB obligation (`ub_array_oob`: `idx < 0 || idx >= arr_len`)
+    /// Emits pre-optimization array out-of-bounds UB obligation (`ub_array_oob`: `idx < 0 || idx >= dim_len`)
     /// and returns `(idx_term, idx_width)` normalized to >= 32 bits for exact element indexing.
     pure fn check_and_norm_array_index(
         inout self,
         aname Text,
-        arr BvArr,
+        dim_len Int,
         idx_v BvVal,
         path_cond Text,
         is_contract Bool,
@@ -256,14 +200,14 @@ impl EncCtx {
     ) (Text, BitWidth) {
         let idx_p = self.bv_promote_int(idx_v)
         let iw = idx_p.width
-        if !is_contract && arr.arr_len >= 1 && arr.arr_len <= 1048576 {
-            // Verify spec invariant consistency (`idx = arr_len` is always OOB!)
-            let oob_sentinel = spec.verify_c_array_index_oob(arr.arr_len, arr.arr_len)
+        if !is_contract && dim_len >= 1 && dim_len <= 1048576 {
+            // Verify spec invariant consistency (`idx = dim_len` is always OOB!)
+            let oob_sentinel = spec.verify_c_array_index_oob(dim_len, dim_len)
             if oob_sentinel == 1 {
                 let oob_cond = if idx_p.is_signed {
-                    f"(or (bvslt {idx_p.term} {bv_const(0, iw)}) (bvsge {idx_p.term} {bv_const(arr.arr_len, iw)}))"
+                    f"(or (bvslt {idx_p.term} {bv_const(0, iw)}) (bvsge {idx_p.term} {bv_const(dim_len, iw)}))"
                 } else {
-                    f"(bvuge {idx_p.term} {bv_const(arr.arr_len, iw)})"
+                    f"(bvuge {idx_p.term} {bv_const(dim_len, iw)})"
                 }
                 self.add_ub(
                     "ub_array_oob",
@@ -273,35 +217,89 @@ impl EncCtx {
                     file,
                     line,
                     col,
-                    f"pre-optimization out-of-bounds array index on `{aname}[{arr.arr_len}]`"
+                    f"pre-optimization out-of-bounds array index on `{aname}[{dim_len}]`"
                 )
             }
         }
         (idx_p.term, iw)
     }
 
-    /// Encodes fixed-size local array read `a[idx]` with pre-optimization OOB verification (`ub_array_oob`).
+    /// Computes flat row-major index over 1D/2D/N-D array dimensions with per-dimension OOB obligations.
+    pure fn check_and_flatten_nd_indices(
+        inout self,
+        u front.AstUnit,
+        aname Text,
+        arr BvArr,
+        idx_eids List[Int],
+        path_cond Text,
+        is_contract Bool,
+        file Text,
+        line Int,
+        col Int
+    ) (Text, BitWidth) {
+        if len(idx_eids) != len(arr.dims) {
+            self.fail(f"unsupported partial/over-indexed array `{aname}` ({len(idx_eids)} indices for {len(arr.dims)}D array)")
+            return (bv_const(0, BW_64), BW_64)
+        }
+        if len(arr.dims) >= 2 {
+            let d0 = if arr.dims[0] >= 1 && arr.dims[0] <= 1024 { arr.dims[0] } else { 1 }
+            let d1 = if arr.dims[1] >= 1 && arr.dims[1] <= 1024 { arr.dims[1] } else { 1 }
+            discard spec.verify_c_nd_array_index_oob(d0, d0, 0, d1)
+        }
+        var flat_t = bv_const(0, BW_64)
+        var k = 0
+        while k < len(arr.dims) && self.supported {
+            let dk = arr.dims[k]
+            let iv = self.encode_expr_u(u, idx_eids[k], path_cond, is_contract)
+            let (it, iw) = self.check_and_norm_array_index(aname, dk, iv, path_cond, is_contract, file, line, col)
+            let i64 = self.bv_cast(BvVal { term = it, width = iw, is_signed = iv.is_signed }, BW_64, true)
+            if k == 0 {
+                flat_t = i64.term
+            } else {
+                let mul_t = self.fresh("ndm", BW_64, f"(bvmul {flat_t} {bv_const(dk, BW_64)})")
+                flat_t = self.fresh("nda", BW_64, f"(bvadd {mul_t} {i64.term})")
+            }
+            k += 1
+        }
+        (flat_t, BW_64)
+    }
+
+    /// Encodes 1D/2D/N-D fixed-size array or contracted pointer-slice read (`a[i]`, `m[r][c]`, `s.a[i]`, `p[i]`).
     pub pure fn encode_array_index_read(
         inout self,
         u front.AstUnit,
+        eid Int,
         e front.ExprNode,
         path_cond Text,
         is_contract Bool
     ) BvVal {
-        if e.a < 0 || e.a >= len(u.exprs) || u.exprs[e.a].kind != front.ExprKind.Ident {
-            self.fail("unsupported pointer/complex indexing (only fixed-size local arrays are supported)")
-            return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+        // 1. Contracted pointer-slice indexing `p[i]` or `(p + k)[i]`
+        match self.try_encode_ptr_expr(u, e.a, path_cond, is_contract) {
+            Some(ps) => {
+                let idx_v = self.encode_expr_u(u, e.b, path_cond, is_contract)
+                return self.encode_ptr_slice_read(ps, Some(idx_v), "[]", path_cond, is_contract, e.file, e.line, e.col)
+            }
+            None => {}
         }
-        let aname = u.exprs[e.a].text_val
-        let arr = match self.arr_envs.get(aname) {
-            Some(a) => a
+        // 2. Fixed-size 1D/2D/N-D local array or struct array field `a[i]`, `mat[r][c]`, `s.arr[i]`
+        let (root_eid, idx_eids) = self.collect_index_chain(u, eid)
+        let aname = match self.resolve_dotted_lval_path(u, root_eid) {
+            Some((p, _)) => p
             None => {
-                self.fail(f"unsupported pointer indexing on `{aname}` (outside bounded local-array subset)")
+                self.fail("unsupported pointer/complex indexing (outside bounded array / contracted slice subset)")
                 return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
             }
         }
-        let idx_v = self.encode_expr_u(u, e.b, path_cond, is_contract)
-        let (idx_t, iw) = self.check_and_norm_array_index(aname, arr, idx_v, path_cond, is_contract, e.file, e.line, e.col)
+        let arr = match self.arr_envs.get(aname) {
+            Some(a) => a
+            None => {
+                self.fail(f"unsupported pointer indexing on `{aname}` (outside bounded array / contracted slice subset)")
+                return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+            }
+        }
+        let (idx_t, iw) = self.check_and_flatten_nd_indices(
+            u, aname, arr, idx_eids, path_cond, is_contract, e.file, e.line, e.col
+        )
         var acc = arr.elems[arr.arr_len - 1]
         var i = arr.arr_len - 2
         while i >= 0 {
@@ -438,7 +436,7 @@ impl EncCtx {
         self.bv_cast(computed, lhs_cur.width, lhs_cur.is_signed)
     }
 
-    /// Encodes fixed-size local array write `a[idx] = rhs` or compound `a[idx] op= rhs` with OOB check.
+    /// Encodes 1D/2D/N-D fixed-size array or pointer-slice write (`a[i] = v`, `m[r][c] = v`, `p[i] = v`).
     pub pure fn encode_array_index_assign(
         inout self,
         u front.AstUnit,
@@ -446,20 +444,33 @@ impl EncCtx {
         path_cond Text
     ) BvVal {
         let lhs_e = u.exprs[e.a]
-        if lhs_e.a < 0 || lhs_e.a >= len(u.exprs) || u.exprs[lhs_e.a].kind != front.ExprKind.Ident {
-            self.fail("unsupported pointer/complex array assignment target")
-            return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+        // 1. Contracted pointer-slice write `p[i] = v`
+        match self.try_encode_ptr_expr(u, lhs_e.a, path_cond, false) {
+            Some(ps) => {
+                let idx_v = self.encode_expr_u(u, lhs_e.b, path_cond, false)
+                return self.encode_ptr_slice_assign(u, ps, Some(idx_v), e, path_cond)
+            }
+            None => {}
         }
-        let aname = u.exprs[lhs_e.a].text_val
-        let arr = match self.arr_envs.get(aname) {
-            Some(a) => a
+        // 2. Fixed-size 1D/2D/N-D local array or struct array field write
+        let (root_eid, idx_eids) = self.collect_index_chain(u, e.a)
+        let aname = match self.resolve_dotted_lval_path(u, root_eid) {
+            Some((p, _)) => p
             None => {
-                self.fail(f"unsupported pointer write on `{aname}` (outside bounded local-array subset)")
+                self.fail("unsupported pointer/complex array assignment target")
                 return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
             }
         }
-        let idx_v = self.encode_expr_u(u, lhs_e.b, path_cond, false)
-        let (idx_t, iw) = self.check_and_norm_array_index(aname, arr, idx_v, path_cond, false, lhs_e.file, lhs_e.line, lhs_e.col)
+        let arr = match self.arr_envs.get(aname) {
+            Some(a) => a
+            None => {
+                self.fail(f"unsupported pointer write on `{aname}` (outside bounded array / contracted slice subset)")
+                return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+            }
+        }
+        let (idx_t, iw) = self.check_and_flatten_nd_indices(
+            u, aname, arr, idx_eids, path_cond, false, lhs_e.file, lhs_e.line, lhs_e.col
+        )
         let rhs_v = self.encode_expr_u(u, e.b, path_cond, false)
         let new_val = if e.op == "=" {
             self.bv_cast(rhs_v, arr.elem_width, arr.elem_signed)
@@ -480,7 +491,7 @@ impl EncCtx {
         while j < arr.arr_len {
             let match_j = f"(= {idx_t} {bv_const(j, iw)})"
             let wr_cond = and_cond(live_guard, match_j)
-            let upd = self.fresh(f"aw_{aname}_{j}", arr.elem_width, f"(ite {wr_cond} {new_val.term} {arr.elems[j]})")
+            let upd = self.fresh(f"aw_{j}", arr.elem_width, f"(ite {wr_cond} {new_val.term} {arr.elems[j]})")
             next_elems.push(upd)
             j += 1
         }
@@ -490,6 +501,7 @@ impl EncCtx {
                 elem_width = arr.elem_width,
                 elem_signed = arr.elem_signed,
                 arr_len = arr.arr_len,
+                dims = arr.dims,
                 elems = next_elems,
             }
         )
@@ -530,6 +542,8 @@ impl EncCtx {
         while iter < MAX_LOOP_UNROLL && self.supported {
             let pre_env = clone_env(self.env)
             let pre_arrs = clone_arr_envs(self.arr_envs)
+            let pre_ptrs = clone_ptr_envs(self.ptr_envs)
+            let pre_mems = clone_ptr_mems(self.ptr_mems)
             let pre_rf = self.ret_flag
             let pre_rv = self.ret_val
             let pre_bf = self.brk_flag
@@ -555,6 +569,8 @@ impl EncCtx {
             }
             let post_env = clone_env(self.env)
             let post_arrs = clone_arr_envs(self.arr_envs)
+            let post_ptrs = clone_ptr_envs(self.ptr_envs)
+            let post_mems = clone_ptr_mems(self.ptr_mems)
             let post_rf = self.ret_flag
             let post_rv = self.ret_val
             let post_bf = self.brk_flag
@@ -576,6 +592,7 @@ impl EncCtx {
                 "false",
                 "false"
             )
+            self.merge_ptr_states(iter_active, pre_ptrs, post_ptrs, pre_ptrs, pre_mems, post_mems, pre_mems)
             loop_active = iter_active
             iter += 1
         }
@@ -701,6 +718,8 @@ impl EncCtx {
             if run_sid >= 0 && fall_active != "false" {
                 let pre_env = clone_env(self.env)
                 let pre_arrs = clone_arr_envs(self.arr_envs)
+                let pre_ptrs = clone_ptr_envs(self.ptr_envs)
+                let pre_mems = clone_ptr_mems(self.ptr_mems)
                 let pre_rf = self.ret_flag
                 let pre_rv = self.ret_val
                 let pre_bf = self.brk_flag
@@ -710,6 +729,8 @@ impl EncCtx {
                 self.encode_stmt(run_sid, and_cond(path_cond, step_active))
                 let post_env = clone_env(self.env)
                 let post_arrs = clone_arr_envs(self.arr_envs)
+                let post_ptrs = clone_ptr_envs(self.ptr_envs)
+                let post_mems = clone_ptr_mems(self.ptr_mems)
                 let post_rf = self.ret_flag
                 let post_rv = self.ret_val
                 let post_bf = self.brk_flag
@@ -731,6 +752,7 @@ impl EncCtx {
                     post_cf,
                     pre_cf
                 )
+                self.merge_ptr_states(step_active, pre_ptrs, post_ptrs, pre_ptrs, pre_mems, post_mems, pre_mems)
             }
             si += 1
         }
