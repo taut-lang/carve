@@ -243,7 +243,10 @@ impl Parser {
         if self.peek_at(off).kind != TokKind.Ident { return false }
         if self.peek_at(off).text.match("__extension__" | "__attribute__" | "__attribute") { return false }
         // Advance past qualified `ns::...::id` and optional `<...>` template args
+        var saw_colon_colon = false
+        var last_ident_is_td = false
         while self.peek_at(off).kind == TokKind.Ident {
+            last_ident_is_td = self.is_typedef_name(self.peek_at(off).text)
             off += 1
             if self.peek_at(off).kind == TokKind.Lt {
                 var dep = 1
@@ -262,6 +265,7 @@ impl Parser {
                 if dep != 0 { return false }
             }
             if self.peek_at(off).kind == TokKind.ColonColon {
+                saw_colon_colon = true
                 off += 1
                 if self.peek_at(off).kind == TokKind.KwTemplate { off += 1 }
             } else {
@@ -270,6 +274,17 @@ impl Parser {
         }
         let after = self.peek_at(off).kind
         if after == TokKind.LParen {
+            let inn_k = self.peek_at(off + 1).kind
+            if inn_k == TokKind.RParen { return true }
+            let inn_pr = if inn_k.match(TokKind.Star | TokKind.Amp | TokKind.AmpAmp) { 1 } else { 0 }
+            if spec.qualified_member_call_is_expr(
+                if saw_colon_colon { 1 } else { 0 },
+                if last_ident_is_td { 1 } else { 0 },
+                1,
+                inn_pr
+            ) == 1 {
+                return true
+            }
             if self.looks_like_cxx_temp_ctor_after_type(off) { return true }
             // Check what follows balanced `(...)`: if it's an operator/delimiter like `==`, `)`, `.`, `->`, `&&`, etc., it is an expression!
             var k = off + 1
@@ -1110,37 +1125,46 @@ impl Parser {
         if len(member_tpl) > 0 { self.add_member_tpl_cls(id_t.text) }
         let start_d = len(self.unit.decls)
         let start_t = len(self.unit.types)
+        let is_nontpl_fwd = nx_t.kind == TokKind.Semi && len(outer_tpl) == 0 && len(member_tpl) == 0
         let nested_tpl = merge_tpl_params(outer_tpl, member_tpl)
         self.scopes.push(enclosing_tag)
         let nested_ty = self.parse_record_spec_with_tpl(nested_tpl)
         discard self.scopes.pop()
-        let nested_pref = f"{id_t.text}__"
-        var di = start_d
-        while di < len(self.unit.decls) {
-            var nd = self.unit.decls[di]
-            if nd.kind == DeclKind.Record && (nd.name == id_t.text || nd.name.starts_with(nested_pref)) {
-                nd.name = f"{enclosing_tag}__{nd.name}"
-                self.unit.decls[di] = nd
-            } else if nd.kind == DeclKind.Func
-                && (nd.owner_record == id_t.text || nd.owner_record.starts_with(nested_pref))
-            {
-                nd.owner_record = f"{enclosing_tag}__{nd.owner_record}"
-                self.unit.decls[di] = nd
+        if is_nontpl_fwd {
+            if nested_ty >= 0 && nested_ty < len(self.unit.types) {
+                var fnt = self.unit.types[nested_ty]
+                fnt.scopes = append_scope(self.scopes, enclosing_tag)
+                self.unit.types[nested_ty] = fnt
             }
-            di += 1
-        }
-        var ti = start_t
-        while ti < len(self.unit.types) {
-            var nt = self.unit.types[ti]
-            if nt.kind.match(AstTypeKind.StructRef | AstTypeKind.UnionRef | AstTypeKind.TemplateSpec)
-                && (nt.tag_name == id_t.text || nt.tag_name.starts_with(nested_pref))
-            {
-                nt.tag_name = f"{enclosing_tag}__{nt.tag_name}"
-                self.unit.types[ti] = nt
+        } else {
+            let nested_pref = f"{id_t.text}__"
+            var di = start_d
+            while di < len(self.unit.decls) {
+                var nd = self.unit.decls[di]
+                if nd.kind == DeclKind.Record && (nd.name == id_t.text || nd.name.starts_with(nested_pref)) {
+                    nd.name = f"{enclosing_tag}__{nd.name}"
+                    self.unit.decls[di] = nd
+                } else if nd.kind == DeclKind.Func
+                    && (nd.owner_record == id_t.text || nd.owner_record.starts_with(nested_pref))
+                {
+                    nd.owner_record = f"{enclosing_tag}__{nd.owner_record}"
+                    self.unit.decls[di] = nd
+                }
+                di += 1
             }
-            ti += 1
+            var ti = start_t
+            while ti < len(self.unit.types) {
+                var nt = self.unit.types[ti]
+                if nt.kind.match(AstTypeKind.StructRef | AstTypeKind.UnionRef | AstTypeKind.TemplateSpec)
+                    && (nt.tag_name == id_t.text || nt.tag_name.starts_with(nested_pref))
+                {
+                    nt.tag_name = f"{enclosing_tag}__{nt.tag_name}"
+                    self.unit.types[ti] = nt
+                }
+                ti += 1
+            }
         }
-        let eff_nested_ty = if len(member_tpl) == 0 {
+        let eff_nested_ty = if len(member_tpl) == 0 && !is_nontpl_fwd {
             self.make_outer_tpl_spec_type(f"{enclosing_tag}__{id_t.text}", outer_tpl, id_t).unwrap_or(nested_ty)
         } else {
             nested_ty
@@ -1232,5 +1256,94 @@ impl Parser {
                 init_expr = -1,
         })
         true
+    }
+
+    /// Lookahead inside `parse_cxx_fold_expr`: returns true iff the top-level fold operator before `...` is `,`.
+    pure fn looks_like_comma_fold_lhs(self) Bool {
+        var off = 0
+        var depth = 0
+        var angle = 0
+        while off <= 1024 {
+            let t = self.peek_at(off)
+            if t.kind == TokKind.Eof || (depth == 0 && t.kind == TokKind.Semi) { return false }
+            if t.kind.match(TokKind.LParen | TokKind.LBracket | TokKind.LBrace) {
+                depth += 1
+            } else if t.kind.match(TokKind.RParen | TokKind.RBracket | TokKind.RBrace) {
+                if depth == 0 { return false }
+                depth -= 1
+            } else if depth == 0 && t.kind == TokKind.Lt {
+                angle += 1
+            } else if depth == 0 && t.kind == TokKind.Gt && angle > 0 {
+                angle -= 1
+            } else if depth == 0 && t.kind == TokKind.Shr && angle > 0 {
+                angle = if angle >= 2 { angle - 2 } else { 0 }
+            } else if t.kind == TokKind.Ellipsis && depth == 0 && angle == 0 {
+                if off > 0 && self.peek_at(off - 1).kind == TokKind.KwSizeof {
+                    off += 1
+                    continue
+                }
+                return off > 0 && self.peek_at(off - 1).kind == TokKind.Comma
+            }
+            off += 1
+        }
+        false
+    }
+
+    /// At `(`, decides if this starts a function parameter list `(void)`, `()`, `(int ...)` vs grouped declarator `(*fp)`.
+    pure fn looks_like_param_list_start(self) Bool {
+        let s_off = self.skip_attr_lookahead(1)
+        let nx = self.peek_at(s_off)
+        if nx.kind == TokKind.RParen || nx.kind == TokKind.Ellipsis
+            || (self.opts.is_cxx && nx.kind == TokKind.KwThis && self.looks_like_deducing_this_next(s_off + 1))
+        {
+            return true
+        }
+        if nx.kind.match(TokKind.Star | TokKind.Amp | TokKind.LParen) {
+            return false
+        }
+        if self.opts.ms_extensions && nx.kind == TokKind.Ident
+            && nx.text.match("__cdecl" | "__stdcall" | "__fastcall")
+            && self.peek_at(s_off + 1).kind == TokKind.Star
+        {
+            return false
+        }
+        match nx.kind {
+            TokKind.KwVoid | TokKind.KwBool | TokKind.KwChar | TokKind.KwShort | TokKind.KwInt
+                | TokKind.KwLong | TokKind.KwSigned | TokKind.KwUnsigned | TokKind.KwFloat
+                | TokKind.KwDouble | TokKind.KwComplex | TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass
+                | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict
+                | TokKind.KwAuto | TokKind.KwDecltype | TokKind.KwTypename => true
+            TokKind.ColonColon if self.opts.is_cxx => {
+                var off = s_off + 1
+                while self.peek_at(off).kind == TokKind.Ident && self.peek_at(off + 1).kind == TokKind.ColonColon {
+                    off += 2
+                }
+                self.peek_at(off).kind == TokKind.Ident && self.is_typedef_name(self.peek_at(off).text)
+            }
+            TokKind.Ident => {
+                if self.opts.is_cxx && self.peek_at(s_off + 1).kind == TokKind.ColonColon {
+                    var off = s_off
+                    while self.peek_at(off).kind == TokKind.Ident && self.peek_at(off + 1).kind == TokKind.ColonColon {
+                        off += 2
+                    }
+                    if self.peek_at(off).kind == TokKind.Star {
+                        return false
+                    }
+                    if self.peek_at(off).kind == TokKind.Ident {
+                        let tnm = self.peek_at(off).text
+                        if self.is_typedef_name(tnm) || (self.opts.cxx_concepts && self.is_concept_name(tnm)) {
+                            return !self.looks_like_cxx_temp_ctor_after_type(off + 1)
+                        }
+                        return false
+                    }
+                }
+                if self.is_typedef_name(nx.text) || (self.opts.cxx_concepts && self.is_concept_name(nx.text)) {
+                    return !self.opts.is_cxx || !self.looks_like_cxx_temp_ctor_after_type(s_off + 1)
+                }
+                false
+            }
+            // @allow(wildcard_match: 150-variant TokKind declarator-start lookahead; other tokens return false)
+            _ => false
+        }
     }
 }

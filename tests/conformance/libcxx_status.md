@@ -7,9 +7,10 @@ Carve's fast built-in freestanding/STL headers remain the default (`-stdlib=carv
 
 | Category | Pass | Total | Rate |
 |---|---:|---:|---:|
-| Tracked M10 unmodified upstream LLVM 23.1.7 `libc++` headers (`-fsyntax-only`) | **31** | 31 | **100.0%** |
-| Additional core + extended unmodified upstream LLVM 23.1.7 `libc++` headers (`<cmath>`, `<ratio>`, `<exception>`, `<stdexcept>`, `<typeinfo>`, `<typeindex>`, `<deque>`, `<forward_list>`, `<queue>`, `<stack>`, `<unordered_map>`, `<unordered_set>`) | **12** | 12 | **100.0%** |
-| **Total unmodified upstream LLVM 23.1.7 `libc++` headers passing (`0` errors)** | **43** | — | — |
+| Tracked M10 unmodified upstream LLVM 23.1.7 `libc++` headers (`-std=c++20 -fsyntax-only`) | **31** | 31 | **100.0%** |
+| Additional core + extended unmodified upstream LLVM 23.1.7 `libc++` headers (`-std=c++20`: `<cmath>`, `<ratio>`, `<exception>`, `<stdexcept>`, `<typeinfo>`, `<typeindex>`, `<deque>`, `<forward_list>`, `<queue>`, `<stack>`, `<unordered_map>`, `<unordered_set>`, `<map>`, `<set>`, `<list>`, `<bitset>`, `<charconv>`, `<numbers>`, `<scoped_allocator>`, `<mutex>`, `<shared_mutex>`) | **21** | 21 | **100.0%** |
+| Additional C++23 unmodified upstream LLVM 23.1.7 `libc++` headers (`-std=c++23`: `<limits>`, `<expected>`) | **2** | 2 | **100.0%** |
+| **Total unmodified upstream LLVM 23.1.7 `libc++` headers passing (`0` errors)** | **54** | — | — |
 | Native runtime E2E (`libcxx_upstream_smoke.cpp`: 15 headers, bit-exact vs `clang++ -O2`) | **15** | 15 | **100.0%** |
 | Native runtime E2E (`libcxx_upstream_full_smoke.cpp`: all 33 core headers in one TU, bit-exact vs `clang++ -O2`) | **33** | 33 | **100.0%** |
 | Native runtime container/view/EH/multi-TU parity suites (`vector`, `string`, dynamic `span`, `ranges`, `eh_raii`, 2-TU `-c` link — all bit-exact vs `clang++ -O2`) | **6** | 6 | **100.0%** |
@@ -53,7 +54,7 @@ Carve's fast built-in freestanding/STL headers remain the default (`-stdlib=carv
 | `<cmath>` *(extra)* | **PASS** | Yes (`std::sqrt`, `std::pow`, `std::floor`, `std::copysign`) | Clean (0 errors; 120+ `__builtin_<math>` builtins) |
 | `<ratio>` *(extra)* | **PASS** | Yes (`std::ratio<2, 6>::num == 1`, `den == 3`) | Clean (0 errors; 64-bit integer variable-template folding) |
 
-*(Additional 10 extended upstream LLVM 23.1.7 headers verified clean with `0` errors under `-stdlib=libc++ -std=c++20 -fsyntax-only`: `<exception>`, `<stdexcept>`, `<typeinfo>`, `<typeindex>`, `<deque>`, `<forward_list>`, `<queue>`, `<stack>`, `<unordered_map>`, `<unordered_set>`.)*
+*(Additional 19 extended unmodified upstream LLVM 23.1.7 headers verified clean with `0` errors under `-stdlib=libc++ -std=c++20 -fsyntax-only`: `<exception>`, `<stdexcept>`, `<typeinfo>`, `<typeindex>`, `<deque>`, `<forward_list>`, `<queue>`, `<stack>`, `<unordered_map>`, `<unordered_set>`, `<map>`, `<set>`, `<list>`, `<bitset>`, `<charconv>`, `<numbers>`, `<scoped_allocator>`, `<mutex>`, `<shared_mutex>`; plus `<limits>` and `<expected>` under `-stdlib=libc++ -std=c++23 -fsyntax-only`.)*
 
 ## Runtime Reproduction
 

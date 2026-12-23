@@ -9,6 +9,7 @@
 
 import std.collections
 import std.text
+import spec
 import options
 import front
 import sema
@@ -56,26 +57,32 @@ pub record EncodedFn {
     decls            List[Text]
     pre_cond         Text
     pub ub_obligations   List[UbObligation]
+    pub bound_obligations List[UbObligation]
     post_obligations List[UbObligation]
     ret_term         Text
     ret_flag         Text
 }
 
 record EncCtx {
-    cu              sema.CheckedUnit
-    wrapv           Bool
-    sym_counter     SmtSymIdx
-    decls           List[Text]
-    pre_cond        Text
-    ub_obligations  List[UbObligation]
+    cu               sema.CheckedUnit
+    wrapv            Bool
+    sym_counter      SmtSymIdx
+    decls            List[Text]
+    pre_cond         Text
+    ub_obligations   List[UbObligation]
+    bound_obligations List[UbObligation]
     post_obligations List[UbObligation]
-    env             collections.Map[Text, BvVal]
-    ret_flag        Text
-    ret_val         BvVal
-    ret_width       BitWidth
-    ret_signed      Bool
-    supported       Bool
-    unsupported_why Text
+    env              collections.Map[Text, BvVal]
+    arr_envs         collections.Map[Text, BvArr]
+    ret_flag         Text
+    ret_val          BvVal
+    brk_flag         Text
+    cont_flag        Text
+    in_loop_or_switch Bool
+    ret_width        BitWidth
+    ret_signed       Bool
+    supported        Bool
+    unsupported_why  Text
 }
 
 pub pure fn bv_const(val Int, width BitWidth) Text {
@@ -175,10 +182,15 @@ impl EncCtx {
             decls = [],
             pre_cond = "true",
             ub_obligations = [],
+            bound_obligations = [],
             post_obligations = [],
             env = collections.Map[Text, BvVal].new(),
+            arr_envs = collections.Map[Text, BvArr].new(),
             ret_flag = "false",
             ret_val = BvVal { term = ret_term, width = ret_width, is_signed = ret_signed },
+            brk_flag = "false",
+            cont_flag = "false",
+            in_loop_or_switch = false,
             ret_width,
             ret_signed,
             supported = true,
@@ -282,7 +294,7 @@ impl EncCtx {
         col Int,
         desc Text
     ) {
-        let active_path = and_cond(path_cond, f"(not {self.ret_flag})")
+        let active_path = and_cond(path_cond, self.not_exited_cond())
         self.ub_obligations.push(UbObligation {
                 kind,
                 op,
@@ -332,7 +344,7 @@ impl EncCtx {
                     }
                 }
             }
-            front.ExprKind.SizeofType => {
+            front.ExprKind.SizeofType | front.ExprKind.SizeofExpr => {
                 let sz = if !is_contract {
                     self.cu.eval_const_int(eid, collections.Map[Text, Int].new()).unwrap_or(4)
                 } else {
@@ -340,6 +352,7 @@ impl EncCtx {
                 }
                 BvVal { term = bv_const(sz, BW_64), width = BW_64, is_signed = false }
             }
+            front.ExprKind.Index => self.encode_array_index_read(u, e, path_cond, is_contract)
             front.ExprKind.Cast => {
                 let sub = self.encode_expr_u(u, e.a, path_cond, is_contract)
                 if is_contract {
@@ -396,7 +409,13 @@ impl EncCtx {
                         )
                     }
                     let next_t = self.fresh("inc", old_v.width, f"({bop} {old_v.term} {one})")
-                    let next_v = BvVal { term = next_t, width = old_v.width, is_signed = old_v.is_signed }
+                    let live_g = self.not_exited_cond()
+                    let final_t = if live_g == "true" {
+                        next_t
+                    } else {
+                        self.fresh("incm", old_v.width, f"(ite {live_g} {next_t} {old_v.term})")
+                    }
+                    let next_v = BvVal { term = final_t, width = old_v.width, is_signed = old_v.is_signed }
                     self.env.set(vname, next_v)
                     return if e.op == "++post" || e.op == "--post" { old_v } else { next_v }
                 }
@@ -583,7 +602,14 @@ impl EncCtx {
                 BvVal { term = nt, width = w, is_signed = is_s }
             }
             front.ExprKind.Assign => {
-                if is_contract || e.a < 0 || u.exprs[e.a].kind != front.ExprKind.Ident {
+                if is_contract || e.a < 0 || e.a >= len(u.exprs) {
+                    self.fail("unsupported assignment target in pure-int verifier")
+                    return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+                }
+                if u.exprs[e.a].kind == front.ExprKind.Index {
+                    return self.encode_array_index_assign(u, e, path_cond)
+                }
+                if u.exprs[e.a].kind != front.ExprKind.Ident {
                     self.fail("unsupported assignment target in pure-int verifier")
                     return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
                 }
@@ -599,44 +625,14 @@ impl EncCtx {
                 let res_v = if e.op == "=" {
                     self.bv_cast(rhs_v, lhs_cur.width, lhs_cur.is_signed)
                 } else {
-                    // Compound assignment `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
-                    let base_op = e.op[0..e.op.len() - 1]
-                    let (la, ra, w, is_s) = self.bv_usual_arith(lhs_cur, rhs_v)
-                    let computed = if base_op.match("+" | "-" | "*") {
-                        let bop = if base_op == "+" { "bvadd" } else if base_op == "-" { "bvsub" } else { "bvmul" }
-                        if !self.wrapv && is_s {
-                            let ew = if base_op == "*" { w.raw() } else { 1 }
-                            let wide = f"({bop} ((_ sign_extend {ew}) {la.term}) ((_ sign_extend {ew}) {ra.term}))"
-                            let nar = f"((_ sign_extend {ew}) ({bop} {la.term} {ra.term}))"
-                            self.add_ub(
-                                "ub_signed_overflow",
-                                e.op,
-                                path_cond,
-                                f"(not (= {wide} {nar}))",
-                                e.file,
-                                e.line,
-                                e.col,
-                                f"pre-optimization signed {w.raw()}-bit overflow in `{e.op}`"
-                            )
-                        }
-                        BvVal { term = self.fresh("ca", w, f"({bop} {la.term} {ra.term})"), width = w, is_signed = is_s }
-                    } else if base_op.match("&" | "|" | "^") {
-                        let bop = if base_op == "&" { "bvand" } else if base_op == "|" { "bvor" } else { "bvxor" }
-                        BvVal { term = self.fresh("cb", w, f"({bop} {la.term} {ra.term})"), width = w, is_signed = is_s }
-                    } else if base_op == "<<" || base_op == ">>" {
-                        let sop = if base_op == "<<" { "bvshl" } else if is_s { "bvashr" } else { "bvlshr" }
-                        BvVal { term = self.fresh("cs", w, f"({sop} {la.term} {ra.term})"), width = w, is_signed = is_s }
-                    } else {
-                        self.fail(f"unsupported compound assignment `{e.op}`")
-                        lhs_cur
-                    }
-                    self.bv_cast(computed, lhs_cur.width, lhs_cur.is_signed)
+                    self.encode_compound_assign_op(e.op, lhs_cur, rhs_v, path_cond, e.file, e.line, e.col)
                 }
-                // Respect already-returned paths (`ite ret_flag old new`)
-                let merged = if self.ret_flag == "false" {
+                // Respect already-returned / broken / continued paths (`ite live_g new old`)
+                let live_g = self.not_exited_cond()
+                let merged = if live_g == "true" {
                     res_v
                 } else {
-                    let mt = self.fresh("asgn", lhs_cur.width, f"(ite {self.ret_flag} {lhs_cur.term} {res_v.term})")
+                    let mt = self.fresh("asgn", lhs_cur.width, f"(ite {live_g} {res_v.term} {lhs_cur.term})")
                     BvVal { term = mt, width = lhs_cur.width, is_signed = lhs_cur.is_signed }
                 }
                 self.env.set(vname, merged)
@@ -648,18 +644,17 @@ impl EncCtx {
             }
             front.ExprKind.FloatLit | front.ExprKind.StrLit | front.ExprKind.NullPtr
                 | front.ExprKind.ScopedIdent | front.ExprKind.This | front.ExprKind.Call
-                | front.ExprKind.Member | front.ExprKind.Index | front.ExprKind.SizeofExpr
-                | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr | front.ExprKind.InitList
-                | front.ExprKind.CompoundLit | front.ExprKind.GenericSel | front.ExprKind.StmtExpr
-                | front.ExprKind.VaStart | front.ExprKind.VaArg | front.ExprKind.VaEnd
-                | front.ExprKind.VaCopy | front.ExprKind.Throw | front.ExprKind.TypeidType
-                | front.ExprKind.TypeidExpr | front.ExprKind.AddrOfLabel | front.ExprKind.Offsetof
-                | front.ExprKind.NewExpr | front.ExprKind.DeleteExpr | front.ExprKind.LambdaExpr
-                | front.ExprKind.SizeofPack | front.ExprKind.FoldExpr | front.ExprKind.NoexceptExpr
-                | front.ExprKind.DynamicCast | front.ExprKind.PackExpand | front.ExprKind.RequiresExpr
-                | front.ExprKind.CoAwait | front.ExprKind.CoYield | front.ExprKind.TypeTrait
-                | front.ExprKind.PackIndexExpr | front.ExprKind.Reflect | front.ExprKind.SpliceExpr
-                | front.ExprKind.MetaQuery => {
+                | front.ExprKind.Member | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr
+                | front.ExprKind.InitList | front.ExprKind.CompoundLit | front.ExprKind.GenericSel
+                | front.ExprKind.StmtExpr | front.ExprKind.VaStart | front.ExprKind.VaArg
+                | front.ExprKind.VaEnd | front.ExprKind.VaCopy | front.ExprKind.Throw
+                | front.ExprKind.TypeidType | front.ExprKind.TypeidExpr | front.ExprKind.AddrOfLabel
+                | front.ExprKind.Offsetof | front.ExprKind.NewExpr | front.ExprKind.DeleteExpr
+                | front.ExprKind.LambdaExpr | front.ExprKind.SizeofPack | front.ExprKind.FoldExpr
+                | front.ExprKind.NoexceptExpr | front.ExprKind.DynamicCast | front.ExprKind.PackExpand
+                | front.ExprKind.RequiresExpr | front.ExprKind.CoAwait | front.ExprKind.CoYield
+                | front.ExprKind.TypeTrait | front.ExprKind.PackIndexExpr | front.ExprKind.Reflect
+                | front.ExprKind.SpliceExpr | front.ExprKind.MetaQuery => {
                 self.fail(f"unsupported expression `{e.kind.name()}` (calls/pointers/floats/aggregates outside pure-int subset)")
                 BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
             }
@@ -694,7 +689,7 @@ impl EncCtx {
                 if s.expr_a >= 0 {
                     let av = self.encode_expr_u(u, s.expr_a, path_cond, true)
                     let ab = self.fresh_bool("asm", av.to_bool())
-                    let active = and_cond(path_cond, f"(not {self.ret_flag})")
+                    let active = and_cond(path_cond, self.not_exited_cond())
                     self.pre_cond = and_cond(self.pre_cond, f"(=> {active} {ab})")
                 }
             }
@@ -740,6 +735,12 @@ impl EncCtx {
                         return
                     }
                     let vty = self.cu.cxx.local_var_types.get(f"{sid}:{di}").unwrap_or(self.cu.tys.ty_int)
+                    let vt = self.cu.type_of(vty)
+                    if vt.kind == sema.SemaTypeKind.Array {
+                        self.encode_local_array_decl(u, d, vt, path_cond)
+                        di += 1
+                        continue
+                    }
                     let (ok, w, is_s) = type_bv_spec(self.cu, vty)
                     if !ok {
                         self.fail(f"unsupported non-integer local variable `{d.name}`")
@@ -760,13 +761,42 @@ impl EncCtx {
                     let rv_raw = self.encode_expr_u(u, s.expr_a, path_cond, false)
                     let rw = self.ret_width
                     let rv = self.bv_cast(rv_raw, rw, self.ret_signed)
-                    let new_rval = if self.ret_flag == "false" {
+                    let live_g = self.not_exited_cond()
+                    let new_rval = if live_g == "true" {
                         rv.term
                     } else {
-                        self.fresh("retv", rw, f"(ite {self.ret_flag} {self.ret_val.term} {rv.term})")
+                        self.fresh("retv", rw, f"(ite {live_g} {rv.term} {self.ret_val.term})")
                     }
                     self.ret_val = BvVal { term = new_rval, width = rw, is_signed = self.ret_signed }
-                    self.ret_flag = "true"
+                    self.ret_flag = if live_g == "true" {
+                        "true"
+                    } else {
+                        self.fresh_bool("rf", or_cond(self.ret_flag, live_g))
+                    }
+                }
+            }
+            front.StmtKind.Break => {
+                if !self.in_loop_or_switch {
+                    self.fail("`break` outside loop or switch")
+                } else {
+                    let live_g = self.not_exited_cond()
+                    self.brk_flag = if live_g == "true" {
+                        "true"
+                    } else {
+                        self.fresh_bool("bf", or_cond(self.brk_flag, live_g))
+                    }
+                }
+            }
+            front.StmtKind.Continue => {
+                if !self.in_loop_or_switch {
+                    self.fail("`continue` outside loop")
+                } else {
+                    let live_g = self.not_exited_cond()
+                    self.cont_flag = if live_g == "true" {
+                        "true"
+                    } else {
+                        self.fresh_bool("cf", or_cond(self.cont_flag, live_g))
+                    }
                 }
             }
             front.StmtKind.If => {
@@ -774,64 +804,65 @@ impl EncCtx {
                 let cb = self.fresh_bool("ifc", cv.to_bool())
 
                 let base_env = clone_env(self.env)
+                let base_arrs = clone_arr_envs(self.arr_envs)
                 let base_rf = self.ret_flag
                 let base_rv = self.ret_val
+                let base_bf = self.brk_flag
+                let base_cf = self.cont_flag
 
                 // Then branch
                 self.encode_stmt(s.stmt_a, and_cond(path_cond, cb))
                 let then_env = clone_env(self.env)
+                let then_arrs = clone_arr_envs(self.arr_envs)
                 let then_rf = self.ret_flag
                 let then_rv = self.ret_val
+                let then_bf = self.brk_flag
+                let then_cf = self.cont_flag
 
                 // Else branch (reset to pre-`if` state!)
                 self.env = clone_env(base_env)
+                self.arr_envs = clone_arr_envs(base_arrs)
                 self.ret_flag = base_rf
                 self.ret_val = base_rv
+                self.brk_flag = base_bf
+                self.cont_flag = base_cf
                 if s.stmt_b >= 0 {
                     self.encode_stmt(s.stmt_b, and_cond(path_cond, f"(not {cb})"))
                 }
                 let else_env = clone_env(self.env)
+                let else_arrs = clone_arr_envs(self.arr_envs)
                 let else_rf = self.ret_flag
                 let else_rv = self.ret_val
+                let else_bf = self.brk_flag
+                let else_cf = self.cont_flag
 
-                // Merge modified pre-existing variables + return state with exact `ite`!
-                var merged_env = collections.Map[Text, BvVal].new()
-                let bkeys = base_env.keys()
-                var ki = 0
-                while ki < len(bkeys) {
-                    let k = bkeys[ki]
-                    let bv0 = base_env.get(k).unwrap_or(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
-                    let tv = then_env.get(k).unwrap_or(bv0)
-                    let ev = else_env.get(k).unwrap_or(bv0)
-                    if tv.term == ev.term {
-                        merged_env.set(k, tv)
-                    } else {
-                        let mt = self.fresh(f"m_{k}", bv0.width, f"(ite {cb} {tv.term} {ev.term})")
-                        merged_env.set(k, BvVal { term = mt, width = bv0.width, is_signed = bv0.is_signed })
-                    }
-                    ki += 1
-                }
-                self.env = merged_env
-                self.ret_flag = if then_rf == else_rf {
-                    then_rf
-                } else {
-                    self.fresh_bool("rf", f"(ite {cb} {then_rf} {else_rf})")
-                }
-                self.ret_val = if then_rv.term == else_rv.term {
-                    then_rv
-                } else {
-                    let rw = self.ret_width
-                    let mrv = self.fresh("rv", rw, f"(ite {cb} {then_rv.term} {else_rv.term})")
-                    BvVal { term = mrv, width = rw, is_signed = self.ret_signed }
-                }
+                self.merge_states(
+                    cb,
+                    base_env,
+                    then_env,
+                    else_env,
+                    base_arrs,
+                    then_arrs,
+                    else_arrs,
+                    then_rf,
+                    else_rf,
+                    then_rv,
+                    else_rv,
+                    then_bf,
+                    else_bf,
+                    then_cf,
+                    else_cf
+                )
             }
-            front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.Switch
-                | front.StmtKind.Case | front.StmtKind.Default | front.StmtKind.Break
-                | front.StmtKind.Continue | front.StmtKind.Goto | front.StmtKind.Label
-                | front.StmtKind.TryCatch | front.StmtKind.IndirectGoto | front.StmtKind.RangeFor
-                | front.StmtKind.StructBind | front.StmtKind.IfConstexpr | front.StmtKind.UsingDir
-                | front.StmtKind.UsingEnum | front.StmtKind.CoReturn | front.StmtKind.TemplateFor => {
-                self.fail(f"unsupported statement `{s.kind.name()}` (loops/switch/goto outside bounded pure-int pilot)")
+            front.StmtKind.For => self.encode_bounded_loop(true, s, path_cond)
+            front.StmtKind.While => self.encode_bounded_loop(false, s, path_cond)
+            front.StmtKind.Switch => self.encode_switch_stmt(s, path_cond)
+            front.StmtKind.DoWhile | front.StmtKind.Case | front.StmtKind.Default
+                | front.StmtKind.Goto | front.StmtKind.Label | front.StmtKind.TryCatch
+                | front.StmtKind.IndirectGoto | front.StmtKind.RangeFor | front.StmtKind.StructBind
+                | front.StmtKind.IfConstexpr | front.StmtKind.UsingDir | front.StmtKind.UsingEnum
+                | front.StmtKind.CoReturn | front.StmtKind.TemplateFor => {
+                self.fail(f"unsupported statement `{s.kind.name()}` (outside bounded pure-int & fixed-array subset)")
             }
         }
     }
@@ -931,6 +962,7 @@ pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
         decls = ec.decls,
         pre_cond = ec.pre_cond,
         ub_obligations = ec.ub_obligations,
+        bound_obligations = ec.bound_obligations,
         post_obligations = ec.post_obligations,
         ret_term = "p_result",
         ret_flag = ec.ret_flag,

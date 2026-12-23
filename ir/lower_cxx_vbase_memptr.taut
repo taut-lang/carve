@@ -247,7 +247,7 @@ impl LowerCtx {
                     }
                     mi += 1
                 }
-                if len(brec.ctor_ids) > 0 {
+                if len(brec.ctor_ids) > 0 || brec.has_inherited_ctors {
                     var catys List[Int] = []
                     var calvs List[Bool] = []
                     var caxvs List[Bool] = []
@@ -258,13 +258,7 @@ impl LowerCtx {
                         caxvs.push(self.cu.is_xvalue_expr(b_args[k]))
                         k += 1
                     }
-                    var ccands List[(Int, Int)] = []
-                    k = 0
-                    while k < len(brec.ctor_ids) {
-                        ccands.push((brec.ctor_ids[k], 0))
-                        k += 1
-                    }
-                    let (bfid, _) = self.cu.resolve_overload(ccands, catys, calvs, caxvs, false)
+                    let bfid = self.resolve_ctor_with_inherited(b.base_rec_id, catys, calvs, caxvs)
                     if bfid >= 0 {
                         if len(brec.vbases) > 0 && vt_base >= 0 {
                             let base_vptr = if b.is_primary {
@@ -371,10 +365,14 @@ impl LowerCtx {
         }
 
         // 1. Destroy own class fields & fixed-size object arrays in reverse order via `sema` authority
+        //    (ISO C++ `[class.dtor]/7`: union & anonymous-union members are NEVER implicitly destroyed!)
         var fi = len(rec.fields) - 1
         while fi >= 0 {
             let fl = rec.fields[fi]
-            if fl.owner_rec_id == rid && fl.name != "__vptr" {
+            let auto_dtor_ok = spec.union_member_auto_dtor_allowed(
+                if rec.is_union || fl.in_union { 1 } else { 0 }
+            ) == 1
+            if auto_dtor_ok && fl.owner_rec_id == rid && fl.name != "__vptr" {
                 let dt = self.cu.resolve_cxx_dtor_target(fl.type_id)
                 if dt.dtor_fid >= 0 {
                     let f_addr = self.ptr_add_imm(this_ptr, fl.byte_offset)
@@ -1057,5 +1055,183 @@ impl LowerCtx {
             if len(fabi.ret_tys) == 0 { [] } else { [r0] }
         }
         self.unpack_abi_return_vals_to(sf.ret_type, fabi.ret_tr, sret_slot, rvals, elided_dst)
+    }
+
+    /// Emits covariant return pointer/reference base adjustment in a thunk function (`Itanium §3.2.4`).
+    /// Preserves `nullptr` when `is_ptr == true` (`spec.covariant_return_adj_bytes(1, 1, adj) == 0`).
+    pub pure fn emit_covariant_ret_and_finish(
+        self,
+        inout f IrFunc,
+        cid Int,
+        ret_adj Int,
+        is_ptr Bool
+    ) {
+        let clamped = if ret_adj >= 0 && ret_adj <= 1073741824 { ret_adj } else { 0 }
+        let non_null_off = spec.covariant_return_adj_bytes(if is_ptr { 1 } else { 0 }, 0, clamped)
+        if !is_ptr {
+            var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+            pa.a0 = cid; pa.int_val = non_null_off
+            let adj_id = f.emit_in(0, pa)
+            var ret_i = IrInst.new(0, IrOp.Ret, IrTy.Void)
+            ret_i.args = [adj_id]
+            discard f.emit_in(0, ret_i)
+            return
+        }
+        let bb_adj = f.add_block()
+        let bb_null = f.add_block()
+        var zc = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+        zc.int_val = 0
+        let z_id = f.emit_in(0, zc)
+        var ne = IrInst.new(0, IrOp.CmpNe, IrTy.I64)
+        ne.a0 = cid; ne.a1 = z_id
+        let cond_id = f.emit_in(0, ne)
+        var br = IrInst.new(0, IrOp.Branch, IrTy.Void)
+        br.a0 = cond_id; br.a1 = bb_adj; br.aux = bb_null
+        discard f.emit_in(0, br)
+
+        var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+        pa.a0 = cid; pa.int_val = non_null_off
+        let adj_id = f.emit_in(bb_adj, pa)
+        var ret_a = IrInst.new(0, IrOp.Ret, IrTy.Void)
+        ret_a.args = [adj_id]
+        discard f.emit_in(bb_adj, ret_a)
+
+        var ret_n = IrInst.new(0, IrOp.Ret, IrTy.Void)
+        ret_n.args = [cid]
+        discard f.emit_in(bb_null, ret_n)
+    }
+
+    /// Lowers a qualified base-class non-static field lvalue (`Base::field`, e.g. `__base::__end_`)
+    /// relative to implicit `this` (or enclosing lambda outer `this`).
+    pub pure fn lower_scoped_base_field_addr(inout self, e front.ExprNode) Int {
+        if len(e.scopes) == 0 { return self.const_i64(0) }
+        var ns List[Text] = []
+        var i = 0
+        while i + 1 < len(e.scopes) {
+            ns.push(e.scopes[i])
+            i += 1
+        }
+        let leaf = e.scopes[len(e.scopes) - 1]
+        let base_rid = match self.cu.resolve_scoped_record(ns, leaf) {
+            Some(r) => r
+            None => { return self.const_i64(0) }
+        }
+        let fl = match self.cu.find_field(base_rid, e.text_val) {
+            Some(f) => f
+            None => { return self.const_i64(0) }
+        }
+        let this_ptr = match self.lookup_local("this") {
+            Some(ts) => {
+                let raw_this = self.load_ty(ts.addr_val, ts.type_id)
+                let cur_rid = self.cu.type_of(self.cu.type_of(ts.type_id).inner).rec_id
+                let eff_rid = self.cu.effective_this_rec_id(cur_rid)
+                let base_ptr = if eff_rid != cur_rid {
+                    match self.cu.find_field(cur_rid, "__carve_outer_this") {
+                        Some(of) => {
+                            let outer_addr = self.ptr_add_imm(raw_this, of.byte_offset)
+                            self.load_ty(outer_addr, of.type_id)
+                        }
+                        None => raw_this
+                    }
+                } else {
+                    raw_this
+                }
+                let (_, boff) = self.cu.is_derived_from(eff_rid, base_rid)
+                self.ptr_add_imm(base_ptr, boff)
+            }
+            None => { return self.const_i64(0) }
+        }
+        self.ptr_add_imm(this_ptr, fl.byte_offset)
+    }
+
+    /// Resolves a constructor on `start_rid`, walking `using Base::Base;` (`has_inherited_ctors`) chains
+    /// (e.g. LLVM `libc++` `std::optional<T>` inheriting `__optional_destruct_base(in_place_t, ...)`).
+    pub pure fn resolve_ctor_with_inherited(
+        self,
+        start_rid Int,
+        catys List[Int],
+        calvs List[Bool],
+        caxvs List[Bool]
+    ) Int {
+        var rid = start_rid
+        var depth = 0
+        while rid >= 0 && rid < len(self.cu.syms.records) && depth < 16 {
+            let r = self.cu.syms.records[rid]
+            if len(r.ctor_ids) > 0 {
+                var ccands List[(Int, Int)] = []
+                var k = 0
+                while k < len(r.ctor_ids) {
+                    ccands.push((r.ctor_ids[k], 0))
+                    k += 1
+                }
+                let (bfid, _) = self.cu.resolve_overload(ccands, catys, calvs, caxvs, false)
+                if bfid >= 0 { return bfid }
+            }
+            if !r.has_inherited_ctors { break }
+            var next_rid = -1
+            var bi = 0
+            while bi < len(r.bases) {
+                if r.bases[bi].byte_offset == 0 && r.bases[bi].base_rec_id >= 0 {
+                    next_rid = r.bases[bi].base_rec_id
+                    break
+                }
+                bi += 1
+            }
+            if next_rid < 0 { break }
+            rid = next_rid
+            depth += 1
+        }
+        -1
+    }
+
+    /// Resolves an unqualified global variable or function address walking enclosing namespace prefixes
+    /// of `self.cur_fn_scopes` (`["ns", "Cls"]` -> `"ns::Cls::x"`, `"ns::x"`, `"x"`).
+    pub pure fn lower_ident_scoped_global_or_fn_addr(inout self, name Text) Int {
+        var plen = len(self.cur_fn_scopes)
+        while plen >= 0 {
+            var psc List[Text] = []
+            var pi = 0
+            while pi < plen {
+                psc.push(self.cur_fn_scopes[pi])
+                pi += 1
+            }
+            let qn = join_scopes_ir(psc, name)
+            match self.cu.syms.global_by_name.get(qn) {
+                Some(gid) => {
+                    let gsym = self.cu.syms.globals[gid].mangled_name
+                    return self.global_addr(gsym)
+                }
+                None => {}
+            }
+            plen -= 1
+        }
+        var ui = 0
+        while ui < len(self.cu.syms.using_namespaces) {
+            let qu = join_scopes_ir(self.cu.syms.using_namespaces[ui], name)
+            match self.cu.syms.global_by_name.get(qu) {
+                Some(gid) => {
+                    let gsym = self.cu.syms.globals[gid].mangled_name
+                    return self.global_addr(gsym)
+                }
+                None => {}
+            }
+            ui += 1
+        }
+        plen = len(self.cur_fn_scopes)
+        while plen >= 0 {
+            var psc List[Text] = []
+            var pi = 0
+            while pi < plen {
+                psc.push(self.cur_fn_scopes[pi])
+                pi += 1
+            }
+            let qn = join_scopes_ir(psc, name)
+            match self.cu.syms.fn_by_name.get(qn) {
+                Some(fid) => { return self.fn_addr_by_fid(fid) }
+                None => {}
+            }
+            plen -= 1
+        }
+        self.const_i64(0)
     }
 }

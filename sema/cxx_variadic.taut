@@ -842,4 +842,180 @@ impl CheckedUnit {
                 | front.AstTypeKind.ComplexDouble => 1
         }
     }
+
+    /// Instantiates out-of-line static data member definitions (`template<...> T Cls<T>::member = init;`)
+    /// onto a newly instantiated concrete class template specialization `conc_name`.
+    pub pure fn attach_out_of_line_tpl_statics(
+        inout self,
+        chosen front.DeclNode,
+        outer_rid Int,
+        conc_name Text,
+        use_sm SubstMap
+    ) {
+        let outer_qkey = if len(chosen.scopes) > 0 { join_scopes(chosen.scopes, chosen.name) } else { chosen.name }
+        var sd_ids = self.tpl.out_of_line_tpl_statics.get(outer_qkey).unwrap_or([])
+        if len(sd_ids) == 0 && outer_qkey != chosen.name {
+            sd_ids = self.tpl.out_of_line_tpl_statics.get(chosen.name).unwrap_or([])
+        }
+        if len(sd_ids) == 0 { return }
+        let empty_c = collections.Map[Text, Int].new()
+        let conc_scopes = append_text(chosen.scopes, conc_name)
+        var si = 0
+        while si < len(sd_ids) {
+            let sd = self.unit.decls[sd_ids[si]]
+            var sm = use_sm
+            // Remap out-of-line template parameter names to `chosen`'s concrete argument bindings
+            var ti = 0
+            while ti < len(sd.template_params) && ti < len(chosen.template_params) {
+                let s_tp = sd.template_params[ti].name
+                let c_tp = chosen.template_params[ti].name
+                if !s_tp.is_empty() && s_tp != c_tp {
+                    match use_sm.type_map.get(c_tp) {
+                        Some(tyid) => { sm.type_map.set(s_tp, tyid) }
+                        None => {}
+                    }
+                    match use_sm.val_map.get(c_tp) {
+                        Some(v) => { sm.val_map.set(s_tp, v) }
+                        None => {}
+                    }
+                }
+                ti += 1
+            }
+            let sub_init = if sd.init_expr >= 0 { self.subst_ast_expr(sd.init_expr, sm) } else { -1 }
+            let qn = join_scopes(conc_scopes, sd.name)
+            match self.syms.global_by_name.get(qn) {
+                Some(gid) => {
+                    var sg = self.syms.globals[gid]
+                    sg.is_extern = false
+                    sg.is_weak = true
+                    if sub_init >= 0 {
+                        sg.init_expr = sub_init
+                        sg.is_tentative = false
+                        match self.eval_const_val(sub_init, empty_c) {
+                            Some(v_raw) => {
+                                let norm = v_raw.cast_to(self.type_of(sg.type_id))
+                                sg.has_const_val = true
+                                sg.const_val = norm.int_val
+                            }
+                            None => {}
+                        }
+                    }
+                    self.syms.globals[gid] = sg
+                }
+                None => {}
+            }
+            si += 1
+        }
+    }
+
+    /// Resolves a qualified base-class non-static data member (`Base::field`, e.g. `__base::__end_`)
+    /// inside a member function of `ctx.cur_rec_id` or a derived class.
+    pub pure fn resolve_scoped_base_field_ty(inout self, ctx CheckCtx, base_rid Int, field_name Text) Int {
+        let eff_rid = self.effective_this_rec_id(ctx.cur_rec_id)
+        if eff_rid < 0 || base_rid < 0 { return -1 }
+        let (is_der, _) = self.is_derived_from(eff_rid, base_rid)
+        if !is_der { return -1 }
+        match self.find_field(base_rid, field_name) {
+            Some(fl) => {
+                let base_rty = self.make_record_sema_type(base_rid)
+                let qual_rty = self.qualify_sema_type_cv(base_rty, ctx.cur_is_const_meth, ctx.cur_is_volatile_meth)
+                self.qualify_member_field_type(self.type_of(qual_rty), fl)
+            }
+            None => -1
+        }
+    }
+
+    /// Walks enclosing namespace/class scope prefixes (`["ns", "Cls"]` -> `"ns::Cls::x"`, `"ns::x"`, `"x"`)
+    /// to resolve unqualified globals visible in enclosing namespaces, while checking `fn_by_name` only at
+    /// exact local scope or global scope so intermediate `std::__1` non-template helpers never shadow templates.
+    pub pure fn lookup_ident_in_enclosing_scopes(inout self, fn_scopes List[Text], name Text) Int {
+        var plen = len(fn_scopes)
+        while plen >= 0 {
+            var psc List[Text] = []
+            var pi = 0
+            while pi < plen {
+                psc.push(fn_scopes[pi])
+                pi += 1
+            }
+            let qn = join_scopes(psc, name)
+            match self.syms.global_by_name.get(qn) {
+                Some(gid) => { return self.strip_ref(self.syms.globals[gid].type_id) }
+                None => {}
+            }
+            plen -= 1
+        }
+        let q_local = join_scopes(fn_scopes, name)
+        match self.syms.fn_by_name.get(q_local) {
+            Some(fid) => {
+                self.mark_func_odr_used(fid)
+                return self.func_sema_type(fid)
+            }
+            None => {}
+        }
+        match self.syms.fn_by_name.get(name) {
+            Some(fid) => {
+                self.mark_func_odr_used(fid)
+                return self.func_sema_type(fid)
+            }
+            None => {}
+        }
+        -1
+    }
+
+    /// Resolves a functional type-construction call parsed as `Call(ScopedIdent, args)` where the
+    /// qualified name names a scoped typedef/alias (e.g. `chrono::hours(v)` in `<chrono>`/`<atomic>`/`<mutex>`).
+    pub pure fn try_check_scoped_typedef_ctor_call(
+        inout self,
+        ctx CheckCtx,
+        expr_id Int,
+        ce front.ExprNode,
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+        file Text,
+        line Int,
+        col Int
+    ) Int {
+        if !self.opts.is_cxx || len(ce.scopes) == 0 { return -1 }
+        var plen = len(ctx.fn_scopes)
+        while plen >= 0 {
+            var sc List[Text] = []
+            var i = 0
+            while i < plen {
+                sc.push(ctx.fn_scopes[i])
+                i += 1
+            }
+            i = 0
+            while i < len(ce.scopes) {
+                sc.push(ce.scopes[i])
+                i += 1
+            }
+            let ecands = self.expand_inline_ns_candidates(sc)
+            var ei = 0
+            while ei < len(ecands) {
+                let qkey = join_scopes(ecands[ei], ce.text_val)
+                if self.syms.global_by_name.contains_key(qkey) {
+                    return -1
+                }
+                match self.resolve_typedef_by_key(qkey) {
+                    Some(td_ty) => {
+                        let ct = self.type_of(self.strip_ref(td_ty))
+                        if ct.rec_id >= 0 && ct.rec_id < len(self.syms.records) {
+                            let cfid = self.resolve_ctor_overload(
+                                ct.rec_id, arg_tys, arg_lvals, arg_xvals, false, file, line, col
+                            )
+                            if cfid >= 0 {
+                                self.cxx.expr_ctor_target.set(expr_id, cfid)
+                            }
+                        }
+                        return td_ty
+                    }
+                    None => {}
+                }
+                ei += 1
+            }
+            plen -= 1
+        }
+        -1
+    }
 }

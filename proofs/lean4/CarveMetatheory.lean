@@ -1617,6 +1617,97 @@ theorem atomic_cas_order_join_comm_assoc (a b c : Nat) (ha : a ≤ 4) (hb : b �
   rcases hc' with rfl | rfl | rfl | rfl | rfl <;>
   decide
 
+-- =========================================================================
+-- 10. C++ Covariant Return, Union Lifetime, Delegating Ctor & `--verify-c` Bounds Theorems
+-- =========================================================================
+
+/-- Covariant return thunk offset adjustment: preserves nullptr (`0`) and shifts non-null pointers/refs by `baseOff`. -/
+def covariantRetAdj (isPtr isNull : Bool) (baseOff : Nat) : Nat :=
+  if isPtr && isNull then 0 else baseOff
+
+theorem covariant_return_adj_preserves_null (baseOff : Nat) :
+    covariantRetAdj true true baseOff = 0 := by
+  simp [covariantRetAdj]
+
+theorem covariant_return_adj_nonnull_exact (isPtr isNull : Bool) (baseOff : Nat)
+    (h : isPtr = false ∨ isNull = false) :
+    covariantRetAdj isPtr isNull baseOff = baseOff := by
+  cases isPtr <;> cases isNull <;> simp [covariantRetAdj] at h ⊢
+
+/-- ISO C++ `[class.dtor]/7` union member automatic lifetime exclusion. -/
+def unionMemberAutoDtor (inUnion : Bool) : Bool := !inUnion
+
+theorem union_member_auto_dtor_iff (inUnion : Bool) :
+    unionMemberAutoDtor inUnion = true ↔ inUnion = false := by
+  cases inUnion <;> simp [unionMemberAutoDtor]
+
+/-- ISO C++11 `[except.ctor]/3` delegating constructor exception-unwind destructor requirement. -/
+def delegatingCtorUnwindDtor (delegateCompleted bodyThrew : Bool) : Bool :=
+  delegateCompleted && bodyThrew
+
+theorem delegating_ctor_unwind_dtor_iff (delegateCompleted bodyThrew : Bool) :
+    delegatingCtorUnwindDtor delegateCompleted bodyThrew = true ↔
+    (delegateCompleted = true ∧ bodyThrew = true) := by
+  cases delegateCompleted <;> cases bodyThrew <;> simp [delegatingCtorUnwindDtor]
+
+/-- ISO C++14/20 generic lambda closure `operator()` template predicate. -/
+def lambdaHasTemplateOp (nExplicitTparams nAutoParams : Nat) : Bool :=
+  (nExplicitTparams > 0) || (nAutoParams > 0)
+
+theorem lambda_has_template_op_iff (nExp nAuto : Nat) :
+    lambdaHasTemplateOp nExp nAuto = true ↔ (nExp > 0 ∨ nAuto > 0) := by
+  simp [lambdaHasTemplateOp]
+
+/-- ISO C++ `[class.base.init]/2` base member-initializer alias resolution. -/
+def ctorBaseInitMatches (directMatch aliasMatch : Bool) : Bool :=
+  directMatch || aliasMatch
+
+theorem ctor_base_init_alias_matches_iff (directMatch aliasMatch : Bool) :
+    ctorBaseInitMatches directMatch aliasMatch = true ↔ (directMatch = true ∨ aliasMatch = true) := by
+  cases directMatch <;> cases aliasMatch <;> simp [ctorBaseInitMatches]
+
+/-- Pre-optimization fixed-array out-of-bounds predicate (`idx < 0 ∨ idx ≥ arrLen`). -/
+def verifyCArrayIndexOob (idx : Int) (arrLen : Int) : Bool :=
+  decide (idx < 0 ∨ idx ≥ arrLen)
+
+theorem verify_c_array_index_oob_iff (idx arrLen : Int) :
+    verifyCArrayIndexOob idx arrLen = true ↔ (idx < 0 ∨ idx ≥ arrLen) := by
+  simp [verifyCArrayIndexOob]
+
+theorem verify_c_array_index_safe_iff (idx arrLen : Int) :
+    verifyCArrayIndexOob idx arrLen = false ↔ (0 ≤ idx ∧ idx < arrLen) := by
+  simp [verifyCArrayIndexOob]
+
+/-- Sound fail-closed bounded-loop verification verdict (`0 = Proved, 1 = Refuted, 2 = Unknown`). -/
+def verifyCLoopVerdict (ubSat boundSat : Bool) : Nat :=
+  if ubSat then 1 else if boundSat then 2 else 0
+
+theorem verify_c_loop_verdict_proved_iff (ubSat boundSat : Bool) :
+    verifyCLoopVerdict ubSat boundSat = 0 ↔ (ubSat = false ∧ boundSat = false) := by
+  cases ubSat <;> cases boundSat <;> simp [verifyCLoopVerdict]
+
+theorem verify_c_loop_verdict_bound_never_proved (ubSat : Bool) :
+    verifyCLoopVerdict ubSat true ≠ 0 := by
+  cases ubSat <;> simp [verifyCLoopVerdict]
+
+/-- Pre-optimization compound assignment UB classifier (`0=none, 1=signed_ovf, 2=div_zero, 3=shift`). -/
+def verifyCCompoundUbKind (opKind : Nat) (isSigned wrapv : Bool) : Nat :=
+  if opKind = 0 then (if isSigned && !wrapv then 1 else 0)
+  else if opKind = 1 then 2
+  else if opKind = 2 ∨ opKind = 3 then 3
+  else 0
+
+theorem verify_c_compound_ub_div_and_shift_always_active (isSigned wrapv : Bool) :
+    verifyCCompoundUbKind 1 isSigned wrapv = 2 ∧
+    verifyCCompoundUbKind 2 isSigned wrapv = 3 ∧
+    verifyCCompoundUbKind 3 isSigned wrapv = 3 ∧
+    verifyCCompoundUbKind 4 isSigned wrapv = 0 := by
+  cases isSigned <;> cases wrapv <;> simp [verifyCCompoundUbKind]
+
+theorem verify_c_compound_ub_arith_wrapv_iff (isSigned wrapv : Bool) :
+    verifyCCompoundUbKind 0 isSigned wrapv = 1 ↔ (isSigned = true ∧ wrapv = false) := by
+  cases isSigned <;> cases wrapv <;> simp [verifyCCompoundUbKind]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -1751,5 +1842,17 @@ theorem atomic_cas_order_join_comm_assoc (a b c : Nat) (ha : a ≤ 4) (hb : b �
 #print axioms mem_access_effective_align_packed_forces_1
 #print axioms atomic_cas_order_join_upper_bound
 #print axioms atomic_cas_order_join_comm_assoc
+#print axioms covariant_return_adj_preserves_null
+#print axioms covariant_return_adj_nonnull_exact
+#print axioms union_member_auto_dtor_iff
+#print axioms delegating_ctor_unwind_dtor_iff
+#print axioms lambda_has_template_op_iff
+#print axioms ctor_base_init_alias_matches_iff
+#print axioms verify_c_array_index_oob_iff
+#print axioms verify_c_array_index_safe_iff
+#print axioms verify_c_loop_verdict_proved_iff
+#print axioms verify_c_loop_verdict_bound_never_proved
+#print axioms verify_c_compound_ub_div_and_shift_always_active
+#print axioms verify_c_compound_ub_arith_wrapv_iff
 
 end CarveMetatheory

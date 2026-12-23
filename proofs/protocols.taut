@@ -961,3 +961,130 @@ impl StateMachine for Win64SjljEhState {
         }
     }
 }
+
+// =========================================================================
+// 9. Sound Bounded-Loop Verification Protocol (`VerifyCLoopUnrollState`)
+//    Models `verify_c/bounds_encode.taut` + `verify_c/runner.taut`:
+//      - Unrolls up to `MAX_K = 3` iterations, checking UB/OOB on each active step.
+//      - After iteration `MAX_K`, checks whether iteration `MAX_K + 1` is reachable (`bound_hit`).
+//      - Verdict (`0=Running, 1=Proved, 2=Refuted, 3=Unknown`):
+//        MUST NEVER emit `Proved` (`1`) when either `ub_hit == true` OR `bound_hit == true`!
+//    Fault control `FaultClaimProvedWhenBoundHit` proves omitting the exhaustion check breaks
+//    `inv_verify_c_loop_sound`!
+// =========================================================================
+pub enum VerifyLoopEvent {
+    StepSafe
+    StepHitUb
+    ExitLoopEarly
+    ReachBoundLimit
+    FinalizeVerdict
+    FaultClaimProvedWhenBoundHit
+}
+
+pub record VerifyCLoopUnrollState {
+    step_idx  Int  // current unrolled iteration (0..=3)
+    exited    Bool // loop exited cleanly before bound
+    ub_hit    Bool // UB/OOB/contract violation observed on an active step
+    bound_hit Bool // iteration K+1 still reachable after K steps
+    verdict   Int  // 0=running, 1=proved, 2=refuted, 3=unknown
+    where 0 <= self.step_idx && self.step_idx <= 3
+    where 0 <= self.verdict && self.verdict <= 3
+}
+
+pub pure fn init_verify_c_loop() VerifyCLoopUnrollState {
+    VerifyCLoopUnrollState { step_idx = 0, exited = false, ub_hit = false, bound_hit = false, verdict = 0 }
+}
+
+pub pure fn verify_c_loop_safe_events(s VerifyCLoopUnrollState) List[VerifyLoopEvent] {
+    [StepSafe, StepHitUb, ExitLoopEarly, ReachBoundLimit, FinalizeVerdict]
+}
+
+pub pure fn verify_c_loop_fault_events(s VerifyCLoopUnrollState) List[VerifyLoopEvent] {
+    [StepSafe, StepHitUb, ExitLoopEarly, ReachBoundLimit, FinalizeVerdict, FaultClaimProvedWhenBoundHit]
+}
+
+pub pure fn inv_verify_c_loop_sound(s VerifyCLoopUnrollState) Bool {
+    // 1. NEVER claim Proved (1) if any UB was hit OR the unroll bound was reached!
+    (s.verdict != 1 || (!s.ub_hit && !s.bound_hit && s.exited))
+    // 2. Claiming Refuted (2) requires an actual UB/OOB hit.
+        && (s.verdict != 2 || s.ub_hit)
+    // 3. Claiming Unknown (3) requires bound exhaustion without earlier UB refutation.
+        && (s.verdict != 3 || (!s.ub_hit && s.bound_hit))
+}
+
+@verify.model_check(
+    name = "verify_c_loop_unroll_sound_safe",
+    init = init_verify_c_loop,
+    events = verify_c_loop_safe_events,
+    invariants = [inv_verify_c_loop_sound],
+    max_states = 128
+)
+@verify.model_check(
+    name = "verify_c_loop_unroll_fault_unsound_proved",
+    baseline = verify_c_loop_unroll_sound_safe,
+    fault_action = FaultClaimProvedWhenBoundHit,
+    init = init_verify_c_loop,
+    events = verify_c_loop_fault_events,
+    invariants = [inv_verify_c_loop_sound],
+    expect_violation = "inv_verify_c_loop_sound",
+    max_states = 128
+)
+impl StateMachine for VerifyCLoopUnrollState {
+    type Event = VerifyLoopEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev VerifyLoopEvent) Result[VerifyCLoopUnrollState, ProtoReject] {
+        match ev {
+            StepSafe => {
+                if self.verdict == 0 && !self.exited && !self.bound_hit && self.step_idx < 3 {
+                    Ok(VerifyCLoopUnrollState { ..self, step_idx = self.step_idx + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            StepHitUb => {
+                if self.verdict == 0 && !self.exited && !self.bound_hit && self.step_idx < 3 {
+                    Ok(VerifyCLoopUnrollState { ..self, step_idx = self.step_idx + 1, ub_hit = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            ExitLoopEarly => {
+                if self.verdict == 0 && !self.exited && !self.bound_hit {
+                    Ok(VerifyCLoopUnrollState { ..self, exited = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            ReachBoundLimit => {
+                if self.verdict == 0 && !self.exited && !self.bound_hit && self.step_idx == 3 {
+                    Ok(VerifyCLoopUnrollState { ..self, bound_hit = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FinalizeVerdict => {
+                if self.verdict == 0 && (self.exited || self.bound_hit || self.ub_hit) {
+                    let v = if self.ub_hit {
+                        2
+                    } else if self.bound_hit {
+                        3
+                    } else {
+                        1
+                    }
+                    Ok(VerifyCLoopUnrollState { ..self, verdict = v })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultClaimProvedWhenBoundHit => {
+                // Fault: claim Proved (1) after hitting unroll limit without proving loop exhaustion!
+                if self.verdict == 0 && self.bound_hit && !self.ub_hit {
+                    Ok(VerifyCLoopUnrollState { ..self, verdict = 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,741 @@
+// verify_c/bounds_encode.taut — Bounded Fixed-Array, Sound Bounded-Loop, Switch & Compound-Op QF_BV Encoding
+//
+// Extends `verify_c/smt_encode.taut` while keeping every module compact (`<= 1,450 LOC`):
+//   1. Fixed-size 1D local arrays (`T a[N]`, `1 <= N <= 64`) with pre-optimization out-of-bounds UB
+//      (`ub_array_oob`: `idx < 0 || idx >= N`, via `spec.verify_c_array_index_oob`)
+//   2. Sound fail-closed bounded loop unrolling (`for` / `while`, `MAX_LOOP_UNROLL = 16`) with
+//      explicit Z3 exhaustion obligations (`bound_obligations` + `spec.verify_c_loop_unroll_verdict`)
+//   3. Complete compound assignment UB checking (`/=`/`%=`/`<<=`/`>>=` via `spec.verify_c_compound_op_ub_kind`)
+//   4. Structured `switch` / `case` / `default` / `break` encoding with exact fallthrough semantics
+
+import std.collections
+import std.text
+import spec
+import front
+import sema
+
+pub const MAX_VERIFY_ARRAY_LEN Int = 64
+pub const MAX_LOOP_UNROLL      Int = 16
+
+pub record BvArr {
+    elem_width  BitWidth
+    elem_signed Bool
+    arr_len     Int
+    elems       List[Text]
+}
+
+pure fn clone_arr_envs(m collections.Map[Text, BvArr]) collections.Map[Text, BvArr] {
+    var out = collections.Map[Text, BvArr].new()
+    let ks = m.keys()
+    var i = 0
+    while i < len(ks) {
+        let k = ks[i]
+        match m.get(k) {
+            Some(a) => {
+                var cp List[Text] = []
+                var j = 0
+                while j < len(a.elems) {
+                    cp.push(a.elems[j])
+                    j += 1
+                }
+                out.set(k, BvArr { elem_width = a.elem_width, elem_signed = a.elem_signed, arr_len = a.arr_len, elems = cp })
+            }
+            None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+pure fn or_cond(a Text, b Text) Text {
+    if a == "false" { return b }
+    if b == "false" { return a }
+    if a == "true" || b == "true" { return "true" }
+    f"(or {a} {b})"
+}
+
+impl EncCtx {
+    /// Returns SMT Bool predicate holding iff neither `return`, `break`, nor `continue` has fired.
+    pub pure fn not_exited_cond(self) Text {
+        var c = if self.ret_flag == "false" { "true" } else { f"(not {self.ret_flag})" }
+        if self.brk_flag != "false" {
+            c = and_cond(c, f"(not {self.brk_flag})")
+        }
+        if self.cont_flag != "false" {
+            c = and_cond(c, f"(not {self.cont_flag})")
+        }
+        c
+    }
+
+    /// Merges all pre-existing scalar variables, local arrays, return state, break state, and continue state
+    /// across a conditional split `(cond ? then_state : else_state)`.
+    pub pure fn merge_states(
+        inout self,
+        cb Text,
+        base_env collections.Map[Text, BvVal],
+        then_env collections.Map[Text, BvVal],
+        else_env collections.Map[Text, BvVal],
+        base_arrs collections.Map[Text, BvArr],
+        then_arrs collections.Map[Text, BvArr],
+        else_arrs collections.Map[Text, BvArr],
+        then_rf Text,
+        else_rf Text,
+        then_rv BvVal,
+        else_rv BvVal,
+        then_bf Text,
+        else_bf Text,
+        then_cf Text,
+        else_cf Text
+    ) {
+        var merged_env = collections.Map[Text, BvVal].new()
+        let bkeys = base_env.keys()
+        var ki = 0
+        while ki < len(bkeys) {
+            let k = bkeys[ki]
+            let bv0 = base_env.get(k).unwrap_or(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+            let tv = then_env.get(k).unwrap_or(bv0)
+            let ev = else_env.get(k).unwrap_or(bv0)
+            if tv.term == ev.term {
+                merged_env.set(k, tv)
+            } else {
+                let mt = self.fresh(f"m_{k}", bv0.width, f"(ite {cb} {tv.term} {ev.term})")
+                merged_env.set(k, BvVal { term = mt, width = bv0.width, is_signed = bv0.is_signed })
+            }
+            ki += 1
+        }
+        self.env = merged_env
+
+        var merged_arrs = collections.Map[Text, BvArr].new()
+        let akeys = base_arrs.keys()
+        var ai = 0
+        while ai < len(akeys) {
+            let ak = akeys[ai]
+            match base_arrs.get(ak) {
+                Some(ba0) => {
+                    let ta = then_arrs.get(ak).unwrap_or(ba0)
+                    let ea = else_arrs.get(ak).unwrap_or(ba0)
+                    var mel List[Text] = []
+                    var ei = 0
+                    while ei < ba0.arr_len {
+                        let t_el = if ei < len(ta.elems) { ta.elems[ei] } else { bv_const(0, ba0.elem_width) }
+                        let e_el = if ei < len(ea.elems) { ea.elems[ei] } else { bv_const(0, ba0.elem_width) }
+                        if t_el == e_el {
+                            mel.push(t_el)
+                        } else {
+                            mel.push(self.fresh(f"ma_{ak}_{ei}", ba0.elem_width, f"(ite {cb} {t_el} {e_el})"))
+                        }
+                        ei += 1
+                    }
+                    merged_arrs.set(
+                        ak,
+                        BvArr {
+                            elem_width = ba0.elem_width,
+                            elem_signed = ba0.elem_signed,
+                            arr_len = ba0.arr_len,
+                            elems = mel,
+                        }
+                    )
+                }
+                None => {}
+            }
+            ai += 1
+        }
+        self.arr_envs = merged_arrs
+
+        self.ret_flag = if then_rf == else_rf {
+            then_rf
+        } else {
+            self.fresh_bool("rf", f"(ite {cb} {then_rf} {else_rf})")
+        }
+        self.ret_val = if then_rv.term == else_rv.term {
+            then_rv
+        } else {
+            let rw = self.ret_width
+            let mrv = self.fresh("rv", rw, f"(ite {cb} {then_rv.term} {else_rv.term})")
+            BvVal { term = mrv, width = rw, is_signed = self.ret_signed }
+        }
+        self.brk_flag = if then_bf == else_bf {
+            then_bf
+        } else {
+            self.fresh_bool("bf", f"(ite {cb} {then_bf} {else_bf})")
+        }
+        self.cont_flag = if then_cf == else_cf {
+            then_cf
+        } else {
+            self.fresh_bool("cf", f"(ite {cb} {then_cf} {else_cf})")
+        }
+    }
+
+    /// Declares a fixed-size 1D local integer array `T name[N]` (`1 <= N <= 64`) in pure QF_BV.
+    pub pure fn encode_local_array_decl(
+        inout self,
+        u front.AstUnit,
+        d front.LocalVarItem,
+        vt sema.SemaType,
+        path_cond Text
+    ) {
+        if vt.array_len < 1 || vt.array_len > MAX_VERIFY_ARRAY_LEN {
+            self.fail(
+                f"unsupported array `{d.name}` of length {vt.array_len} (fixed arrays 1..={MAX_VERIFY_ARRAY_LEN} only)"
+            )
+            return
+        }
+        let (e_ok, ew, es) = type_bv_spec(self.cu, vt.inner)
+        if !e_ok {
+            self.fail(f"unsupported non-integer array element type for `{d.name}`")
+            return
+        }
+        let n = vt.array_len
+        var elems List[Text] = []
+        if d.init_expr >= 0 {
+            if d.init_expr >= len(u.exprs) || u.exprs[d.init_expr].kind != front.ExprKind.InitList {
+                self.fail(f"unsupported non-brace initializer for local array `{d.name}`")
+                return
+            }
+            // ISO C99/C11/C23: elements omitted from brace-initializer are zero-initialized!
+            var zi = 0
+            while zi < n {
+                elems.push(bv_const(0, ew))
+                zi += 1
+            }
+            let il = u.exprs[d.init_expr]
+            var cur_idx = 0
+            var ii = 0
+            while ii < len(il.init_elems) && self.supported {
+                let ie = il.init_elems[ii]
+                if len(ie.desigs) > 0 {
+                    if len(ie.desigs) != 1 || ie.desigs[0].is_field || ie.desigs[0].idx_hi_expr >= 0 {
+                        self.fail(f"unsupported complex array designator on `{d.name}`")
+                        return
+                    }
+                    match self.cu.eval_const_int(ie.desigs[0].idx_expr, collections.Map[Text, Int].new()) {
+                        Some(di) if di >= 0 && di < n => { cur_idx = di }
+                        _ => {
+                            self.fail(f"invalid or out-of-range array designator on `{d.name}`")
+                            return
+                        }
+                    }
+                }
+                if cur_idx < 0 || cur_idx >= n {
+                    self.fail(f"excess initializer element at index {cur_idx} on `{d.name}[{n}]`")
+                    return
+                }
+                let ev_raw = self.encode_expr_u(u, ie.value, path_cond, false)
+                let ev = self.bv_cast(ev_raw, ew, es)
+                elems[cur_idx] = ev.term
+                cur_idx += 1
+                ii += 1
+            }
+        } else {
+            // Uninitialized local array: fresh unconstrained symbolic constants (100% sound!).
+            var ui = 0
+            while ui < n {
+                let sc = self.sym_counter.raw()
+                self.sym_counter = SmtSymIdx.from(sc + 1)
+                let nm = f"uninit_{d.name}_{ui}_{sc}"
+                self.decls.push(f"(declare-const {nm} (_ BitVec {ew.raw()}))")
+                elems.push(nm)
+                ui += 1
+            }
+        }
+        self.arr_envs.set(d.name, BvArr { elem_width = ew, elem_signed = es, arr_len = n, elems })
+    }
+
+    /// Emits pre-optimization array out-of-bounds UB obligation (`ub_array_oob`: `idx < 0 || idx >= arr_len`)
+    /// and returns `(idx_term, idx_width)` normalized to >= 32 bits for exact element indexing.
+    pure fn check_and_norm_array_index(
+        inout self,
+        aname Text,
+        arr BvArr,
+        idx_v BvVal,
+        path_cond Text,
+        is_contract Bool,
+        file Text,
+        line Int,
+        col Int
+    ) (Text, BitWidth) {
+        let idx_p = self.bv_promote_int(idx_v)
+        let iw = idx_p.width
+        if !is_contract && arr.arr_len >= 1 && arr.arr_len <= 1048576 {
+            // Verify spec invariant consistency (`idx = arr_len` is always OOB!)
+            let oob_sentinel = spec.verify_c_array_index_oob(arr.arr_len, arr.arr_len)
+            if oob_sentinel == 1 {
+                let oob_cond = if idx_p.is_signed {
+                    f"(or (bvslt {idx_p.term} {bv_const(0, iw)}) (bvsge {idx_p.term} {bv_const(arr.arr_len, iw)}))"
+                } else {
+                    f"(bvuge {idx_p.term} {bv_const(arr.arr_len, iw)})"
+                }
+                self.add_ub(
+                    "ub_array_oob",
+                    "[]",
+                    path_cond,
+                    oob_cond,
+                    file,
+                    line,
+                    col,
+                    f"pre-optimization out-of-bounds array index on `{aname}[{arr.arr_len}]`"
+                )
+            }
+        }
+        (idx_p.term, iw)
+    }
+
+    /// Encodes fixed-size local array read `a[idx]` with pre-optimization OOB verification (`ub_array_oob`).
+    pub pure fn encode_array_index_read(
+        inout self,
+        u front.AstUnit,
+        e front.ExprNode,
+        path_cond Text,
+        is_contract Bool
+    ) BvVal {
+        if e.a < 0 || e.a >= len(u.exprs) || u.exprs[e.a].kind != front.ExprKind.Ident {
+            self.fail("unsupported pointer/complex indexing (only fixed-size local arrays are supported)")
+            return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+        }
+        let aname = u.exprs[e.a].text_val
+        let arr = match self.arr_envs.get(aname) {
+            Some(a) => a
+            None => {
+                self.fail(f"unsupported pointer indexing on `{aname}` (outside bounded local-array subset)")
+                return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+            }
+        }
+        let idx_v = self.encode_expr_u(u, e.b, path_cond, is_contract)
+        let (idx_t, iw) = self.check_and_norm_array_index(aname, arr, idx_v, path_cond, is_contract, e.file, e.line, e.col)
+        var acc = arr.elems[arr.arr_len - 1]
+        var i = arr.arr_len - 2
+        while i >= 0 {
+            acc = f"(ite (= {idx_t} {bv_const(i, iw)}) {arr.elems[i]} {acc})"
+            i -= 1
+        }
+        let rd = self.fresh("ard", arr.elem_width, acc)
+        BvVal { term = rd, width = arr.elem_width, is_signed = arr.elem_signed }
+    }
+
+    /// Computes compound assignment arithmetic/bitwise/shift/div with complete pre-optimization UB checks
+    /// classified via `spec.verify_c_compound_op_ub_kind`.
+    pub pure fn encode_compound_assign_op(
+        inout self,
+        op Text,
+        lhs_cur BvVal,
+        rhs_v BvVal,
+        path_cond Text,
+        file Text,
+        line Int,
+        col Int
+    ) BvVal {
+        let base_op = op[0..op.len() - 1]
+        if base_op == "<<" || base_op == ">>" {
+            let op_k = if base_op == "<<" { 2 } else { 3 }
+            let lp = self.bv_promote_int(lhs_cur)
+            let rp_p = self.bv_promote_int(rhs_v)
+            let rp = self.bv_cast(rp_p, lp.width, rhs_v.is_signed)
+            let ub_k = spec.verify_c_compound_op_ub_kind(
+                op_k,
+                if lp.is_signed { 1 } else { 0 },
+                if self.wrapv { 1 } else { 0 }
+            )
+            if ub_k == 3 {
+                let bad_cnt = if rp.is_signed {
+                    f"(or (bvslt {rp.term} {bv_const(0, lp.width)}) (bvsge {rp.term} {bv_const(lp.width.raw(), lp.width)}))"
+                } else {
+                    f"(bvuge {rp.term} {bv_const(lp.width.raw(), lp.width)})"
+                }
+                self.add_ub(
+                    "ub_shift_range",
+                    op,
+                    path_cond,
+                    bad_cnt,
+                    file,
+                    line,
+                    col,
+                    f"pre-optimization out-of-range shift count (>= {lp.width.raw()} or < 0) in `{op}`"
+                )
+                if base_op == "<<" && !self.wrapv && lp.is_signed {
+                    let ok_cnt = f"(and (bvsge {rp.term} {bv_const(0, lp.width)}) (bvslt {rp.term} {bv_const(lp.width.raw(), lp.width)}))"
+                    let s_ovf = f"(and {ok_cnt} (or (bvslt {lp.term} {bv_const(0, lp.width)}) (not (= (bvashr (bvshl {lp.term} {rp.term}) {rp.term}) {lp.term}))))"
+                    self.add_ub(
+                        "ub_signed_shift",
+                        op,
+                        path_cond,
+                        s_ovf,
+                        file,
+                        line,
+                        col,
+                        f"pre-optimization signed {lp.width.raw()}-bit left-shift overflow/negative LHS in `{op}`"
+                    )
+                }
+            }
+            let sop = if base_op == "<<" {
+                "bvshl"
+            } else if lp.is_signed {
+                "bvashr"
+            } else {
+                "bvlshr"
+            }
+            let nt = self.fresh("cs", lp.width, f"({sop} {lp.term} {rp.term})")
+            return self.bv_cast(
+                BvVal { term = nt, width = lp.width, is_signed = lp.is_signed },
+                lhs_cur.width,
+                lhs_cur.is_signed
+            )
+        }
+
+        let (la, ra, w, is_s) = self.bv_usual_arith(lhs_cur, rhs_v)
+        let computed = if base_op.match("+" | "-" | "*") {
+            let ub_k = spec.verify_c_compound_op_ub_kind(0, if is_s { 1 } else { 0 }, if self.wrapv { 1 } else { 0 })
+            let bop = if base_op == "+" { "bvadd" } else if base_op == "-" { "bvsub" } else { "bvmul" }
+            if ub_k == 1 {
+                let ew = if base_op == "*" { w.raw() } else { 1 }
+                let wide = f"({bop} ((_ sign_extend {ew}) {la.term}) ((_ sign_extend {ew}) {ra.term}))"
+                let nar = f"((_ sign_extend {ew}) ({bop} {la.term} {ra.term}))"
+                self.add_ub(
+                    "ub_signed_overflow",
+                    op,
+                    path_cond,
+                    f"(not (= {wide} {nar}))",
+                    file,
+                    line,
+                    col,
+                    f"pre-optimization signed {w.raw()}-bit overflow in `{op}`"
+                )
+            }
+            BvVal { term = self.fresh("ca", w, f"({bop} {la.term} {ra.term})"), width = w, is_signed = is_s }
+        } else if base_op == "/" || base_op == "%" {
+            let ub_k = spec.verify_c_compound_op_ub_kind(1, if is_s { 1 } else { 0 }, if self.wrapv { 1 } else { 0 })
+            if ub_k == 2 {
+                let div0 = f"(= {ra.term} {bv_const(0, w)})"
+                let ub = if is_s {
+                    f"(or {div0} (and (= {la.term} {w.min_signed()}) (= {ra.term} {bv_const(-1, w)})))"
+                } else {
+                    div0
+                }
+                self.add_ub(
+                    "ub_div_zero",
+                    op,
+                    path_cond,
+                    ub,
+                    file,
+                    line,
+                    col,
+                    f"pre-optimization division by zero or INT_MIN / -1 overflow in `{op}`"
+                )
+            }
+            let dop = if base_op == "/" {
+                if is_s { "bvsdiv" } else { "bvudiv" }
+            } else {
+                if is_s { "bvsrem" } else { "bvurem" }
+            }
+            BvVal { term = self.fresh("cd", w, f"({dop} {la.term} {ra.term})"), width = w, is_signed = is_s }
+        } else if base_op.match("&" | "|" | "^") {
+            discard spec.verify_c_compound_op_ub_kind(4, if is_s { 1 } else { 0 }, if self.wrapv { 1 } else { 0 })
+            let bop = if base_op == "&" { "bvand" } else if base_op == "|" { "bvor" } else { "bvxor" }
+            BvVal { term = self.fresh("cb", w, f"({bop} {la.term} {ra.term})"), width = w, is_signed = is_s }
+        } else {
+            self.fail(f"unsupported compound assignment `{op}`")
+            lhs_cur
+        }
+        self.bv_cast(computed, lhs_cur.width, lhs_cur.is_signed)
+    }
+
+    /// Encodes fixed-size local array write `a[idx] = rhs` or compound `a[idx] op= rhs` with OOB check.
+    pub pure fn encode_array_index_assign(
+        inout self,
+        u front.AstUnit,
+        e front.ExprNode,
+        path_cond Text
+    ) BvVal {
+        let lhs_e = u.exprs[e.a]
+        if lhs_e.a < 0 || lhs_e.a >= len(u.exprs) || u.exprs[lhs_e.a].kind != front.ExprKind.Ident {
+            self.fail("unsupported pointer/complex array assignment target")
+            return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+        }
+        let aname = u.exprs[lhs_e.a].text_val
+        let arr = match self.arr_envs.get(aname) {
+            Some(a) => a
+            None => {
+                self.fail(f"unsupported pointer write on `{aname}` (outside bounded local-array subset)")
+                return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+            }
+        }
+        let idx_v = self.encode_expr_u(u, lhs_e.b, path_cond, false)
+        let (idx_t, iw) = self.check_and_norm_array_index(aname, arr, idx_v, path_cond, false, lhs_e.file, lhs_e.line, lhs_e.col)
+        let rhs_v = self.encode_expr_u(u, e.b, path_cond, false)
+        let new_val = if e.op == "=" {
+            self.bv_cast(rhs_v, arr.elem_width, arr.elem_signed)
+        } else {
+            var old_acc = arr.elems[arr.arr_len - 1]
+            var oi = arr.arr_len - 2
+            while oi >= 0 {
+                old_acc = f"(ite (= {idx_t} {bv_const(oi, iw)}) {arr.elems[oi]} {old_acc})"
+                oi -= 1
+            }
+            let old_t = self.fresh("aold", arr.elem_width, old_acc)
+            let old_v = BvVal { term = old_t, width = arr.elem_width, is_signed = arr.elem_signed }
+            self.encode_compound_assign_op(e.op, old_v, rhs_v, path_cond, e.file, e.line, e.col)
+        }
+        let live_guard = self.not_exited_cond()
+        var next_elems List[Text] = []
+        var j = 0
+        while j < arr.arr_len {
+            let match_j = f"(= {idx_t} {bv_const(j, iw)})"
+            let wr_cond = and_cond(live_guard, match_j)
+            let upd = self.fresh(f"aw_{aname}_{j}", arr.elem_width, f"(ite {wr_cond} {new_val.term} {arr.elems[j]})")
+            next_elems.push(upd)
+            j += 1
+        }
+        self.arr_envs.set(
+            aname,
+            BvArr {
+                elem_width = arr.elem_width,
+                elem_signed = arr.elem_signed,
+                arr_len = arr.arr_len,
+                elems = next_elems,
+            }
+        )
+        new_val
+    }
+
+    /// Sound fail-closed bounded loop unroller for `for` and `while` loops (`MAX_LOOP_UNROLL = 16`).
+    /// Emits an explicit `bound_obligations` check verifying iteration `K+1` is unreachable (`unsat`);
+    /// if iteration `K+1` IS reachable (`sat`), the runner fails closed with `UNKNOWN` (`loop_bound_exceeded`).
+    pub pure fn encode_bounded_loop(
+        inout self,
+        is_for Bool,
+        s front.StmtNode,
+        path_cond Text
+    ) {
+        let u = self.cu.unit
+        let outer_env_keys = self.env.keys()
+        let outer_arr_keys = self.arr_envs.keys()
+        if is_for {
+            if s.stmt_a >= 0 { self.encode_stmt(s.stmt_a, path_cond) }
+            if s.expr_a >= 0 { discard self.encode_expr_u(u, s.expr_a, path_cond, false) }
+        }
+        if !self.supported { return }
+
+        let prev_in_ls = self.in_loop_or_switch
+        let prev_brk = self.brk_flag
+        let prev_cont = self.cont_flag
+        self.in_loop_or_switch = true
+        self.brk_flag = "false"
+        self.cont_flag = "false"
+
+        let cond_expr = if is_for { s.expr_b } else { s.expr_a }
+        let body_stmt = if is_for { s.stmt_b } else { s.stmt_a }
+        let step_expr = if is_for { s.expr_c } else { -1 }
+
+        var loop_active = "true"
+        var iter = 0
+        while iter < MAX_LOOP_UNROLL && self.supported {
+            let pre_env = clone_env(self.env)
+            let pre_arrs = clone_arr_envs(self.arr_envs)
+            let pre_rf = self.ret_flag
+            let pre_rv = self.ret_val
+            let pre_bf = self.brk_flag
+
+            let cond_guard = and_cond(path_cond, and_cond(loop_active, self.not_exited_cond()))
+            let cb = if cond_expr >= 0 {
+                let cv = self.encode_expr_u(u, cond_expr, cond_guard, false)
+                self.fresh_bool("lc", cv.to_bool())
+            } else {
+                "true"
+            }
+            let iter_active = self.fresh_bool("la", and_cond(loop_active, and_cond(cb, self.not_exited_cond())))
+            let iter_path = and_cond(path_cond, iter_active)
+
+            self.cont_flag = "false"
+            self.encode_stmt(body_stmt, iter_path)
+            if !self.supported { break }
+            // `continue` resumes at the `for`-loop step expression (while `break`/`return` skip it)
+            self.cont_flag = "false"
+            if step_expr >= 0 {
+                let step_guard = and_cond(iter_path, self.not_exited_cond())
+                discard self.encode_expr_u(u, step_expr, step_guard, false)
+            }
+            let post_env = clone_env(self.env)
+            let post_arrs = clone_arr_envs(self.arr_envs)
+            let post_rf = self.ret_flag
+            let post_rv = self.ret_val
+            let post_bf = self.brk_flag
+
+            self.merge_states(
+                iter_active,
+                pre_env,
+                post_env,
+                pre_env,
+                pre_arrs,
+                post_arrs,
+                pre_arrs,
+                post_rf,
+                pre_rf,
+                post_rv,
+                pre_rv,
+                post_bf,
+                pre_bf,
+                "false",
+                "false"
+            )
+            loop_active = iter_active
+            iter += 1
+        }
+
+        // Soundness check: can the loop execute a (MAX_LOOP_UNROLL + 1)-th iteration?
+        if self.supported {
+            let final_guard = and_cond(path_cond, and_cond(loop_active, self.not_exited_cond()))
+            let still_cb = if cond_expr >= 0 {
+                let cv = self.encode_expr_u(u, cond_expr, final_guard, false)
+                self.fresh_bool("lce", cv.to_bool())
+            } else {
+                "true"
+            }
+            let still_running = and_cond(final_guard, still_cb)
+            self.bound_obligations.push(UbObligation {
+                    kind = "loop_bound_exceeded",
+                    op = if is_for { "for" } else { "while" },
+                    path_cond = "true",
+                    ub_cond = still_running,
+                    file = s.file,
+                    line = s.line,
+                    col = s.col,
+                    desc = f"loop may exceed bounded unroll limit ({MAX_LOOP_UNROLL}); fail closed as unknown",
+            })
+        }
+
+        // Restore outer break/continue flags and prune `for`-init-only variables out of outer env
+        self.in_loop_or_switch = prev_in_ls
+        self.brk_flag = prev_brk
+        self.cont_flag = prev_cont
+        if is_for && s.stmt_a >= 0 {
+            var pruned_env = collections.Map[Text, BvVal].new()
+            var ok_i = 0
+            while ok_i < len(outer_env_keys) {
+                let k = outer_env_keys[ok_i]
+                match self.env.get(k) {
+                    Some(v) => { pruned_env.set(k, v) }
+                    None => {}
+                }
+                ok_i += 1
+            }
+            self.env = pruned_env
+            var pruned_arrs = collections.Map[Text, BvArr].new()
+            var ak_i = 0
+            while ak_i < len(outer_arr_keys) {
+                let k = outer_arr_keys[ak_i]
+                match self.arr_envs.get(k) {
+                    Some(a) => { pruned_arrs.set(k, a) }
+                    None => {}
+                }
+                ak_i += 1
+            }
+            self.arr_envs = pruned_arrs
+        }
+    }
+
+    /// Encodes a structured `switch (sel) { case C: ... break; default: ... }` statement with exact fallthrough.
+    pub pure fn encode_switch_stmt(inout self, s front.StmtNode, path_cond Text) {
+        let u = self.cu.unit
+        if s.stmt_a < 0 || s.stmt_a >= len(u.stmts) || u.stmts[s.stmt_a].kind != front.StmtKind.Block {
+            self.fail("unsupported non-block `switch` body in pure-int verifier")
+            return
+        }
+        let body = u.stmts[s.stmt_a]
+        let sv_raw = self.encode_expr_u(u, s.expr_a, path_cond, false)
+        let sv = self.bv_promote_int(sv_raw)
+        let empty_c = collections.Map[Text, Int].new()
+
+        // Pass 1: collect all top-level (and chained `case 1: case 2: stmt;`) constant case values
+        var default_cond = "true"
+        var si = 0
+        while si < len(body.stmts) {
+            var cur_cid = body.stmts[si]
+            while cur_cid >= 0 && cur_cid < len(u.stmts) {
+                let cs = u.stmts[cur_cid]
+                if cs.kind == front.StmtKind.Case {
+                    if cs.expr_b >= 0 {
+                        self.fail("unsupported GNU case range `case lo ... hi:` in pure-int verifier")
+                        return
+                    }
+                    match self.cu.eval_const_int(cs.expr_a, empty_c) {
+                        Some(cv) => {
+                            default_cond = and_cond(default_cond, f"(not (= {sv.term} {bv_const(cv, sv.width)}))")
+                        }
+                        None => {
+                            self.fail("non-constant `case` expression in `switch`")
+                            return
+                        }
+                    }
+                    cur_cid = cs.stmt_a
+                } else if cs.kind == front.StmtKind.Default {
+                    cur_cid = cs.stmt_a
+                } else {
+                    break
+                }
+            }
+            si += 1
+        }
+
+        let prev_in_ls = self.in_loop_or_switch
+        let prev_brk = self.brk_flag
+        self.in_loop_or_switch = true
+        self.brk_flag = "false"
+
+        var fall_active = "false"
+        si = 0
+        while si < len(body.stmts) && self.supported {
+            var run_sid = body.stmts[si]
+            while run_sid >= 0 && run_sid < len(u.stmts) {
+                let st = u.stmts[run_sid]
+                if st.kind == front.StmtKind.Case {
+                    let cv = self.cu.eval_const_int(st.expr_a, empty_c).unwrap_or(0)
+                    let hit = f"(= {sv.term} {bv_const(cv, sv.width)})"
+                    fall_active = self.fresh_bool("swc", or_cond(and_cond(fall_active, self.not_exited_cond()), hit))
+                    run_sid = st.stmt_a
+                } else if st.kind == front.StmtKind.Default {
+                    fall_active = self.fresh_bool("swd", or_cond(and_cond(fall_active, self.not_exited_cond()), default_cond))
+                    run_sid = st.stmt_a
+                } else {
+                    break
+                }
+            }
+            if run_sid >= 0 && fall_active != "false" {
+                let pre_env = clone_env(self.env)
+                let pre_arrs = clone_arr_envs(self.arr_envs)
+                let pre_rf = self.ret_flag
+                let pre_rv = self.ret_val
+                let pre_bf = self.brk_flag
+                let pre_cf = self.cont_flag
+
+                let step_active = self.fresh_bool("swa", and_cond(fall_active, self.not_exited_cond()))
+                self.encode_stmt(run_sid, and_cond(path_cond, step_active))
+                let post_env = clone_env(self.env)
+                let post_arrs = clone_arr_envs(self.arr_envs)
+                let post_rf = self.ret_flag
+                let post_rv = self.ret_val
+                let post_bf = self.brk_flag
+                let post_cf = self.cont_flag
+                self.merge_states(
+                    step_active,
+                    pre_env,
+                    post_env,
+                    pre_env,
+                    pre_arrs,
+                    post_arrs,
+                    pre_arrs,
+                    post_rf,
+                    pre_rf,
+                    post_rv,
+                    pre_rv,
+                    post_bf,
+                    pre_bf,
+                    post_cf,
+                    pre_cf
+                )
+            }
+            si += 1
+        }
+
+        self.in_loop_or_switch = prev_in_ls
+        self.brk_flag = prev_brk
+    }
+}

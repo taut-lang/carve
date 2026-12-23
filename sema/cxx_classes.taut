@@ -126,6 +126,8 @@ impl SemaFunc {
             is_synthesized = false,
             thunk_target_id = -1,
             thunk_this_adj = abi.ZERO_THIS_ADJ,
+            thunk_ret_adj = 0,
+            thunk_ret_is_ptr = false,
             has_explicit_this = false,
             delete_reason = "",
             contracts = [],
@@ -244,6 +246,7 @@ impl CheckedUnit {
                 owner_rec_id = rid,
                 vbase_idx = -1,
                 vbase_field_off = 0,
+                in_union = false,
             },
             SemaField {
                 name = "__name",
@@ -260,6 +263,7 @@ impl CheckedUnit {
                 owner_rec_id = rid,
                 vbase_idx = -1,
                 vbase_field_off = 0,
+                in_union = false,
             },
         ]
         self.syms.records[rid] = rec
@@ -688,10 +692,37 @@ impl CheckedUnit {
         true
     }
 
-    /// Creates a `this`-adjusting thunk function `_ZThn<off>_<target>` for multiple-inheritance overrides.
-    pure fn create_this_adj_thunk(inout self, target_fid Int, base_offset Int) Text {
+    /// Computes covariant return base-subobject adjustment `(byte_offset, is_ptr)` when overriding
+    /// `base_ret_ty` (`B*`/`B&`) with `derived_ret_ty` (`D*`/`D&`) and `B` lies at non-zero offset in `D`.
+    pure fn covariant_return_offset(self, derived_ret_ty Int, base_ret_ty Int) (Int, Bool) {
+        let dt = self.type_of(derived_ret_ty)
+        let bt = self.type_of(base_ret_ty)
+        let both_ptr = dt.kind == SemaTypeKind.Ptr && bt.kind == SemaTypeKind.Ptr
+        let both_ref = (dt.kind == SemaTypeKind.Ref || dt.kind == SemaTypeKind.RValueRef)
+            && (bt.kind == SemaTypeKind.Ref || bt.kind == SemaTypeKind.RValueRef)
+        if !both_ptr && !both_ref { return (0, false) }
+        let d_rid = self.type_of(dt.inner).rec_id
+        let b_rid = self.type_of(bt.inner).rec_id
+        if d_rid < 0 || b_rid < 0 || d_rid == b_rid { return (0, false) }
+        let (ok, boff) = self.is_derived_from(d_rid, b_rid)
+        if ok && boff > 0 { (boff, both_ptr) } else { (0, false) }
+    }
+
+    /// Creates a `this`-adjusting and/or covariant return-adjusting thunk for virtual method overrides.
+    pure fn create_covariant_or_this_thunk(
+        inout self,
+        target_fid Int,
+        base_offset Int,
+        base_ret_ty Int,
+        ret_adj Int,
+        ret_is_ptr Bool
+    ) Text {
         let tf = self.syms.funcs[target_fid]
-        let thunk_sym = abi.mangle_nonvirtual_thunk(base_offset, tf.mangled_name)
+        let thunk_sym = if ret_adj != 0 {
+            abi.mangle_covariant_thunk(base_offset, ret_adj, tf.mangled_name)
+        } else {
+            abi.mangle_nonvirtual_thunk(base_offset, tf.mangled_name)
+        }
         match self.syms.fn_by_name.get(thunk_sym) {
             Some(_) => { return thunk_sym }
             None => {}
@@ -699,17 +730,25 @@ impl CheckedUnit {
         var th = SemaFunc.empty(-1, thunk_sym, thunk_sym)
         th.owner_rec_id = tf.owner_rec_id
         th.is_method = true
-        th.ret_type = tf.ret_type
+        th.ret_type = if ret_adj != 0 { base_ret_ty } else { tf.ret_type }
         th.param_types = tf.param_types
         th.param_names = tf.param_names
         th.has_body = true
         th.is_synthesized = true
         th.thunk_target_id = target_fid
         th.thunk_this_adj = abi.ThisAdjBytes.from(0 - base_offset)
+        th.thunk_ret_adj = ret_adj
+        th.thunk_ret_is_ptr = ret_is_ptr
         let fid = len(self.syms.funcs)
         self.syms.funcs.push(th)
         self.syms.fn_by_name.set(thunk_sym, fid)
         thunk_sym
+    }
+
+    /// Creates a `this`-adjusting thunk function `_ZThn<off>_<target>` for multiple-inheritance overrides.
+    pure fn create_this_adj_thunk(inout self, target_fid Int, base_offset Int) Text {
+        let tf = self.syms.funcs[target_fid]
+        self.create_covariant_or_this_thunk(target_fid, base_offset, tf.ret_type, 0, false)
     }
 
     /// Builds the complete Itanium C++ ABI vtable & RTTI symbols for record `rid`.
@@ -934,8 +973,10 @@ impl CheckedUnit {
                         matched_any = true
                         if self.syms.funcs[bfid].is_final { violated_final = true }
                         let boff = sec_base_offs[svi]
-                        let thunk_sym = if boff != 0 {
-                            self.create_this_adj_thunk(mfid, boff)
+                        let bret = self.syms.funcs[bfid].ret_type
+                        let (ret_adj, ret_ptr) = self.covariant_return_offset(mf.ret_type, bret)
+                        let thunk_sym = if boff != 0 || ret_adj != 0 {
+                            self.create_covariant_or_this_thunk(mfid, boff, bret, ret_adj, ret_ptr)
                         } else {
                             mf.mangled_name
                         }
@@ -984,11 +1025,21 @@ impl CheckedUnit {
 
             if matched_primary >= 0 {
                 any_own_virt = true
+                let p_bfid = primary_fids[matched_primary]
+                let p_bret = if p_bfid >= 0 { self.syms.funcs[p_bfid].ret_type } else { mf.ret_type }
+                let (p_radj, p_rptr) = self.covariant_return_offset(mf.ret_type, p_bret)
+                let p_sym = if mf.is_pure_virtual {
+                    "__cxa_pure_virtual"
+                } else if p_radj != 0 {
+                    self.create_covariant_or_this_thunk(mfid, 0, p_bret, p_radj, p_rptr)
+                } else {
+                    mf.mangled_name
+                }
                 primary_slots[matched_primary] = abi.VtableSlot {
                     method_name = mf.name,
                     sig_key = mf.name,
                     fn_id = mfid,
-                    mangled_name = if mf.is_pure_virtual { "__cxa_pure_virtual" } else { mf.mangled_name },
+                    mangled_name = p_sym,
                     is_pure = mf.is_pure_virtual,
                     is_final = mf.is_final,
                     is_dtor = mf.is_dtor,

@@ -122,6 +122,7 @@ record Parser {
     concept_names               collections.Set[Text]
     ns_aliases            collections.Map[Text, List[Text]]
     in_template_args      Bool
+    in_requires_clause    Bool
     pack_stack            List[PackAlign]
     cur_pack              PackAlign
     scopes                List[Text]
@@ -799,6 +800,19 @@ impl Parser {
             spec_targs = self.parse_template_arg_list()
             is_spec = true
         }
+        var outer_owners List[Text] = []
+        while self.opts.is_cxx && !tag.is_empty() && self.match_tok(TokKind.ColonColon) {
+            outer_owners.push(tag)
+            if self.check(TokKind.Ident) {
+                tag = self.advance().text
+            }
+            spec_targs = []
+            is_spec = false
+            if self.check(TokKind.Lt) {
+                spec_targs = self.parse_template_arg_list()
+                is_spec = true
+            }
+        }
         // Check whether a body follows (accounting for optional attrs & class properties) WITHOUT consuming
         // declaration attributes on bodyless references like `struct S __attribute__((aligned(32))) obj;`!
         let la_after_attr = self.skip_attr_lookahead(0)
@@ -850,6 +864,12 @@ impl Parser {
 
         var decl_id = -1
         if has_body {
+            var ooi = 0
+            while ooi < len(outer_owners) {
+                self.push_out_of_line_owner_scope(outer_owners[ooi])
+                self.scopes.push(outer_owners[ooi])
+                ooi += 1
+            }
             decl_id = self.parse_record_body_impl(
                 kw,
                 tag,
@@ -860,15 +880,22 @@ impl Parser {
                 is_spec,
                 spec_targs
             )
+            ooi = 0
+            while ooi < len(outer_owners) {
+                discard self.scopes.pop()
+                self.pop_member_tpl_scope()
+                ooi += 1
+            }
         }
 
         var rt = AstType.simple(if is_union { AstTypeKind.UnionRef } else { AstTypeKind.StructRef })
         rt.tag_name = tag
+        if len(outer_owners) > 0 { rt.scopes = outer_owners }
         rt.decl_id = decl_id
         self.unit.add_type(rt)
     }
 
-    /// Parses `enum [class] [Name] [: UnderlyingType] [{ A = 1, B }]`.
+    /// Parses `enum [class] [attrs] [Name] [: UnderlyingType] [{ A = 1, B }]`.
     pure fn parse_enum_spec(inout self) Int {
         let kw = self.advance()
         var is_scoped = false
@@ -885,10 +912,13 @@ impl Parser {
                 )
             }
         }
+        var e_attrs = AttrInfo.new()
+        self.parse_attributes(e_attrs)
         var tag = ""
         if self.check(TokKind.Ident) {
             tag = self.advance().text
         }
+        self.parse_attributes(e_attrs)
         if tag.is_empty() {
             let ac = self.anon_counter.raw()
             tag = f"__anon_enum_{ac}"
@@ -1262,65 +1292,6 @@ impl Parser {
             out_fn_params = []
             out_fn_var = false
             out_is_fn = false
-        }
-    }
-
-    pure fn looks_like_param_list_start(self) Bool {
-        // At `(`, decide if this starts a function parameter list `(void)`, `()`, `(int ...)` vs grouped declarator `(*fp)`
-        let s_off = self.skip_attr_lookahead(1)
-        let nx = self.peek_at(s_off)
-        if nx.kind == TokKind.RParen || nx.kind == TokKind.Ellipsis
-            || (self.opts.is_cxx && nx.kind == TokKind.KwThis && self.looks_like_deducing_this_next(s_off + 1))
-        {
-            return true
-        }
-        if nx.kind.match(TokKind.Star | TokKind.Amp | TokKind.LParen) {
-            return false
-        }
-        if self.opts.ms_extensions && nx.kind == TokKind.Ident
-            && nx.text.match("__cdecl" | "__stdcall" | "__fastcall")
-            && self.peek_at(s_off + 1).kind == TokKind.Star
-        {
-            return false
-        }
-        // Check if nx starts a type
-        match nx.kind {
-            TokKind.KwVoid | TokKind.KwBool | TokKind.KwChar | TokKind.KwShort | TokKind.KwInt
-                | TokKind.KwLong | TokKind.KwSigned | TokKind.KwUnsigned | TokKind.KwFloat
-                | TokKind.KwDouble | TokKind.KwComplex | TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass
-                | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict
-                | TokKind.KwAuto | TokKind.KwDecltype | TokKind.KwTypename => true
-            TokKind.ColonColon if self.opts.is_cxx => {
-                var off = s_off + 1
-                while self.peek_at(off).kind == TokKind.Ident && self.peek_at(off + 1).kind == TokKind.ColonColon {
-                    off += 2
-                }
-                self.peek_at(off).kind == TokKind.Ident && self.is_typedef_name(self.peek_at(off).text)
-            }
-            TokKind.Ident => {
-                if self.opts.is_cxx && self.peek_at(s_off + 1).kind == TokKind.ColonColon {
-                    var off = s_off
-                    while self.peek_at(off).kind == TokKind.Ident && self.peek_at(off + 1).kind == TokKind.ColonColon {
-                        off += 2
-                    }
-                    if self.peek_at(off).kind == TokKind.Star {
-                        return false // grouped member-pointer declarator `(Class::*fp)`!
-                    }
-                    if self.peek_at(off).kind == TokKind.Ident {
-                        let tnm = self.peek_at(off).text
-                        if self.is_typedef_name(tnm) || (self.opts.cxx_concepts && self.is_concept_name(tnm)) {
-                            return !self.looks_like_cxx_temp_ctor_after_type(off + 1)
-                        }
-                        return false
-                    }
-                }
-                if self.is_typedef_name(nx.text) || (self.opts.cxx_concepts && self.is_concept_name(nx.text)) {
-                    return !self.opts.is_cxx || !self.looks_like_cxx_temp_ctor_after_type(s_off + 1)
-                }
-                false
-            }
-            // @allow(wildcard_match: 150-variant TokKind declarator-start lookahead; other tokens return false)
-            _ => false
         }
     }
 
