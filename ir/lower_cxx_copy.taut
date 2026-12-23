@@ -11,6 +11,7 @@
 //     an exception mid-copy destroys all previously constructed destination subobjects in LIFO
 //     order, then disarms on full completion without double destruction.
 
+import spec
 import front
 import sema
 
@@ -358,6 +359,79 @@ impl LowerCtx {
         if nargs == max_a { return true }
         let def_idx = nargs + 1
         def_idx < len(cf.param_defaults) && cf.param_defaults[def_idx] >= 0
+    }
+
+    /// Lowers copy-initialization of a local variable via a user-defined conversion operator
+    /// (`Target x = src;` invoking `Src::operator Target()`, e.g. `sys_days sd = ymd;`).
+    pub pure fn lower_var_conv_op_init(
+        inout self,
+        slot Int,
+        vty Int,
+        sz Int,
+        conv_fid Int,
+        init_expr Int
+    ) {
+        let src_addr = if self.cu.is_lvalue_expr(init_expr) {
+            self.lower_lval_addr(init_expr)
+        } else {
+            let (v, _) = self.lower_expr(init_expr)
+            v
+        }
+        let prev_sret = self.sret_target_slot
+        let prev_sty = self.sret_target_ty
+        self.sret_target_slot = slot
+        self.sret_target_ty = vty
+        let (cv, ct) = self.lower_direct_fn_call(conv_fid, src_addr, [])
+        self.sret_target_slot = prev_sret
+        self.sret_target_ty = prev_sty
+        if self.cu.is_aggregate(vty) {
+            if cv != slot {
+                var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+                mc.a0 = slot; mc.a1 = cv; mc.int_val = sz
+                discard self.emit(mc)
+            }
+        } else {
+            self.store_ty(slot, cv, ct, vty)
+        }
+    }
+
+    /// ISO C++ `[class.copy.ctor]/6`: when a delegating constructor delegates to the class's
+    /// implicitly-declared trivial copy/move constructor (`year_month_day(sys_days) : year_month_day(__from_days(...))`),
+    /// initialize `*this_ptr` directly from the `T` argument instead of converting `T` through a user-defined conversion.
+    pub pure fn try_lower_delegating_implicit_copy(
+        inout self,
+        rid Int,
+        rec sema.SemaRecord,
+        this_ptr Int,
+        dinit front.MemberInit,
+        catys List[Int]
+    ) Bool {
+        let same_rec_1 = if len(catys) == 1 && self.cu.type_of(self.cu.strip_ref(catys[0])).rec_id == rid {
+            1
+        } else {
+            0
+        }
+        let has_user_cm = if rec.copy_ctor_id >= 0 || rec.move_ctor_id >= 0 { 1 } else { 0 }
+        if spec.implicit_copy_move_beats_tpl_ctor(same_rec_1, has_user_cm) != 1 || len(dinit.args) != 1 {
+            return false
+        }
+        let sz = if rec.size > 0 { rec.size } else { 1 }
+        let prev_sret = self.sret_target_slot
+        let prev_sty = self.sret_target_ty
+        self.sret_target_slot = this_ptr
+        self.sret_target_ty = self.cu.strip_ref(catys[0])
+        let (src_addr, _) = self.lower_expr(dinit.args[0])
+        self.sret_target_slot = prev_sret
+        self.sret_target_ty = prev_sty
+        if src_addr != this_ptr {
+            var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+            mc.a0 = this_ptr; mc.a1 = src_addr; mc.int_val = sz
+            discard self.emit(mc)
+        }
+        if self.cu.record_needs_dtor_call(rid) && spec.delegating_ctor_unwind_dtor_needed(1, 1) == 1 {
+            self.register_ctor_subobj_raii(this_ptr, rid, rec.dtor_fn_id)
+        }
+        true
     }
 
     /// Initializes a C++ reference-typed slot or aggregate field (`T&` / `T&&`) by storing the

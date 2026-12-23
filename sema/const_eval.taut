@@ -229,25 +229,7 @@ impl CheckedUnit {
                     && self.is_concept_ref_name(e.text_val, e.scopes) {
                     return Some(self.eval_concept_or_var_tpl_int(e.text_val, e.scopes, e.template_args))
                 }
-                var eff_scopes = e.scopes
-                if (len(e.template_args) > 0 || e.int_val == 1) && len(e.scopes) >= 1 {
-                    let tpl_name = e.scopes[len(e.scopes) - 1]
-                    var pfx_sc List[Text] = []
-                    var pi = 0
-                    while pi + 1 < len(e.scopes) {
-                        pfx_sc.push(e.scopes[pi])
-                        pi += 1
-                    }
-                    let eff_tpl = self.resolve_nested_tpl_name(pfx_sc, tpl_name)
-                    let ts_ty = self.instantiate_template_spec_type(eff_tpl, e.template_args, e.file, e.line, e.col)
-                    let trid = self.type_of(ts_ty).rec_id
-                    if trid >= 0 && trid < len(self.syms.records) {
-                        let r = self.syms.records[trid]
-                        eff_scopes = append_text(r.scopes, r.name)
-                    }
-                } else if len(eff_scopes) >= 1 {
-                    eff_scopes = self.expand_scoped_typedef_prefix(eff_scopes)
-                }
+                let eff_scopes = self.resolve_scoped_ident_eff_scopes(e)
                 let cands = self.expand_inline_ns_candidates(eff_scopes)
                 var ci = 0
                 while ci < len(cands) {
@@ -611,6 +593,7 @@ record ConstexprHeap {
     blocks      List[List[Int]]
     freed       List[Bool]
     is_ro       List[Bool]
+    objs        List[ConstexprObj]
     has_exc     Bool
     exc_aborted Bool
     exc_val     Int
@@ -684,6 +667,7 @@ impl ConstexprHeap {
             blocks = [],
             freed = [],
             is_ro = [],
+            objs = [],
             has_exc = false,
             exc_aborted = false,
             exc_val = 0,
@@ -802,7 +786,7 @@ impl CheckedUnit {
     ) Option[Int] {
         var heap = ConstexprHeap.new()
         let res = self.eval_constexpr_call_with_heap(expr_id, local_consts, heap, cur_scopes, depth)?
-        if heap.has_exc { return None }
+        if heap.has_exc || heap.is_obj(res) { return None }
         if heap.all_freed() { Some(res) } else { None }
     }
 
@@ -816,11 +800,23 @@ impl CheckedUnit {
     ) Option[Int] {
         if depth >= 128 || expr_id < 0 || expr_id >= len(self.unit.exprs) { return None }
         let e = self.unit.exprs[expr_id]
+        if e.a >= 0 && e.a < len(self.unit.exprs) && self.unit.exprs[e.a].kind == front.ExprKind.Member {
+            let mem_e = self.unit.exprs[e.a]
+            return self.ce_eval_member_call(expr_id, mem_e, e.args, local_consts, heap, cur_scopes, depth)
+        }
         var fid = self.cxx.call_target_fn.get(expr_id).unwrap_or(-1)
         if fid < 0 && e.a >= 0 && e.a < len(self.unit.exprs) {
             let ce = self.unit.exprs[e.a]
             if ce.kind == front.ExprKind.Ident {
-                if len(e.template_args) > 0 && self.tpl.template_funcs.contains_key(ce.text_val) {
+                if self.state.cur_owner_rec_id.raw() >= 0 {
+                    fid = self.ce_find_member_constexpr_fn(
+                        self.state.cur_owner_rec_id.raw(),
+                        ce.text_val,
+                        len(e.args),
+                        0
+                    )
+                }
+                if fid < 0 && len(e.template_args) > 0 && self.tpl.template_funcs.contains_key(ce.text_val) {
                     var arg_tys List[Int] = []
                     var arg_lvs List[Bool] = []
                     var arg_xvs List[Bool] = []
@@ -955,64 +951,8 @@ impl CheckedUnit {
             }
         }
         if fid < 0 || fid >= len(self.syms.funcs) { return None }
-        let f = self.syms.funcs[fid]
-        if (!f.is_constexpr && !self.tpl.consteval_fns.contains(FuncId.from(fid))) || !f.has_body || f.body_stmt < 0 {
-            return None
-        }
-        if len(e.args) != len(f.param_names) { return None }
-
-        var env = collections.Map[Text, Int].new()
-        var i = 0
-        while i < len(e.args) {
-            var av = 0
-            var got_arr = false
-            let arg_eid = e.args[i]
-            if arg_eid >= 0 && arg_eid < len(self.unit.exprs) && self.unit.exprs[arg_eid].kind == front.ExprKind.Ident {
-                let anm = self.unit.exprs[arg_eid].text_val
-                match self.state.local_constexpr_inits.get(anm) {
-                    Some(init_eid) if init_eid >= 0 && init_eid < len(self.unit.exprs)
-                        && self.unit.exprs[init_eid].kind == front.ExprKind.InitList => {
-                        let ile = self.unit.exprs[init_eid]
-                        var vals List[Int] = []
-                        var ei2 = 0
-                        while ei2 < len(ile.init_elems) {
-                            let ev = self.eval_const_int_depth(
-                                ile.init_elems[ei2].value,
-                                local_consts,
-                                heap,
-                                cur_scopes,
-                                depth + 1
-                            )?
-                            vals.push(ev)
-                            ei2 += 1
-                        }
-                        av = heap.alloc_vals(vals)
-                        got_arr = true
-                    }
-                    _ => {}
-                }
-            }
-            if !got_arr {
-                av = self.eval_const_int_depth(arg_eid, local_consts, heap, cur_scopes, depth + 1)?
-            }
-            let pty = if i < len(f.param_types) { self.type_of(f.param_types[i]) } else { self.type_of(self.tys.ty_int) }
-            if got_arr || pty.kind.match(SemaTypeKind.Ptr | SemaTypeKind.Ref | SemaTypeKind.Array) {
-                env.set(f.param_names[i], av)
-            } else {
-                env.set(f.param_names[i], cast_const_int(av, pty))
-            }
-            i += 1
-        }
-        var fuel = 16384
-        let prev_ce_owner = self.state.cur_owner_rec_id
-        let prev_ce_sc = self.state.cur_eval_scopes
-        if f.owner_rec_id >= 0 { self.state.cur_owner_rec_id = RecordId.from(f.owner_rec_id) }
-        if len(f.scopes) > 0 { self.state.cur_eval_scopes = f.scopes }
-        let (has_ret, ret_val) = self.eval_constexpr_stmt(f.body_stmt, env, heap, f.scopes, depth + 1, fuel)
-        self.state.cur_owner_rec_id = prev_ce_owner
-        self.state.cur_eval_scopes = prev_ce_sc
-        if heap.has_exc { return None }
-        if has_ret { Some(cast_const_int(ret_val, self.type_of(f.ret_type))) } else { None }
+        let this_h = local_consts.get("this").unwrap_or(-1)
+        self.ce_invoke_func_with_this(fid, this_h, e.args, local_consts, heap, cur_scopes, depth)
     }
 
     pure fn eval_const_int_depth(
@@ -1059,6 +999,7 @@ impl CheckedUnit {
             front.ExprKind.Unary => {
                 if e.op == "*" {
                     let bp = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth)?
+                    if heap.is_obj(bp) { return Some(bp) }
                     return heap.read(bp)
                 }
                 let sub = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth)?
@@ -1107,15 +1048,20 @@ impl CheckedUnit {
                 let cv = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth)?
                 self.eval_const_int_depth(if cv != 0 { e.b } else { e.c }, env, heap, cur_scopes, depth)
             }
-            front.ExprKind.Cast => {
-                let sub = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth)?
-                let ty = self.resolve_ast_type(e.type_id)
-                Some(cast_const_int(sub, self.type_of(ty)))
+            front.ExprKind.Cast => self.ce_eval_cast_with_heap(expr_id, env, heap, cur_scopes, depth)
+            front.ExprKind.CompoundLit if e.op == "ctor" => {
+                self.ce_eval_ctor_expr(expr_id, env, heap, cur_scopes, depth)
+            }
+            front.ExprKind.This => env.get("this")
+            front.ExprKind.Ident => self.ce_eval_ident_in_heap(expr_id, e.text_val, env, heap, cur_scopes, depth)
+            front.ExprKind.Member => {
+                let bh = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1)?
+                heap.get_field(bh, e.text_val)
             }
             front.ExprKind.IntLit | front.ExprKind.FloatLit | front.ExprKind.BoolLit
-                | front.ExprKind.NullPtr | front.ExprKind.Ident | front.ExprKind.ScopedIdent
-                | front.ExprKind.This | front.ExprKind.Assign | front.ExprKind.Comma
-                | front.ExprKind.Member | front.ExprKind.SizeofType | front.ExprKind.SizeofExpr
+                | front.ExprKind.NullPtr | front.ExprKind.ScopedIdent
+                | front.ExprKind.Assign | front.ExprKind.Comma
+                | front.ExprKind.SizeofType | front.ExprKind.SizeofExpr
                 | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr | front.ExprKind.InitList
                 | front.ExprKind.CompoundLit | front.ExprKind.GenericSel | front.ExprKind.StmtExpr
                 | front.ExprKind.VaStart | front.ExprKind.VaArg | front.ExprKind.VaEnd
@@ -1233,6 +1179,17 @@ impl CheckedUnit {
                             }
                         }
                         env.set(d.name, heap.alloc_vals(arr_vals))
+                    } else if dt.rec_id >= 0 && d.init_expr >= 0 {
+                        let ov = self.ce_eval_obj_from_init(
+                            dt.rec_id,
+                            d.init_expr,
+                            env,
+                            heap,
+                            cur_scopes,
+                            depth
+                        ).unwrap_or(-1)
+                        if heap.has_exc { return (false, 0) }
+                        if ov >= 0 { env.set(d.name, ov) }
                     } else {
                         let v = if d.init_expr >= 0 {
                             self.eval_const_int_depth(d.init_expr, env, heap, cur_scopes, depth).unwrap_or(0)

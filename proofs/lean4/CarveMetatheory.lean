@@ -1843,6 +1843,41 @@ theorem verify_c_ptr_arith_deref_implies_in_bounds (baseOff delta sliceLen : Int
   rw [verify_c_ptr_arith_in_bounds_iff]
   omega
 
+-- ============================================================================
+-- 22. ISO C++20 Overload Ranking (`[over.match.best]/2`) & Constexpr Object Handle Soundness
+-- ============================================================================
+
+/-- ISO C++ `[over.match.best]/2`: template candidate beats non-template iff strictly lower conversion score. -/
+def cxxOverloadPreferTemplate (nonTplScore tplScore : Nat) : Bool :=
+  decide (tplScore < nonTplScore)
+
+theorem cxx_overload_prefer_template_iff (nonTplScore tplScore : Nat) :
+    cxxOverloadPreferTemplate nonTplScore tplScore = true ↔ tplScore < nonTplScore := by
+  simp [cxxOverloadPreferTemplate]
+
+/-- Tie-breaking soundness: when conversion scores are equal or non-template is better, non-template ALWAYS wins. -/
+theorem cxx_overload_non_tpl_tiebreak (nonTplScore tplScore : Nat) (h : nonTplScore ≤ tplScore) :
+    cxxOverloadPreferTemplate nonTplScore tplScore = false := by
+  unfold cxxOverloadPreferTemplate
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- `ConstexprHeap` class/struct object handle bounds predicate. -/
+def constexprObjHandleValid (handle objBase objCount : Int) : Bool :=
+  decide (handle ≥ objBase ∧ handle - objBase < objCount)
+
+theorem constexpr_obj_handle_valid_iff (handle objBase objCount : Int) :
+    constexprObjHandleValid handle objBase objCount = true ↔
+      (handle ≥ objBase ∧ handle - objBase < objCount) := by
+  simp [constexprObjHandleValid]
+
+/-- Disjointness: any scalar below `objBase` (e.g. `16/32`-bit chrono calendar scalars) NEVER aliases an object handle. -/
+theorem constexpr_obj_handle_disjoint_from_scalars (handle objBase objCount : Int) (h : handle < objBase) :
+    constexprObjHandleValid handle objBase objCount = false := by
+  unfold constexprObjHandleValid
+  simp only [decide_eq_false_iff_not]
+  omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -2003,5 +2038,9 @@ theorem verify_c_ptr_arith_deref_implies_in_bounds (baseOff delta sliceLen : Int
 #print axioms verify_c_ptr_deref_ub_partition
 #print axioms verify_c_ptr_arith_in_bounds_iff
 #print axioms verify_c_ptr_arith_deref_implies_in_bounds
+#print axioms cxx_overload_prefer_template_iff
+#print axioms cxx_overload_non_tpl_tiebreak
+#print axioms constexpr_obj_handle_valid_iff
+#print axioms constexpr_obj_handle_disjoint_from_scalars
 
 end CarveMetatheory
