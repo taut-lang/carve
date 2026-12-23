@@ -1,0 +1,1063 @@
+// ir/opt_alias.taut — Target-Agnostic Alias/Readonly/Assume Metadata, CABI Pruning & Short-Circuit Conditions
+//
+// 100% target-agnostic Carve IR frontend cleanliness passes (accelerating ALL targets identically):
+//   1. `apply_fn_param_alias_meta`: propagates C99 `restrict` -> `param_noalias` and `const T*`/`const T&` -> `param_readonly`
+//   2. `lower_cond_branch`: zero-alloca short-circuit control-flow lowering for `&&`/`||`/`!` conditions
+//   3. `propagate_alias_mem_qual`: propagates `noalias`, `readonly`, and `.rodata` `invariant` onto `Load`/`Store` `MemQual`
+//   4. `hoist_readonly_cabi_param_loads`: hoists repeated field loads of unescaped, read-only by-value `cabi(@S)` params to `bb0`
+//   5. `propagate_dominating_assumes`: propagates dominating `[[assume(x == K)]]` constants to dominated loads
+//   6. `prune_unused_cabi_tables` & `prune_dead_after_inline`: eliminates dead inlined helpers & unused `cabi_struct`/`cabi_sig` tables
+
+import std.collections
+import layout
+import front
+import sema
+
+/// Returns `true` iff `expr_id` is guaranteed to invoke no C++ calls/overloaded operators and create no
+/// C++ full-expression temporaries with non-trivial destructors.
+@deny(wildcard_match)
+pure fn cond_expr_is_temp_free(cu sema.CheckedUnit, expr_id Int, depth Int) Bool {
+    if depth > 32 || expr_id < 0 || expr_id >= len(cu.unit.exprs) { return false }
+    if cu.cxx.call_target_fn.contains_key(expr_id) { return false }
+    let e = cu.unit.exprs[expr_id]
+    match e.kind {
+        front.ExprKind.IntLit | front.ExprKind.FloatLit | front.ExprKind.StrLit | front.ExprKind.BoolLit
+            | front.ExprKind.NullPtr | front.ExprKind.Ident | front.ExprKind.ScopedIdent | front.ExprKind.This
+            | front.ExprKind.SizeofType | front.ExprKind.SizeofExpr | front.ExprKind.AlignofType
+            | front.ExprKind.AlignofExpr | front.ExprKind.Offsetof | front.ExprKind.NoexceptExpr
+            | front.ExprKind.SizeofPack | front.ExprKind.TypeTrait => true
+        front.ExprKind.Unary | front.ExprKind.Cast | front.ExprKind.Member => {
+            cond_expr_is_temp_free(cu, e.a, depth + 1)
+        }
+        front.ExprKind.Binary | front.ExprKind.Index | front.ExprKind.Comma => {
+            cond_expr_is_temp_free(cu, e.a, depth + 1) && cond_expr_is_temp_free(cu, e.b, depth + 1)
+        }
+        front.ExprKind.Cond => {
+            cond_expr_is_temp_free(cu, e.a, depth + 1)
+                && (e.b < 0 || cond_expr_is_temp_free(cu, e.b, depth + 1))
+                && cond_expr_is_temp_free(cu, e.c, depth + 1)
+        }
+        front.ExprKind.Assign | front.ExprKind.Call | front.ExprKind.InitList | front.ExprKind.CompoundLit
+            | front.ExprKind.GenericSel | front.ExprKind.StmtExpr | front.ExprKind.VaStart | front.ExprKind.VaArg
+            | front.ExprKind.VaEnd | front.ExprKind.VaCopy | front.ExprKind.Throw | front.ExprKind.TypeidType
+            | front.ExprKind.TypeidExpr | front.ExprKind.AddrOfLabel | front.ExprKind.NewExpr
+            | front.ExprKind.DeleteExpr | front.ExprKind.LambdaExpr | front.ExprKind.FoldExpr
+            | front.ExprKind.DynamicCast | front.ExprKind.PackExpand | front.ExprKind.RequiresExpr
+            | front.ExprKind.CoAwait | front.ExprKind.CoYield | front.ExprKind.PackIndexExpr
+            | front.ExprKind.Reflect | front.ExprKind.SpliceExpr | front.ExprKind.MetaQuery
+            | front.ExprKind.AutoDecayCopy => false
+    }
+}
+
+pure fn cond_expr_is_shortcircuit_root(unit front.AstUnit, expr_id Int) Bool {
+    if expr_id < 0 || expr_id >= len(unit.exprs) { return false }
+    let e = unit.exprs[expr_id]
+    (e.kind == front.ExprKind.Binary && (e.op == "&&" || e.op == "||"))
+        || (e.kind == front.ExprKind.Unary && e.op == "!")
+}
+
+impl LowerCtx {
+    /// Populates `cur_f.param_noalias` (C99 `restrict`) and `cur_f.param_readonly` (`const T*`/`const T&`)
+    /// aligned 1:1 with `abi.param_tys`.
+    pure fn apply_fn_param_alias_meta(inout self, sf sema.SemaFunc, abi FnSigAbi) {
+        let np = len(abi.param_tys)
+        if np == 0 { return }
+        var p_na = List.filled(np, false)
+        var p_ro = List.filled(np, false)
+        var any_na = false
+        var any_ro = false
+        var pi = 0
+        while pi < len(sf.param_types) && pi < len(abi.param_slot_starts) {
+            let slot = abi.param_slot_starts[pi].raw()
+            if slot >= 0 && slot < np && abi.param_tys[slot] == IrTy.Ptr {
+                let raw_t = self.cu.type_of(sf.param_types[pi])
+                if raw_t.kind == sema.SemaTypeKind.Ptr || raw_t.kind == sema.SemaTypeKind.Array {
+                    if raw_t.is_restrict {
+                        p_na[slot] = true
+                        any_na = true
+                    }
+                    if raw_t.inner >= 0 && self.cu.is_const_type(raw_t.inner)
+                        && !self.cu.type_of(raw_t.inner).is_volatile
+                    {
+                        p_ro[slot] = true
+                        any_ro = true
+                    }
+                } else if raw_t.kind == sema.SemaTypeKind.Ref || raw_t.kind == sema.SemaTypeKind.RValueRef {
+                    if raw_t.inner >= 0 && self.cu.is_const_type(raw_t.inner)
+                        && !self.cu.type_of(raw_t.inner).is_volatile
+                    {
+                        p_ro[slot] = true
+                        any_ro = true
+                    }
+                }
+            }
+            pi += 1
+        }
+        if any_na { self.cur_f.param_noalias = p_na }
+        if any_ro { self.cur_f.param_readonly = p_ro }
+    }
+
+    pure fn lower_cond_branch_rec(inout self, expr_id Int, true_bb Int, false_bb Int) {
+        if expr_id >= 0 && expr_id < len(self.cu.unit.exprs) {
+            let e = self.cu.unit.exprs[expr_id]
+            if e.kind == front.ExprKind.Binary && (e.op == "&&" || e.op == "||") {
+                let rhs_bb = self.cur_f.add_block()
+                if e.op == "&&" {
+                    self.lower_cond_branch_rec(e.a, rhs_bb, false_bb)
+                } else {
+                    self.lower_cond_branch_rec(e.a, true_bb, rhs_bb)
+                }
+                self.cur_bb = rhs_bb
+                self.lower_cond_branch_rec(e.b, true_bb, false_bb)
+                return
+            }
+            if e.kind == front.ExprKind.Unary && e.op == "!" {
+                self.lower_cond_branch_rec(e.a, false_bb, true_bb)
+                return
+            }
+        }
+        let (cv, ct) = self.lower_expr(expr_id)
+        let cond = self.lower_to_bool_i64(cv, ct)
+        self.br(cond, true_bb, false_bb)
+    }
+
+    /// Lowers a control-flow condition directly into branches to `true_bb` / `false_bb`, eliminating
+    /// temporary stack-slot materialization for `&&`/`||`/`!` chains whenever temporary-free.
+    pure fn lower_cond_branch(inout self, expr_id Int, true_bb Int, false_bb Int) {
+        if !self.coro.active && cond_expr_is_shortcircuit_root(self.cu.unit, expr_id)
+            && (!self.cu.opts.is_cxx || cond_expr_is_temp_free(self.cu, expr_id, 0))
+        {
+            self.lower_cond_branch_rec(expr_id, true_bb, false_bb)
+            return
+        }
+        let (cv, ct) = self.lower_full_expr(expr_id)
+        let cond = self.lower_to_bool_i64(cv, ct)
+        self.br(cond, true_bb, false_bb)
+    }
+}
+
+impl IrFunc {
+    /// Propagates parameter `noalias`/`readonly` and `.rodata` global immutability onto non-volatile,
+    /// non-atomic `Load` and `Store` instructions along direct `Param`/`SymAddr`/`PtrAdd`/`PtrAddImm` chains.
+    pure fn propagate_alias_mem_qual(inout self, rodata_syms collections.Set[Text]) {
+        let n = len(self.insts)
+        if n == 0 { return }
+        let has_pna = len(self.param_noalias) > 0
+        let has_pro = len(self.param_readonly) > 0
+        if !has_pna && !has_pro && rodata_syms.is_empty() { return }
+
+        var is_na = List.filled(n, false)
+        var is_ro = List.filled(n, false)
+        var is_rd = List.filled(n, false)
+
+        var i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if ins.op == IrOp.Param {
+                let pi = ins.int_val
+                if pi >= 0 && pi < len(self.param_noalias) && self.param_noalias[pi] { is_na[i] = true }
+                if pi >= 0 && pi < len(self.param_readonly) && self.param_readonly[pi] { is_ro[i] = true }
+            } else if ins.op == IrOp.SymAddr {
+                if rodata_syms.contains(ins.sym_name) {
+                    is_rd[i] = true
+                    is_ro[i] = true
+                }
+            } else if ins.op == IrOp.PtrAdd || ins.op == IrOp.PtrAddImm {
+                if ins.a0 >= 0 && ins.a0 < n {
+                    if is_na[ins.a0] { is_na[i] = true }
+                    if is_ro[ins.a0] { is_ro[i] = true }
+                    if is_rd[ins.a0] { is_rd[i] = true }
+                }
+            }
+            i += 1
+        }
+
+        i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if ins.op == IrOp.Load && ins.a0 >= 0 && ins.a0 < n && ins.mem.may_opt_elide() {
+                let na = is_na[ins.a0]
+                let ro = is_ro[ins.a0]
+                let inv = is_rd[ins.a0]
+                if na || ro || inv {
+                    var ni = ins
+                    if na { ni.mem.is_noalias = true }
+                    if ro { ni.mem.is_readonly = true }
+                    if inv { ni.mem.is_invariant = true }
+                    self.insts[i] = ni
+                }
+            } else if ins.op == IrOp.Store && ins.a0 >= 0 && ins.a0 < n && ins.mem.may_opt_elide() && is_na[ins.a0] {
+                var ni = ins
+                ni.mem.is_noalias = true
+                self.insts[i] = ni
+            }
+            i += 1
+        }
+    }
+
+    /// Hoists repeated non-volatile, non-atomic field loads from unescaped, read-only by-value `cabi(@S)`
+    /// parameters into `bb0` (guaranteed live on entry & disjoint from all external stores by C/C++ value semantics).
+    @deny(wildcard_match)
+    pure fn hoist_readonly_cabi_param_loads(
+        inout self,
+        cabi_structs List[layout.CabiStructDecl],
+        ptr_size Int
+    ) {
+        if len(self.blocks) == 0 || len(self.param_attrs) == 0 { return }
+        let n = len(self.insts)
+        var cabi_param_sz = collections.Map[Int, Int].new()
+        var i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if ins.op == IrOp.Param && ins.int_val >= 0 && ins.int_val < len(self.param_attrs) {
+                let pa = self.param_attrs[ins.int_val]
+                if pa.kind == IrParamAttrKind.CabiVal && pa.val >= 0 && pa.val < len(cabi_structs) {
+                    let ptr_b = if ptr_size == 4 { 4 } else { 8 }
+                    match layout.compute_cabi_struct_size_align(cabi_structs, pa.val, ptr_b, 0) {
+                        Ok((sz, _, _)) => {
+                            if sz > 0 { cabi_param_sz.set(i, sz) }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            i += 1
+        }
+        if cabi_param_sz.is_empty() { return }
+
+        // Map derived `PtrAddImm(param, off)` -> `(param_id, off)`
+        var derived_param = List.filled(n, -1)
+        var derived_off = List.filled(n, 0)
+        i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if cabi_param_sz.contains_key(i) {
+                derived_param[i] = i
+                derived_off[i] = 0
+            } else if ins.op == IrOp.PtrAddImm && ins.a0 >= 0 && ins.a0 < n && derived_param[ins.a0] >= 0 {
+                derived_param[i] = derived_param[ins.a0]
+                derived_off[i] = derived_off[ins.a0] + ins.int_val
+            }
+            i += 1
+        }
+
+        // Verify zero escapes & zero writes to any tracked `cabi_param`
+        var tainted = collections.Set[Int].new()
+        i = 0
+        while i < n {
+            let ins = self.insts[i]
+            match ins.op {
+                IrOp.Load => {
+                    if ins.a0 >= 0 && ins.a0 < n && derived_param[ins.a0] >= 0 && !ins.mem.may_opt_elide() {
+                        tainted.insert(derived_param[ins.a0])
+                    }
+                }
+                IrOp.PtrAddImm => {}
+                IrOp.Jump | IrOp.Nop | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat
+                    | IrOp.SymAddr | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Trap
+                    | IrOp.Unreachable | IrOp.AtomicFence | IrOp.BlockParam => {}
+                IrOp.Store | IrOp.PtrAdd | IrOp.Memcpy | IrOp.Memset | IrOp.Add | IrOp.Sub
+                    | IrOp.Mul | IrOp.SDiv | IrOp.UDiv | IrOp.SRem | IrOp.URem | IrOp.Neg
+                    | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr | IrOp.LShr
+                    | IrOp.BitNot | IrOp.LogicNot | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt
+                    | IrOp.CmpSle | IrOp.CmpSgt | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle
+                    | IrOp.CmpUgt | IrOp.CmpUge | IrOp.FAdd | IrOp.FSub | IrOp.FMul | IrOp.FDiv
+                    | IrOp.FNeg | IrOp.FCmpEq | IrOp.FCmpNe | IrOp.FCmpLt | IrOp.FCmpLe
+                    | IrOp.FCmpGt | IrOp.FCmpGe | IrOp.Sitofp | IrOp.Uitofp | IrOp.Fptosi
+                    | IrOp.Fptoui | IrOp.Fext | IrOp.Ftrunc | IrOp.Call | IrOp.CallIndirect
+                    | IrOp.RetVal | IrOp.Branch | IrOp.Switch | IrOp.Ret | IrOp.AtomicLoad
+                    | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg | IrOp.AtomicAnd
+                    | IrOp.AtomicOr | IrOp.AtomicCas | IrOp.IntrinClz | IrOp.IntrinCtz
+                    | IrOp.IntrinPopcnt | IrOp.IntrinBswap | IrOp.IntrinMemcpyDyn
+                    | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
+                    | IrOp.Invoke | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
+                    | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
+                    | IrOp.V128FmaF64 => {
+                    if ins.a0 >= 0 && ins.a0 < n && derived_param[ins.a0] >= 0
+                        && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect
+                    {
+                        tainted.insert(derived_param[ins.a0])
+                    }
+                    if ins.a1 >= 0 && ins.a1 < n && derived_param[ins.a1] >= 0
+                        && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke
+                        && ins.op != IrOp.InvokeIndirect
+                    {
+                        tainted.insert(derived_param[ins.a1])
+                    }
+                    if ins.op == IrOp.InvokeIndirect && ins.int_val >= 0 && ins.int_val < n
+                        && derived_param[ins.int_val] >= 0
+                    {
+                        tainted.insert(derived_param[ins.int_val])
+                    }
+                    for _, av in ins.args {
+                        if av >= 0 && av < n && derived_param[av] >= 0 {
+                            tainted.insert(derived_param[av])
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+
+        // Hoist each distinct safe field load into `bb0` (right after `Param`s) and rewrite all uses
+        var hoisted_map = collections.Map[Text, Int].new()
+        var addr_map = collections.Map[Text, Int].new()
+        var bb0_insert List[Int] = []
+        var repl = List.filled(n, -1)
+        var any_hoisted = false
+
+        i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if ins.op == IrOp.Load && ins.a0 >= 0 && ins.a0 < n && ins.mem.may_opt_elide() {
+                let pid = derived_param[ins.a0]
+                if pid >= 0 && !tainted.contains(pid) {
+                    let off = derived_off[ins.a0]
+                    let w = if ins.res_ty == IrTy.F32 {
+                        4
+                    } else if ins.res_ty == IrTy.F64 {
+                        8
+                    } else if ins.aux > 0 {
+                        ins.aux
+                    } else {
+                        8
+                    }
+                    let ssz = cabi_param_sz.get(pid).unwrap_or(0)
+                    if off >= 0 && w > 0 && off + w <= ssz {
+                        let key = f"{pid}:{off}:{w}:{ins.res_ty.tag()}:{ins.int_val}"
+                        let hid = match hoisted_map.get(key) {
+                            Some(existing) => existing
+                            None => {
+                                let base_addr = if off == 0 {
+                                    pid
+                                } else {
+                                    let akey = f"{pid}:{off}"
+                                    match addr_map.get(akey) {
+                                        Some(aid) => aid
+                                        None => {
+                                            var pa = IrInst.new(len(self.insts), IrOp.PtrAddImm, IrTy.I64)
+                                            pa.a0 = pid
+                                            pa.int_val = off
+                                            let aid = pa.id
+                                            self.insts.push(pa)
+                                            bb0_insert.push(aid)
+                                            addr_map.set(akey, aid)
+                                            aid
+                                        }
+                                    }
+                                }
+                                var hld = IrInst.new(len(self.insts), IrOp.Load, ins.res_ty)
+                                hld.a0 = base_addr
+                                hld.aux = ins.aux
+                                hld.int_val = ins.int_val
+                                hld.mem = ins.mem
+                                hld.mem.is_invariant = true
+                                hld.mem.is_readonly = true
+                                let nid = hld.id
+                                self.insts.push(hld)
+                                bb0_insert.push(nid)
+                                hoisted_map.set(key, nid)
+                                nid
+                            }
+                        }
+                        repl[i] = hid
+                        var dead = self.insts[i]
+                        dead.op = IrOp.Nop
+                        dead.a0 = -1; dead.a1 = -1; dead.args = []
+                        self.insts[i] = dead
+                        any_hoisted = true
+                    }
+                }
+            }
+            i += 1
+        }
+
+        if any_hoisted {
+            // Splice `bb0_insert` immediately after the last `Param` in `bb0` (before any terminator!)
+            let old_bb0 = self.blocks[0].insts
+            var last_param_pos = -1
+            var k = 0
+            while k < len(old_bb0) {
+                let id_k = old_bb0[k]
+                if id_k >= 0 && id_k < len(self.insts) && self.insts[id_k].op == IrOp.Param {
+                    last_param_pos = k
+                }
+                k += 1
+            }
+            var new_bb0 List[Int] = []
+            k = 0
+            while k <= last_param_pos {
+                new_bb0.push(old_bb0[k])
+                k += 1
+            }
+            for _, hid in bb0_insert {
+                new_bb0.push(hid)
+            }
+            while k < len(old_bb0) {
+                new_bb0.push(old_bb0[k])
+                k += 1
+            }
+            var b0 = self.blocks[0]
+            b0.insts = new_bb0
+            self.blocks[0] = b0
+
+            self.rewrite_inst_uses_flat(repl)
+            self.dce_pure_insts()
+        }
+    }
+
+    /// Propagates dominating `[[assume(x == K)]]` constants onto dominated scalar loads of single-store
+    /// unescaped local variables (`rows == 64`, `cols == 64`), unlocking constant-folding & loop optimization.
+    pure fn propagate_dominating_assumes(inout self) {
+        let nb = len(self.blocks)
+        if nb == 0 { return }
+        var assume_bbs List[Int] = []
+        var assume_pos List[Int] = []
+        var assume_slots List[Int] = []
+        var assume_vals List[Int] = []
+        var assume_aux List[Int] = []
+        var assume_sgn List[Int] = []
+
+        var bi = 0
+        while bi < nb {
+            let ids = self.blocks[bi].insts
+            var k = 0
+            while k < len(ids) {
+                let ins = self.insts[ids[k]]
+                if ins.op == IrOp.Assume && ins.a0 >= 0 && ins.a0 < len(self.insts) {
+                    let cmp = self.insts[ins.a0]
+                    if cmp.op == IrOp.CmpEq {
+                        var ld_id = -1
+                        var c_val = 0
+                        var matched = false
+                        let (ok1, v1) = self.is_const_int(cmp.a1)
+                        if ok1 && cmp.a0 >= 0 && cmp.a0 < len(self.insts) && self.insts[cmp.a0].op == IrOp.Load {
+                            ld_id = cmp.a0; c_val = v1; matched = true
+                        } else {
+                            let (ok0, v0) = self.is_const_int(cmp.a0)
+                            if ok0 && cmp.a1 >= 0 && cmp.a1 < len(self.insts) && self.insts[cmp.a1].op == IrOp.Load {
+                                ld_id = cmp.a1; c_val = v0; matched = true
+                            }
+                        }
+                        if matched && self.insts[ld_id].mem.may_opt_elide() && self.insts[ld_id].res_ty == IrTy.I64 {
+                            let ld_i = self.insts[ld_id]
+                            let slot = ld_i.a0
+                            let (ok_s, _, st_bb) = single_store_for_slot(self, slot)
+                            if ok_s && block_dominates(self, st_bb, bi) {
+                                assume_bbs.push(bi)
+                                assume_pos.push(k)
+                                assume_slots.push(slot)
+                                assume_vals.push(c_val)
+                                assume_aux.push(ld_i.aux)
+                                assume_sgn.push(ld_i.int_val)
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+            bi += 1
+        }
+        if len(assume_slots) == 0 { return }
+
+        let n_orig = len(self.insts)
+        var repl = List.filled(n_orig, -1)
+        var bb0_consts = collections.Map[Int, Int].new()
+        var bb0_prepend List[Int] = []
+        var any_repl = false
+
+        bi = 0
+        while bi < nb {
+            let ids = self.blocks[bi].insts
+            var k = 0
+            while k < len(ids) {
+                let iid = ids[k]
+                if iid >= 0 && iid < n_orig {
+                    let ins = self.insts[iid]
+                    if ins.op == IrOp.Load && ins.res_ty == IrTy.I64 && ins.mem.may_opt_elide() {
+                        var ai = 0
+                        while ai < len(assume_slots) {
+                            if ins.a0 == assume_slots[ai] && ins.aux == assume_aux[ai]
+                                && ins.int_val == assume_sgn[ai] {
+                                let ab = assume_bbs[ai]
+                                let dom_ok = (bi == ab && k > assume_pos[ai])
+                                    || (bi != ab && block_dominates(self, ab, bi))
+                                if dom_ok {
+                                    let cid = self.get_or_add_bb0_const(assume_vals[ai], bb0_consts, bb0_prepend)
+                                    repl[iid] = cid
+                                    var dead = self.insts[iid]
+                                    dead.op = IrOp.Nop
+                                    dead.a0 = -1; dead.a1 = -1; dead.args = []
+                                    self.insts[iid] = dead
+                                    any_repl = true
+                                    break
+                                }
+                            }
+                            ai += 1
+                        }
+                    }
+                }
+                k += 1
+            }
+            bi += 1
+        }
+
+        if len(bb0_prepend) > 0 {
+            var new_bb0 List[Int] = []
+            for _, cid in bb0_prepend { new_bb0.push(cid) }
+            for _, oid in self.blocks[0].insts { new_bb0.push(oid) }
+            var b0 = self.blocks[0]
+            b0.insts = new_bb0
+            self.blocks[0] = b0
+        }
+        if any_repl {
+            self.rewrite_inst_uses_flat(repl)
+            self.peephole_func(8)
+        }
+    }
+}
+
+pure fn mark_param_attrs_cabi(
+    attrs List[IrParamAttr],
+    n_structs Int,
+    inout used_s List[Bool],
+    inout work List[Int]
+) {
+    for _, pa in attrs {
+        if pa.is_cabi() && pa.val >= 0 && pa.val < n_structs && !used_s[pa.val] {
+            used_s[pa.val] = true
+            work.push(pa.val)
+        }
+    }
+}
+
+pure fn remap_param_attrs_cabi(inout attrs List[IrParamAttr], old_to_new List[Int]) {
+    var i = 0
+    while i < len(attrs) {
+        var pa = attrs[i]
+        if pa.is_cabi() && pa.val >= 0 && pa.val < len(old_to_new) && old_to_new[pa.val] >= 0 {
+            pa.val = old_to_new[pa.val]
+            attrs[i] = pa
+        }
+        i += 1
+    }
+}
+
+impl IrModule {
+    /// Eliminates unreferenced `cabi_sigs` and `cabi_structs` (such as unused `div_t`/`ldiv_t` from
+    /// `<stdlib.h>`), compacting and remapping all remaining `CabiStructId` references deterministically.
+    pub pure fn prune_unused_cabi_tables(inout self) {
+        if len(self.cabi_structs) == 0 && len(self.cabi_sigs) == 0 { return }
+
+        // 1. Keep only `cabi_sigs` actually referenced by live `CallIndirect`/`InvokeIndirect` ops
+        var used_sigs = collections.Set[Text].new()
+        for _, f in self.funcs {
+            for _, ins in f.insts {
+                if ins.op.match(IrOp.CallIndirect | IrOp.InvokeIndirect) && ins.call_abi == IrCallAbi.Cabi {
+                    used_sigs.insert(ins.sym_name)
+                }
+            }
+        }
+        var kept_sigs List[IrCabiSig] = []
+        for _, sig in self.cabi_sigs {
+            if used_sigs.contains(sig.name) {
+                kept_sigs.push(sig)
+            }
+        }
+        self.cabi_sigs = kept_sigs
+
+        // 2. Collect all `cabi_structs` referenced by live functions, externs, and live `cabi_sigs`
+        let ns = len(self.cabi_structs)
+        if ns == 0 { return }
+        var used_s = List.filled(ns, false)
+        var work List[Int] = []
+        for _, f in self.funcs {
+            mark_param_attrs_cabi(f.param_attrs, ns, used_s, work)
+        }
+        for _, ex in self.externs {
+            mark_param_attrs_cabi(ex.param_attrs, ns, used_s, work)
+        }
+        for _, sig in self.cabi_sigs {
+            mark_param_attrs_cabi(sig.param_attrs, ns, used_s, work)
+        }
+
+        // 3. Transitive closure over nested `CabiFieldKind.StructRef` fields
+        var wi = 0
+        while wi < len(work) {
+            let sid = work[wi]
+            wi += 1
+            for _, fl in self.cabi_structs[sid].fields {
+                if fl.kind == layout.CabiFieldKind.StructRef {
+                    let ref_id = fl.struct_id.raw()
+                    if ref_id >= 0 && ref_id < ns && !used_s[ref_id] {
+                        used_s[ref_id] = true
+                        work.push(ref_id)
+                    }
+                }
+            }
+        }
+
+        // 4. Compact `cabi_structs` in original order and remap every `struct_id` / `IrParamAttr.val`
+        var old_to_new = List.filled(ns, -1)
+        var kept_structs List[layout.CabiStructDecl] = []
+        var si = 0
+        while si < ns {
+            if used_s[si] {
+                old_to_new[si] = len(kept_structs)
+                kept_structs.push(self.cabi_structs[si])
+            }
+            si += 1
+        }
+        if len(kept_structs) == ns { return }
+
+        si = 0
+        while si < len(kept_structs) {
+            var cs = kept_structs[si]
+            var fi = 0
+            while fi < len(cs.fields) {
+                var fl = cs.fields[fi]
+                if fl.kind == layout.CabiFieldKind.StructRef {
+                    let oid = fl.struct_id.raw()
+                    if oid >= 0 && oid < ns && old_to_new[oid] >= 0 {
+                        fl.struct_id = layout.CabiStructId.from(old_to_new[oid])
+                        cs.fields[fi] = fl
+                    }
+                }
+                fi += 1
+            }
+            kept_structs[si] = cs
+            si += 1
+        }
+        self.cabi_structs = kept_structs
+
+        var fi = 0
+        while fi < len(self.funcs) {
+            if len(self.funcs[fi].param_attrs) > 0 {
+                var f = self.funcs[fi]
+                remap_param_attrs_cabi(f.param_attrs, old_to_new)
+                self.funcs[fi] = f
+            }
+            fi += 1
+        }
+        var ei = 0
+        while ei < len(self.externs) {
+            if len(self.externs[ei].param_attrs) > 0 {
+                var ex = self.externs[ei]
+                remap_param_attrs_cabi(ex.param_attrs, old_to_new)
+                self.externs[ei] = ex
+            }
+            ei += 1
+        }
+        var gi = 0
+        while gi < len(self.cabi_sigs) {
+            if len(self.cabi_sigs[gi].param_attrs) > 0 {
+                var sig = self.cabi_sigs[gi]
+                remap_param_attrs_cabi(sig.param_attrs, old_to_new)
+                self.cabi_sigs[gi] = sig
+            }
+            gi += 1
+        }
+    }
+
+    /// Re-runs symbol reachability pruning after inlining to eliminate dead inlined STL/helper
+    /// definitions, unused globals/externs, and dead `cabi_structs`/`cabi_sigs`.
+    pub pure fn prune_dead_after_inline(inout self, single_tu_exe Bool) {
+        var fn_map = collections.Map[Text, Int].new()
+        var has_main = false
+        for fi, f in self.funcs {
+            fn_map.set(f.name, fi)
+            if f.name == "main" { has_main = true }
+        }
+        var glob_map = collections.Map[Text, Int].new()
+        for gi, g in self.globals {
+            glob_map.set(g.name, gi)
+        }
+        let whole_prog = single_tu_exe && has_main
+        var reach = collections.Set[Text].new()
+        var work List[Text] = []
+        if whole_prog {
+            mark_sym_reachable("main", reach, work)
+            for _, f in self.funcs {
+                if f.is_ctor || !f.section_name.is_empty() {
+                    mark_sym_reachable(f.name, reach, work)
+                }
+            }
+            for _, g in self.globals {
+                if !g.section_name.is_empty() {
+                    mark_sym_reachable(g.name, reach, work)
+                }
+            }
+        } else {
+            for _, f in self.funcs {
+                if !f.is_local || f.is_ctor || !f.section_name.is_empty() {
+                    mark_sym_reachable(f.name, reach, work)
+                }
+            }
+            for _, g in self.globals {
+                if !g.is_local || !g.section_name.is_empty() {
+                    mark_sym_reachable(g.name, reach, work)
+                }
+            }
+        }
+
+        var wi = 0
+        while wi < len(work) {
+            let sym = work[wi]
+            wi += 1
+            match fn_map.get(sym) {
+                Some(fidx) => {
+                    let f = self.funcs[fidx]
+                    mark_sym_reachable(f.personality_sym, reach, work)
+                    for _, ins in f.insts {
+                        if ins.op.match(IrOp.Call | IrOp.Invoke | IrOp.SymAddr | IrOp.LoadExternSym) {
+                            mark_sym_reachable(ins.sym_name, reach, work)
+                        } else if ins.op == IrOp.LandingPad {
+                            for _, cs in ins.catch_syms {
+                                mark_sym_reachable(cs, reach, work)
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            match glob_map.get(sym) {
+                Some(gidx) => {
+                    for _, rel in self.globals[gidx].relocs {
+                        mark_sym_reachable(rel.sym_name, reach, work)
+                    }
+                }
+                None => {}
+            }
+        }
+
+        var kept_fns List[IrFunc] = []
+        var any_weak = false
+        for _, f in self.funcs {
+            if reach.contains(f.name) {
+                if f.is_weak && !f.is_local { any_weak = true }
+                kept_fns.push(f)
+            }
+        }
+        self.funcs = kept_fns
+
+        var kept_globs List[IrGlobal] = []
+        for _, g in self.globals {
+            if reach.contains(g.name) {
+                if g.is_weak && !g.is_local { any_weak = true }
+                kept_globs.push(g)
+            }
+        }
+        self.globals = kept_globs
+        self.has_weak = any_weak
+
+        var kept_ext List[IrFunc] = []
+        for _, ex in self.externs {
+            if reach.contains(ex.name) { kept_ext.push(ex) }
+        }
+        self.externs = kept_ext
+
+        var kept_xd List[Text] = []
+        for _, xd in self.ext_data_syms {
+            if reach.contains(xd) { kept_xd.push(xd) }
+        }
+        self.ext_data_syms = kept_xd
+
+        self.prune_unused_cabi_tables()
+    }
+
+    /// Runs target-agnostic `[[assume]]` constant propagation, read-only `cabi(@S)` field load hoisting,
+    /// and `noalias`/`readonly`/`.rodata` `invariant` metadata propagation across all defined functions.
+    pub pure fn run_alias_and_assume_passes(inout self) {
+        var rodata_syms = collections.Set[Text].new()
+        for _, g in self.globals {
+            if g.kind == IrGlobalKind.Rodata {
+                rodata_syms.insert(g.name)
+            }
+        }
+        var fi = 0
+        while fi < len(self.funcs) {
+            var f = self.funcs[fi]
+            self.funcs[fi] = IrFunc.new_def("", [], [])
+            // Preserve `sret` parameter #0 ABI invariant across Kova Stage3 param compaction:
+            // keep `sret`-bearing whole-program functions `hidden` (internal linkage, never reordered).
+            if f.is_local && len(f.param_attrs) > 0 && f.param_attrs[0].kind == IrParamAttrKind.SRet {
+                f.is_local = false
+                f.is_hidden = true
+            }
+            f.propagate_dominating_assumes()
+            f.hoist_readonly_cabi_param_loads(self.cabi_structs, self.target.ptr_size)
+            f.propagate_alias_mem_qual(rodata_syms)
+            self.funcs[fi] = f
+            fi += 1
+        }
+    }
+
+    /// Interprocedural greatest-fixed-point `nounwind` / `PruneEH` pass (100% target-agnostic):
+    /// proves defined functions that cannot throw or unwind, converts `Invoke`s targeting them
+    /// into direct `Call` + `Jump`, compacts unreachable landing-pad blocks, clears dead
+    /// `personality_sym`, and resets `self.uses_cxx_eh` when no EH operations remain in the module.
+    pub pure fn prune_eh_nounwind(inout self) {
+        if !self.uses_cxx_eh || self.target.is_windows || len(self.funcs) == 0 { return }
+
+        var def_set = collections.Set[Text].new()
+        for _, f in self.funcs {
+            if !f.name.is_empty() { def_set.insert(f.name) }
+        }
+
+        var outer = 0
+        while outer < 6 {
+            // 1. Greatest fixed-point: compute `may_throw` across all defined functions.
+            var may_throw = collections.Set[Text].new()
+            var grew = true
+            while grew {
+                grew = false
+                for _, f in self.funcs {
+                    if f.name.is_empty() || may_throw.contains(f.name) { continue }
+                    var can_throw = false
+                    for _, blk in f.blocks {
+                        for _, iid in blk.insts {
+                            if iid < 0 || iid >= len(f.insts) { continue }
+                            let ins = f.insts[iid]
+                            if ins.op.match(
+                                IrOp.Invoke | IrOp.InvokeIndirect | IrOp.LandingPad
+                                | IrOp.LandingPadSel | IrOp.Resume | IrOp.CallIndirect
+                            ) {
+                                can_throw = true
+                                break
+                            }
+                            if ins.op == IrOp.Call {
+                                let sym = ins.sym_name
+                                if !is_nothrow_runtime_sym(sym) {
+                                    if !def_set.contains(sym) || may_throw.contains(sym) {
+                                        can_throw = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if can_throw { break }
+                    }
+                    if can_throw {
+                        may_throw.insert(f.name)
+                        grew = true
+                    }
+                }
+            }
+
+            // 2. Convert `Invoke`s targeting proven-`nounwind` functions into direct `Call` + `Jump`.
+            var any_converted = false
+            var fi = 0
+            while fi < len(self.funcs) {
+                if !self.funcs[fi].personality_sym.is_empty() {
+                    var f = self.funcs[fi]
+                    self.funcs[fi] = IrFunc.new_def("", [], [])
+                    var fn_changed = false
+                    var bi = 0
+                    while bi < len(f.blocks) {
+                        let n_bi = len(f.blocks[bi].insts)
+                        if n_bi > 0 {
+                            let last_id = f.blocks[bi].insts[n_bi - 1]
+                            if last_id >= 0 && last_id < len(f.insts) {
+                                let inv = f.insts[last_id]
+                                if inv.op == IrOp.Invoke && len(inv.ret_tys) <= 1
+                                    && (is_nothrow_runtime_sym(inv.sym_name)
+                                    || (def_set.contains(inv.sym_name) && !may_throw.contains(inv.sym_name)))
+                                {
+                                    let norm_bb = inv.a0
+                                    var call_ins = inv
+                                    call_ins.op = IrOp.Call
+                                    call_ins.a0 = -1
+                                    call_ins.a1 = -1
+                                    f.insts[last_id] = call_ins
+
+                                    let jmp_id = len(f.insts)
+                                    var jmp = IrInst.new(jmp_id, IrOp.Jump, IrTy.Void)
+                                    jmp.a0 = norm_bb
+                                    f.insts.push(jmp)
+
+                                    var blk = f.blocks[bi]
+                                    blk.insts.push(jmp_id)
+                                    f.blocks[bi] = blk
+                                    fn_changed = true
+                                }
+                            }
+                        }
+                        bi += 1
+                    }
+                    if fn_changed {
+                        f.compact_reachable_blocks()
+                        any_converted = true
+                    }
+                    self.funcs[fi] = f
+                }
+                fi += 1
+            }
+            if !any_converted { break }
+            outer += 1
+        }
+
+        // 3. Recompute module-wide `uses_cxx_eh` from remaining reachable EH ops/calls.
+        var any_eh = false
+        for _, f in self.funcs {
+            if !f.personality_sym.is_empty() {
+                any_eh = true
+                break
+            }
+            for _, blk in f.blocks {
+                for _, iid in blk.insts {
+                    if iid < 0 || iid >= len(f.insts) { continue }
+                    let ins = f.insts[iid]
+                    if ins.op.match(
+                        IrOp.Invoke | IrOp.InvokeIndirect | IrOp.LandingPad
+                        | IrOp.LandingPadSel | IrOp.Resume
+                    ) {
+                        any_eh = true
+                        break
+                    }
+                    if ins.op == IrOp.Call && (
+                        ins.sym_name.starts_with("__cxa_")
+                        || ins.sym_name.starts_with("__gxx_")
+                        || ins.sym_name.starts_with("_Unwind_")
+                        || ins.sym_name.starts_with("__carve_win64_eh_")
+                        || ins.sym_name == "_setjmp"
+                        || ins.sym_name == "longjmp"
+                    ) {
+                        any_eh = true
+                        break
+                    }
+                }
+                if any_eh { break }
+            }
+            if any_eh { break }
+        }
+        if !any_eh {
+            self.uses_cxx_eh = false
+        }
+    }
+}
+
+impl IrFunc {
+    /// Removes basic blocks unreachable from `bb0`, remaps block targets in all terminators,
+    /// nops unreachable instructions, and clears `personality_sym` if no EH ops remain.
+    pure fn compact_reachable_blocks(inout self) {
+        let n_blks = len(self.blocks)
+        if n_blks == 0 { return }
+        var seen = List.filled(n_blks, false)
+        var queue List[Int] = [0]
+        seen[0] = true
+        var qi = 0
+        while qi < len(queue) {
+            let bi = queue[qi]
+            qi += 1
+            let blk = self.blocks[bi]
+            let n_bi = len(blk.insts)
+            if n_bi == 0 { continue }
+            let tid = blk.insts[n_bi - 1]
+            if tid < 0 || tid >= len(self.insts) { continue }
+            let term = self.insts[tid]
+            if term.op == IrOp.Jump {
+                if term.a0 >= 0 && term.a0 < n_blks && !seen[term.a0] {
+                    seen[term.a0] = true
+                    queue.push(term.a0)
+                }
+            } else if term.op == IrOp.Branch {
+                if term.a1 >= 0 && term.a1 < n_blks && !seen[term.a1] {
+                    seen[term.a1] = true
+                    queue.push(term.a1)
+                }
+                if term.aux >= 0 && term.aux < n_blks && !seen[term.aux] {
+                    seen[term.aux] = true
+                    queue.push(term.aux)
+                }
+            } else if term.op == IrOp.Switch {
+                if term.a1 >= 0 && term.a1 < n_blks && !seen[term.a1] {
+                    seen[term.a1] = true
+                    queue.push(term.a1)
+                }
+                for _, sb in term.sw_bbs {
+                    if sb >= 0 && sb < n_blks && !seen[sb] {
+                        seen[sb] = true
+                        queue.push(sb)
+                    }
+                }
+            } else if term.op.match(IrOp.Invoke | IrOp.InvokeIndirect) {
+                if term.a0 >= 0 && term.a0 < n_blks && !seen[term.a0] {
+                    seen[term.a0] = true
+                    queue.push(term.a0)
+                }
+                if term.a1 >= 0 && term.a1 < n_blks && !seen[term.a1] {
+                    seen[term.a1] = true
+                    queue.push(term.a1)
+                }
+            }
+        }
+
+        var old_to_new = List.filled(n_blks, -1)
+        var new_blks List[IrBlock] = []
+        var bi = 0
+        while bi < n_blks {
+            if seen[bi] {
+                let nid = len(new_blks)
+                old_to_new[bi] = nid
+                var nb = self.blocks[bi]
+                nb.id = nid
+                new_blks.push(nb)
+            } else {
+                for _, iid in self.blocks[bi].insts {
+                    if iid >= 0 && iid < len(self.insts) {
+                        var nop = self.insts[iid]
+                        nop.op = IrOp.Nop
+                        self.insts[iid] = nop
+                    }
+                }
+            }
+            bi += 1
+        }
+        self.blocks = new_blks
+
+        // Remap block targets in all reachable terminators and check for remaining EH ops.
+        var has_eh = false
+        for _, blk in self.blocks {
+            for _, iid in blk.insts {
+                if iid < 0 || iid >= len(self.insts) { continue }
+                let ins = self.insts[iid]
+                if ins.op.match(
+                    IrOp.Invoke | IrOp.InvokeIndirect | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Resume
+                ) {
+                    has_eh = true
+                }
+                if ins.op == IrOp.Jump && ins.a0 >= 0 && ins.a0 < n_blks {
+                    var ni = ins
+                    ni.a0 = old_to_new[ins.a0]
+                    self.insts[iid] = ni
+                } else if ins.op == IrOp.Branch {
+                    var ni = ins
+                    if ni.a1 >= 0 && ni.a1 < n_blks { ni.a1 = old_to_new[ni.a1] }
+                    if ni.aux >= 0 && ni.aux < n_blks { ni.aux = old_to_new[ni.aux] }
+                    self.insts[iid] = ni
+                } else if ins.op == IrOp.Switch {
+                    var ni = ins
+                    if ni.a1 >= 0 && ni.a1 < n_blks { ni.a1 = old_to_new[ni.a1] }
+                    var new_sw List[Int] = []
+                    for _, sb in ni.sw_bbs {
+                        if sb >= 0 && sb < n_blks {
+                            new_sw.push(old_to_new[sb])
+                        } else {
+                            new_sw.push(sb)
+                        }
+                    }
+                    ni.sw_bbs = new_sw
+                    self.insts[iid] = ni
+                } else if ins.op.match(IrOp.Invoke | IrOp.InvokeIndirect) {
+                    var ni = ins
+                    if ni.a0 >= 0 && ni.a0 < n_blks { ni.a0 = old_to_new[ni.a0] }
+                    if ni.a1 >= 0 && ni.a1 < n_blks { ni.a1 = old_to_new[ni.a1] }
+                    self.insts[iid] = ni
+                }
+            }
+        }
+        if !has_eh {
+            self.personality_sym = ""
+        }
+    }
+}

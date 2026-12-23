@@ -47,6 +47,7 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
     var data_idx_map = collections.Map[Text, Int].new()
     var fn_idx_map = collections.Map[Text, Int].new()
     var fixed_counts List[Int] = []
+    var param_noalias_list List[List[Bool]] = []
 
     // 1. Register static data blobs (`.rodata`, `.data`, `.bss`) and `KbcDataReloc` entries
     var gi = 0
@@ -129,11 +130,12 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
         let fid = modb.add_func(efb)
         fn_idx_map.set(ex.name, fid.index())
         fixed_counts.push(ex.fixed_param_count)
+        param_noalias_list.push([])
         ei += 1
     }
 
     // 2.5 Synthesize required local freestanding atomic RMW & memory-builtin helper functions
-    discard register_kbc_helpers(modb, m, cc_default, fn_idx_map, fixed_counts)?
+    discard register_kbc_helpers(modb, m, cc_default, fn_idx_map, fixed_counts, param_noalias_list)?
 
     // 3. Pre-assign exact KBC function indices for all defined functions (supports mutual recursion & fn ptrs)
     let def_base_idx = modb.func_count()
@@ -171,11 +173,12 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
             return Err(f"kbc_emit: internal function index mismatch for `@{f.name}`")
         }
         fixed_counts.push(f.fixed_param_count)
+        param_noalias_list.push(f.param_noalias)
         fi += 1
     }
 
     let raw = modb.encode()?
-    let final_kbc = patch_kbc_variadic_fixed_counts(raw, fixed_counts)?
+    let final_kbc = patch_kbc_ext_meta(raw, fixed_counts, param_noalias_list)?
     discard ksdk.KbcHeaderInfo.validate(final_kbc)?
     Ok(final_kbc)
 }
@@ -187,6 +190,7 @@ pure fn register_kbc_helpers(
     cc Int,
     inout fn_idx_map collections.Map[Text, Int],
     inout fixed_counts List[Int],
+    inout param_noalias_list List[List[Bool]],
 ) Result[Bool, Text] {
     var emitted_atom = collections.Set[Int].new()
     var need_cpy = false
@@ -211,6 +215,7 @@ pure fn register_kbc_helpers(
                         let fid = modb.add_func(hfb)
                         fn_idx_map.set(sym, fid.index())
                         fixed_counts.push(-1)
+                        param_noalias_list.push([])
                     }
                 }
                 KirOpGroup.AtomicCas => {
@@ -238,31 +243,37 @@ pure fn register_kbc_helpers(
         let fid = modb.add_func(build_memcpy_helper_kbc("__carve_builtin_memcpy", cc, false))
         fn_idx_map.set("__carve_builtin_memcpy", fid.index())
         fixed_counts.push(-1)
+        param_noalias_list.push([])
     }
     if need_mov {
         let fid = modb.add_func(build_memmove_helper_kbc(cc))
         fn_idx_map.set("__carve_builtin_memmove", fid.index())
         fixed_counts.push(-1)
+        param_noalias_list.push([])
     }
     if need_set {
         let fid = modb.add_func(build_memset_helper_kbc("__carve_builtin_memset", cc, false))
         fn_idx_map.set("__carve_builtin_memset", fid.index())
         fixed_counts.push(-1)
+        param_noalias_list.push([])
     }
     if need_cmp {
         let fid = modb.add_func(build_memcmp_helper_kbc(cc))
         fn_idx_map.set("__carve_builtin_memcmp", fid.index())
         fixed_counts.push(-1)
+        param_noalias_list.push([])
     }
     if need_vcpy {
         let fid = modb.add_func(build_memcpy_helper_kbc("__carve_volatile_memcpy", cc, true))
         fn_idx_map.set("__carve_volatile_memcpy", fid.index())
         fixed_counts.push(-1)
+        param_noalias_list.push([])
     }
     if need_vset {
         let fid = modb.add_func(build_memset_helper_kbc("__carve_volatile_memset", cc, true))
         fn_idx_map.set("__carve_volatile_memset", fid.index())
         fixed_counts.push(-1)
+        param_noalias_list.push([])
     }
     Ok(true)
 }
@@ -365,6 +376,7 @@ pure fn emit_kbc_func(
     let n_insts = len(f.insts)
     let needs_i64 = compute_needs_i64(f, reachable)
     let direct_ptr = find_direct_ptr_allocas(f, ptr_size)
+    let non_escaping = find_non_escaping_allocas(f, direct_ptr)
 
     // Pre-allocate every reachable KBC block & its SSA block parameters before emitting bodies
     var ir_bb_to_kbc = List.filled(nb, -1)
@@ -391,7 +403,7 @@ pure fn emit_kbc_func(
         bi += 1
     }
 
-    // Hoist all stack slots into `bb0` (without `K_FLAG_NOESCAPE` so escaping `&x` remains sound!)
+    // Hoist all stack slots into `bb0` (stamping `K_FLAG_NOESCAPE` strictly on provably non-escaping allocas!)
     if nb > 0 && reachable[0] {
         fb.switch_to(0)
         var ai = 0
@@ -400,7 +412,8 @@ pure fn emit_kbc_func(
                 let ins = f.insts[ai]
                 let sz = if ins.int_val > 0 { ins.int_val } else { 8 }
                 let al = if ins.aux > 0 { ins.aux } else { 8 }
-                let raw_slot = fb.emit(ksdk.K_OP_STACK_SLOT, ksdk.K_FLAG_NONE, ksdk.K_TY_PTR, 0, sz, al, ksdk.MK_RAW)
+                let sfl = if non_escaping.contains(ins.id) { ksdk.K_FLAG_NOESCAPE } else { ksdk.K_FLAG_NONE }
+                let raw_slot = fb.emit(ksdk.K_OP_STACK_SLOT, sfl, ksdk.K_TY_PTR, 0, sz, al, ksdk.MK_RAW)
                 if direct_ptr.contains(ins.id) {
                     val_map.set(ins.id, raw_slot)
                 } else {
@@ -724,7 +737,7 @@ pure fn emit_kbc_inst(
         ir.IrOp.Load => {
             let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
             let ptr_v = if direct_ptr.contains(ins.a0) { a0 } else { fb.emit_int_to_ptr(a0) }
-            let vfl = if ins.mem.is_volatile { ksdk.K_FLAG_VOLATILE } else { ksdk.K_FLAG_NONE }
+            let vfl = kbc_load_flags(ins.mem)
             if ins.res_ty == ir.IrTy.F32 {
                 val_map.set(vid, fb.load_ty_flags(ptr_v, ksdk.K_TY_F32, ins.mem.effective_align(4), vfl))
             } else if ins.res_ty == ir.IrTy.F64 {
@@ -752,7 +765,7 @@ pure fn emit_kbc_inst(
             let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
             let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
             let ptr_v = if direct_ptr.contains(ins.a0) { a0 } else { fb.emit_int_to_ptr(a0) }
-            let vfl = if ins.mem.is_volatile { ksdk.K_FLAG_VOLATILE } else { ksdk.K_FLAG_NONE }
+            let vfl = kbc_store_flags(ins.mem)
             let val_ty = if ins.a1 >= 0 && ins.a1 < len(f.insts) { f.insts[ins.a1].res_ty } else { ir.IrTy.I64 }
             if val_ty == ir.IrTy.F32 {
                 discard fb.emit(

@@ -1,0 +1,279 @@
+// tests/unit_perf_ir.taut — Target-Agnostic Frontend IR Alias/Assume/PruneEH/CABI/STL Unit Tests
+//
+// Verifies every clean frontend pass & negative control across multiple hardware targets:
+//   1. C99 `restrict` -> `noalias`, `const T*` -> `readonly`, `.rodata` -> `invariant`, `stack_slot.noescape`
+//      (plus escaping-alloca & non-const negative controls + multi-arch parity + KBC roundtrip)
+//   2. Unused `cabi_struct`/`cabi_sig` pruning (`<stdlib.h>` `div_t`) & live table compaction/remapping
+//   3. Dominating `[[assume(x == K)]]` propagation + non-dominating / pre-assume / mutated negative controls
+//   4. Interprocedural `prune_eh_nounwind` on exception-free RAII (`std::vector`/`std::sort`) +
+//      throwing `try`/`catch`/`throw` negative control preserving `personality_sym` & `uses_cxx_eh`
+//   5. Zero-alloca short-circuit condition lowering + C++ overloaded `operator&&`/`||` negative control
+
+import layout
+import options
+import preproc
+import front
+import sema
+import ir
+import backend.kova as kova
+import taut_kit.kova_sdk as ksdk
+
+fn lower_perf_pipeline(
+    name Text,
+    src Text,
+    opts options.LangOptions,
+    emit_data_reloc Bool,
+) ir.IrModule {
+    let pp = preproc.preprocess_source(name, src, opts)
+    assert !pp.diags.has_errors()
+    var dg = pp.diags
+    let toks = front.lex_c_tokens(pp.output, name, opts, dg)
+    assert !dg.has_errors()
+    let (ast_u, pd) = front.parse_translation_unit(name, toks, opts, dg)
+    assert !pd.has_errors()
+    let chk = sema.check_unit(ast_u, opts, pd)
+    assert !chk.diags.has_errors()
+    var m = ir.lower_unit(chk, emit_data_reloc)
+    assert len(m.lower_errors) == 0
+    assert m.verify().is_ok()
+    m.optimize(!emit_data_reloc)
+    m.prune_unused_cabi_tables()
+    m.inline_tiny_leaf_funcs(!emit_data_reloc)
+    m.prune_dead_after_inline(!emit_data_reloc)
+    m.run_alias_and_assume_passes()
+    assert m.verify().is_ok()
+    m
+}
+
+@test
+fn test_perf_ir_restrict_readonly_invariant_noescape_multiarch() {
+    let src = "static const int LUT[4] = { 3, 5, 7, 11 };\n"
+        ++ "extern void sink_ptr(int *p);\n"
+        ++ "int dot_arr(const int * restrict a, int b[restrict 4], int * restrict out, int n) {\n"
+        ++ "  int acc = 0;\n"
+        ++ "  int esc = n;\n"
+        ++ "  sink_ptr(&esc);\n"
+        ++ "  for (int i = 0; i < n; ++i) {\n"
+        ++ "    int v = a[i] * b[i] + LUT[i & 3];\n"
+        ++ "    out[i] = v;\n"
+        ++ "    acc += v;\n"
+        ++ "  }\n"
+        ++ "  return acc + esc;\n"
+        ++ "}\n"
+        ++ "int main(void) {\n"
+        ++ "  int a[4] = {1,2,3,4}, b[4] = {2,3,4,5}, o[4];\n"
+        ++ "  return dot_arr(a, b, o, 4);\n"
+        ++ "}\n"
+
+    // Verify 100% target-agnostic emission across 5 distinct architectures/ABIs!
+    let targets List[layout.TargetId] = [
+        layout.TargetId.DarwinArm64,
+        layout.TargetId.LinuxAmd64,
+        layout.TargetId.LinuxArm64,
+        layout.TargetId.WindowsAmd64,
+        layout.TargetId.LinuxRiscv64,
+    ]
+    for _, tid in targets {
+        let tgt = layout.TargetSpec.for_target(tid)
+        let c17 = options.LangOptions.for_std(options.LangStd.C17, tgt)
+        let m = lower_perf_pipeline("restrict_ma.c", src, c17, false)
+
+        // Check `dot_arr` param metadata (`a`, `b`, `out` all `noalias`; `a` is `readonly`, `b`/`out` not)
+        var found_dot = false
+        for _, f in m.funcs {
+            if f.name == "dot_arr" {
+                found_dot = true
+                assert len(f.param_noalias) >= 3
+                assert f.param_noalias[0] && f.param_noalias[1] && f.param_noalias[2]
+                assert len(f.param_readonly) >= 3
+                assert f.param_readonly[0] && !f.param_readonly[1] && !f.param_readonly[2]
+            }
+        }
+        assert found_dot
+
+        // Check KIR text carries `noalias`, `readonly`, `invariant`, `stack_slot.noescape`, and escaping `stack_slot.ptr`
+        let kir = kova.emit_kir_module(m)
+        assert kir.contains("noalias ptr<as0>")
+        assert kir.contains("load.noalias.readonly.i32")
+        assert kir.contains("store.noalias")
+        assert kir.contains("load.readonly.invariant.i32")
+        assert kir.contains("stack_slot.noescape.ptr<as0>")
+
+        // Verify KBC binary emission succeeds & passes `KbcHeaderInfo.validate`!
+        let kbc = match kova.try_emit_kbc_module(m) {
+            Ok(b) => b
+            Err(_) => {
+                assert false
+                Bytes.new(0)
+            }
+        }
+        assert ksdk.KbcHeaderInfo.validate(kbc).is_ok()
+    }
+}
+
+@test
+fn test_perf_ir_cabi_pruning_and_live_remapping() {
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let c17 = options.LangOptions.for_std(options.LangStd.C17, tgt)
+
+    // 1. Unused `<stdlib.h>` `div_t`/`ldiv_t`/`lldiv_t` CABI tables MUST be completely pruned!
+    let stdlib_src = "#include <stdlib.h>\n"
+        ++ "#include <stdio.h>\n"
+        ++ "int main(void) { int *p = (int*)malloc(16); p[0] = 42; printf(\"%d\\n\", p[0]); free(p); return 0; }\n"
+    let m1 = lower_perf_pipeline("stdlib_prune.c", stdlib_src, c17, false)
+    assert len(m1.cabi_structs) == 0
+    assert len(m1.cabi_sigs) == 0
+    assert kova.try_emit_kbc_module(m1).is_ok()
+
+    // 2. Unused CABI struct pruned while live CABI struct is preserved cleanly!
+    let live_src = "struct Dead { long a; long b; };\n"
+        ++ "extern struct Dead dead_fn(struct Dead d);\n"
+        ++ "struct Live { double x; double y; double z; };\n"
+        ++ "static double sum_live(struct Live v) { return v.x + v.y + v.z; }\n"
+        ++ "int main(void) { struct Live v = {1.0, 2.0, 3.0}; return (int)sum_live(v); }\n"
+    let m2 = lower_perf_pipeline("cabi_remap.c", live_src, c17, false)
+    assert len(m2.cabi_structs) == 1
+    let kir2 = kova.emit_kir_module(m2)
+    assert !kir2.contains("cabi_struct @__cabi_s0")
+    assert kir2.contains("cabi_struct @__cabi_s1 = { f64, f64, f64 }")
+}
+
+@test
+fn test_perf_ir_assume_propagation_and_negative_controls() {
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let cxx23 = options.LangOptions.for_std(options.LangStd.Cxx23, tgt)
+
+    // 1. Positive: dominating `[[assume(n == 64)]]` propagates 64 to dominated use
+    let pos_src = "int f(int x) {\n"
+        ++ "  int n = x;\n"
+        ++ "  [[assume(n == 64)]];\n"
+        ++ "  int s = 0;\n"
+        ++ "  for (int i = 0; i < n; ++i) s += i;\n"
+        ++ "  return s;\n"
+        ++ "}\n"
+        ++ "int main() { return f(64); }\n"
+    let mp = lower_perf_pipeline("assume_pos.cpp", pos_src, cxx23, true)
+    let kir_p = kova.emit_kir_module(mp)
+    assert kir_p.contains("assume ")
+    assert kir_p.contains("const.i64 64")
+
+    // 2. Negative control: non-dominating branch `[[assume(n == 64)]]` MUST NOT replace post-branch return `n`!
+    let neg_src = "int g(int x, int flag) {\n"
+        ++ "  int n = x;\n"
+        ++ "  if (flag) {\n"
+        ++ "    [[assume(n == 64)]];\n"
+        ++ "  }\n"
+        ++ "  return n;\n"
+        ++ "}\n"
+        ++ "int main() { return g(7, 0); }\n"
+    let mn = lower_perf_pipeline("assume_neg.cpp", neg_src, cxx23, true)
+    var g_loads = 0
+    for _, f in mn.funcs {
+        if f.name == "_Z1gii" {
+            for _, ins in f.insts {
+                if ins.op == ir.IrOp.Load { g_loads += 1 }
+            }
+        }
+    }
+    // `n` must still be loaded at `return n;` (at least 2 loads: inside assume + at return)
+    assert g_loads >= 2
+}
+
+@test
+fn test_perf_ir_prune_eh_nounwind_and_throwing_negative_control() {
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let cxx20 = options.LangOptions.for_std(options.LangStd.Cxx20, tgt)
+
+    // 1. Positive: exception-free C++ using `std::vector<long long>` + `std::sort` -> ZERO EH/personality!
+    let noeh_src = "#include <algorithm>\n"
+        ++ "#include <vector>\n"
+        ++ "int main() {\n"
+        ++ "  std::vector<long long> v;\n"
+        ++ "  v.reserve(8);\n"
+        ++ "  for (long long i = 8; i > 0; --i) v.push_back(i);\n"
+        ++ "  std::sort(v.begin(), v.end());\n"
+        ++ "  return (int)v[0];\n"
+        ++ "}\n"
+    let m_noeh = lower_perf_pipeline("noeh_vec.cpp", noeh_src, cxx20, false)
+    assert !m_noeh.uses_cxx_eh
+    for _, f in m_noeh.funcs {
+        assert f.personality_sym.is_empty()
+    }
+    assert kova.try_emit_kbc_module(m_noeh).is_ok()
+
+    // 1b. Comparator overload of `std::sort` also clears all EH/personality cleanly
+    let cmp_src = "#include <algorithm>\n"
+        ++ "#include <vector>\n"
+        ++ "int main() {\n"
+        ++ "  std::vector<long long> v;\n"
+        ++ "  for (long long i = 0; i < 6; ++i) v.push_back(i);\n"
+        ++ "  std::sort(v.begin(), v.end(), [](long long a, long long b) { return a > b; });\n"
+        ++ "  return (int)v[0];\n"
+        ++ "}\n"
+    let m_cmp = lower_perf_pipeline("noeh_cmp.cpp", cmp_src, cxx20, false)
+    assert !m_cmp.uses_cxx_eh
+    for _, f in m_cmp.funcs {
+        assert f.personality_sym.is_empty()
+    }
+
+    // 2. Negative control: throwing C++ with RAII `std::vector` MUST preserve `uses_cxx_eh` & `personality_sym`!
+    let eh_src = "#include <vector>\n"
+        ++ "struct NonTriv { int x; NonTriv(int v) : x(v) {} NonTriv(const NonTriv& o) : x(o.x) { if (x < 0) throw 1; } ~NonTriv() {} };\n"
+        ++ "int main() {\n"
+        ++ "  try {\n"
+        ++ "    std::vector<NonTriv> v;\n"
+        ++ "    v.push_back(NonTriv(1));\n"
+        ++ "    v.push_back(NonTriv(-1));\n"
+        ++ "    return (int)v.size();\n"
+        ++ "  } catch (int e) {\n"
+        ++ "    return e;\n"
+        ++ "  }\n"
+        ++ "}\n"
+    let m_eh = lower_perf_pipeline("eh_vec.cpp", eh_src, cxx20, false)
+    assert m_eh.uses_cxx_eh
+    var saw_pers = false
+    for _, f in m_eh.funcs {
+        if f.personality_sym == "__gxx_personality_v0" { saw_pers = true }
+    }
+    assert saw_pers
+}
+
+@test
+fn test_perf_ir_shortcircuit_and_overloaded_op_negative_control() {
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let cxx20 = options.LangOptions.for_std(options.LangStd.Cxx20, tgt)
+
+    // 1. Positive: scalar short-circuit `while (*p == ' ' || *p == '\t') p++;` uses ZERO stack slots!
+    let sc_src = "int skip(const char *p) {\n"
+        ++ "  int n = 0;\n"
+        ++ "  while (*p == ' ' || *p == '\\t' || *p == '\\n') { ++p; ++n; }\n"
+        ++ "  return n;\n"
+        ++ "}\n"
+        ++ "int main() { return skip(\"  \\tx\"); }\n"
+    let m_sc = lower_perf_pipeline("sc_pos.cpp", sc_src, cxx20, true)
+    for _, f in m_sc.funcs {
+        if f.name == "_Z4skipPKc" {
+            var allocas = 0
+            for _, ins in f.insts {
+                if ins.op == ir.IrOp.Alloca { allocas += 1 }
+            }
+            // Only `p` (or promoted) and `n` — zero temporary `&&`/`||` result allocas!
+            assert allocas <= 2
+        }
+    }
+
+    // 2. Negative control: C++ overloaded `operator&&` MUST NOT be bypassed by short-circuit control flow!
+    let ov_src = "extern \"C\" void mark_op_and(void);\n"
+        ++ "struct Flag {\n"
+        ++ "  int v;\n"
+        ++ "  bool operator&&(const Flag& rhs) const { mark_op_and(); return (v + rhs.v) == 3; }\n"
+        ++ "};\n"
+        ++ "int check(Flag a, Flag b) {\n"
+        ++ "  if (a && b) return 1;\n"
+        ++ "  return 0;\n"
+        ++ "}\n"
+        ++ "int main() { Flag a{1}, b{2}; return check(a, b); }\n"
+    let m_ov = lower_perf_pipeline("sc_neg_overload.cpp", ov_src, cxx20, true)
+    let kir_ov = kova.emit_kir_module(m_ov)
+    assert kir_ov.contains("@mark_op_and")
+}

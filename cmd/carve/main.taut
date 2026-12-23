@@ -307,6 +307,20 @@ pure fn effective_unit_opts(
     opts
 }
 
+/// Returns `true` iff any live external symbol requires linking a C++ standard/ABI runtime library
+/// (`libc++`, `libc++abi`, `libstdc++`, or MSVC C++ runtime) rather than plain host libc (`libSystem`).
+pure fn ir_mod_needs_cxx_runtime_link(m ir.IrModule) Bool {
+    for _, ex in m.externs {
+        let nm = ex.name
+        if nm.starts_with("_Z") || nm.starts_with("__cxa_") || nm.starts_with("__gxx_")
+            || nm.starts_with("_Unwind_") || nm.starts_with("?")
+        {
+            return true
+        }
+    }
+    false
+}
+
 fn compile_single_unit(
     in_path Text,
     raw_opts options.LangOptions,
@@ -368,8 +382,11 @@ fn compile_single_unit(
     }
     let single_tu_exe = !emit_data_reloc && opts.stop_stage == options.PipelineStop.LinkExe && !opts.shared_lib
     ir_mod.optimize(single_tu_exe)
+    ir_mod.prune_unused_cabi_tables()
     if opts.opt_level != options.OptLevel.O0 {
         ir_mod.inline_tiny_leaf_funcs(single_tu_exe)
+        ir_mod.prune_dead_after_inline(single_tu_exe)
+        ir_mod.run_alias_and_assume_passes()
         ir_mod.optimize_loops()
     }
     match ir_mod.verify() {
@@ -386,8 +403,8 @@ fn compile_single_unit(
     }
     let has_externs = len(ir_mod.externs) > 0
     let needs_obj_link = ir_mod.has_tls || ir_mod.has_weak || ir_mod.has_custom_section
-        || len(ir_mod.cabi_structs) > 0 || len(ir_mod.cabi_sigs) > 0
         || ir_mod.uses_cxx_eh || ir_mod.uses_rtti_abi || len(ir_mod.ext_data_syms) > 0
+        || ir_mod_needs_cxx_runtime_link(ir_mod)
     let want_strict_kbc = opts.stop_stage == options.PipelineStop.EmitKbc || !opts.emit_kbc_path.is_empty()
     let want_kir_text = opts.stop_stage == options.PipelineStop.EmitKir || !opts.emit_kir_path.is_empty()
         || opts.debug_info || opts.pic || opts.verify_mode
@@ -924,7 +941,7 @@ pub fn main() Int {
         return 0
     }
 
-    let drv = match kova.KovaDriver.discover() {
+    var drv = match kova.KovaDriver.discover() {
         Ok(d) => d
         Err(msg) => {
             io.eprintln(f"carve: kova driver error: {msg}")
@@ -1169,6 +1186,13 @@ pub fn main() Int {
         }
     }
 
+    let link_opts = if any_cxx_input && !opts.is_cxx {
+        opts.with_cxx_linking()
+    } else {
+        opts
+    }
+    let fast_kova_exe = !opts.verify_mode && !is_obj && len(compiled) == 1
+        && drv.will_use_kova_exe(has_externs, needs_obj_link, obj_files, link_opts)
     var tmp_kir = ""
     if !use_direct_kbc {
         tmp_kir = if !opts.emit_kir_path.is_empty() { opts.emit_kir_path } else { f"{out_path}.carve.kir" }
@@ -1179,12 +1203,16 @@ pub fn main() Int {
                 return 1
             }
         }
-        match drv.verify_kir(kir_text, tmp_kir, opts.verify_mode) {
-            Ok(_) => {}
-            Err(msg) => {
-                if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
-                io.eprintln(f"carve: KIR verification failed:\n{msg}")
-                return 1
+        // When routing directly to `kova exe` (without `--verify`), `kova exe` itself parses & verifies KIR fail-closed;
+        // skip the redundant double-parse & 9MB `libkova` load on the single-TU executable fast-path!
+        if !fast_kova_exe {
+            match drv.verify_kir(kir_text, tmp_kir, opts.verify_mode) {
+                Ok(_) => {}
+                Err(msg) => {
+                    if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+                    io.eprintln(f"carve: KIR verification failed:\n{msg}")
+                    return 1
+                }
             }
         }
         if is_obj {
@@ -1250,11 +1278,6 @@ pub fn main() Int {
     }
 
     // Link final native executable (using C++ linker driver whenever ANY input unit is C++; F7)!
-    let link_opts = if any_cxx_input && !opts.is_cxx {
-        opts.with_cxx_linking()
-    } else {
-        opts
-    }
     let link_rc = if use_direct_kbc {
         match drv.build_executable_kbc(
             primary_cu.kbc_bytes,

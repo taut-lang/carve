@@ -457,76 +457,132 @@ pure fn kbc_write_u32_at(inout buf Bytes, off Int, val Int) Result[Bool, Text] {
     Ok(true)
 }
 
-/// Deterministically stamps C variadic `fixed_param_count >= 0` entries into the `KBC_FLAG_EXT_META`
-/// trailer produced by `KbcModuleBuilder.encode()`, verifying every section boundary and asserting
-/// the original sentinel (`-1`) fail-closed before patching.
-pure fn patch_kbc_variadic_fixed_counts(raw Bytes, fixed_counts List[Int]) Result[Bytes, Text] {
-    var has_any = false
-    var ci = 0
-    while ci < len(fixed_counts) {
-        if fixed_counts[ci] >= 0 {
-            has_any = true
+/// Maps `ir.MemQual` to KBC v1 `K_OP_LOAD` instruction flags (`volatile` or `noalias`/`readonly`/`invariant`).
+pure fn kbc_load_flags(mq ir.MemQual) Int {
+    if mq.is_volatile {
+        return ksdk.K_FLAG_VOLATILE
+    }
+    var fl = ksdk.K_FLAG_NONE
+    if !mq.is_atomic() {
+        if mq.is_noalias { fl = fl | ksdk.K_FLAG_NOALIAS }
+        if mq.is_readonly { fl = fl | ksdk.K_FLAG_READONLY }
+        if mq.is_invariant { fl = fl | ksdk.K_FLAG_INVARIANT }
+    }
+    fl
+}
+
+/// Maps `ir.MemQual` to KBC v1 `K_OP_STORE` instruction flags (`volatile` or `noalias`).
+pure fn kbc_store_flags(mq ir.MemQual) Int {
+    if mq.is_volatile {
+        return ksdk.K_FLAG_VOLATILE
+    }
+    if !mq.is_atomic() && mq.is_noalias { ksdk.K_FLAG_NOALIAS } else { ksdk.K_FLAG_NONE }
+}
+
+pure fn kbc_has_any_noalias(pna List[Bool]) Bool {
+    for _, b in pna {
+        if b { return true }
+    }
+    false
+}
+
+/// Deterministically stamps C variadic `fixed_param_count >= 0` and C99 `restrict` (`noalias`)
+/// parameter attributes into `K_OP_PARAM` instruction flags and the `KBC_FLAG_EXT_META` trailer,
+/// validating every section boundary fail-closed.
+pure fn patch_kbc_ext_meta(
+    raw Bytes,
+    fixed_counts List[Int],
+    param_noalias_list List[List[Bool]]
+) Result[Bytes, Text] {
+    var has_var = false
+    for _, fc in fixed_counts {
+        if fc >= 0 {
+            has_var = true
             break
         }
-        ci += 1
     }
-    if !has_any {
+    var has_na = false
+    for _, pna in param_noalias_list {
+        if kbc_has_any_noalias(pna) {
+            has_na = true
+            break
+        }
+    }
+    if !has_var && !has_na {
         return Ok(raw)
     }
     let hdr = ksdk.KbcHeaderInfo.validate(raw)?
     if (hdr.flags & ksdk.KBC_FLAG_EXT_META) == 0 {
-        return Err("kbc_emit: missing KBC_FLAG_EXT_META while encoding variadic fixed_param_count")
+        return Err("kbc_emit: missing KBC_FLAG_EXT_META while encoding extended function metadata")
     }
-    if hdr.fn_count != len(fixed_counts) {
+    if hdr.fn_count != len(fixed_counts) || hdr.fn_count != len(param_noalias_list) {
         return Err(f"kbc_emit: function count mismatch ({hdr.fn_count} != {len(fixed_counts)})")
     }
+    var out = raw
     var pos = 16
-    discard kbc_skip_text_lp(raw, pos)?
+    discard kbc_skip_text_lp(out, pos)?
     var fi = 0
     while fi < hdr.fn_count {
-        discard kbc_skip_text_lp(raw, pos)?
-        discard kbc_read_u32_checked(raw, pos)? // cc_word
-        let np = kbc_read_u32_checked(raw, pos)?
-        if np < 0 || pos + np * 2 > raw.len() {
+        discard kbc_skip_text_lp(out, pos)?
+        discard kbc_read_u32_checked(out, pos)? // cc_word
+        let np = kbc_read_u32_checked(out, pos)?
+        if np < 0 || pos + np * 2 > out.len() {
             return Err("kbc_emit: invalid param_tys count in KBC v1 stream")
         }
         pos += np * 2
-        let nr = kbc_read_u32_checked(raw, pos)?
-        if nr < 0 || pos + nr * 2 > raw.len() {
+        let nr = kbc_read_u32_checked(out, pos)?
+        if nr < 0 || pos + nr * 2 > out.len() {
             return Err("kbc_emit: invalid ret_tys count in KBC v1 stream")
         }
         pos += nr * 2
-        let nc = kbc_read_u32_checked(raw, pos)?
-        if nc < 0 || pos + nc * 8 > raw.len() {
+        let nc = kbc_read_u32_checked(out, pos)?
+        if nc < 0 || pos + nc * 8 > out.len() {
             return Err("kbc_emit: invalid consts count in KBC v1 stream")
         }
         pos += nc * 8
-        let npl = kbc_read_u32_checked(raw, pos)?
-        if npl < 0 || pos + npl * 4 > raw.len() {
+        let npl = kbc_read_u32_checked(out, pos)?
+        if npl < 0 || pos + npl * 4 > out.len() {
             return Err("kbc_emit: invalid arg_pool count in KBC v1 stream")
         }
         pos += npl * 4
-        let nb = kbc_read_u32_checked(raw, pos)?
-        if nb < 0 || pos + nb * 16 > raw.len() {
+        let nb = kbc_read_u32_checked(out, pos)?
+        if nb < 0 || pos + nb * 16 > out.len() {
             return Err("kbc_emit: invalid block count in KBC v1 stream")
         }
         pos += nb * 16
-        let ni = kbc_read_u32_checked(raw, pos)?
-        if ni < 0 || pos + ni * 16 > raw.len() {
+        let ni = kbc_read_u32_checked(out, pos)?
+        if ni < 0 || pos + ni * 16 > out.len() {
             return Err("kbc_emit: invalid inst count in KBC v1 stream")
+        }
+        // Stamp `K_FLAG_NOALIAS` onto bb0's `K_OP_PARAM` instructions when `param_noalias_list[fi]` has entries!
+        let pna = param_noalias_list[fi]
+        if kbc_has_any_noalias(pna) && ni > 0 {
+            var pk = 0
+            while pk < len(pna) && pk < ni {
+                if pna[pk] {
+                    let ioff = pos + pk * 16
+                    let w0 = out.read_u32_le(ioff).as(Int)
+                    let op = w0 & 65535
+                    if op == ksdk.K_OP_PARAM {
+                        let new_w0 = w0 | (ksdk.K_FLAG_NOALIAS << 16)
+                        discard kbc_write_u32_at(out, ioff, new_w0)?
+                    }
+                }
+                pk += 1
+            }
         }
         pos += ni * 16
         fi += 1
     }
-    let nd = kbc_read_u32_checked(raw, pos)?
+    let nd = kbc_read_u32_checked(out, pos)?
     var di = 0
     while di < nd {
-        discard kbc_skip_text_lp(raw, pos)?
-        let kind_align = kbc_read_u32_checked(raw, pos)?
+        discard kbc_skip_text_lp(out, pos)?
+        let kind_align = kbc_read_u32_checked(out, pos)?
         let dkind = (kind_align >> 16) & 255
-        let dlen = kbc_read_u32_checked(raw, pos)?
+        let dlen = kbc_read_u32_checked(out, pos)?
         if dkind != 2 {
-            if dlen < 0 || pos + dlen > raw.len() {
+            if dlen < 0 || pos + dlen > out.len() {
                 return Err("kbc_emit: invalid data blob payload length in KBC v1 stream")
             }
             pos += dlen
@@ -534,32 +590,83 @@ pure fn patch_kbc_variadic_fixed_counts(raw Bytes, fixed_counts List[Int]) Resul
         di += 1
     }
     // `KBC_FLAG_EXT_META`: pinned_reg_count + per-fn (sym_flags, fixed_param_count, param_attrs, ret_attrs)
-    discard kbc_read_u32_checked(raw, pos)?
-    var out = raw
+    discard kbc_read_u32_checked(out, pos)?
+    if !has_na {
+        // Fast in-place patch when only variadic `fixed_param_count` is needed (zero byte insertion!)
+        fi = 0
+        while fi < hdr.fn_count {
+            discard kbc_read_u32_checked(out, pos)?
+            let fpc_off = pos
+            let cur_fpc = kbc_read_u32_checked(out, pos)?
+            if cur_fpc != 4294967295 {
+                return Err(f"kbc_emit: unexpected non-sentinel fixed_param_count {cur_fpc} at fn[{fi}]")
+            }
+            let want = fixed_counts[fi]
+            if want >= 0 {
+                discard kbc_write_u32_at(out, fpc_off, want)?
+            }
+            let npa = kbc_read_u32_checked(out, pos)?
+            if npa < 0 || pos + npa * 4 > out.len() {
+                return Err("kbc_emit: invalid param_attrs length in KBC v1 stream")
+            }
+            pos += npa * 4
+            let nra = kbc_read_u32_checked(out, pos)?
+            if nra < 0 || pos + nra * 4 > out.len() {
+                return Err("kbc_emit: invalid ret_attrs length in KBC v1 stream")
+            }
+            pos += nra * 4
+            fi += 1
+        }
+        discard ksdk.KbcHeaderInfo.validate(out)?
+        return Ok(out)
+    }
+
+    // Rebuild extended metadata section cleanly when inserting `param_attrs` entries (`P_NOALIAS = 1`)
+    var rebuilt = Bytes.with_capacity(out.len() + 64)
+    var bi = 0
+    while bi < pos {
+        rebuilt.push(out[bi])
+        bi += 1
+    }
     fi = 0
     while fi < hdr.fn_count {
-        discard kbc_read_u32_checked(out, pos)? // sym_flags
-        let fpc_off = pos
+        let sflags = kbc_read_u32_checked(out, pos)?
         let cur_fpc = kbc_read_u32_checked(out, pos)?
         if cur_fpc != 4294967295 {
             return Err(f"kbc_emit: unexpected non-sentinel fixed_param_count {cur_fpc} at fn[{fi}]")
         }
-        let want = fixed_counts[fi]
-        if want >= 0 {
-            discard kbc_write_u32_at(out, fpc_off, want)?
-        }
         let npa = kbc_read_u32_checked(out, pos)?
-        if npa < 0 || pos + npa * 4 > out.len() {
-            return Err("kbc_emit: invalid param_attrs length in KBC v1 stream")
+        if npa != 0 {
+            return Err(f"kbc_emit: unexpected non-empty param_attrs ({npa}) at fn[{fi}]")
         }
-        pos += npa * 4
         let nra = kbc_read_u32_checked(out, pos)?
         if nra < 0 || pos + nra * 4 > out.len() {
             return Err("kbc_emit: invalid ret_attrs length in KBC v1 stream")
         }
-        pos += nra * 4
+        rebuilt.push_u32_le(sflags)
+        rebuilt.push_u32_le(if fixed_counts[fi] >= 0 { fixed_counts[fi] } else { -1 })
+        let pna = param_noalias_list[fi]
+        if kbc_has_any_noalias(pna) {
+            rebuilt.push_u32_le(len(pna))
+            for _, is_na in pna {
+                rebuilt.push_u32_le(if is_na { 1 } else { 0 })
+            }
+        } else {
+            rebuilt.push_u32_le(0)
+        }
+        rebuilt.push_u32_le(nra)
+        var ri = 0
+        while ri < nra {
+            let rv = kbc_read_u32_checked(out, pos)?
+            rebuilt.push_u32_le(rv)
+            ri += 1
+        }
         fi += 1
     }
-    discard ksdk.KbcHeaderInfo.validate(out)?
-    Ok(out)
+    while pos < out.len() {
+        rebuilt.push(out[pos])
+        pos += 1
+    }
+    discard ksdk.KbcHeaderInfo.validate(rebuilt)?
+    Ok(rebuilt)
 }

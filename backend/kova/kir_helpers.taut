@@ -6,7 +6,8 @@ import std.collections
 import std.text
 import ir
 
-/// Centralized KIR load emitter taking `ir.MemQual` so `volatile` and `align` can NEVER be silently dropped.
+/// Centralized KIR load emitter taking `ir.MemQual` so `volatile`, `align`, and alias/immutability
+/// metadata (`noalias`/`readonly`/`invariant`) can NEVER be silently dropped.
 pure fn emit_kir_load(
     tb text.TextBuilder,
     dst_ref Text,
@@ -15,12 +16,13 @@ pure fn emit_kir_load(
     mq ir.MemQual,
     width Int
 ) {
-    let vflag = mq.kir_volatile_suffix()
+    let qflag = mq.kir_load_qual_suffix()
     let al = mq.effective_align(width)
-    tb.push(f"    {dst_ref} = load{vflag}.{ty_s} {ptr_ref}, align {al}\n")
+    tb.push(f"    {dst_ref} = load{qflag}.{ty_s} {ptr_ref}, align {al}\n")
 }
 
-/// Centralized KIR store emitter taking `ir.MemQual` so `volatile` and `align` can NEVER be silently dropped.
+/// Centralized KIR store emitter taking `ir.MemQual` so `volatile`, `align`, and `noalias`
+/// can NEVER be silently dropped.
 pure fn emit_kir_store(
     tb text.TextBuilder,
     ptr_ref Text,
@@ -28,9 +30,9 @@ pure fn emit_kir_store(
     mq ir.MemQual,
     width Int
 ) {
-    let vflag = mq.kir_volatile_suffix()
+    let qflag = mq.kir_store_qual_suffix()
     let al = mq.effective_align(width)
-    tb.push(f"    store{vflag} {ptr_ref}, {val_ref}, align {al}\n")
+    tb.push(f"    store{qflag} {ptr_ref}, {val_ref}, align {al}\n")
 }
 
 /// Exhaustive KIR opcode sub-family classification (0 wildcards; compiler-enforced `@deny(wildcard_match)`).
@@ -755,4 +757,118 @@ pure fn find_direct_ptr_allocas(f ir.IrFunc, ptr_size Int) collections.Set[Int] 
         }
     }
     direct
+}
+
+/// Finds `IrOp.Alloca` stack slots that provably NEVER escape `f` (used strictly as `direct_ptr` base
+/// addresses of `Load`/`Store`/`PtrAdd`/`PtrAddImm`/unrolled `Memcpy`/`Memset`/`V128Load`/`V128Store`,
+/// never stored as values, passed to calls, returned, or cast to integer) so KIR/KBC can emit
+/// `stack_slot.noescape` (`K_FLAG_NOESCAPE`) soundly across all architectures.
+@deny(wildcard_match)
+pure fn find_non_escaping_allocas(f ir.IrFunc, direct_ptr collections.Set[Int]) collections.Set[Int] {
+    let n = len(f.insts)
+    var root_alloca = List.filled(n, -1)
+    var escaped = collections.Set[Int].new()
+    var i = 0
+    while i < n {
+        let ins = f.insts[i]
+        if ins.op == ir.IrOp.Alloca {
+            if direct_ptr.contains(i) {
+                root_alloca[i] = i
+            } else {
+                escaped.insert(i)
+            }
+        } else if (ins.op == ir.IrOp.PtrAdd || ins.op == ir.IrOp.PtrAddImm)
+            && ins.a0 >= 0 && ins.a0 < n && root_alloca[ins.a0] >= 0
+        {
+            if direct_ptr.contains(i) {
+                root_alloca[i] = root_alloca[ins.a0]
+            } else {
+                escaped.insert(root_alloca[ins.a0])
+            }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < n {
+        let ins = f.insts[i]
+        match ins.op {
+            ir.IrOp.Load | ir.IrOp.V128Load | ir.IrOp.PtrAddImm => {}
+            ir.IrOp.PtrAdd => {
+                if ins.a1 >= 0 && ins.a1 < n && root_alloca[ins.a1] >= 0 {
+                    escaped.insert(root_alloca[ins.a1])
+                }
+            }
+            ir.IrOp.Store | ir.IrOp.V128Store => {
+                if ins.a1 >= 0 && ins.a1 < n && root_alloca[ins.a1] >= 0 {
+                    escaped.insert(root_alloca[ins.a1])
+                }
+            }
+            ir.IrOp.Memcpy => {
+                if !(ins.int_val > 0 && ins.int_val <= 1024) {
+                    if ins.a0 >= 0 && ins.a0 < n && root_alloca[ins.a0] >= 0 { escaped.insert(root_alloca[ins.a0]) }
+                    if ins.a1 >= 0 && ins.a1 < n && root_alloca[ins.a1] >= 0 { escaped.insert(root_alloca[ins.a1]) }
+                }
+            }
+            ir.IrOp.Memset => {
+                if !(ins.int_val > 0 && ins.int_val <= 1024) {
+                    if ins.a0 >= 0 && ins.a0 < n && root_alloca[ins.a0] >= 0 { escaped.insert(root_alloca[ins.a0]) }
+                }
+                if ins.a1 >= 0 && ins.a1 < n && root_alloca[ins.a1] >= 0 { escaped.insert(root_alloca[ins.a1]) }
+            }
+            ir.IrOp.Nop | ir.IrOp.Alloca | ir.IrOp.Param | ir.IrOp.ConstInt | ir.IrOp.ConstFloat
+                | ir.IrOp.SymAddr | ir.IrOp.Jump | ir.IrOp.Trap | ir.IrOp.Unreachable
+                | ir.IrOp.LandingPad | ir.IrOp.LandingPadSel | ir.IrOp.AtomicFence
+                | ir.IrOp.BlockParam => {}
+            ir.IrOp.Add | ir.IrOp.Sub | ir.IrOp.Mul | ir.IrOp.SDiv | ir.IrOp.UDiv | ir.IrOp.SRem
+                | ir.IrOp.URem | ir.IrOp.Neg | ir.IrOp.BitAnd | ir.IrOp.BitOr | ir.IrOp.BitXor
+                | ir.IrOp.Shl | ir.IrOp.AShr | ir.IrOp.LShr | ir.IrOp.BitNot | ir.IrOp.LogicNot
+                | ir.IrOp.CmpEq | ir.IrOp.CmpNe | ir.IrOp.CmpSlt | ir.IrOp.CmpSle | ir.IrOp.CmpSgt
+                | ir.IrOp.CmpSge | ir.IrOp.CmpUlt | ir.IrOp.CmpUle | ir.IrOp.CmpUgt | ir.IrOp.CmpUge
+                | ir.IrOp.FAdd | ir.IrOp.FSub | ir.IrOp.FMul | ir.IrOp.FDiv | ir.IrOp.FNeg
+                | ir.IrOp.FCmpEq | ir.IrOp.FCmpNe | ir.IrOp.FCmpLt | ir.IrOp.FCmpLe | ir.IrOp.FCmpGt
+                | ir.IrOp.FCmpGe | ir.IrOp.Sitofp | ir.IrOp.Uitofp | ir.IrOp.Fptosi | ir.IrOp.Fptoui
+                | ir.IrOp.Fext | ir.IrOp.Ftrunc | ir.IrOp.Call | ir.IrOp.CallIndirect | ir.IrOp.RetVal
+                | ir.IrOp.Branch | ir.IrOp.Switch | ir.IrOp.Ret | ir.IrOp.AtomicLoad
+                | ir.IrOp.AtomicStore | ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd
+                | ir.IrOp.AtomicOr | ir.IrOp.AtomicCas | ir.IrOp.IntrinClz | ir.IrOp.IntrinCtz
+                | ir.IrOp.IntrinPopcnt | ir.IrOp.IntrinBswap | ir.IrOp.IntrinMemcpyDyn
+                | ir.IrOp.IntrinMemmoveDyn | ir.IrOp.IntrinMemsetDyn | ir.IrOp.IntrinMemcmpDyn
+                | ir.IrOp.Invoke | ir.IrOp.Resume | ir.IrOp.LoadExternSym | ir.IrOp.Assume
+                | ir.IrOp.InvokeIndirect | ir.IrOp.V128SplatF64 | ir.IrOp.V128FmaF64 => {
+                if ins.a0 >= 0 && ins.a0 < n && root_alloca[ins.a0] >= 0
+                    && ins.op != ir.IrOp.Invoke && ins.op != ir.IrOp.InvokeIndirect
+                {
+                    escaped.insert(root_alloca[ins.a0])
+                }
+                if ins.a1 >= 0 && ins.a1 < n && root_alloca[ins.a1] >= 0
+                    && ins.op != ir.IrOp.Branch && ins.op != ir.IrOp.Switch
+                    && ins.op != ir.IrOp.Invoke && ins.op != ir.IrOp.InvokeIndirect
+                {
+                    escaped.insert(root_alloca[ins.a1])
+                }
+                if ins.op == ir.IrOp.InvokeIndirect && ins.int_val >= 0 && ins.int_val < n
+                    && root_alloca[ins.int_val] >= 0
+                {
+                    escaped.insert(root_alloca[ins.int_val])
+                }
+                for _, av in ins.args {
+                    if av >= 0 && av < n && root_alloca[av] >= 0 {
+                        escaped.insert(root_alloca[av])
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    var safe = collections.Set[Int].new()
+    i = 0
+    while i < n {
+        if f.insts[i].op == ir.IrOp.Alloca && root_alloca[i] == i && !escaped.contains(i) {
+            safe.insert(i)
+        }
+        i += 1
+    }
+    safe
 }

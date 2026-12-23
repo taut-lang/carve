@@ -22,8 +22,9 @@ import options
 pub type KovaOptCode = Int where 0 <= self && self <= 4
 
 pub record KovaDriver {
-    kova_bin Text
-    libkova  Option[ksdk.LibKova]
+    kova_bin      Text
+    libkova       Option[ksdk.LibKova]
+    libkova_tried Bool
 }
 
 @target(os = "windows")
@@ -88,20 +89,46 @@ impl KovaDriver {
                 break
             }
         }
-        let lk_opt = if host_is_windows() {
-            None
-        } else {
-            let lk_opts = ksdk.LibKovaLoadOptions.for_project("CARVE", "ANVIL")
-            match ksdk.LibKova.try_load_with(lk_opts) {
-                Ok(lk) => Some(lk)
-                Err(_) => None
-            }
-        }
-        Ok(KovaDriver { kova_bin, libkova = lk_opt })
+        Ok(KovaDriver { kova_bin, libkova = None, libkova_tried = false })
     }
 
-    pub fn verify_kir(self, kir_text Text, kir_path Text, strict Bool) Result[Text, Text] {
+    fn ensure_libkova(inout self) {
+        if self.libkova_tried { return }
+        self.libkova_tried = true
+        if !host_is_windows() {
+            let lk_opts = ksdk.LibKovaLoadOptions.for_project("CARVE", "ANVIL")
+            match ksdk.LibKova.try_load_with(lk_opts) {
+                Ok(lk) => { self.libkova = Some(lk) }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Returns `true` iff `build_executable` / `build_executable_kbc` will route directly through
+    /// `kova exe` (zero host `cc`/`ld`/`codesign` invocation).
+    pub fn will_use_kova_exe(
+        self,
+        has_externs Bool,
+        needs_obj_link Bool,
+        extra_objs List[Text],
+        opts options.LangOptions
+    ) Bool {
+        let link_mode = {
+            let lm = env.Env.get("CARVE_LINK_MODE").unwrap_or("")
+            if !lm.is_empty() { lm } else { env.Env.get("ANVIL_LINK_MODE").unwrap_or("") }
+        }
+        let is_host = opts.target.id == layout.host_target_id()
+        let is_darwin = opts.target.is_macos
+        link_mode == "kova-exe"
+            || !is_host
+            || (is_darwin && !needs_obj_link && len(extra_objs) == 0 && len(opts.libs) == 0 && !opts.shared_lib)
+            || (!has_externs && !needs_obj_link && len(extra_objs) == 0 && len(opts.libs) == 0
+            && !opts.shared_lib && !opts.target.is_windows)
+    }
+
+    pub fn verify_kir(inout self, kir_text Text, kir_path Text, strict Bool) Result[Text, Text] {
         if !strict {
+            self.ensure_libkova()
             match self.libkova {
                 Some(lk) => match lk.verify_kir(kir_text) {
                     Ok(rc) => { return Ok(f"libkova(abi={lk.abi_ver().raw()}) verified {rc} fn(s)") }
@@ -138,7 +165,7 @@ impl KovaDriver {
     }
 
     pub fn compile_kbc_object(
-        self,
+        inout self,
         kbc_bytes Bytes,
         kbc_path Text,
         out_path Text,
@@ -146,6 +173,7 @@ impl KovaDriver {
     ) Result[Text, Text] {
         discard ksdk.KbcHeaderInfo.validate(kbc_bytes)?
         if !opts.debug_info && !opts.pic {
+            self.ensure_libkova()
             match self.libkova {
                 Some(lk) => match ir_target_to_ksdk_triple(opts.target.id) {
                     Ok(triple) => match lk.compile_kbc_mem(kbc_bytes, triple.name(), to_ksdk_opt(opts.opt_level)) {
@@ -189,6 +217,9 @@ impl KovaDriver {
         if opts.debug_info {
             args.push("-g")
         }
+        if !opts.freestanding {
+            args.push("--allow-large-stack")
+        }
         let res = process.Process.spawn_capture(self.kova_bin, args)
         if owned_tmp { discard fs.remove_file(eff_kbc_path) }
         if !res.is_ok() {
@@ -198,7 +229,7 @@ impl KovaDriver {
     }
 
     pub fn build_executable_kbc(
-        self,
+        inout self,
         kbc_bytes Bytes,
         kbc_path Text,
         out_path Text,
@@ -208,18 +239,7 @@ impl KovaDriver {
         opts options.LangOptions
     ) Result[Text, Text] {
         discard ksdk.KbcHeaderInfo.validate(kbc_bytes)?
-        let link_mode = {
-            let lm = env.Env.get("CARVE_LINK_MODE").unwrap_or("")
-            if !lm.is_empty() { lm } else { env.Env.get("ANVIL_LINK_MODE").unwrap_or("") }
-        }
-        let is_host = opts.target.id == layout.host_target_id()
-        let is_darwin = opts.target.is_macos
-
-        let use_kova_exe = link_mode == "kova-exe"
-            || !is_host
-            || (is_darwin && !needs_obj_link && len(extra_objs) == 0 && len(opts.libs) == 0 && !opts.shared_lib)
-            || (!has_externs && !needs_obj_link && len(extra_objs) == 0 && len(opts.libs) == 0
-            && !opts.shared_lib && !opts.target.is_windows)
+        let use_kova_exe = self.will_use_kova_exe(has_externs, needs_obj_link, extra_objs, opts)
 
         if use_kova_exe {
             var owned_tmp = false
@@ -250,6 +270,9 @@ impl KovaDriver {
             if opts.debug_info {
                 args.push("-g")
             }
+            if !opts.freestanding {
+                args.push("--allow-large-stack")
+            }
             let res = process.Process.spawn_capture(self.kova_bin, args)
             if owned_tmp { discard fs.remove_file(eff_kbc_path) }
             if !res.is_ok() {
@@ -274,13 +297,14 @@ impl KovaDriver {
     }
 
     pub fn compile_object(
-        self,
+        inout self,
         kir_text Text,
         kir_path Text,
         out_path Text,
         opts options.LangOptions
     ) Result[Text, Text] {
         if !opts.debug_info && !opts.pic {
+            self.ensure_libkova()
             match self.libkova {
                 Some(lk) => match to_ksdk_target(opts.target.id) {
                     Some(ktid) => match lk.compile_kir_to_file(kir_text, ktid, to_ksdk_opt(opts.opt_level), out_path) {
@@ -299,6 +323,9 @@ impl KovaDriver {
         }
         if opts.debug_info {
             args.push("-g")
+        }
+        if !opts.freestanding {
+            args.push("--allow-large-stack")
         }
         let res = process.Process.spawn_capture(self.kova_bin, args)
         if !res.is_ok() {
@@ -365,7 +392,7 @@ impl KovaDriver {
     }
 
     pub fn build_executable(
-        self,
+        inout self,
         kir_text Text,
         kir_path Text,
         out_path Text,
@@ -374,20 +401,10 @@ impl KovaDriver {
         extra_objs List[Text],
         opts options.LangOptions
     ) Result[Text, Text] {
-        let link_mode = {
-            let lm = env.Env.get("CARVE_LINK_MODE").unwrap_or("")
-            if !lm.is_empty() { lm } else { env.Env.get("ANVIL_LINK_MODE").unwrap_or("") }
-        }
-        let is_host = opts.target.id == layout.host_target_id()
-        let is_darwin = opts.target.is_macos
-
         // Pure freestanding / zero-externs or macOS ARM64 direct Mach-O build (ZERO cc/ld/codesign!)
-        // Route through native `.o` + host linker whenever TLS, weak symbols, custom sections, or extra objects exist!
-        let use_kova_exe = link_mode == "kova-exe"
-            || !is_host
-            || (is_darwin && !needs_obj_link && len(extra_objs) == 0 && len(opts.libs) == 0 && !opts.shared_lib)
-            || (!has_externs && !needs_obj_link && len(extra_objs) == 0 && len(opts.libs) == 0
-            && !opts.shared_lib && !opts.target.is_windows)
+        // Route through native `.o` + host linker whenever TLS, weak symbols, custom sections, C++ runtime
+        // externs, EH/RTTI, or extra objects exist!
+        let use_kova_exe = self.will_use_kova_exe(has_externs, needs_obj_link, extra_objs, opts)
 
         if use_kova_exe {
             var args List[Text] = ["exe", kir_path, opts.target.kova_target, out_path, "--entry", "main"]
@@ -404,6 +421,9 @@ impl KovaDriver {
             }
             if opts.debug_info {
                 args.push("-g")
+            }
+            if !opts.freestanding {
+                args.push("--allow-large-stack")
             }
             let res = process.Process.spawn_capture(self.kova_bin, args)
             if !res.is_ok() {
