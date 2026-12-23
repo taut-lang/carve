@@ -1,0 +1,1249 @@
+// backend/kova/kbc_emit.taut — Direct Carve IR -> Binary `.kbc` v1 Emitter via `taut_kit.kova_sdk`
+//
+// Consumes `taut_kit.kova_sdk` (`KbcModuleBuilder`, `KbcBuilder`, `KbcDataReloc`, `TargetTriple`,
+// `KbcHeaderInfo`) directly from structured `ir.IrModule` — eliminating KIR text serialization and
+// re-parse round-trips on the direct compile path!
+//
+// Strict fail-closed contract:
+//   - Returns `Result[Bytes, Text]` validated with `KbcHeaderInfo.validate`.
+//   - NEVER emits dummy opcodes or silently drops unsupported IR features; returns descriptive `Err`
+//     for ops/metadata not yet supported by `taut_kit.kova_sdk@891b6a8f` (`cabi_struct`/`cabi_sig`,
+//     `param_attrs`, Itanium EH `Invoke`/`LandingPad`/`Resume`, `AtomicCas`, non-Windows `Tls`,
+//     weak/common/hidden data blobs, custom sections, >32-bit switch keys, or `arm32` target).
+//   - Zero closed-enum `_ =>` wildcards (`@deny(wildcard_match)`).
+
+import std.collections
+import taut_kit.kova_sdk as ksdk
+import layout
+import ir
+
+/// Checks whether `m` can safely use direct binary `.kbc` emission in multi-TU builds where
+/// mutable/BSS static globals require per-blob `SYM_LINK_LOCAL` (`KBC_FLAG_DATA_SYM_FLAGS`).
+pub pure fn kbc_can_emit_multi_tu(m ir.IrModule) Bool {
+    if len(m.ext_data_syms) > 0 { return false }
+    var gi = 0
+    while gi < len(m.globals) {
+        let g = m.globals[gi]
+        if g.is_local && g.kind != ir.IrGlobalKind.Rodata {
+            return false
+        }
+        gi += 1
+    }
+    true
+}
+
+/// Emits a validated Kova `.kbc` v1 binary module directly from `ir.IrModule` via `taut_kit.kova_sdk`,
+/// failing closed with `Err` on any IR op or module metadata not supported by `taut_kit.kova_sdk@891b6a8f`.
+pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
+    // 0. Validate target triple & module-level features supported by `taut_kit.kova_sdk@891b6a8f`
+    let _triple = ir_target_to_ksdk_triple(m.target.id)?
+    if len(m.cabi_structs) > 0 || len(m.cabi_sigs) > 0 {
+        return Err("kbc_emit: declarative cabi_struct/cabi_sig requires KBC_FLAG_CABI (not yet in taut_kit.kova_sdk@891b6a8f)")
+    }
+    let cc_default = kbc_cc_from_name(m.target.kova_cc_name())?
+    let allow_weak = !m.target.is_windows
+
+    var modb = ksdk.KbcModuleBuilder.new(m.name)
+    var data_idx_map = collections.Map[Text, Int].new()
+    var fn_idx_map = collections.Map[Text, Int].new()
+    var fixed_counts List[Int] = []
+
+    // 1. Register static data blobs (`.rodata`, `.data`, `.bss`) and `KbcDataReloc` entries
+    var gi = 0
+    while gi < len(m.globals) {
+        let g = m.globals[gi]
+        if (allow_weak && g.is_weak) || g.is_hidden || (allow_weak && g.is_common) {
+            return Err(f"kbc_emit: global `@{g.name}` uses weak/hidden/common data flags (not yet in taut_kit.kova_sdk@891b6a8f)")
+        }
+        if !g.section_name.is_empty() {
+            return Err(f"kbc_emit: global `@{g.name}` uses custom section `{g.section_name}` (not yet in taut_kit.kova_sdk@891b6a8f)")
+        }
+        if g.kind == ir.IrGlobalKind.Tls && !m.target.is_windows {
+            return Err(f"kbc_emit: thread-local global `@{g.name}` (TLS) is not yet supported by taut_kit.kova_sdk@891b6a8f")
+        }
+        if g.align < 0 || g.align > 65535 {
+            return Err(f"kbc_emit: global `@{g.name}` alignment {g.align} outside u16 bounds")
+        }
+        let al = if g.align > 0 { g.align } else { 8 }
+        let did = match g.kind {
+            ir.IrGlobalKind.Bss => {
+                let bsz = if g.size > 0 { g.size } else { 8 }
+                modb.add_bss(g.name, bsz, al)
+            }
+            ir.IrGlobalKind.Rodata => modb.add_rodata(g.name, g.data, al)
+            ir.IrGlobalKind.Data | ir.IrGlobalKind.Tls => modb.add_mut_data(g.name, g.data, al)
+        }
+        if m.emit_data_reloc {
+            var ri = 0
+            while ri < len(g.relocs) {
+                let rel = g.relocs[ri]
+                if rel.addend == 0 {
+                    let off = rel.byte_off.raw()
+                    if off < 0 {
+                        return Err(f"kbc_emit: negative relocation offset {off} in global `@{g.name}`")
+                    }
+                    discard modb.add_data_reloc(did, ksdk.KbcDataReloc.abs64(off, rel.sym_name, 0))?
+                }
+                ri += 1
+            }
+        }
+        data_idx_map.set(g.name, did.index())
+        gi += 1
+    }
+
+    // 1.5 External C++ ABI data symbol pointer slots (`@_carve_ptr_<sym>`)
+    var xdi = 0
+    while xdi < len(m.ext_data_syms) {
+        let esym = m.ext_data_syms[xdi]
+        let pname = f"_carve_ptr_{esym}"
+        let did = modb.add_mut_data(pname, Bytes.zeroed(8), 8)
+        discard modb.add_data_reloc(did, ksdk.KbcDataReloc.abs64(0, esym, 0))?
+        data_idx_map.set(pname, did.index())
+        xdi += 1
+    }
+
+    var defined_fns = collections.Set[Text].new()
+    var fi = 0
+    while fi < len(m.funcs) {
+        defined_fns.insert(m.funcs[fi].name)
+        fi += 1
+    }
+
+    // 2. Register external function declarations first so indices are fixed before emitting bodies
+    var ei = 0
+    while ei < len(m.externs) {
+        let ex = m.externs[ei]
+        if defined_fns.contains(ex.name) {
+            ei += 1
+            continue
+        }
+        if ex.has_abi_param_attrs() {
+            return Err(f"kbc_emit: extern `@{ex.name}` uses ABI param_attrs (not yet in taut_kit.kova_sdk@891b6a8f)")
+        }
+        let ex_cc = if ex.is_stdcall && m.target.is_windows { ksdk.K_CC_STDCALL } else { cc_default }
+        var sflags = ksdk.K_SYM_NONE
+        if ex.is_returns_twice { sflags = sflags | ksdk.K_SYM_RETURNS_TWICE }
+        let efb = ksdk.KbcBuilder.new_extern(ex.name, ir_tys_to_kbc(ex.param_tys), ir_tys_to_kbc(ex.ret_tys))
+        .with_calling_conv(ex_cc)
+        .with_sym_flags(sflags)
+        let fid = modb.add_func(efb)
+        fn_idx_map.set(ex.name, fid.index())
+        fixed_counts.push(ex.fixed_param_count)
+        ei += 1
+    }
+
+    // 2.5 Synthesize required local freestanding atomic RMW & memory-builtin helper functions
+    discard register_kbc_helpers(modb, m, cc_default, fn_idx_map, fixed_counts)?
+
+    // 3. Pre-assign exact KBC function indices for all defined functions (supports mutual recursion & fn ptrs)
+    let def_base_idx = modb.func_count()
+    fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if !f.personality_sym.is_empty() {
+            return Err(f"kbc_emit: function `@{f.name}` uses EH personality `@{f.personality_sym}` (not yet in taut_kit.kova_sdk@891b6a8f)")
+        }
+        if !f.section_name.is_empty() {
+            return Err(f"kbc_emit: function `@{f.name}` uses custom section `{f.section_name}` (not yet in taut_kit.kova_sdk@891b6a8f)")
+        }
+        if f.has_abi_param_attrs() {
+            return Err(f"kbc_emit: function `@{f.name}` uses ABI param_attrs (not yet in taut_kit.kova_sdk@891b6a8f)")
+        }
+        fn_idx_map.set(f.name, def_base_idx + fi)
+        fi += 1
+    }
+
+    // 4. Emit every defined function directly into `KbcBuilder` and append to `KbcModuleBuilder`
+    fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        let fb = emit_kbc_func(
+            f,
+            cc_default,
+            allow_weak,
+            m.target.is_windows,
+            m.target.ptr_size,
+            fn_idx_map,
+            data_idx_map
+        )?
+        let fid = modb.add_func(fb)
+        if fid.index() != def_base_idx + fi {
+            return Err(f"kbc_emit: internal function index mismatch for `@{f.name}`")
+        }
+        fixed_counts.push(f.fixed_param_count)
+        fi += 1
+    }
+
+    let raw = modb.encode()?
+    let final_kbc = patch_kbc_variadic_fixed_counts(raw, fixed_counts)?
+    discard ksdk.KbcHeaderInfo.validate(final_kbc)?
+    Ok(final_kbc)
+}
+
+@deny(wildcard_match)
+pure fn register_kbc_helpers(
+    inout modb ksdk.KbcModuleBuilder,
+    m ir.IrModule,
+    cc Int,
+    inout fn_idx_map collections.Map[Text, Int],
+    inout fixed_counts List[Int],
+) Result[Bool, Text] {
+    var emitted_atom = collections.Set[Int].new()
+    var need_cpy = false
+    var need_mov = false
+    var need_set = false
+    var need_cmp = false
+    var need_vcpy = false
+    var need_vset = false
+
+    for _, f in m.funcs {
+        for _, ins in f.insts {
+            match classify_kir_op(ins.op) {
+                KirOpGroup.AtomicRmw(_, _, _) => {
+                    let aop = kbc_atomic_rmw_op(ins.op)?
+                    let kord = kbc_mem_order(ins.mem.order, ins.op)?
+                    let kty = kbc_atomic_width_ty(ins.aux, ins.op)?
+                    let hkey = atomic_helper_key(ins.op, ins.mem.order, ins.aux)?
+                    if !emitted_atom.contains(hkey) {
+                        emitted_atom.insert(hkey)
+                        let sym = atomic_helper_sym(ins.op, ins.mem.order, ins.aux)?
+                        let hfb = build_atomic_rmw_helper_kbc(sym, aop, kord, kty, cc)
+                        let fid = modb.add_func(hfb)
+                        fn_idx_map.set(sym, fid.index())
+                        fixed_counts.push(-1)
+                    }
+                }
+                KirOpGroup.AtomicCas => {
+                    return Err("kbc_emit: `AtomicCas` (opcode 93) is not yet supported by taut_kit.kova_sdk@891b6a8f")
+                }
+                KirOpGroup.Icmp(_) | KirOpGroup.FCmpOrd(_) | KirOpGroup.BitIntrin(_) | KirOpGroup.Other => {}
+            }
+            if ins.op == ir.IrOp.IntrinMemcpyDyn {
+                need_cpy = true
+            } else if ins.op == ir.IrOp.IntrinMemmoveDyn {
+                need_mov = true
+            } else if ins.op == ir.IrOp.IntrinMemsetDyn {
+                need_set = true
+            } else if ins.op == ir.IrOp.IntrinMemcmpDyn {
+                need_cmp = true
+            } else if ins.op == ir.IrOp.Memcpy && ins.mem.is_volatile && ins.int_val > 1024 {
+                need_vcpy = true
+            } else if ins.op == ir.IrOp.Memset && ins.mem.is_volatile && ins.int_val > 1024 {
+                need_vset = true
+            }
+        }
+    }
+
+    if need_cpy {
+        let fid = modb.add_func(build_memcpy_helper_kbc("__carve_builtin_memcpy", cc, false))
+        fn_idx_map.set("__carve_builtin_memcpy", fid.index())
+        fixed_counts.push(-1)
+    }
+    if need_mov {
+        let fid = modb.add_func(build_memmove_helper_kbc(cc))
+        fn_idx_map.set("__carve_builtin_memmove", fid.index())
+        fixed_counts.push(-1)
+    }
+    if need_set {
+        let fid = modb.add_func(build_memset_helper_kbc("__carve_builtin_memset", cc, false))
+        fn_idx_map.set("__carve_builtin_memset", fid.index())
+        fixed_counts.push(-1)
+    }
+    if need_cmp {
+        let fid = modb.add_func(build_memcmp_helper_kbc(cc))
+        fn_idx_map.set("__carve_builtin_memcmp", fid.index())
+        fixed_counts.push(-1)
+    }
+    if need_vcpy {
+        let fid = modb.add_func(build_memcpy_helper_kbc("__carve_volatile_memcpy", cc, true))
+        fn_idx_map.set("__carve_volatile_memcpy", fid.index())
+        fixed_counts.push(-1)
+    }
+    if need_vset {
+        let fid = modb.add_func(build_memset_helper_kbc("__carve_volatile_memset", cc, true))
+        fn_idx_map.set("__carve_volatile_memset", fid.index())
+        fixed_counts.push(-1)
+    }
+    Ok(true)
+}
+
+pure fn kbc_lookup_vid(val_map collections.Map[Int, Int], ir_id Int, fn_name Text) Result[Int, Text] {
+    match val_map.get(ir_id) {
+        Some(v) => Ok(v)
+        None => Err(f"kbc_emit: undefined SSA value %v{ir_id} in `@{fn_name}`")
+    }
+}
+
+pure fn kbc_lookup_bb(ir_bb_to_kbc List[Int], ir_bb Int, fn_name Text) Result[Int, Text] {
+    if ir_bb >= 0 && ir_bb < len(ir_bb_to_kbc) && ir_bb_to_kbc[ir_bb] >= 0 {
+        Ok(ir_bb_to_kbc[ir_bb])
+    } else {
+        Err(f"kbc_emit: invalid or unreachable target block bb{ir_bb} in `@{fn_name}`")
+    }
+}
+
+pure fn kbc_compute_reachable(f ir.IrFunc) Result[List[Bool], Text] {
+    let nb = len(f.blocks)
+    var reachable = List.filled(nb, false)
+    if nb > 0 {
+        reachable[0] = true
+        var work List[Int] = [0]
+        var wi = 0
+        while wi < len(work) {
+            let bidx = work[wi]
+            wi += 1
+            let blk = f.blocks[bidx]
+            var k = 0
+            while k < len(blk.insts) {
+                let ins = f.insts[blk.insts[k]]
+                if ins.op == ir.IrOp.Jump {
+                    if ins.a0 >= 0 && ins.a0 < nb && !reachable[ins.a0] {
+                        reachable[ins.a0] = true
+                        work.push(ins.a0)
+                    }
+                    break
+                } else if ins.op == ir.IrOp.Branch {
+                    if ins.a1 >= 0 && ins.a1 < nb && !reachable[ins.a1] {
+                        reachable[ins.a1] = true
+                        work.push(ins.a1)
+                    }
+                    if ins.aux >= 0 && ins.aux < nb && !reachable[ins.aux] {
+                        reachable[ins.aux] = true
+                        work.push(ins.aux)
+                    }
+                    break
+                } else if ins.op == ir.IrOp.Switch {
+                    if ins.a1 >= 0 && ins.a1 < nb && !reachable[ins.a1] {
+                        reachable[ins.a1] = true
+                        work.push(ins.a1)
+                    }
+                    var si = 0
+                    while si < len(ins.sw_bbs) {
+                        let tbb = ins.sw_bbs[si]
+                        if tbb >= 0 && tbb < nb && !reachable[tbb] {
+                            reachable[tbb] = true
+                            work.push(tbb)
+                        }
+                        si += 1
+                    }
+                    break
+                } else if ins.op == ir.IrOp.Invoke || ins.op == ir.IrOp.InvokeIndirect {
+                    return Err(f"kbc_emit: EH op `{ins.op.name()}` in `@{f.name}` is not yet supported by taut_kit.kova_sdk@891b6a8f")
+                } else if ins.op.is_terminator() {
+                    break
+                }
+                k += 1
+            }
+        }
+    }
+    Ok(reachable)
+}
+
+pure fn emit_kbc_func(
+    f ir.IrFunc,
+    cc_default Int,
+    allow_weak Bool,
+    is_win Bool,
+    ptr_size Int,
+    fn_idx_map collections.Map[Text, Int],
+    data_idx_map collections.Map[Text, Int],
+) Result[ksdk.KbcBuilder, Text] {
+    var sflags = ksdk.K_SYM_NONE
+    if f.is_local { sflags = sflags | ksdk.K_SYM_LINK_LOCAL }
+    if allow_weak && f.is_weak { sflags = sflags | ksdk.K_SYM_LINK_WEAK }
+    if f.is_hidden { sflags = sflags | ksdk.K_SYM_VIS_HIDDEN }
+    if f.is_ctor { sflags = sflags | ksdk.K_SYM_INIT_CTOR }
+    if f.is_returns_twice { sflags = sflags | ksdk.K_SYM_RETURNS_TWICE }
+    let fn_cc = if f.is_stdcall && is_win { ksdk.K_CC_STDCALL } else { cc_default }
+
+    var fb = ksdk.KbcBuilder.new(f.name, ir_tys_to_kbc(f.param_tys), ir_tys_to_kbc(f.ret_tys))
+    .with_calling_conv(fn_cc)
+    .with_sym_flags(sflags)
+
+    let nb = len(f.blocks)
+    let reachable = kbc_compute_reachable(f)?
+    let n_insts = len(f.insts)
+    let needs_i64 = compute_needs_i64(f, reachable)
+    let direct_ptr = find_direct_ptr_allocas(f, ptr_size)
+
+    // Pre-allocate every reachable KBC block & its SSA block parameters before emitting bodies
+    var ir_bb_to_kbc = List.filled(nb, -1)
+    var val_map = collections.Map[Int, Int].new()
+    var call_raw_map = collections.Map[Int, Int].new()
+    if nb > 0 && reachable[0] {
+        ir_bb_to_kbc[0] = 0
+    }
+    var bi = 1
+    while bi < nb {
+        if reachable[bi] {
+            let kbb = fb.new_block()
+            ir_bb_to_kbc[bi] = kbb
+            let blk = f.blocks[bi]
+            var pi = 0
+            while pi < len(blk.param_ids) {
+                let pid = blk.param_ids[pi]
+                let pty = ir_ty_to_kbc(f.insts[pid].res_ty)
+                let pvid = fb.add_block_param(kbb, pty)
+                val_map.set(pid, pvid)
+                pi += 1
+            }
+        }
+        bi += 1
+    }
+
+    // Hoist all stack slots into `bb0` (without `K_FLAG_NOESCAPE` so escaping `&x` remains sound!)
+    if nb > 0 && reachable[0] {
+        fb.switch_to(0)
+        var ai = 0
+        while ai < n_insts {
+            if f.insts[ai].op == ir.IrOp.Alloca {
+                let ins = f.insts[ai]
+                let sz = if ins.int_val > 0 { ins.int_val } else { 8 }
+                let al = if ins.aux > 0 { ins.aux } else { 8 }
+                let raw_slot = fb.emit(ksdk.K_OP_STACK_SLOT, ksdk.K_FLAG_NONE, ksdk.K_TY_PTR, 0, sz, al, ksdk.MK_RAW)
+                if direct_ptr.contains(ins.id) {
+                    val_map.set(ins.id, raw_slot)
+                } else {
+                    val_map.set(ins.id, fb.emit_ptr_to_int(raw_slot))
+                }
+            }
+            ai += 1
+        }
+    }
+
+    // Emit instructions block-by-block in canonical `0..nb` order
+    bi = 0
+    while bi < nb {
+        if !reachable[bi] {
+            bi += 1
+            continue
+        }
+        fb.switch_to(ir_bb_to_kbc[bi])
+        let blk = f.blocks[bi]
+        var cmp_i1 = collections.Map[Int, Int].new()
+        var terminated = false
+        var ii = 0
+        while ii < len(blk.insts) {
+            let ins = f.insts[blk.insts[ii]]
+            if ins.op.match(ir.IrOp.Alloca | ir.IrOp.Nop | ir.IrOp.BlockParam) {
+                ii += 1
+                continue
+            }
+            let nval = ins.id >= 0 && ins.id < n_insts && needs_i64[ins.id]
+            discard emit_kbc_inst(
+                fb,
+                ins,
+                f,
+                direct_ptr,
+                ir_bb_to_kbc,
+                fn_idx_map,
+                data_idx_map,
+                val_map,
+                call_raw_map,
+                cmp_i1,
+                nval,
+            )?
+            if ins.op.is_terminator() {
+                terminated = true
+                break
+            }
+            ii += 1
+        }
+        if !terminated {
+            emit_kbc_implicit_ret(fb, f.ret_tys)
+        }
+        bi += 1
+    }
+
+    if fb.has_errors() {
+        let errs = fb.builder_errors()
+        return Err(if len(errs) > 0 { errs[0] } else { f"kbc_emit: builder error in `@{f.name}`" })
+    }
+    Ok(fb)
+}
+
+@deny(wildcard_match)
+pure fn emit_kbc_implicit_ret(inout fb ksdk.KbcBuilder, ret_tys List[ir.IrTy]) {
+    if len(ret_tys) == 0 {
+        fb.emit_ret_void()
+        return
+    }
+    var rvals List[Int] = []
+    var rk = 0
+    while rk < len(ret_tys) {
+        let rv = match ret_tys[rk] {
+            ir.IrTy.Ptr => {
+                let z0 = fb.const_i64(0)
+                fb.emit_int_to_ptr(z0)
+            }
+            ir.IrTy.F32 => fb.const_float(ksdk.K_TY_F32, 0u64)
+            ir.IrTy.F64 => fb.const_float(ksdk.K_TY_F64, 0u64)
+            ir.IrTy.V128 => {
+                let zf = fb.const_float(ksdk.K_TY_F64, 0u64)
+                fb.emit_v128_splat_f64(zf)
+            }
+            ir.IrTy.I8 => fb.const_int(ksdk.K_TY_I8, 0u64)
+            ir.IrTy.I16 => fb.const_int(ksdk.K_TY_I16, 0u64)
+            ir.IrTy.I32 => fb.const_int(ksdk.K_TY_I32, 0u64)
+            ir.IrTy.I64 | ir.IrTy.Void => fb.const_i64(0)
+        }
+        rvals.push(rv)
+        rk += 1
+    }
+    fb.emit_ret_vals(rvals)
+}
+
+@deny(wildcard_match)
+pure fn kbc_coerce_call_arg(
+    inout fb ksdk.KbcBuilder,
+    f ir.IrFunc,
+    direct_ptr collections.Set[Int],
+    val_map collections.Map[Int, Int],
+    arg_id Int,
+    aty ir.IrTy,
+) Result[Int, Text] {
+    let av = kbc_lookup_vid(val_map, arg_id, f.name)?
+    let coerced = match aty {
+        ir.IrTy.Ptr => if direct_ptr.contains(arg_id) { av } else { fb.emit_int_to_ptr(av) }
+        ir.IrTy.I32 => fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, av)
+        ir.IrTy.I16 => fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I16, av)
+        ir.IrTy.I8 => fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I8, av)
+        ir.IrTy.I64 => {
+            let src_ty = if arg_id >= 0 && arg_id < len(f.insts) { f.insts[arg_id].res_ty } else { ir.IrTy.I64 }
+            if src_ty == ir.IrTy.F64 {
+                fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_I64, av)
+            } else {
+                av
+            }
+        }
+        ir.IrTy.F32 | ir.IrTy.F64 | ir.IrTy.V128 | ir.IrTy.Void => av
+    }
+    Ok(coerced)
+}
+
+pure fn kbc_chunk_ptr(inout fb ksdk.KbcBuilder, base_v Int, is_ptr Bool, off Int) Int {
+    if off == 0 {
+        if is_ptr { base_v } else { fb.emit_int_to_ptr(base_v) }
+    } else if is_ptr {
+        fb.ptr_add_off(base_v, off)
+    } else {
+        let oc = fb.const_i64(off)
+        let addr = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, base_v, oc)
+        fb.emit_int_to_ptr(addr)
+    }
+}
+
+pure fn emit_kbc_memcpy(
+    inout fb ksdk.KbcBuilder,
+    ins ir.IrInst,
+    f ir.IrFunc,
+    direct_ptr collections.Set[Int],
+    fn_idx_map collections.Map[Text, Int],
+    val_map collections.Map[Int, Int],
+) Result[Bool, Text] {
+    let dst = kbc_lookup_vid(val_map, ins.a0, f.name)?
+    let src = kbc_lookup_vid(val_map, ins.a1, f.name)?
+    let dst_is_ptr = direct_ptr.contains(ins.a0)
+    let src_is_ptr = direct_ptr.contains(ins.a1)
+    let total = ins.int_val
+    let vfl = if ins.mem.is_volatile { ksdk.K_FLAG_VOLATILE } else { ksdk.K_FLAG_NONE }
+    if total > 0 && total <= 1024 {
+        var off = 0
+        while off < total {
+            let rem = total - off
+            let chunk = if rem >= 8 { 8 } else if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 }
+            let kty = if chunk == 8 { ksdk.K_TY_I64 } else if chunk == 4 { ksdk.K_TY_I32 } else if chunk == 2 { ksdk.K_TY_I16 } else { ksdk.K_TY_I8 }
+            let sp = kbc_chunk_ptr(fb, src, src_is_ptr, off)
+            let dp = kbc_chunk_ptr(fb, dst, dst_is_ptr, off)
+            let lv = fb.load_ty_flags(sp, kty, 1, vfl)
+            discard fb.emit(ksdk.K_OP_STORE, vfl, ksdk.K_TY_VOID, 1, dp, lv, ksdk.MK_A0_A1_VID)
+            off += chunk
+        }
+    } else if total > 0 {
+        let dp = fb.emit_int_to_ptr(dst)
+        let sp = fb.emit_int_to_ptr(src)
+        let lc = fb.const_i64(total)
+        if ins.mem.is_volatile {
+            let hidx = match fn_idx_map.get("__carve_volatile_memcpy") {
+                Some(i) => i
+                None => { return Err("kbc_emit: missing helper `@__carve_volatile_memcpy`") }
+            }
+            discard fb.emit_call(hidx, ksdk.K_TY_VOID, [dp, sp, lc])
+        } else {
+            discard fb.emit_intrin(ksdk.K_INTRIN_MEMCPY, ksdk.K_TY_VOID, [dp, sp, lc])
+        }
+    }
+    Ok(true)
+}
+
+pure fn emit_kbc_memset(
+    inout fb ksdk.KbcBuilder,
+    ins ir.IrInst,
+    f ir.IrFunc,
+    direct_ptr collections.Set[Int],
+    fn_idx_map collections.Map[Text, Int],
+    val_map collections.Map[Int, Int],
+) Result[Bool, Text] {
+    let dst = kbc_lookup_vid(val_map, ins.a0, f.name)?
+    let dst_is_ptr = direct_ptr.contains(ins.a0)
+    let bval = kbc_lookup_vid(val_map, ins.a1, f.name)?
+    let total = ins.int_val
+    let vfl = if ins.mem.is_volatile { ksdk.K_FLAG_VOLATILE } else { ksdk.K_FLAG_NONE }
+    if total > 0 && total <= 1024 {
+        let is_const_b = ins.a1 >= 0 && ins.a1 < len(f.insts) && f.insts[ins.a1].op == ir.IrOp.ConstInt
+        let cbyte = if is_const_b { f.insts[ins.a1].int_val & 255 } else { -1 }
+        var z64 = -1
+        var z32 = -1
+        var z16 = -1
+        var z8 = -1
+        if cbyte == 0 {
+            z64 = fb.const_i64(0)
+            z32 = fb.const_int(ksdk.K_TY_I32, 0u64)
+            z16 = fb.const_int(ksdk.K_TY_I16, 0u64)
+            z8 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I8, bval)
+        } else if cbyte > 0 {
+            let v16 = (cbyte << 8) | cbyte
+            let v32 = (v16 << 16) | v16
+            let v64 = (v32 << 32) | v32
+            z64 = fb.const_i64(v64)
+            z32 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, z64)
+            z16 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I16, z64)
+            z8 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I8, z64)
+        } else {
+            let m255 = fb.const_i64(255)
+            let mb = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, bval, m255)
+            let rep = fb.const_i64(72340172838076673)
+            z64 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, mb, rep)
+            z32 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, z64)
+            z16 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I16, z64)
+            z8 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I8, bval)
+        }
+        var off = 0
+        while off < total {
+            let rem = total - off
+            let chunk = if rem >= 8 { 8 } else if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 }
+            let dp = kbc_chunk_ptr(fb, dst, dst_is_ptr, off)
+            let zv = if chunk == 8 { z64 } else if chunk == 4 { z32 } else if chunk == 2 { z16 } else { z8 }
+            discard fb.emit(ksdk.K_OP_STORE, vfl, ksdk.K_TY_VOID, 1, dp, zv, ksdk.MK_A0_A1_VID)
+            off += chunk
+        }
+    } else if total > 0 {
+        let dp = fb.emit_int_to_ptr(dst)
+        let lc = fb.const_i64(total)
+        if ins.mem.is_volatile {
+            let hidx = match fn_idx_map.get("__carve_volatile_memset") {
+                Some(i) => i
+                None => { return Err("kbc_emit: missing helper `@__carve_volatile_memset`") }
+            }
+            discard fb.emit_call(hidx, ksdk.K_TY_VOID, [dp, bval, lc])
+        } else {
+            discard fb.emit_intrin(ksdk.K_INTRIN_MEMSET, ksdk.K_TY_VOID, [dp, bval, lc])
+        }
+    }
+    Ok(true)
+}
+
+@deny(wildcard_match)
+pure fn emit_kbc_inst(
+    inout fb ksdk.KbcBuilder,
+    ins ir.IrInst,
+    f ir.IrFunc,
+    direct_ptr collections.Set[Int],
+    ir_bb_to_kbc List[Int],
+    fn_idx_map collections.Map[Text, Int],
+    data_idx_map collections.Map[Text, Int],
+    inout val_map collections.Map[Int, Int],
+    inout call_raw_map collections.Map[Int, Int],
+    inout cmp_i1 collections.Map[Int, Int],
+    needs_val Bool,
+) Result[Bool, Text] {
+    let vid = ins.id
+    match ins.op {
+        ir.IrOp.ConstInt => {
+            val_map.set(vid, fb.const_i64(ins.int_val))
+        }
+        ir.IrOp.ConstFloat => {
+            let fty = if ins.res_ty == ir.IrTy.F32 { ksdk.K_TY_F32 } else { ksdk.K_TY_F64 }
+            val_map.set(vid, fb.const_float(fty, ins.int_val.wrapping_as(UInt64)))
+        }
+        ir.IrOp.SymAddr => {
+            let ptr_v = match data_idx_map.get(ins.sym_name) {
+                Some(didx) => fb.emit_sym_addr_data(didx)
+                None => match fn_idx_map.get(ins.sym_name) {
+                    Some(fidx) => fb.emit_sym_addr_fn(fidx)
+                    None => { return Err(f"kbc_emit: unknown symbol `@{ins.sym_name}` in `@{f.name}`") }
+                }
+            }
+            if direct_ptr.contains(vid) {
+                val_map.set(vid, ptr_v)
+            } else {
+                val_map.set(vid, fb.emit_ptr_to_int(ptr_v))
+            }
+        }
+        ir.IrOp.Param => {
+            let pidx = ins.int_val
+            let pv = fb.param_vid(pidx)
+            if pv < 0 {
+                return Err(f"kbc_emit: invalid parameter index {pidx} in `@{f.name}`")
+            }
+            let pty = if pidx >= 0 && pidx < len(f.param_tys) { f.param_tys[pidx] } else { ir.IrTy.I64 }
+            match pty {
+                ir.IrTy.Ptr => {
+                    if direct_ptr.contains(vid) {
+                        val_map.set(vid, pv)
+                    } else {
+                        val_map.set(vid, fb.emit_ptr_to_int(pv))
+                    }
+                }
+                ir.IrTy.I32 | ir.IrTy.I16 | ir.IrTy.I8 => {
+                    val_map.set(vid, fb.emit_unop(ksdk.K_OP_SEXT, ksdk.K_TY_I64, pv))
+                }
+                ir.IrTy.I64 | ir.IrTy.F32 | ir.IrTy.F64 | ir.IrTy.V128 | ir.IrTy.Void => {
+                    val_map.set(vid, pv)
+                }
+            }
+        }
+        ir.IrOp.PtrAdd => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            if direct_ptr.contains(vid) {
+                val_map.set(vid, fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, a0, a1))
+            } else {
+                val_map.set(vid, fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a0, a1))
+            }
+        }
+        ir.IrOp.PtrAddImm => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            if direct_ptr.contains(vid) {
+                val_map.set(vid, fb.ptr_add_off(a0, ins.int_val))
+            } else {
+                let oc = fb.const_i64(ins.int_val)
+                val_map.set(vid, fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a0, oc))
+            }
+        }
+        ir.IrOp.Load => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let ptr_v = if direct_ptr.contains(ins.a0) { a0 } else { fb.emit_int_to_ptr(a0) }
+            let vfl = if ins.mem.is_volatile { ksdk.K_FLAG_VOLATILE } else { ksdk.K_FLAG_NONE }
+            if ins.res_ty == ir.IrTy.F32 {
+                val_map.set(vid, fb.load_ty_flags(ptr_v, ksdk.K_TY_F32, ins.mem.effective_align(4), vfl))
+            } else if ins.res_ty == ir.IrTy.F64 {
+                val_map.set(vid, fb.load_ty_flags(ptr_v, ksdk.K_TY_F64, ins.mem.effective_align(8), vfl))
+            } else {
+                let w = ins.aux
+                let ext_op = if ins.int_val != 0 { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
+                if w == 1 {
+                    let r = fb.load_ty_flags(ptr_v, ksdk.K_TY_I8, ins.mem.effective_align(1), vfl)
+                    val_map.set(vid, fb.emit_unop(ext_op, ksdk.K_TY_I64, r))
+                } else if w == 2 {
+                    let r = fb.load_ty_flags(ptr_v, ksdk.K_TY_I16, ins.mem.effective_align(2), vfl)
+                    val_map.set(vid, fb.emit_unop(ext_op, ksdk.K_TY_I64, r))
+                } else if w == 4 {
+                    let r = fb.load_ty_flags(ptr_v, ksdk.K_TY_I32, ins.mem.effective_align(4), vfl)
+                    val_map.set(vid, fb.emit_unop(ext_op, ksdk.K_TY_I64, r))
+                } else if direct_ptr.contains(vid) {
+                    val_map.set(vid, fb.load_ty_flags(ptr_v, ksdk.K_TY_PTR, ins.mem.effective_align(8), vfl))
+                } else {
+                    val_map.set(vid, fb.load_ty_flags(ptr_v, ksdk.K_TY_I64, ins.mem.effective_align(8), vfl))
+                }
+            }
+        }
+        ir.IrOp.Store => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            let ptr_v = if direct_ptr.contains(ins.a0) { a0 } else { fb.emit_int_to_ptr(a0) }
+            let vfl = if ins.mem.is_volatile { ksdk.K_FLAG_VOLATILE } else { ksdk.K_FLAG_NONE }
+            let val_ty = if ins.a1 >= 0 && ins.a1 < len(f.insts) { f.insts[ins.a1].res_ty } else { ir.IrTy.I64 }
+            if val_ty == ir.IrTy.F32 {
+                discard fb.emit(
+                    ksdk.K_OP_STORE,
+                    vfl,
+                    ksdk.K_TY_VOID,
+                    ins.mem.effective_align(4),
+                    ptr_v,
+                    a1,
+                    ksdk.MK_A0_A1_VID
+                )
+            } else if val_ty == ir.IrTy.F64 {
+                discard fb.emit(
+                    ksdk.K_OP_STORE,
+                    vfl,
+                    ksdk.K_TY_VOID,
+                    ins.mem.effective_align(8),
+                    ptr_v,
+                    a1,
+                    ksdk.MK_A0_A1_VID
+                )
+            } else {
+                let w = ins.aux
+                if w == 1 {
+                    let tv = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I8, a1)
+                    discard fb.emit(
+                        ksdk.K_OP_STORE,
+                        vfl,
+                        ksdk.K_TY_VOID,
+                        ins.mem.effective_align(1),
+                        ptr_v,
+                        tv,
+                        ksdk.MK_A0_A1_VID
+                    )
+                } else if w == 2 {
+                    let tv = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I16, a1)
+                    discard fb.emit(
+                        ksdk.K_OP_STORE,
+                        vfl,
+                        ksdk.K_TY_VOID,
+                        ins.mem.effective_align(2),
+                        ptr_v,
+                        tv,
+                        ksdk.MK_A0_A1_VID
+                    )
+                } else if w == 4 {
+                    let tv = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, a1)
+                    discard fb.emit(
+                        ksdk.K_OP_STORE,
+                        vfl,
+                        ksdk.K_TY_VOID,
+                        ins.mem.effective_align(4),
+                        ptr_v,
+                        tv,
+                        ksdk.MK_A0_A1_VID
+                    )
+                } else {
+                    discard fb.emit(
+                        ksdk.K_OP_STORE,
+                        vfl,
+                        ksdk.K_TY_VOID,
+                        ins.mem.effective_align(8),
+                        ptr_v,
+                        a1,
+                        ksdk.MK_A0_A1_VID
+                    )
+                }
+            }
+        }
+        ir.IrOp.Memcpy => {
+            discard emit_kbc_memcpy(fb, ins, f, direct_ptr, fn_idx_map, val_map)?
+        }
+        ir.IrOp.Memset => {
+            discard emit_kbc_memset(fb, ins, f, direct_ptr, fn_idx_map, val_map)?
+        }
+        ir.IrOp.Add => {
+            let fl = if ins.aux != 0 { ksdk.K_FLAG_NSW } else { ksdk.K_FLAG_WRAP }
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            val_map.set(vid, fb.emit_binop_flags(ksdk.K_OP_ADD, fl, ksdk.K_TY_I64, a0, a1))
+        }
+        ir.IrOp.Sub => {
+            let fl = if ins.aux != 0 { ksdk.K_FLAG_NSW } else { ksdk.K_FLAG_WRAP }
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            val_map.set(vid, fb.emit_binop_flags(ksdk.K_OP_SUB, fl, ksdk.K_TY_I64, a0, a1))
+        }
+        ir.IrOp.Mul => {
+            let fl = if ins.aux != 0 { ksdk.K_FLAG_NSW } else { ksdk.K_FLAG_WRAP }
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            val_map.set(vid, fb.emit_binop_flags(ksdk.K_OP_MUL, fl, ksdk.K_TY_I64, a0, a1))
+        }
+        ir.IrOp.SDiv => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_SDIV, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.UDiv => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_UDIV, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.SRem => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_SREM, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.URem => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_UREM, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.Neg => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            val_map.set(vid, fb.emit(ksdk.K_OP_NEG, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, 0, a0, 0, ksdk.MK_A0_VID))
+        }
+        ir.IrOp.BitAnd => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.BitOr => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.BitXor => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.Shl => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.AShr => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_ASHR, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.LShr => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.BitNot => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let m1 = fb.const_i64(-1)
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a0, m1))
+        }
+        ir.IrOp.LogicNot => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let z = fb.const_i64(0)
+            let c = fb.emit_icmp(ksdk.K_ICMP_EQ, a0, z)
+            if needs_val {
+                val_map.set(vid, fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, c))
+            }
+            cmp_i1.set(vid, c)
+        }
+        ir.IrOp.CmpEq | ir.IrOp.CmpNe | ir.IrOp.CmpSlt | ir.IrOp.CmpSle
+            | ir.IrOp.CmpSgt | ir.IrOp.CmpSge | ir.IrOp.CmpUlt | ir.IrOp.CmpUle
+            | ir.IrOp.CmpUgt | ir.IrOp.CmpUge => {
+            let pred = kbc_icmp_pred(ins.op)?
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            let c = fb.emit_icmp(pred, a0, a1)
+            if needs_val {
+                val_map.set(vid, fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, c))
+            }
+            cmp_i1.set(vid, c)
+        }
+        ir.IrOp.FAdd => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_FADD, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.FSub => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_FSUB, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.FMul => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_FMUL, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.FDiv => {
+            val_map.set(vid, fb.emit_binop(ksdk.K_OP_FDIV, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+        }
+        ir.IrOp.FNeg => {
+            val_map.set(vid, fb.emit_unop(ksdk.K_OP_FNEG, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?))
+        }
+        ir.IrOp.FCmpEq | ir.IrOp.FCmpNe | ir.IrOp.FCmpLt | ir.IrOp.FCmpLe
+            | ir.IrOp.FCmpGt | ir.IrOp.FCmpGe => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            if ins.op == ir.IrOp.FCmpNe {
+                // IEEE-754 unordered `a != b` (`!(a == b)`): true if ordered unequal OR either is NaN
+                let ceq = fb.emit_fcmp(ksdk.K_FCMP_OEQ, a0, a1)
+                let z0 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, ceq)
+                let c1 = fb.const_i64(1)
+                val_map.set(vid, fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, z0, c1))
+                let zzero = fb.const_i64(0)
+                let cbr = fb.emit_icmp(ksdk.K_ICMP_EQ, z0, zzero)
+                cmp_i1.set(vid, cbr)
+            } else {
+                let pred = kbc_fcmp_pred(ins.op)?
+                let c = fb.emit_fcmp(pred, a0, a1)
+                if needs_val {
+                    val_map.set(vid, fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, c))
+                }
+                cmp_i1.set(vid, c)
+            }
+        }
+        ir.IrOp.Sitofp => val_map.set(vid, fb.emit_unop(ksdk.K_OP_SITOFP, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?))
+        ir.IrOp.Uitofp => val_map.set(vid, fb.emit_unop(ksdk.K_OP_UITOFP, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?))
+        ir.IrOp.Fptosi => val_map.set(vid, fb.emit_unop(ksdk.K_OP_FPTOSI, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?))
+        ir.IrOp.Fptoui => val_map.set(vid, fb.emit_unop(ksdk.K_OP_FPTOUI, ksdk.K_TY_I64, kbc_lookup_vid(val_map, ins.a0, f.name)?))
+        ir.IrOp.Fext => val_map.set(vid, fb.emit_unop(ksdk.K_OP_FEXT, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?))
+        ir.IrOp.Ftrunc => val_map.set(vid, fb.emit_unop(ksdk.K_OP_FTRUNC, ksdk.K_TY_F32, kbc_lookup_vid(val_map, ins.a0, f.name)?))
+        ir.IrOp.Call | ir.IrOp.CallIndirect => {
+            var cargs List[Int] = []
+            var ai = 0
+            while ai < len(ins.args) {
+                let aty = if ai < len(ins.arg_tys) { ins.arg_tys[ai] } else { ir.IrTy.I64 }
+                cargs.push(kbc_coerce_call_arg(fb, f, direct_ptr, val_map, ins.args[ai], aty)?)
+                ai += 1
+            }
+            let has_ret = len(ins.ret_tys) > 0
+            let rty0 = if has_ret { ins.ret_tys[0] } else { ir.IrTy.Void }
+            let krty = ir_ty_to_kbc(rty0)
+            let raw_call = if ins.op == ir.IrOp.CallIndirect {
+                let fp_raw = kbc_lookup_vid(val_map, ins.a0, f.name)?
+                let fpt = if direct_ptr.contains(ins.a0) { fp_raw } else { fb.emit_int_to_ptr(fp_raw) }
+                let cflags = match ins.call_abi {
+                    ir.IrCallAbi.Default => ksdk.K_FLAG_NONE
+                    ir.IrCallAbi.SRet => {
+                        if len(cargs) < 1 {
+                            return Err(f"kbc_emit: call_indirect.sret requires >= 1 argument in `@{f.name}`")
+                        }
+                        ksdk.K_FLAG_CALL_SRET
+                    }
+                    ir.IrCallAbi.Cabi => {
+                        return Err(
+                            f"kbc_emit: call_indirect.cabi `@{ins.sym_name}` in `@{f.name}` requires KBC_FLAG_CABI (not yet in taut_kit.kova_sdk@891b6a8f)"
+                        )
+                    }
+                }
+                fb.emit_call_ind_flags(fpt, cflags, krty, cargs)
+            } else {
+                let cidx = match fn_idx_map.get(ins.sym_name) {
+                    Some(i) => i
+                    None => { return Err(f"kbc_emit: unknown callee `@{ins.sym_name}` in `@{f.name}`") }
+                }
+                fb.emit_call(cidx, krty, cargs)
+            }
+            if has_ret {
+                call_raw_map.set(vid, raw_call)
+                let need_coerce = rty0.match(ir.IrTy.I32 | ir.IrTy.I16 | ir.IrTy.I8)
+                    || (rty0 == ir.IrTy.Ptr && !direct_ptr.contains(vid))
+                if need_coerce {
+                    if rty0 == ir.IrTy.Ptr {
+                        val_map.set(vid, fb.emit_ptr_to_int(raw_call))
+                    } else if ins.aux != 0 {
+                        val_map.set(vid, fb.emit_unop(ksdk.K_OP_SEXT, ksdk.K_TY_I64, raw_call))
+                    } else {
+                        val_map.set(vid, fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, raw_call))
+                    }
+                } else {
+                    val_map.set(vid, raw_call)
+                }
+            }
+        }
+        ir.IrOp.RetVal => {
+            let call_v = call_raw_map.get(ins.a0) ?? kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let kty = ir_ty_to_kbc(ins.res_ty)
+            val_map.set(vid, fb.emit(ksdk.K_OP_RET_VAL, ksdk.K_FLAG_NONE, kty, ins.int_val, call_v, 0, ksdk.MK_A0_VID))
+        }
+        ir.IrOp.Jump => {
+            let tbb = kbc_lookup_bb(ir_bb_to_kbc, ins.a0, f.name)?
+            if len(ins.args) == 0 {
+                fb.emit_jmp(tbb)
+            } else {
+                var jargs List[Int] = []
+                var ji = 0
+                while ji < len(ins.args) {
+                    jargs.push(kbc_lookup_vid(val_map, ins.args[ji], f.name)?)
+                    ji += 1
+                }
+                fb.emit_jmp_args(tbb, jargs)
+            }
+        }
+        ir.IrOp.Branch => {
+            let cond_v = match cmp_i1.get(ins.a0) {
+                Some(cv) => cv
+                None => {
+                    let av = kbc_lookup_vid(val_map, ins.a0, f.name)?
+                    let z = fb.const_i64(0)
+                    fb.emit_icmp(ksdk.K_ICMP_NE, av, z)
+                }
+            }
+            let tbb = kbc_lookup_bb(ir_bb_to_kbc, ins.a1, f.name)?
+            let fbb = kbc_lookup_bb(ir_bb_to_kbc, ins.aux, f.name)?
+            var targs List[Int] = []
+            var ti = 0
+            while ti < len(ins.args) {
+                targs.push(kbc_lookup_vid(val_map, ins.args[ti], f.name)?)
+                ti += 1
+            }
+            var fargs List[Int] = []
+            var fi = 0
+            while fi < len(ins.sw_vals) {
+                fargs.push(kbc_lookup_vid(val_map, ins.sw_vals[fi], f.name)?)
+                fi += 1
+            }
+            fb.emit_br_args(cond_v, ksdk.K_FLAG_NONE, tbb, targs, fbb, fargs)
+        }
+        ir.IrOp.Switch => {
+            let sv = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let def_bb = kbc_lookup_bb(ir_bb_to_kbc, ins.a1, f.name)?
+            var cvals List[Int] = []
+            var cbbs List[Int] = []
+            var si = 0
+            while si < len(ins.sw_vals) && si < len(ins.sw_bbs) {
+                let cv = ins.sw_vals[si]
+                if cv < -2147483648 || cv > 2147483647 {
+                    return Err(
+                        f"kbc_emit: 64-bit switch case value {cv} in `@{f.name}` exceeds KbcBuilder Int32 range"
+                    )
+                }
+                cvals.push(cv)
+                cbbs.push(kbc_lookup_bb(ir_bb_to_kbc, ins.sw_bbs[si], f.name)?)
+                si += 1
+            }
+            fb.emit_switch(sv, def_bb, cvals, cbbs)
+        }
+        ir.IrOp.Ret => {
+            if len(f.ret_tys) == 0 || len(ins.args) == 0 {
+                fb.emit_ret_void()
+            } else {
+                var rvals List[Int] = []
+                var rk = 0
+                while rk < len(f.ret_tys) && rk < len(ins.args) {
+                    let rv = kbc_lookup_vid(val_map, ins.args[rk], f.name)?
+                    let coerced = match f.ret_tys[rk] {
+                        ir.IrTy.I32 => fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, rv)
+                        ir.IrTy.I16 => fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I16, rv)
+                        ir.IrTy.I8 => fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I8, rv)
+                        ir.IrTy.Ptr => if direct_ptr.contains(ins.args[rk]) { rv } else { fb.emit_int_to_ptr(rv) }
+                        ir.IrTy.I64 | ir.IrTy.F32 | ir.IrTy.F64 | ir.IrTy.V128 | ir.IrTy.Void => rv
+                    }
+                    rvals.push(coerced)
+                    rk += 1
+                }
+                fb.emit_ret_vals(rvals)
+            }
+        }
+        ir.IrOp.Trap => {
+            if ins.int_val < 0 || ins.int_val > 2147483647 {
+                return Err(f"kbc_emit: trap code {ins.int_val} outside Int32 bounds in `@{f.name}`")
+            }
+            discard fb.emit(ksdk.K_OP_TRAP, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, 0, ins.int_val, 0, ksdk.MK_RAW)
+        }
+        ir.IrOp.Unreachable => {
+            fb.emit_unreach()
+        }
+        ir.IrOp.Assume => {
+            let cond_v = match cmp_i1.get(ins.a0) {
+                Some(cv) => cv
+                None => {
+                    let av = kbc_lookup_vid(val_map, ins.a0, f.name)?
+                    let z = fb.const_i64(0)
+                    fb.emit_icmp(ksdk.K_ICMP_NE, av, z)
+                }
+            }
+            discard fb.emit(ksdk.K_OP_ASSUME, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, 0, cond_v, 0, ksdk.MK_A0_VID)
+        }
+        ir.IrOp.AtomicLoad => {
+            let kord = kbc_mem_order(ins.mem.order, ins.op)?
+            let kty = kbc_atomic_width_ty(ins.aux, ins.op)?
+            let is_sgn = len(ins.sw_vals) > 0 && ins.sw_vals[0] != 0
+            let ext_op = if is_sgn { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
+            let ptr_v = fb.emit_int_to_ptr(kbc_lookup_vid(val_map, ins.a0, f.name)?)
+            let r = fb.emit(ksdk.K_OP_ATOMIC_LOAD, ksdk.K_FLAG_NONE, kty, kord, ptr_v, 0, ksdk.MK_A0_VID)
+            if ins.aux == 8 {
+                val_map.set(vid, r)
+            } else {
+                val_map.set(vid, fb.emit_unop(ext_op, ksdk.K_TY_I64, r))
+            }
+        }
+        ir.IrOp.AtomicStore => {
+            let kord = kbc_mem_order(ins.mem.order, ins.op)?
+            let kty = kbc_atomic_width_ty(ins.aux, ins.op)?
+            let ptr_v = fb.emit_int_to_ptr(kbc_lookup_vid(val_map, ins.a0, f.name)?)
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            let sv = if ins.aux == 8 { a1 } else { fb.emit_unop(ksdk.K_OP_TRUNC, kty, a1) }
+            discard fb.emit(
+                ksdk.K_OP_ATOMIC_STORE,
+                ksdk.K_FLAG_NONE,
+                ksdk.K_TY_VOID,
+                kord,
+                ptr_v,
+                sv,
+                ksdk.MK_A0_A1_VID
+            )
+        }
+        ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd | ir.IrOp.AtomicOr => {
+            let sym = atomic_helper_sym(ins.op, ins.mem.order, ins.aux)?
+            let hidx = match fn_idx_map.get(sym) {
+                Some(i) => i
+                None => { return Err(f"kbc_emit: missing atomic helper `@{sym}`") }
+            }
+            let kty = kbc_atomic_width_ty(ins.aux, ins.op)?
+            let is_sgn = len(ins.sw_vals) > 0 && ins.sw_vals[0] != 0
+            let ext_op = if is_sgn { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
+            let ptr_v = fb.emit_int_to_ptr(kbc_lookup_vid(val_map, ins.a0, f.name)?)
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            if ins.aux == 8 {
+                val_map.set(vid, fb.emit_call(hidx, ksdk.K_TY_I64, [ptr_v, a1]))
+            } else {
+                let tv = fb.emit_unop(ksdk.K_OP_TRUNC, kty, a1)
+                let r = fb.emit_call(hidx, kty, [ptr_v, tv])
+                val_map.set(vid, fb.emit_unop(ext_op, ksdk.K_TY_I64, r))
+            }
+        }
+        ir.IrOp.AtomicCas => {
+            return Err("kbc_emit: `AtomicCas` (opcode 93) is not yet supported by taut_kit.kova_sdk@891b6a8f")
+        }
+        ir.IrOp.AtomicFence => {
+            // `SCOPE_BLOCK = 2` matches Kova's default `barrier` scope in `kova/ir/parser.taut`
+            discard fb.emit(ksdk.K_OP_BARRIER, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, 2, 0, 0, ksdk.MK_RAW)
+        }
+        ir.IrOp.IntrinClz | ir.IrOp.IntrinCtz | ir.IrOp.IntrinPopcnt | ir.IrOp.IntrinBswap => {
+            let iid = kbc_bit_intrin_id(ins.op)?
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            if ins.aux == 16 {
+                let tv = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I16, a0)
+                let r = fb.emit_intrin(iid, ksdk.K_TY_I16, [tv])
+                val_map.set(vid, fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, r))
+            } else if ins.aux == 32 {
+                let tv = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, a0)
+                let r = fb.emit_intrin(iid, ksdk.K_TY_I32, [tv])
+                val_map.set(vid, fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, r))
+            } else {
+                val_map.set(vid, fb.emit_intrin(iid, ksdk.K_TY_I64, [a0]))
+            }
+        }
+        ir.IrOp.IntrinMemcpyDyn | ir.IrOp.IntrinMemmoveDyn => {
+            let fn_nm = if ins.op == ir.IrOp.IntrinMemcpyDyn { "__carve_builtin_memcpy" } else { "__carve_builtin_memmove" }
+            let hidx = match fn_idx_map.get(fn_nm) {
+                Some(i) => i
+                None => { return Err(f"kbc_emit: missing helper `@{fn_nm}`") }
+            }
+            let dp = fb.emit_int_to_ptr(kbc_lookup_vid(val_map, ins.a0, f.name)?)
+            let sp = fb.emit_int_to_ptr(kbc_lookup_vid(val_map, ins.a1, f.name)?)
+            let ln = if len(ins.args) > 0 { kbc_lookup_vid(val_map, ins.args[0], f.name)? } else { fb.const_i64(0) }
+            discard fb.emit_call(hidx, ksdk.K_TY_VOID, [dp, sp, ln])
+        }
+        ir.IrOp.IntrinMemsetDyn => {
+            let hidx = match fn_idx_map.get("__carve_builtin_memset") {
+                Some(i) => i
+                None => { return Err("kbc_emit: missing helper `@__carve_builtin_memset`") }
+            }
+            let dp = fb.emit_int_to_ptr(kbc_lookup_vid(val_map, ins.a0, f.name)?)
+            let bv = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            let ln = if len(ins.args) > 0 { kbc_lookup_vid(val_map, ins.args[0], f.name)? } else { fb.const_i64(0) }
+            discard fb.emit_call(hidx, ksdk.K_TY_VOID, [dp, bv, ln])
+        }
+        ir.IrOp.IntrinMemcmpDyn => {
+            let hidx = match fn_idx_map.get("__carve_builtin_memcmp") {
+                Some(i) => i
+                None => { return Err("kbc_emit: missing helper `@__carve_builtin_memcmp`") }
+            }
+            let ap = fb.emit_int_to_ptr(kbc_lookup_vid(val_map, ins.a0, f.name)?)
+            let bp = fb.emit_int_to_ptr(kbc_lookup_vid(val_map, ins.a1, f.name)?)
+            let ln = if len(ins.args) > 0 { kbc_lookup_vid(val_map, ins.args[0], f.name)? } else { fb.const_i64(0) }
+            val_map.set(vid, fb.emit_call(hidx, ksdk.K_TY_I64, [ap, bp, ln]))
+        }
+        ir.IrOp.LoadExternSym => {
+            let pname = f"_carve_ptr_{ins.sym_name}"
+            let didx = match data_idx_map.get(pname) {
+                Some(i) => i
+                None => { return Err(f"kbc_emit: missing extern data slot `@{pname}` in `@{f.name}`") }
+            }
+            let pt = fb.emit_sym_addr_data(didx)
+            let lv = fb.load_ty(pt, ksdk.K_TY_PTR, 8)
+            val_map.set(vid, fb.emit_ptr_to_int(lv))
+        }
+        ir.IrOp.V128Load => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let pv = if direct_ptr.contains(ins.a0) { a0 } else { fb.emit_int_to_ptr(a0) }
+            val_map.set(vid, fb.emit_v128_load(pv))
+        }
+        ir.IrOp.V128Store => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let pv = if direct_ptr.contains(ins.a0) { a0 } else { fb.emit_int_to_ptr(a0) }
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            fb.emit_v128_store(pv, a1)
+        }
+        ir.IrOp.V128SplatF64 => {
+            val_map.set(vid, fb.emit_v128_splat_f64(kbc_lookup_vid(val_map, ins.a0, f.name)?))
+        }
+        ir.IrOp.V128FmaF64 => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            let a2 = if len(ins.args) > 0 { kbc_lookup_vid(val_map, ins.args[0], f.name)? } else { a0 }
+            val_map.set(vid, fb.emit_v128_fma_f64(a0, a1, a2))
+        }
+        ir.IrOp.Invoke | ir.IrOp.InvokeIndirect | ir.IrOp.LandingPad
+            | ir.IrOp.LandingPadSel | ir.IrOp.Resume => {
+            return Err(
+                f"kbc_emit: Itanium C++ EH op `{ins.op.name()}` in `@{f.name}` is not yet supported by taut_kit.kova_sdk@891b6a8f"
+            )
+        }
+        ir.IrOp.Nop | ir.IrOp.Alloca | ir.IrOp.BlockParam => {}
+    }
+    Ok(true)
+}

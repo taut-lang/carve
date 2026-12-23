@@ -124,6 +124,155 @@ impl KovaDriver {
         Ok(out.stdout.trim())
     }
 
+    pub fn verify_kbc(self, kbc_bytes Bytes, kbc_path Text, strict Bool) Result[Text, Text] {
+        discard ksdk.KbcHeaderInfo.validate(kbc_bytes)?
+        var args List[Text] = ["check", kbc_path]
+        if strict {
+            args.push("--mode=strict")
+        }
+        let out = process.Process.spawn_capture(self.kova_bin, args)
+        if !out.is_ok() {
+            return Err(f"kova check (kbc) failed:\n{out.stderr}\n{out.stdout}")
+        }
+        Ok(out.stdout.trim())
+    }
+
+    pub fn compile_kbc_object(
+        self,
+        kbc_bytes Bytes,
+        kbc_path Text,
+        out_path Text,
+        opts options.LangOptions
+    ) Result[Text, Text] {
+        discard ksdk.KbcHeaderInfo.validate(kbc_bytes)?
+        if !opts.debug_info && !opts.pic {
+            match self.libkova {
+                Some(lk) => match ir_target_to_ksdk_triple(opts.target.id) {
+                    Ok(triple) => match lk.compile_kbc_mem(kbc_bytes, triple.name(), to_ksdk_opt(opts.opt_level)) {
+                        Ok(obj_bytes) => {
+                            match fs.write_bytes(out_path, obj_bytes) {
+                                Ok(n) => {
+                                    return Ok(
+                                        f"libkova(abi={lk.abi_ver().raw()}) compiled KBC -> {n}B ({out_path})"
+                                    )
+                                }
+                                Err(e) => {
+                                    return Err(f"failed writing object `{out_path}`: {e.message()}")
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    Err(_) => {}
+                }
+                None => {}
+            }
+        }
+        var owned_tmp = false
+        let eff_kbc_path = if !kbc_path.is_empty() && fs.exists(kbc_path) {
+            kbc_path
+        } else {
+            let tmp_p = if !kbc_path.is_empty() { kbc_path } else { f"{out_path}.carve.kbc" }
+            match fs.write_bytes(tmp_p, kbc_bytes) {
+                Ok(_) => {
+                    owned_tmp = true
+                    tmp_p
+                }
+                Err(e) => { return Err(f"failed writing `{tmp_p}`: {e.message()}") }
+            }
+        }
+        var args List[Text] = ["compile", eff_kbc_path, opts.target.kova_target, out_path]
+        let oflag = opts.kova_opt_flag()
+        if !oflag.is_empty() {
+            args.push(oflag)
+        }
+        if opts.debug_info {
+            args.push("-g")
+        }
+        let res = process.Process.spawn_capture(self.kova_bin, args)
+        if owned_tmp { discard fs.remove_file(eff_kbc_path) }
+        if !res.is_ok() {
+            return Err(f"kova compile (kbc) failed:\n{res.stderr}\n{res.stdout}")
+        }
+        Ok(res.stdout.trim())
+    }
+
+    pub fn build_executable_kbc(
+        self,
+        kbc_bytes Bytes,
+        kbc_path Text,
+        out_path Text,
+        has_externs Bool,
+        needs_obj_link Bool,
+        extra_objs List[Text],
+        opts options.LangOptions
+    ) Result[Text, Text] {
+        discard ksdk.KbcHeaderInfo.validate(kbc_bytes)?
+        let link_mode = {
+            let lm = env.Env.get("CARVE_LINK_MODE").unwrap_or("")
+            if !lm.is_empty() { lm } else { env.Env.get("ANVIL_LINK_MODE").unwrap_or("") }
+        }
+        let is_host = opts.target.id == layout.host_target_id()
+        let is_darwin = opts.target.is_macos
+
+        let use_kova_exe = link_mode == "kova-exe"
+            || !is_host
+            || (is_darwin && !needs_obj_link && len(extra_objs) == 0 && len(opts.libs) == 0 && !opts.shared_lib)
+            || (!has_externs && !needs_obj_link && len(extra_objs) == 0 && len(opts.libs) == 0
+            && !opts.shared_lib && !opts.target.is_windows)
+
+        if use_kova_exe {
+            var owned_tmp = false
+            let eff_kbc_path = if !kbc_path.is_empty() && fs.exists(kbc_path) {
+                kbc_path
+            } else {
+                let tmp_p = if !kbc_path.is_empty() { kbc_path } else { f"{out_path}.carve.kbc" }
+                match fs.write_bytes(tmp_p, kbc_bytes) {
+                    Ok(_) => {
+                        owned_tmp = true
+                        tmp_p
+                    }
+                    Err(e) => { return Err(f"failed writing `{tmp_p}`: {e.message()}") }
+                }
+            }
+            var args List[Text] = ["exe", eff_kbc_path, opts.target.kova_target, out_path, "--entry", "main"]
+            if has_externs && !opts.freestanding {
+                args.push("--dynamic")
+                if opts.target.is_windows {
+                    args.push("--dll")
+                    args.push("msvcrt.dll")
+                }
+            }
+            let oflag = opts.kova_opt_flag()
+            if !oflag.is_empty() {
+                args.push(oflag)
+            }
+            if opts.debug_info {
+                args.push("-g")
+            }
+            let res = process.Process.spawn_capture(self.kova_bin, args)
+            if owned_tmp { discard fs.remove_file(eff_kbc_path) }
+            if !res.is_ok() {
+                return Err(f"kova exe (kbc) failed (code={res.exit_code}):\n{res.stderr}\n{res.stdout}")
+            }
+            return Ok(res.stdout.trim())
+        }
+
+        let obj_ext = if opts.target.is_windows { "obj" } else { "o" }
+        let user_obj = f"{out_path}.carve_tmp.{obj_ext}"
+        let obj_msg = self.compile_kbc_object(kbc_bytes, kbc_path, user_obj, opts)?
+        var all_objs List[Text] = [user_obj]
+        for _, obj in extra_objs {
+            all_objs.push(obj)
+        }
+        let lres = self.link_objects(all_objs, out_path, opts)
+        discard fs.remove_file(user_obj)
+        match lres {
+            Ok(_) => Ok(f"KOVA-KBC-OBJ+LINK {opts.target.kova_target} -> {out_path} ({obj_msg})")
+            Err(e) => Err(e)
+        }
+    }
+
     pub fn compile_object(
         self,
         kir_text Text,
