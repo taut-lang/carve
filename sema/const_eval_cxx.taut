@@ -1,0 +1,593 @@
+// sema/const_eval_cxx.taut — ISO C++20 Constexpr Class Objects, Constructors, Member Calls & Conversion Ops
+//
+// Extends `ConstexprHeap` in `sema/const_eval.taut` with value-typed class/struct object slots
+// (`CE_OBJ_BASE + id`, strictly verified via `spec.constexpr_obj_handle_valid`), supporting:
+//   - `constexpr` constructors with member-initializer lists (`: __y_(static_cast<short>(__val))`)
+//     and delegating / aggregate initialization (`year{32767}`, `days{7}`, `Point{1, 2}`)
+//   - `constexpr` member function & static member function calls (`y.is_leap()`, `year::max()`,
+//     `hh_mm_ss::__width(den)` with C++ default parameters)
+//   - `constexpr` conversion operators (`static_cast<int>(year::max())` -> `year::operator int() const`)
+//   - Implicit `this` / `this->field` reads & mutations inside `constexpr` member functions
+
+import std.collections
+import spec
+import front
+
+const CE_OBJ_BASE Int = 536870912
+
+record ConstexprObj {
+    rec_id Int
+    fields collections.Map[Text, Int]
+}
+
+impl ConstexprHeap {
+    pure fn is_obj(self, handle Int) Bool {
+        let n = len(self.objs)
+        if handle < CE_OBJ_BASE || handle > 2147483647 || n <= 0 || n > 1048576 {
+            return false
+        }
+        spec.constexpr_obj_handle_valid(handle, CE_OBJ_BASE, n) == 1
+    }
+
+    pure fn alloc_obj(inout self, rec_id Int) Int {
+        let oid = len(self.objs)
+        self.objs.push(ConstexprObj { rec_id, fields = collections.Map[Text, Int].new() })
+        CE_OBJ_BASE + oid
+    }
+
+    pure fn obj_rec_id(self, handle Int) Option[Int] {
+        if !self.is_obj(handle) { return None }
+        let idx = handle - CE_OBJ_BASE
+        if idx < 0 || idx >= len(self.objs) { return None }
+        Some(self.objs[idx].rec_id)
+    }
+
+    pure fn get_field(self, handle Int, name Text) Option[Int] {
+        if !self.is_obj(handle) { return None }
+        let idx = handle - CE_OBJ_BASE
+        if idx < 0 || idx >= len(self.objs) { return None }
+        self.objs[idx].fields.get(name)
+    }
+
+    pure fn set_field(inout self, handle Int, name Text, val Int) Bool {
+        if !self.is_obj(handle) { return false }
+        let idx = handle - CE_OBJ_BASE
+        if idx < 0 || idx >= len(self.objs) { return false }
+        var obj = self.objs[idx]
+        obj.fields.set(name, val)
+        self.objs[idx] = obj
+        true
+    }
+
+    pure fn clone_obj(inout self, handle Int) Option[Int] {
+        if !self.is_obj(handle) { return None }
+        let idx = handle - CE_OBJ_BASE
+        if idx < 0 || idx >= len(self.objs) { return None }
+        let src_rec = self.objs[idx].rec_id
+        let src_fields = self.objs[idx].fields
+        let oid = len(self.objs)
+        self.objs.push(ConstexprObj { rec_id = src_rec, fields = src_fields })
+        Some(CE_OBJ_BASE + oid)
+    }
+}
+
+impl CheckedUnit {
+    pure fn ce_func_arity_matches(self, fid Int, n_args Int) Bool {
+        if fid < 0 || fid >= len(self.syms.funcs) { return false }
+        let f = self.syms.funcs[fid]
+        let p_off = if f.is_method { 1 } else { 0 }
+        let n_params = len(f.param_names) - p_off
+        if n_args > n_params { return false }
+        var min_req = 0
+        var k = 0
+        while k < n_params {
+            let has_def = k < len(f.param_defaults) && f.param_defaults[k] >= 0
+            if !has_def { min_req = k + 1 }
+            k += 1
+        }
+        n_args >= min_req
+    }
+
+    pure fn ce_find_member_constexpr_fn(self, rec_id Int, name Text, n_args Int, depth Int) Int {
+        if depth > 8 || rec_id < 0 || rec_id >= len(self.syms.records) { return -1 }
+        match self.syms.method_overloads.get(f"{rec_id}:{name}") {
+            Some(mlst) => {
+                var mi = 0
+                while mi < len(mlst) {
+                    let mfid = mlst[mi]
+                    if mfid >= 0 && mfid < len(self.syms.funcs) {
+                        let mf = self.syms.funcs[mfid]
+                        if (mf.is_constexpr || self.tpl.consteval_fns.contains(FuncId.from(mfid)))
+                            && mf.has_body && mf.body_stmt >= 0 && self.ce_func_arity_matches(mfid, n_args)
+                        {
+                            return mfid
+                        }
+                    }
+                    mi += 1
+                }
+            }
+            None => {}
+        }
+        let rec = self.syms.records[rec_id]
+        var bi = 0
+        while bi < len(rec.bases) {
+            let bfid = self.ce_find_member_constexpr_fn(rec.bases[bi].base_rec_id, name, n_args, depth + 1)
+            if bfid >= 0 { return bfid }
+            bi += 1
+        }
+        -1
+    }
+
+    pure fn ce_find_constexpr_ctor(self, rec_id Int, expr_id Int, n_args Int) Int {
+        if rec_id < 0 || rec_id >= len(self.syms.records) { return -1 }
+        if expr_id >= 0 {
+            let t_cid = self.cxx.expr_ctor_target.get(expr_id).unwrap_or(-1)
+            if t_cid >= 0 && t_cid < len(self.syms.funcs) {
+                let cf = self.syms.funcs[t_cid]
+                if cf.is_ctor && cf.owner_rec_id == rec_id
+                    && (cf.is_constexpr || self.tpl.consteval_fns.contains(FuncId.from(t_cid)))
+                    && self.ce_func_arity_matches(t_cid, n_args)
+                {
+                    return t_cid
+                }
+            }
+        }
+        let rec = self.syms.records[rec_id]
+        var ci = 0
+        while ci < len(rec.ctor_ids) {
+            let cid = rec.ctor_ids[ci]
+            if cid >= 0 && cid < len(self.syms.funcs) {
+                let cf = self.syms.funcs[cid]
+                if (cf.is_constexpr || self.tpl.consteval_fns.contains(FuncId.from(cid)))
+                    && self.ce_func_arity_matches(cid, n_args)
+                {
+                    return cid
+                }
+            }
+            ci += 1
+        }
+        -1
+    }
+
+    pure fn ce_init_default_obj_fields(
+        inout self,
+        rec_id Int,
+        obj_h Int,
+        inout heap ConstexprHeap,
+        depth Int
+    ) {
+        if depth > 8 || rec_id < 0 || rec_id >= len(self.syms.records) { return }
+        let rec = self.syms.records[rec_id]
+        var bi = 0
+        while bi < len(rec.bases) {
+            self.ce_init_default_obj_fields(rec.bases[bi].base_rec_id, obj_h, heap, depth + 1)
+            bi += 1
+        }
+        var fi = 0
+        while fi < len(rec.fields) {
+            let fld = rec.fields[fi]
+            if !fld.name.is_empty() {
+                let ft = self.type_of(fld.type_id)
+                if ft.rec_id >= 0 {
+                    let sub_h = heap.alloc_obj(ft.rec_id)
+                    self.ce_init_default_obj_fields(ft.rec_id, sub_h, heap, depth + 1)
+                    discard heap.set_field(obj_h, fld.name, sub_h)
+                } else {
+                    discard heap.set_field(obj_h, fld.name, 0)
+                }
+            }
+            fi += 1
+        }
+    }
+
+    /// Invokes a `constexpr`/`consteval` function, member function, conversion operator, or constructor
+    /// with optional `this_h` object handle and full C++ default-argument evaluation.
+    pure fn ce_invoke_func_with_this(
+        inout self,
+        fid Int,
+        this_h Int,
+        arg_exprs List[Int],
+        local_consts collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int
+    ) Option[Int] {
+        if depth >= 128 || fid < 0 || fid >= len(self.syms.funcs) { return None }
+        let f = self.syms.funcs[fid]
+        if !f.is_constexpr && !self.tpl.consteval_fns.contains(FuncId.from(fid)) { return None }
+        if !f.is_ctor && (!f.has_body || f.body_stmt < 0) { return None }
+        if !self.ce_func_arity_matches(fid, len(arg_exprs)) { return None }
+
+        let p_off = if f.is_method { 1 } else { 0 }
+        let n_params = len(f.param_names) - p_off
+        var env = collections.Map[Text, Int].new()
+        if f.is_method {
+            if this_h < 0 { return None }
+            env.set("this", this_h)
+        }
+        var i = 0
+        while i < n_params {
+            var av = 0
+            var got_arr = false
+            let p_idx = p_off + i
+            if i < len(arg_exprs) {
+                let arg_eid = arg_exprs[i]
+                if arg_eid >= 0 && arg_eid < len(self.unit.exprs)
+                    && self.unit.exprs[arg_eid].kind == front.ExprKind.Ident {
+                    let anm = self.unit.exprs[arg_eid].text_val
+                    match self.state.local_constexpr_inits.get(anm) {
+                        Some(init_eid) if init_eid >= 0 && init_eid < len(self.unit.exprs)
+                            && self.unit.exprs[init_eid].kind == front.ExprKind.InitList => {
+                            let ile = self.unit.exprs[init_eid]
+                            var vals List[Int] = []
+                            var ei2 = 0
+                            while ei2 < len(ile.init_elems) {
+                                let ev = self.eval_const_int_depth(
+                                    ile.init_elems[ei2].value,
+                                    local_consts,
+                                    heap,
+                                    cur_scopes,
+                                    depth + 1
+                                )?
+                                vals.push(ev)
+                                ei2 += 1
+                            }
+                            av = heap.alloc_vals(vals)
+                            got_arr = true
+                        }
+                        _ => {}
+                    }
+                }
+                if !got_arr {
+                    av = self.eval_const_int_depth(arg_eid, local_consts, heap, cur_scopes, depth + 1)?
+                }
+            } else if i < len(f.param_defaults) && f.param_defaults[i] >= 0 {
+                let def_sc = if len(f.scopes) > 0 { f.scopes } else { cur_scopes }
+                av = self.eval_const_int_depth(f.param_defaults[i], env, heap, def_sc, depth + 1)?
+            } else {
+                return None
+            }
+            let pty_id = if p_idx < len(f.param_types) { f.param_types[p_idx] } else { self.tys.ty_int }
+            let pty = self.type_of(pty_id)
+            let pname = if p_idx < len(f.param_names) { f.param_names[p_idx] } else { "" }
+            if !pname.is_empty() {
+                if got_arr || heap.is_obj(av) || self.is_aggregate(self.strip_ref(pty_id))
+                    || pty.kind.match(SemaTypeKind.Ptr | SemaTypeKind.Ref | SemaTypeKind.RValueRef | SemaTypeKind.Array)
+                {
+                    env.set(pname, av)
+                } else {
+                    env.set(pname, cast_const_int(av, pty))
+                }
+            }
+            i += 1
+        }
+
+        let prev_ce_owner = self.state.cur_owner_rec_id
+        let prev_ce_sc = self.state.cur_eval_scopes
+        if f.owner_rec_id >= 0 { self.state.cur_owner_rec_id = RecordId.from(f.owner_rec_id) }
+        if len(f.scopes) > 0 { self.state.cur_eval_scopes = f.scopes }
+
+        if f.is_ctor && f.decl_id >= 0 && f.decl_id < len(self.unit.decls) {
+            let cd = self.unit.decls[f.decl_id]
+            var mi_i = 0
+            while mi_i < len(cd.member_inits) && !heap.has_exc {
+                let mi = cd.member_inits[mi_i]
+                if mi.is_base_or_del {
+                    if f.owner_rec_id >= 0 && f.owner_rec_id < len(self.syms.records)
+                        && mi.name == self.syms.records[f.owner_rec_id].name
+                    {
+                        let del_cid = self.ce_find_constexpr_ctor(f.owner_rec_id, -1, len(mi.args))
+                        if del_cid >= 0 && del_cid != fid {
+                            discard self.ce_invoke_func_with_this(
+                                del_cid,
+                                this_h,
+                                mi.args,
+                                env,
+                                heap,
+                                f.scopes,
+                                depth + 1
+                            )?
+                        }
+                    }
+                } else if len(mi.args) == 1 {
+                    let f_opt = if f.owner_rec_id >= 0 { self.find_field(f.owner_rec_id, mi.name) } else { None }
+                    let fval = self.eval_const_int_depth(mi.args[0], env, heap, f.scopes, depth + 1)?
+                    match f_opt {
+                        Some(fld) => {
+                            let ft = self.type_of(fld.type_id)
+                            if heap.is_obj(fval) || ft.rec_id >= 0 {
+                                discard heap.set_field(this_h, mi.name, fval)
+                            } else {
+                                discard heap.set_field(this_h, mi.name, cast_const_int(fval, ft))
+                            }
+                        }
+                        None => { discard heap.set_field(this_h, mi.name, fval) }
+                    }
+                }
+                mi_i += 1
+            }
+            if heap.has_exc {
+                self.state.cur_owner_rec_id = prev_ce_owner
+                self.state.cur_eval_scopes = prev_ce_sc
+                return None
+            }
+            if f.has_body && f.body_stmt >= 0 {
+                var fuel = 16384
+                discard self.eval_constexpr_stmt(f.body_stmt, env, heap, f.scopes, depth + 1, fuel)
+            }
+            self.state.cur_owner_rec_id = prev_ce_owner
+            self.state.cur_eval_scopes = prev_ce_sc
+            return if heap.has_exc { None } else { Some(this_h) }
+        }
+
+        var fuel = 16384
+        let (has_ret, ret_val) = self.eval_constexpr_stmt(f.body_stmt, env, heap, f.scopes, depth + 1, fuel)
+        self.state.cur_owner_rec_id = prev_ce_owner
+        self.state.cur_eval_scopes = prev_ce_sc
+        if heap.has_exc || !has_ret { return None }
+        if heap.is_obj(ret_val) || self.is_aggregate(self.strip_ref(f.ret_type)) {
+            Some(ret_val)
+        } else {
+            Some(cast_const_int(ret_val, self.type_of(f.ret_type)))
+        }
+    }
+
+    /// Evaluates a `CompoundLit` (`op == "ctor"`) expression inside a `ConstexprHeap`, supporting
+    /// both scalar casts (`short(x)`, `int{0}`) and `constexpr` class/struct construction (`year{32767}`).
+    pure fn ce_eval_ctor_expr(
+        inout self,
+        expr_id Int,
+        env collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int
+    ) Option[Int] {
+        if depth >= 128 || expr_id < 0 || expr_id >= len(self.unit.exprs) { return None }
+        let e = self.unit.exprs[expr_id]
+        let tid = self.resolve_ast_type(e.type_id)
+        let tt = self.type_of(tid)
+        if self.is_integer(tid) && e.a >= 0 && e.a < len(self.unit.exprs) {
+            let il = self.unit.exprs[e.a]
+            if len(il.init_elems) == 0 { return Some(0) }
+            if len(il.init_elems) == 1 {
+                let iv = self.eval_const_int_depth(il.init_elems[0].value, env, heap, cur_scopes, depth + 1)?
+                return Some(cast_const_int(iv, tt))
+            }
+            return None
+        }
+        if tt.rec_id < 0 || tt.rec_id >= len(self.syms.records) { return None }
+        var ctor_args List[Int] = []
+        if e.a >= 0 && e.a < len(self.unit.exprs) {
+            let il = self.unit.exprs[e.a]
+            if il.kind == front.ExprKind.InitList {
+                var ii = 0
+                while ii < len(il.init_elems) {
+                    ctor_args.push(il.init_elems[ii].value)
+                    ii += 1
+                }
+            } else {
+                ctor_args.push(e.a)
+            }
+        }
+        self.ce_construct_record_obj(tt.rec_id, expr_id, ctor_args, env, heap, cur_scopes, depth + 1)
+    }
+
+    pure fn ce_construct_record_obj(
+        inout self,
+        rec_id Int,
+        expr_id Int,
+        ctor_args List[Int],
+        env collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int
+    ) Option[Int] {
+        if depth >= 128 || rec_id < 0 || rec_id >= len(self.syms.records) { return None }
+        let obj_h = heap.alloc_obj(rec_id)
+        self.ce_init_default_obj_fields(rec_id, obj_h, heap, 0)
+        let ctor_fid = self.ce_find_constexpr_ctor(rec_id, expr_id, len(ctor_args))
+        if ctor_fid >= 0 {
+            return self.ce_invoke_func_with_this(ctor_fid, obj_h, ctor_args, env, heap, cur_scopes, depth + 1)
+        }
+        // Defaulted/aggregate copy or positional field initialization
+        if len(ctor_args) == 1 {
+            let v0 = self.eval_const_int_depth(ctor_args[0], env, heap, cur_scopes, depth + 1)?
+            if heap.is_obj(v0) && heap.obj_rec_id(v0).unwrap_or(-1) == rec_id {
+                return heap.clone_obj(v0)
+            }
+            let rec = self.syms.records[rec_id]
+            var fi = 0
+            while fi < len(rec.fields) {
+                if !rec.fields[fi].name.is_empty() {
+                    let ft = self.type_of(rec.fields[fi].type_id)
+                    let sv = if heap.is_obj(v0) || ft.rec_id >= 0 { v0 } else { cast_const_int(v0, ft) }
+                    discard heap.set_field(obj_h, rec.fields[fi].name, sv)
+                    return Some(obj_h)
+                }
+                fi += 1
+            }
+            return Some(obj_h)
+        }
+        let rec = self.syms.records[rec_id]
+        var ai = 0
+        var fi = 0
+        while fi < len(rec.fields) && ai < len(ctor_args) {
+            if !rec.fields[fi].name.is_empty() {
+                let fv = self.eval_const_int_depth(ctor_args[ai], env, heap, cur_scopes, depth + 1)?
+                let ft = self.type_of(rec.fields[fi].type_id)
+                let sv = if heap.is_obj(fv) || ft.rec_id >= 0 { fv } else { cast_const_int(fv, ft) }
+                discard heap.set_field(obj_h, rec.fields[fi].name, sv)
+                ai += 1
+            }
+            fi += 1
+        }
+        Some(obj_h)
+    }
+
+    pure fn ce_eval_obj_from_init(
+        inout self,
+        rec_id Int,
+        init_eid Int,
+        env collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int
+    ) Option[Int] {
+        if depth >= 128 || init_eid < 0 || init_eid >= len(self.unit.exprs) { return None }
+        let ie = self.unit.exprs[init_eid]
+        if ie.kind == front.ExprKind.InitList {
+            var cargs List[Int] = []
+            var ii = 0
+            while ii < len(ie.init_elems) {
+                cargs.push(ie.init_elems[ii].value)
+                ii += 1
+            }
+            return self.ce_construct_record_obj(rec_id, -1, cargs, env, heap, cur_scopes, depth + 1)
+        }
+        let v = self.eval_const_int_depth(init_eid, env, heap, cur_scopes, depth + 1)?
+        if heap.is_obj(v) { return heap.clone_obj(v) }
+        None
+    }
+
+    /// Evaluates a `constexpr` member function call `obj.method(args...)` / `ptr->method(args...)`.
+    pure fn ce_eval_member_call(
+        inout self,
+        expr_id Int,
+        ce front.ExprNode,
+        args List[Int],
+        env collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int
+    ) Option[Int] {
+        let this_h = self.eval_const_int_depth(ce.a, env, heap, cur_scopes, depth + 1)?
+        if !heap.is_obj(this_h) { return None }
+        let rec_id = heap.obj_rec_id(this_h)?
+        var fid = self.cxx.call_target_fn.get(expr_id).unwrap_or(-1)
+        if fid < 0 || fid >= len(self.syms.funcs)
+            || (!self.syms.funcs[fid].is_constexpr && !self.tpl.consteval_fns.contains(FuncId.from(fid)))
+            || !self.syms.funcs[fid].has_body
+        {
+            fid = self.ce_find_member_constexpr_fn(rec_id, ce.text_val, len(args), 0)
+        }
+        if fid < 0 { return None }
+        self.ce_invoke_func_with_this(fid, this_h, args, env, heap, cur_scopes, depth + 1)
+    }
+
+    pure fn ce_find_constexpr_conv_op(self, rec_id Int, expr_id Int, target_ty Int) Int {
+        let t_fid = self.cxx.call_target_fn.get(expr_id).unwrap_or(-1)
+        if t_fid >= 0 && t_fid < len(self.syms.funcs) {
+            let tf = self.syms.funcs[t_fid]
+            if tf.is_method && tf.owner_rec_id == rec_id
+                && (tf.is_constexpr || self.tpl.consteval_fns.contains(FuncId.from(t_fid)))
+                && tf.has_body && tf.body_stmt >= 0
+            {
+                return t_fid
+            }
+        }
+        let conv_list = self.syms.conv_op_methods.get(rec_id).unwrap_or([])
+        var fallback = -1
+        var ci = 0
+        while ci < len(conv_list) {
+            let fi = conv_list[ci]
+            if fi >= 0 && fi < len(self.syms.funcs) {
+                let mf = self.syms.funcs[fi]
+                if len(mf.param_types) == 1
+                    && (mf.is_constexpr || self.tpl.consteval_fns.contains(FuncId.from(fi)))
+                    && mf.has_body && mf.body_stmt >= 0
+                {
+                    let rty = self.strip_ref(mf.ret_type)
+                    if self.types_equal_unqual(rty, target_ty) { return fi }
+                    if fallback < 0 && self.is_integer(rty) && self.is_integer(target_ty) {
+                        fallback = fi
+                    }
+                }
+            }
+            ci += 1
+        }
+        fallback
+    }
+
+    /// Evaluates `static_cast<T>(expr)` / `(T)expr` inside an active `ConstexprHeap`, invoking
+    /// `constexpr` conversion operators (`year::operator int()`) when the operand is a class object.
+    pure fn ce_eval_cast_with_heap(
+        inout self,
+        expr_id Int,
+        env collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int
+    ) Option[Int] {
+        if depth >= 128 || expr_id < 0 || expr_id >= len(self.unit.exprs) { return None }
+        let e = self.unit.exprs[expr_id]
+        match self.try_eval_offsetof(expr_id) {
+            Some(off) => { return Some(off) }
+            None => {}
+        }
+        let sub = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1)?
+        let tid = self.resolve_ast_type(e.type_id)
+        if heap.is_obj(sub) {
+            let rec_id = heap.obj_rec_id(sub)?
+            let conv_fid = self.ce_find_constexpr_conv_op(rec_id, expr_id, tid)
+            if conv_fid >= 0 {
+                let cv = self.ce_invoke_func_with_this(conv_fid, sub, [], env, heap, cur_scopes, depth + 1)?
+                return Some(cast_const_int(cv, self.type_of(tid)))
+            }
+            return None
+        }
+        Some(cast_const_int(sub, self.type_of(tid)))
+    }
+
+    /// Top-level scalar entry point for a `Cast` expression whose operand may evaluate to a
+    /// `constexpr` class object (e.g. `static_cast<int>(year::max())`).
+    pure fn eval_constexpr_cast(
+        inout self,
+        expr_id Int,
+        local_consts collections.Map[Text, Int]
+    ) Option[Int] {
+        var heap = ConstexprHeap.new()
+        let cur_sc = self.state.cur_eval_scopes
+        let res = self.ce_eval_cast_with_heap(expr_id, local_consts, heap, cur_sc, 0)?
+        if heap.has_exc || !heap.all_freed() || heap.is_obj(res) { return None }
+        Some(res)
+    }
+
+    pure fn ce_eval_ident_in_heap(
+        inout self,
+        expr_id Int,
+        name Text,
+        env collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int
+    ) Option[Int] {
+        match env.get(name) {
+            Some(v) => { return Some(v) }
+            None => {}
+        }
+        match env.get("this") {
+            Some(this_h) => {
+                match heap.get_field(this_h, name) {
+                    Some(fv) => { return Some(fv) }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        match self.state.local_constexpr_inits.get(name) {
+            Some(init_eid) => {
+                match self.state.cur_local_tys.get(name) {
+                    Some(lty) => {
+                        let lt = self.type_of(self.strip_ref(lty))
+                        if lt.rec_id >= 0 {
+                            return self.ce_eval_obj_from_init(lt.rec_id, init_eid, env, heap, cur_scopes, depth + 1)
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        self.eval_const_int(expr_id, env)
+    }
+}

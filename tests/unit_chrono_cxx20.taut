@@ -1,0 +1,142 @@
+// tests/unit_chrono_cxx20.taut — FTDD Positive & Negative Controls for ISO C++20 `<chrono>` Completeness
+//
+// Verifies:
+//   - Formal `@verify.checkfree` kernels `spec.cxx_overload_prefer_template` (`[over.match.best]/2`)
+//     and `spec.constexpr_obj_handle_valid` (`ConstexprHeap` struct handle bounds/disjointness).
+//   - End-to-end positive & negative controls for `constexpr` class constructors, member functions,
+//     default arguments, and conversion operators (`static_assert(static_cast<int>(year::max()) == 32767)`).
+//   - Exact-match template operator beating user-defined-conversion non-template operator (`sys_days + days`).
+//   - Multi-level in-class nested class templates & partial specializations (`duration::__no_overflow::__mul`)
+//     plus trailing member-typedef chains (`__no_overflow<...>::type::den`, `__CommonType::period::den`).
+//   - Unqualified class member function shadowing an outer typedef (`hh_mm_ss` calling `hours()`).
+
+import spec
+import options
+import preproc
+import front
+import sema
+
+fn check_cxx20_src(src Text) sema.CheckedUnit {
+    let opts = must_opts("carve++", ["-std=c++20", "-fsyntax-only", "chrono_unit.cpp"])
+    let pp = preproc.preprocess_source("chrono_unit.cpp", src, opts)
+    assert !pp.diags.has_errors()
+    var dg = pp.diags
+    let toks = front.lex_c_tokens(pp.output, "chrono_unit.cpp", opts, dg)
+    let (unit, pdiags) = front.parse_translation_unit("chrono_unit.cpp", toks, opts, dg)
+    assert !pdiags.has_errors()
+    sema.check_unit(unit, opts, pdiags)
+}
+
+@test
+fn test_cxx20_overload_ranking_and_constexpr_obj_kernels() {
+    // 1. ISO C++ [over.match.best]/2: exact-match template (0) beats UDC non-template (200)
+    assert spec.cxx_overload_prefer_template(200, 0) == 1
+    assert spec.cxx_overload_prefer_template(80, 10) == 1
+    // Negative controls: equal score or better non-template MUST keep non-template (0)
+    assert spec.cxx_overload_prefer_template(0, 0) == 0
+    assert spec.cxx_overload_prefer_template(20, 20) == 0
+    assert spec.cxx_overload_prefer_template(10, 80) == 0
+
+    // 2. ConstexprHeap object handle validity & scalar disjointness
+    let base = 536870912
+    assert spec.constexpr_obj_handle_valid(base, base, 4) == 1
+    assert spec.constexpr_obj_handle_valid(base + 3, base, 4) == 1
+    // Negative controls: scalars below base, empty heap, or out-of-range handles MUST fail closed (0)
+    assert spec.constexpr_obj_handle_valid(32767, base, 4) == 0
+    assert spec.constexpr_obj_handle_valid(-32767, base, 4) == 0
+    assert spec.constexpr_obj_handle_valid(base, base, 0) == 0
+    assert spec.constexpr_obj_handle_valid(base + 4, base, 4) == 0
+}
+
+@test
+fn test_cxx20_constexpr_class_and_nested_templates_pos_and_neg() {
+    // 1. Positive control: constexpr class ctor + static member + conversion op + default args +
+    //    [over.match.best]/2 template operator + multi-level nested class template + member shadowing
+    let pos_src = """
+namespace chrono {
+template<long N, long D = 1> struct ratio {
+    static constexpr long num = N;
+    static constexpr long den = D;
+    using type = ratio<N, D>;
+};
+template<class Rep, class Period = ratio<1>> class duration {
+    template<class R1, class R2> struct no_ovf {
+        template<long X, long Y, bool Ovf> struct mul { static constexpr long value = X * Y; };
+        template<long X, long Y> struct mul<X, Y, true> { static constexpr long value = 1; };
+        static constexpr bool value = (R1::num > 0 && R2::den > 0);
+        typedef ratio<mul<R1::num, R2::den, !value>::value, 1> type;
+    };
+public:
+    using period = typename Period::type;
+    static constexpr long check_den = no_ovf<ratio<3600>, period>::type::den;
+    Rep r_;
+    constexpr explicit duration(Rep r) : r_(r) {}
+    constexpr Rep count() const { return r_; }
+};
+using days = duration<int, ratio<86400>>;
+template<class C, class D> struct time_point {
+    D d_;
+    constexpr explicit time_point(D d) : d_(d) {}
+    constexpr D time_since_epoch() const { return d_; }
+};
+struct sys_clk {};
+using sys_days = time_point<sys_clk, days>;
+struct weekday {
+    int w_;
+    constexpr weekday(const sys_days& s) : w_(s.time_since_epoch().count() % 7) {}
+};
+constexpr weekday operator+(const weekday& w, const days& d) { return w; }
+template<class C, class D1, class R2, class P2>
+constexpr time_point<C, D1> operator+(const time_point<C, D1>& t, const duration<R2, P2>& d) {
+    return time_point<C, D1>(D1(t.time_since_epoch().count() + d.count()));
+}
+class year {
+    short y_;
+public:
+    constexpr explicit year(int v) : y_(static_cast<short>(v)) {}
+    constexpr explicit operator int() const { return y_; }
+    constexpr bool is_leap() const { return y_ % 4 == 0 && (y_ % 100 != 0 || y_ % 400 == 0); }
+    static constexpr year max() { return year{32767}; }
+    constexpr bool ok() const {
+        static_assert(32767 == static_cast<int>(max()));
+        return y_ >= -32767;
+    }
+};
+template<class D> struct hms {
+    using CT = D;
+    static constexpr unsigned width(unsigned long n, unsigned long d = 10, unsigned w = 0) {
+        if (n >= 2 && d != 0 && w < 19) return 1 + width(n, d % n * 10, w + 1);
+        return 0;
+    }
+    static unsigned constexpr fw = width(CT::period::den);
+};
+static_assert(duration<long, ratio<60>>::check_den == 1);
+static_assert(hms<duration<long long, ratio<1, 1000>>>::fw == 3);
+int probe(sys_days sd) {
+    constexpr year y2024{2024};
+    static_assert(y2024.is_leap());
+    return (sd + days(1)).time_since_epoch().count();
+}
+}
+"""
+    let cu_ok = check_cxx20_src(pos_src)
+    assert !cu_ok.diags.has_errors()
+
+    // 2. FTDD Negative control: false constexpr class conversion-op static_assert MUST fail with E_STATIC_ASSERT!
+    let neg_src = """
+class year_bad {
+    short y_;
+public:
+    constexpr explicit year_bad(int v) : y_(static_cast<short>(v)) {}
+    constexpr explicit operator int() const { return y_; }
+    static constexpr year_bad max() { return year_bad{32766}; }
+    constexpr bool ok() const {
+        static_assert(32767 == static_cast<int>(max()));
+        return true;
+    }
+};
+"""
+    let cu_bad = check_cxx20_src(neg_src)
+    assert cu_bad.diags.has_errors()
+    assert cu_bad.diags.items[0].code == "E_STATIC_ASSERT"
+}

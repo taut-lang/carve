@@ -15,12 +15,32 @@ impl Parser {
         self.parse_assign_expr()
     }
 
+    /// Lookahead inside `{ ... }`: returns true iff `[` starts a C99/GNU `[idx] =` array designator
+    /// rather than a C++11 lambda `[captures](params){...}`.
+    pure fn looks_like_array_designator(self) Bool {
+        if !self.check(TokKind.LBracket) { return false }
+        var off = 1
+        var depth = 1
+        while off < 256 && depth > 0 {
+            let k = self.peek_at(off).kind
+            if k == TokKind.Eof || k == TokKind.Semi { return false }
+            if k == TokKind.LBracket { depth += 1 }
+            else if k == TokKind.RBracket { depth -= 1 }
+            off += 1
+        }
+        if depth != 0 { return false }
+        let nx = self.peek_at(off).kind
+        nx.match(TokKind.Assign | TokKind.Dot | TokKind.LBracket)
+    }
+
     pure fn parse_init_list(inout self) Int {
         let lb = self.advance() // '{'
         var elems List[InitElem] = []
         while !self.check(TokKind.RBrace) && !self.check(TokKind.Eof) {
             var desigs List[Designator] = []
-            while self.check(TokKind.Dot) || self.check(TokKind.LBracket) {
+            while self.check(TokKind.Dot)
+                || (self.check(TokKind.LBracket) && (!self.opts.is_cxx || self.looks_like_array_designator()))
+            {
                 let dt = self.peek()
                 if !self.opts.designated_init {
                     self.diags.pedantic_ext(
@@ -56,7 +76,9 @@ impl Parser {
                 }
             }
             if len(desigs) > 0 {
-                discard self.expect(TokKind.Assign, "`=` after designator")
+                if !(self.opts.is_cxx && self.check(TokKind.LBrace)) {
+                    discard self.expect(TokKind.Assign, "`=` after designator")
+                }
             }
             var val = self.parse_initializer()
             if self.opts.is_cxx && self.match_tok(TokKind.Ellipsis) {
@@ -90,12 +112,11 @@ impl Parser {
 
 impl TokKind {
     pure fn is_assign_op(self) Bool {
-        match self {
+        self.match(
             TokKind.Assign | TokKind.PlusEq | TokKind.MinusEq | TokKind.StarEq
-                | TokKind.SlashEq | TokKind.PercentEq | TokKind.AmpEq | TokKind.PipeEq
-                | TokKind.CaretEq | TokKind.ShlEq | TokKind.ShrEq => true
-            _ => false
-        }
+            | TokKind.SlashEq | TokKind.PercentEq | TokKind.AmpEq | TokKind.PipeEq
+            | TokKind.CaretEq | TokKind.ShlEq | TokKind.ShrEq
+        )
     }
 }
 
@@ -187,6 +208,7 @@ impl TokKind {
             TokKind.Plus | TokKind.Minus => 10
             TokKind.Star | TokKind.Slash | TokKind.Percent => 11
             TokKind.DotStar | TokKind.ArrowStar => 12
+            // @allow(wildcard_match: 150-variant TokKind precedence table; non-binary tokens have precedence 0)
             _ => 0
         }
     }
@@ -221,7 +243,7 @@ impl Parser {
                 | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict
                 | TokKind.KwAtomic | TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwBitInt
                 | TokKind.KwInt128 | TokKind.KwUInt128 | TokKind.KwChar8 | TokKind.KwTypename
-                | TokKind.KwDecltype => true
+                | TokKind.KwDecltype => for_sizeof || !self.is_cxx_paren_functional_cast()
             TokKind.Ident => {
                 if nx.text.match("__attribute__" | "__attribute" | "__extension__") { return true }
                 if self.opts.ms_extensions && nx.text == "__int64" { return true }
@@ -353,22 +375,13 @@ impl Parser {
                                 return false
                             }
                         }
+                        return true
                     }
-                    if self.peek_at(k).kind == TokKind.LParen {
-                        let p3 = self.peek_at(k + 1).kind
-                        if !p3.match(TokKind.Star | TokKind.Amp | TokKind.AmpAmp | TokKind.LParen)
-                            && !(p3 == TokKind.Ident && self.peek_at(k + 2).kind == TokKind.ColonColon
-                            && self.peek_at(k + 3).kind == TokKind.Star)
-                        {
-                            return false
-                        }
-                    }
-                    if self.peek_at(k).kind == TokKind.LBrace {
-                        return false
-                    }
+                    return self.looks_like_ident_cast_tail(k, for_sizeof)
                 }
                 true
             }
+            // @allow(wildcard_match: 150-variant TokKind cast lookahead; non-type tokens return false)
             _ => false
         }
     }
@@ -587,6 +600,7 @@ impl Parser {
                 let cid = self.unit.add_expr(ce)
                 self.parse_postfix_tail(cid)
             }
+            // @allow(wildcard_match: 150-variant TokKind unary dispatcher delegates non-prefix tokens to postfix)
             _ => self.parse_postfix_expr()
         }
     }
@@ -740,18 +754,40 @@ impl Parser {
                 var e = ExprNode.empty(ExprKind.IntLit, t.file, t.line, t.col)
                 e.int_val = t.int_val
                 e.is_unsigned = t.is_unsigned
-                e.int_suf = t.int_suf
+                e.int_suf = if t.int_suf == IntSuffix.Udl { IntSuffix.LLong } else { t.int_suf }
                 e.text_val = t.text
-                self.unit.add_expr(e)
+                let lit_id = self.unit.add_expr(e)
+                if t.int_suf == IntSuffix.Udl && self.opts.is_cxx {
+                    var fn_e = ExprNode.empty(ExprKind.Ident, t.file, t.line, t.col)
+                    fn_e.text_val = f"operator\"\"{t.text}"
+                    let fn_id = self.unit.add_expr(fn_e)
+                    var call_e = ExprNode.empty(ExprKind.Call, t.file, t.line, t.col)
+                    call_e.a = fn_id
+                    call_e.args = [lit_id]
+                    self.unit.add_expr(call_e)
+                } else {
+                    lit_id
+                }
             }
             TokKind.FloatLit => {
                 discard self.advance()
                 var e = ExprNode.empty(ExprKind.FloatLit, t.file, t.line, t.col)
                 e.float_bits = t.float_bits
                 e.is_f32 = t.is_f32
-                e.int_suf = t.int_suf
+                e.int_suf = if t.int_suf == IntSuffix.Udl { IntSuffix.None } else { t.int_suf }
                 e.text_val = t.text
-                self.unit.add_expr(e)
+                let lit_id = self.unit.add_expr(e)
+                if t.int_suf == IntSuffix.Udl && self.opts.is_cxx {
+                    var fn_e = ExprNode.empty(ExprKind.Ident, t.file, t.line, t.col)
+                    fn_e.text_val = f"operator\"\"{t.text}"
+                    let fn_id = self.unit.add_expr(fn_e)
+                    var call_e = ExprNode.empty(ExprKind.Call, t.file, t.line, t.col)
+                    call_e.a = fn_id
+                    call_e.args = [lit_id]
+                    self.unit.add_expr(call_e)
+                } else {
+                    lit_id
+                }
             }
             TokKind.StrLit => {
                 discard self.advance()
@@ -924,14 +960,18 @@ impl Parser {
                 }
                 // C++17 fold expressions `(... + args)`, `(args + ...)`, `(init + ... + args)`
                 let prev_ta = self.in_template_args
+                let prev_req = self.in_requires_clause
                 self.in_template_args = false
+                self.in_requires_clause = false
                 if self.looks_like_fold_expr_inside_paren() {
                     let fe = self.parse_cxx_fold_expr(t)
                     self.in_template_args = prev_ta
+                    self.in_requires_clause = prev_req
                     return fe
                 }
                 let inner = self.parse_expr()
                 self.in_template_args = prev_ta
+                self.in_requires_clause = prev_req
                 discard self.expect(TokKind.RParen, "`)`")
                 inner
             }
@@ -1062,9 +1102,10 @@ impl Parser {
                         se.scopes = chain_scs
                         se.text_val = memb
                         se.template_args = last_targs
+                        se.int_val = 1
                         return self.unit.add_expr(se)
                     }
-                    if self.check(TokKind.LParen) || self.check(TokKind.LBrace) {
+                    if self.check(TokKind.LParen) || (!self.in_requires_clause && self.check(TokKind.LBrace)) {
                         let il_id = if self.check(TokKind.LBrace) {
                             self.parse_init_list()
                         } else {
@@ -1097,8 +1138,10 @@ impl Parser {
                     }
                 }
                 // C++ temporary object construction `Point(3, 4)` or `Point{3, 4}` or `size_t(1)` / `_Tp{}`
-                if self.opts.is_cxx && (self.cxx_tags.contains(t.text) || self.is_typedef_name(t.text))
-                    && (self.check(TokKind.LParen) || self.check(TokKind.LBrace)) {
+                // (including ISO C++ `[basic.scope.class]` later-declared member types `_Context{...}`!)
+                if self.opts.is_cxx
+                    && (((self.cxx_tags.contains(t.text) || self.is_typedef_name(t.text)) && self.check(TokKind.LParen))
+                    || (!self.in_requires_clause && self.opts.std_year >= 2011 && self.check(TokKind.LBrace))) {
                     let il_id = if self.check(TokKind.LBrace) {
                         self.parse_init_list()
                     } else {
@@ -1173,16 +1216,23 @@ impl Parser {
                             se.scopes = full_sc
                             se.text_val = memb
                             se.template_args = targs
+                            se.int_val = 1
                             return self.unit.add_expr(se)
                         }
-                        if self.check(TokKind.LParen) || self.check(TokKind.LBrace) {
+                        if self.check(TokKind.LParen) || (!self.in_requires_clause && self.check(TokKind.LBrace)) {
                             let il_id = if self.check(TokKind.LBrace) {
                                 self.parse_init_list()
                             } else {
                                 discard self.advance()
                                 var elems List[InitElem] = []
                                 while !self.check(TokKind.RParen) && !self.check(TokKind.Eof) {
-                                    elems.push(InitElem { desigs = [], value = self.parse_assign_expr() })
+                                    var arg = self.parse_assign_expr()
+                                    if self.opts.is_cxx && self.match_tok(TokKind.Ellipsis) {
+                                        var pe = ExprNode.empty(ExprKind.PackExpand, t.file, t.line, t.col)
+                                        pe.a = arg
+                                        arg = self.unit.add_expr(pe)
+                                    }
+                                    elems.push(InitElem { desigs = [], value = arg })
                                     if !self.match_tok(TokKind.Comma) { break }
                                 }
                                 discard self.expect(TokKind.RParen, "closing delimiter")
@@ -1211,7 +1261,7 @@ impl Parser {
                         return self.unit.add_expr(se)
                     }
                     if (self.is_qual_cxx_tag(prefix, final_name) && self.check(TokKind.LParen))
-                        || self.check(TokKind.LBrace)
+                        || (!self.in_requires_clause && self.check(TokKind.LBrace))
                     {
                         let il_id = if self.check(TokKind.LBrace) {
                             self.parse_init_list()
@@ -1252,6 +1302,7 @@ impl Parser {
                 id.text_val = t.text
                 self.unit.add_expr(id)
             }
+            // @allow(wildcard_match: 150-variant TokKind primary-expr parser reports E_PARSE_EXPR on unexpected tokens)
             _ => {
                 self.diags.error("E_PARSE_EXPR", t.file, t.line, t.col, f"expected expression, found `{t.text}`")
                 discard self.advance()

@@ -1,0 +1,821 @@
+// verify_c/struct_ptr_encode.taut — Struct Fields, Multi-Dim/Nested Arrays & Pointer-Slice QF_ABV Encoding
+//
+// Extends `verify_c/smt_encode.taut` and `verify_c/bounds_encode.taut` cleanly (`<= 1,450 LOC`):
+//   1. Multi-dimensional & nested fixed-size local arrays (`int mat[3][4]`, `mat[r][c]`) with
+//      per-dimension `ub_array_oob` checks (`spec.verify_c_nd_array_index_oob`)
+//   2. Local & parameter structs, nested structs, and arrays-inside-structs (`s.pt.x`, `s.arr[i]`)
+//      scalarized into canonical dotted keys so `merge_states` propagates all fields automatically
+//   3. Contracted pointer-arithmetic & slice-length verification (`pre(p != nullptr && n > 0)`,
+//      `p[i]`, `*(p + i)`, `q = p + off`, `*q`, `p[i] = v`) via Z3 `QF_ABV` with fail-closed
+//      `ub_null_deref` and `ub_array_oob` checks (`spec.verify_c_ptr_deref_ub_kind`,
+//      `spec.verify_c_ptr_arith_in_bounds`). Uncontracted raw pointers still fail closed!
+
+import std.collections
+import spec
+import front
+import sema
+
+/// Symbolic pointer-slice value tracking nullability, signed byte-element offset, and slice length.
+pub record BvPtrSlice {
+    base_name   Text
+    elem_width  BitWidth
+    elem_signed Bool
+    nonnull     Text // SMT Bool term (`true` iff pointer != nullptr)
+    off         Text // SMT (_ BitVec 64) signed element offset from slice base
+    len_term    Text // SMT (_ BitVec 64) signed slice element capacity
+}
+
+pure fn clone_ptr_envs(m collections.Map[Text, BvPtrSlice]) collections.Map[Text, BvPtrSlice] {
+    var out = collections.Map[Text, BvPtrSlice].new()
+    let ks = m.keys()
+    var i = 0
+    while i < len(ks) {
+        let k = ks[i]
+        match m.get(k) {
+            Some(p) => { out.set(k, p) }
+            None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+pure fn clone_ptr_mems(m collections.Map[Text, Text]) collections.Map[Text, Text] {
+    var out = collections.Map[Text, Text].new()
+    let ks = m.keys()
+    var i = 0
+    while i < len(ks) {
+        let k = ks[i]
+        match m.get(k) {
+            Some(v) => { out.set(k, v) }
+            None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+/// Unwraps a fixed-size 1D/2D/N-D array type into `(ok, dims, total_len, elem_width, elem_signed)`.
+pub pure fn unwrap_fixed_nd_array_type(cu sema.CheckedUnit, ty_id Int) (Bool, List[Int], Int, BitWidth, Bool) {
+    var dims List[Int] = []
+    var total = 1
+    var cur = ty_id
+    var guard = 0
+    while guard < 8 {
+        let t = cu.type_of(cur)
+        if t.kind != sema.SemaTypeKind.Array { break }
+        if t.array_len < 1 || t.array_len > MAX_VERIFY_ARRAY_LEN {
+            return (false, [], 0, BW_32, true)
+        }
+        if total > MAX_VERIFY_ARRAY_LEN / t.array_len {
+            return (false, [], 0, BW_32, true)
+        }
+        dims.push(t.array_len)
+        total = total * t.array_len
+        cur = t.inner
+        guard += 1
+    }
+    if len(dims) == 0 || total < 1 || total > MAX_VERIFY_ARRAY_LEN {
+        return (false, [], 0, BW_32, true)
+    }
+    let (e_ok, ew, es) = type_bv_spec(cu, cur)
+    (e_ok, dims, total, ew, es)
+}
+
+impl EncCtx {
+    /// Declares a symbolic or brace-initialized 1D/2D/N-D fixed-size integer array under key `arr_key`.
+    pub pure fn declare_nd_array_slot(
+        inout self,
+        u front.AstUnit,
+        arr_key Text,
+        ty_id Int,
+        init_expr Int,
+        path_cond Text
+    ) {
+        let (ok, dims, total, ew, es) = unwrap_fixed_nd_array_type(self.cu, ty_id)
+        if !ok {
+            self.fail(f"unsupported array `{arr_key}` (fixed 1D/N-D integer arrays up to {MAX_VERIFY_ARRAY_LEN} total elements only)")
+            return
+        }
+        var elems List[Text] = []
+        if init_expr >= 0 {
+            if init_expr >= len(u.exprs) || u.exprs[init_expr].kind != front.ExprKind.InitList {
+                self.fail(f"unsupported non-brace initializer for array `{arr_key}`")
+                return
+            }
+            var zi = 0
+            while zi < total {
+                elems.push(bv_const(0, ew))
+                zi += 1
+            }
+            self.fill_nd_array_init(u, arr_key, dims, 0, 0, total, ew, es, init_expr, path_cond, elems)
+        } else {
+            var ui = 0
+            while ui < total {
+                let sc = self.sym_counter.raw()
+                self.sym_counter = SmtSymIdx.from(sc + 1)
+                let nm = f"uninit_{ui}_{sc}"
+                self.decls.push(f"(declare-const {nm} (_ BitVec {ew.raw()}))")
+                elems.push(nm)
+                ui += 1
+            }
+        }
+        if self.supported {
+            self.arr_envs.set(
+                arr_key,
+                BvArr { elem_width = ew, elem_signed = es, arr_len = total, dims, elems }
+            )
+        }
+    }
+
+    pure fn fill_nd_array_init(
+        inout self,
+        u front.AstUnit,
+        arr_key Text,
+        dims List[Int],
+        dim_idx Int,
+        base_off Int,
+        sub_total Int,
+        ew BitWidth,
+        es Bool,
+        init_eid Int,
+        path_cond Text,
+        inout elems List[Text]
+    ) {
+        if !self.supported || init_eid < 0 || init_eid >= len(u.exprs) { return }
+        let il = u.exprs[init_eid]
+        if il.kind != front.ExprKind.InitList {
+            self.fail(f"expected brace initializer list for `{arr_key}`")
+            return
+        }
+        let d_cur = dims[dim_idx]
+        let stride = if d_cur > 0 { sub_total / d_cur } else { 1 }
+        var cur_idx = 0
+        var ii = 0
+        while ii < len(il.init_elems) && self.supported {
+            let ie = il.init_elems[ii]
+            if len(ie.desigs) > 0 {
+                if len(ie.desigs) != 1 || ie.desigs[0].is_field || ie.desigs[0].idx_hi_expr >= 0 {
+                    self.fail(f"unsupported complex array designator on `{arr_key}`")
+                    return
+                }
+                match self.cu.eval_const_int(ie.desigs[0].idx_expr, collections.Map[Text, Int].new()) {
+                    Some(di) if di >= 0 && di < d_cur => { cur_idx = di }
+                    _ => {
+                        self.fail(f"invalid or out-of-range array designator on `{arr_key}`")
+                        return
+                    }
+                }
+            }
+            if cur_idx < 0 || cur_idx >= d_cur {
+                self.fail(f"excess initializer element at index {cur_idx} on `{arr_key}`")
+                return
+            }
+            if dim_idx + 1 < len(dims) {
+                let child_off = base_off + cur_idx * stride
+                self.fill_nd_array_init(
+                    u,
+                    arr_key,
+                    dims,
+                    dim_idx + 1,
+                    child_off,
+                    stride,
+                    ew,
+                    es,
+                    ie.value,
+                    path_cond,
+                    elems
+                )
+            } else {
+                let ev_raw = self.encode_expr_u(u, ie.value, path_cond, false)
+                let ev = self.bv_cast(ev_raw, ew, es)
+                let slot = base_off + cur_idx
+                if slot >= 0 && slot < len(elems) {
+                    elems[slot] = ev.term
+                }
+            }
+            cur_idx += 1
+            ii += 1
+        }
+    }
+
+    /// Declares a local struct (or nested struct field) by scalarizing all integer, nested-struct,
+    /// and fixed-size array fields into canonical dotted keys (`p.x`, `r.origin.x`, `r.dims`).
+    pub pure fn encode_local_struct_decl(
+        inout self,
+        u front.AstUnit,
+        prefix Text,
+        rec_id Int,
+        init_expr Int,
+        path_cond Text
+    ) {
+        if rec_id < 0 || rec_id >= len(self.cu.syms.records) {
+            self.fail(f"unsupported incomplete struct `{prefix}`")
+            return
+        }
+        let rec = self.cu.syms.records[rec_id]
+        if rec.is_union || !rec.is_complete || len(rec.fields) == 0 || len(rec.fields) > 32 {
+            self.fail(f"unsupported union/empty/oversized struct `{prefix}`")
+            return
+        }
+        self.struct_vars.set(prefix, rec_id)
+        let nf = len(rec.fields)
+        var field_inits List[Int] = []
+        var fi = 0
+        while fi < nf {
+            field_inits.push(-1)
+            fi += 1
+        }
+        var has_brace_init = false
+        if init_expr >= 0 {
+            if init_expr < len(u.exprs) && u.exprs[init_expr].kind == front.ExprKind.InitList {
+                has_brace_init = true
+                let il = u.exprs[init_expr]
+                var cur_fi = 0
+                var ii = 0
+                while ii < len(il.init_elems) && self.supported {
+                    let ie = il.init_elems[ii]
+                    if len(ie.desigs) > 0 {
+                        if len(ie.desigs) != 1 || !ie.desigs[0].is_field {
+                            self.fail(f"unsupported complex struct designator on `{prefix}`")
+                            return
+                        }
+                        let fnm = ie.desigs[0].field
+                        var found_f = -1
+                        var sfi = 0
+                        while sfi < nf {
+                            if rec.fields[sfi].name == fnm {
+                                found_f = sfi
+                                break
+                            }
+                            sfi += 1
+                        }
+                        if found_f < -1 || found_f > 1024 || nf < 1 || nf > 1024
+                            || spec.verify_c_struct_field_slot_ok(found_f, nf) != 1 {
+                            self.fail(f"unknown struct field designator `.{fnm}` on `{prefix}`")
+                            return
+                        }
+                        cur_fi = found_f
+                    }
+                    if cur_fi >= 0 && cur_fi < nf {
+                        field_inits[cur_fi] = ie.value
+                    }
+                    cur_fi += 1
+                    ii += 1
+                }
+            } else {
+                // Copy initialization from another local struct variable (`struct Point q = p;`)
+                match self.resolve_dotted_lval_path(u, init_expr) {
+                    Some((src_path, src_rid)) if src_rid == rec_id => {
+                        self.copy_struct_slots(prefix, src_path, rec_id, false)
+                        return
+                    }
+                    _ => {
+                        self.fail(f"unsupported struct initializer on `{prefix}`")
+                        return
+                    }
+                }
+            }
+        }
+        fi = 0
+        while fi < nf && self.supported {
+            let fl = rec.fields[fi]
+            if fl.is_bitfield || fl.in_union || fl.name.is_empty() {
+                self.fail(f"unsupported bitfield/anonymous-union member in struct `{prefix}`")
+                return
+            }
+            let fkey = f"{prefix}.{fl.name}"
+            let ft = self.cu.type_of(fl.type_id)
+            let fie = field_inits[fi]
+            if ft.kind == sema.SemaTypeKind.Array {
+                if has_brace_init && fie < 0 {
+                    // Omitted array field in brace initializer -> zero-initialized!
+                    let (ok, dims, total, ew, es) = unwrap_fixed_nd_array_type(self.cu, fl.type_id)
+                    if !ok {
+                        self.fail(f"unsupported array field `{fkey}`")
+                        return
+                    }
+                    var zeros List[Text] = []
+                    var zi = 0
+                    while zi < total {
+                        zeros.push(bv_const(0, ew))
+                        zi += 1
+                    }
+                    self.arr_envs.set(fkey, BvArr { elem_width = ew, elem_signed = es, arr_len = total, dims, elems = zeros })
+                } else {
+                    self.declare_nd_array_slot(u, fkey, fl.type_id, fie, path_cond)
+                }
+            } else if ft.kind == sema.SemaTypeKind.Struct {
+                if has_brace_init && fie < 0 {
+                    self.zero_init_struct_slots(fkey, ft.rec_id)
+                } else {
+                    self.encode_local_struct_decl(u, fkey, ft.rec_id, fie, path_cond)
+                }
+            } else {
+                let (ok, w, is_s) = type_bv_spec(self.cu, fl.type_id)
+                if !ok {
+                    self.fail(f"unsupported non-integer struct field `{fkey}`")
+                    return
+                }
+                let bv = if fie >= 0 {
+                    let raw = self.encode_expr_u(u, fie, path_cond, false)
+                    self.bv_cast(raw, w, is_s)
+                } else if has_brace_init {
+                    BvVal { term = bv_const(0, w), width = w, is_signed = is_s }
+                } else {
+                    let sc = self.sym_counter.raw()
+                    self.sym_counter = SmtSymIdx.from(sc + 1)
+                    let nm = f"uninit_{fl.name}_{sc}"
+                    self.decls.push(f"(declare-const {nm} (_ BitVec {w.raw()}))")
+                    BvVal { term = nm, width = w, is_signed = is_s }
+                }
+                self.env.set(fkey, bv)
+            }
+            fi += 1
+        }
+    }
+
+    pure fn zero_init_struct_slots(inout self, prefix Text, rec_id Int) {
+        if rec_id < 0 || rec_id >= len(self.cu.syms.records) { return }
+        let rec = self.cu.syms.records[rec_id]
+        self.struct_vars.set(prefix, rec_id)
+        var fi = 0
+        while fi < len(rec.fields) && self.supported {
+            let fl = rec.fields[fi]
+            let fkey = f"{prefix}.{fl.name}"
+            let ft = self.cu.type_of(fl.type_id)
+            if ft.kind == sema.SemaTypeKind.Array {
+                let (ok, dims, total, ew, es) = unwrap_fixed_nd_array_type(self.cu, fl.type_id)
+                if !ok {
+                    self.fail(f"unsupported array field `{fkey}`")
+                    return
+                }
+                var zeros List[Text] = []
+                var zi = 0
+                while zi < total {
+                    zeros.push(bv_const(0, ew))
+                    zi += 1
+                }
+                self.arr_envs.set(fkey, BvArr { elem_width = ew, elem_signed = es, arr_len = total, dims, elems = zeros })
+            } else if ft.kind == sema.SemaTypeKind.Struct {
+                self.zero_init_struct_slots(fkey, ft.rec_id)
+            } else {
+                let (ok, w, is_s) = type_bv_spec(self.cu, fl.type_id)
+                if !ok {
+                    self.fail(f"unsupported field `{fkey}`")
+                    return
+                }
+                self.env.set(fkey, BvVal { term = bv_const(0, w), width = w, is_signed = is_s })
+            }
+            fi += 1
+        }
+    }
+
+    pure fn copy_struct_slots(inout self, dst_prefix Text, src_prefix Text, rec_id Int, guarded Bool) {
+        if rec_id < 0 || rec_id >= len(self.cu.syms.records) { return }
+        let rec = self.cu.syms.records[rec_id]
+        self.struct_vars.set(dst_prefix, rec_id)
+        let live_g = if guarded { self.not_exited_cond() } else { "true" }
+        var fi = 0
+        while fi < len(rec.fields) {
+            let fl = rec.fields[fi]
+            let dk = f"{dst_prefix}.{fl.name}"
+            let sk = f"{src_prefix}.{fl.name}"
+            let ft = self.cu.type_of(fl.type_id)
+            if ft.kind == sema.SemaTypeKind.Struct {
+                self.copy_struct_slots(dk, sk, ft.rec_id, guarded)
+            } else if ft.kind == sema.SemaTypeKind.Array {
+                match self.arr_envs.get(sk) {
+                    Some(sa) => {
+                        let da_opt = self.arr_envs.get(dk)
+                        var nel List[Text] = []
+                        var ei = 0
+                        while ei < sa.arr_len {
+                            let sv = sa.elems[ei]
+                            if live_g == "true" {
+                                nel.push(sv)
+                            } else {
+                                let dv = match da_opt {
+                                    Some(da) if ei < len(da.elems) => da.elems[ei]
+                                    _ => bv_const(0, sa.elem_width)
+                                }
+                                nel.push(self.fresh(f"sc_{ei}", sa.elem_width, f"(ite {live_g} {sv} {dv})"))
+                            }
+                            ei += 1
+                        }
+                        self.arr_envs.set(
+                            dk,
+                            BvArr {
+                                elem_width = sa.elem_width,
+                                elem_signed = sa.elem_signed,
+                                arr_len = sa.arr_len,
+                                dims = sa.dims,
+                                elems = nel,
+                            }
+                        )
+                    }
+                    None => {}
+                }
+            } else {
+                match self.env.get(sk) {
+                    Some(sv) => {
+                        if live_g == "true" {
+                            self.env.set(dk, sv)
+                        } else {
+                            let dv = self.env.get(dk).unwrap_or(sv)
+                            let mt = self.fresh("sfm", sv.width, f"(ite {live_g} {sv.term} {dv.term})")
+                            self.env.set(dk, BvVal { term = mt, width = sv.width, is_signed = sv.is_signed })
+                        }
+                    }
+                    None => {}
+                }
+            }
+            fi += 1
+        }
+    }
+
+    /// Resolves a dotted member path `s.a.b` into `Some((canonical_path, rec_id_if_struct_else_neg1))`.
+    pub pure fn resolve_dotted_lval_path(self, u front.AstUnit, eid Int) Option[(Text, Int)] {
+        if eid < 0 || eid >= len(u.exprs) { return None }
+        let e = u.exprs[eid]
+        if e.kind == front.ExprKind.Ident {
+            match self.struct_vars.get(e.text_val) {
+                Some(rid) => { return Some((e.text_val, rid)) }
+                None => {
+                    if self.env.contains_key(e.text_val) || self.arr_envs.contains_key(e.text_val) {
+                        return Some((e.text_val, -1))
+                    }
+                    return None
+                }
+            }
+        }
+        if e.kind == front.ExprKind.Member && e.op == "." {
+            match self.resolve_dotted_lval_path(u, e.a) {
+                Some((base_p, base_rid)) if base_rid >= 0 && base_rid < len(self.cu.syms.records) => {
+                    let rec = self.cu.syms.records[base_rid]
+                    let nf = len(rec.fields)
+                    var fidx = -1
+                    var i = 0
+                    while i < nf {
+                        if rec.fields[i].name == e.text_val {
+                            fidx = i
+                            break
+                        }
+                        i += 1
+                    }
+                    if nf >= 1 && nf <= 1024 && fidx >= -1 && fidx <= 1024
+                        && spec.verify_c_struct_field_slot_ok(fidx, nf) == 1 {
+                        let path = f"{base_p}.{e.text_val}"
+                        let ft = self.cu.type_of(rec.fields[fidx].type_id)
+                        let sub_rid = if ft.kind == sema.SemaTypeKind.Struct { ft.rec_id } else { -1 }
+                        return Some((path, sub_rid))
+                    }
+                    return None
+                }
+                _ => { return None }
+            }
+        }
+        None
+    }
+
+    /// Unwinds a 1D/2D/N-D array index chain `a[i][j]` or `s.mat[i][j]` into `(root_eid, [i, j])`.
+    pure fn collect_index_chain(self, u front.AstUnit, eid Int) (Int, List[Int]) {
+        var rev_idxs List[Int] = []
+        var cur = eid
+        while cur >= 0 && cur < len(u.exprs) && u.exprs[cur].kind == front.ExprKind.Index {
+            rev_idxs.push(u.exprs[cur].b)
+            cur = u.exprs[cur].a
+        }
+        var idxs List[Int] = []
+        var i = len(rev_idxs) - 1
+        while i >= 0 {
+            idxs.push(rev_idxs[i])
+            i -= 1
+        }
+        (cur, idxs)
+    }
+
+    /// Evaluates a pointer expression (`p`, `p + off`, `off + p`, `p - off`, cast) into `Some(BvPtrSlice)`.
+    pub pure fn try_encode_ptr_expr(
+        inout self,
+        u front.AstUnit,
+        eid Int,
+        path_cond Text,
+        is_contract Bool
+    ) Option[BvPtrSlice] {
+        if !self.supported || eid < 0 || eid >= len(u.exprs) { return None }
+        let e = u.exprs[eid]
+        if e.kind == front.ExprKind.Ident {
+            return self.ptr_envs.get(e.text_val)
+        }
+        if e.kind == front.ExprKind.NullPtr {
+            return Some(BvPtrSlice {
+                    base_name = "",
+                    elem_width = BW_32,
+                    elem_signed = true,
+                    nonnull = "false",
+                    off = bv_const(0, BW_64),
+                    len_term = bv_const(0, BW_64),
+            })
+        }
+        if e.kind == front.ExprKind.Binary && (e.op == "+" || e.op == "-") {
+            let lp_opt = self.try_encode_ptr_expr(u, e.a, path_cond, is_contract)
+            match lp_opt {
+                Some(p) => {
+                    let off_v = self.encode_expr_u(u, e.b, path_cond, is_contract)
+                    return Some(self.advance_ptr_slice(p, off_v, e.op == "-", path_cond, is_contract, e.file, e.line, e.col))
+                }
+                None => {}
+            }
+            if e.op == "+" {
+                let rp_opt = self.try_encode_ptr_expr(u, e.b, path_cond, is_contract)
+                match rp_opt {
+                    Some(p) => {
+                        let off_v = self.encode_expr_u(u, e.a, path_cond, is_contract)
+                        return Some(self.advance_ptr_slice(p, off_v, false, path_cond, is_contract, e.file, e.line, e.col))
+                    }
+                    None => {}
+                }
+            }
+        }
+        None
+    }
+
+    pure fn advance_ptr_slice(
+        inout self,
+        p BvPtrSlice,
+        delta_raw BvVal,
+        is_sub Bool,
+        path_cond Text,
+        is_contract Bool,
+        file Text,
+        line Int,
+        col Int
+    ) BvPtrSlice {
+        let d_prom = self.bv_promote_int(delta_raw)
+        let d64 = self.bv_cast(d_prom, BW_64, delta_raw.is_signed)
+        let delta_t = if is_sub {
+            self.fresh("pneg", BW_64, f"(bvneg {d64.term})")
+        } else {
+            d64.term
+        }
+        let next_off = self.fresh("poff", BW_64, f"(bvadd {p.off} {delta_t})")
+        if !is_contract {
+            // Check null pointer arithmetic (non-zero offset on null is UB) & ISO C one-past-the-end provenance!
+            let ok_one_past = spec.verify_c_ptr_arith_in_bounds(0, 1, 1)
+            if ok_one_past == 1 {
+                let non_zero_d = f"(not (= {delta_t} (_ bv0 64)))"
+                self.add_ub(
+                    "ub_null_deref",
+                    if is_sub { "-" } else { "+" },
+                    path_cond,
+                    f"(and (not {p.nonnull}) {non_zero_d})",
+                    file,
+                    line,
+                    col,
+                    f"pre-optimization non-zero pointer arithmetic on possibly-null pointer `{p.base_name}`"
+                )
+                let wide_add = f"(bvadd ((_ sign_extend 1) {p.off}) ((_ sign_extend 1) {delta_t}))"
+                let nar_add = f"((_ sign_extend 1) {next_off})"
+                let oob_arith = f"(and {p.nonnull} (or (not (= {wide_add} {nar_add})) (bvslt {next_off} (_ bv0 64)) (bvsgt {next_off} {p.len_term})))"
+                self.add_ub(
+                    "ub_array_oob",
+                    if is_sub { "-" } else { "+" },
+                    path_cond,
+                    oob_arith,
+                    file,
+                    line,
+                    col,
+                    f"pre-optimization out-of-bounds pointer arithmetic on slice `{p.base_name}` (leaves [0, len])"
+                )
+            }
+        }
+        BvPtrSlice {
+            base_name = p.base_name,
+            elem_width = p.elem_width,
+            elem_signed = p.elem_signed,
+            nonnull = p.nonnull,
+            off = next_off,
+            len_term = p.len_term,
+        }
+    }
+
+    /// Emits `ub_null_deref` and `ub_array_oob` obligations for dereferencing pointer slice `p` at `eff_off`.
+    pure fn check_ptr_slice_deref(
+        inout self,
+        p BvPtrSlice,
+        eff_off Text,
+        op Text,
+        path_cond Text,
+        is_contract Bool,
+        file Text,
+        line Int,
+        col Int
+    ) {
+        if is_contract { return }
+        if spec.verify_c_ptr_deref_ub_kind(0, 0, 1) == 1 {
+            self.add_ub(
+                "ub_null_deref",
+                op,
+                path_cond,
+                f"(not {p.nonnull})",
+                file,
+                line,
+                col,
+                f"pre-optimization null-pointer dereference on `{p.base_name}`"
+            )
+        }
+        if spec.verify_c_ptr_deref_ub_kind(1, -1, 1) == 2 {
+            let oob = f"(and {p.nonnull} (or (bvslt {eff_off} (_ bv0 64)) (bvsle {p.len_term} (_ bv0 64)) (bvsge {eff_off} {p.len_term})))"
+            self.add_ub(
+                "ub_array_oob",
+                op,
+                path_cond,
+                oob,
+                file,
+                line,
+                col,
+                f"pre-optimization out-of-bounds pointer/slice access on `{p.base_name}` (requires 0 <= offset < len)"
+            )
+        }
+    }
+
+    /// Encodes pointer-slice read (`p[i]` or `*p` or `*(p + i)`) via QF_ABV `select`.
+    pub pure fn encode_ptr_slice_read(
+        inout self,
+        p BvPtrSlice,
+        idx_opt Option[BvVal],
+        op Text,
+        path_cond Text,
+        is_contract Bool,
+        file Text,
+        line Int,
+        col Int
+    ) BvVal {
+        let eff_off = match idx_opt {
+            Some(iv) => {
+                let p2 = self.advance_ptr_slice(p, iv, false, path_cond, true, file, line, col)
+                p2.off
+            }
+            None => p.off
+        }
+        self.check_ptr_slice_deref(p, eff_off, op, path_cond, is_contract, file, line, col)
+        let mem = self.ptr_mems.get(p.base_name).unwrap_or(f"p_mem_{p.base_name}")
+        let rd = self.fresh("prd", p.elem_width, f"(select {mem} {eff_off})")
+        BvVal { term = rd, width = p.elem_width, is_signed = p.elem_signed }
+    }
+
+    /// Encodes pointer-slice write (`p[i] = rhs`, `*(p + i) = rhs`, or compound `p[i] op= rhs`) via QF_ABV `store`.
+    pub pure fn encode_ptr_slice_assign(
+        inout self,
+        u front.AstUnit,
+        p BvPtrSlice,
+        idx_opt Option[BvVal],
+        e front.ExprNode,
+        path_cond Text
+    ) BvVal {
+        let eff_off = match idx_opt {
+            Some(iv) => {
+                let p2 = self.advance_ptr_slice(p, iv, false, path_cond, true, e.file, e.line, e.col)
+                p2.off
+            }
+            None => p.off
+        }
+        self.check_ptr_slice_deref(p, eff_off, e.op, path_cond, false, e.file, e.line, e.col)
+        let rhs_v = self.encode_expr_u(u, e.b, path_cond, false)
+        let mem = self.ptr_mems.get(p.base_name).unwrap_or(f"p_mem_{p.base_name}")
+        let new_val = if e.op == "=" {
+            self.bv_cast(rhs_v, p.elem_width, p.elem_signed)
+        } else {
+            let old_t = self.fresh("pold", p.elem_width, f"(select {mem} {eff_off})")
+            let old_v = BvVal { term = old_t, width = p.elem_width, is_signed = p.elem_signed }
+            self.encode_compound_assign_op(e.op, old_v, rhs_v, path_cond, e.file, e.line, e.col)
+        }
+        let live_g = self.not_exited_cond()
+        let sc = self.sym_counter.raw()
+        let nm = f"pm_{p.base_name}_{sc}"
+        self.sym_counter = SmtSymIdx.from(sc + 1)
+        let stored = f"(store {mem} {eff_off} {new_val.term})"
+        let rhs_mem = if live_g == "true" { stored } else { f"(ite {live_g} {stored} {mem})" }
+        self.decls.push(f"(define-fun {nm} () (Array (_ BitVec 64) (_ BitVec {p.elem_width.raw()})) {rhs_mem})")
+        self.ptr_mems.set(p.base_name, nm)
+        new_val
+    }
+
+    /// Encodes a boolean equality/inequality comparison involving a pointer slice (`p == nullptr`, `p != 0`, `p == q`).
+    pub pure fn try_encode_ptr_cmp(
+        inout self,
+        u front.AstUnit,
+        e front.ExprNode,
+        path_cond Text,
+        is_contract Bool
+    ) Option[BvVal] {
+        if e.op != "==" && e.op != "!=" { return None }
+        let lp = self.try_encode_ptr_expr(u, e.a, path_cond, is_contract)
+        let rp = self.try_encode_ptr_expr(u, e.b, path_cond, is_contract)
+        let l_is_zero = e.a >= 0 && e.a < len(u.exprs)
+            && (u.exprs[e.a].kind == front.ExprKind.NullPtr
+            || (u.exprs[e.a].kind == front.ExprKind.IntLit && u.exprs[e.a].int_val == 0))
+        let r_is_zero = e.b >= 0 && e.b < len(u.exprs)
+            && (u.exprs[e.b].kind == front.ExprKind.NullPtr
+            || (u.exprs[e.b].kind == front.ExprKind.IntLit && u.exprs[e.b].int_val == 0))
+        match (lp, rp) {
+            (Some(p), None) if r_is_zero => {
+                let pred = if e.op == "!=" { p.nonnull } else { f"(not {p.nonnull})" }
+                return Some(self.bool_to_bv32(pred))
+            }
+            (None, Some(p)) if l_is_zero => {
+                let pred = if e.op == "!=" { p.nonnull } else { f"(not {p.nonnull})" }
+                return Some(self.bool_to_bv32(pred))
+            }
+            (Some(p1), Some(p2)) if p2.base_name.is_empty() && p2.nonnull == "false" => {
+                let pred = if e.op == "!=" { p1.nonnull } else { f"(not {p1.nonnull})" }
+                return Some(self.bool_to_bv32(pred))
+            }
+            (Some(p1), Some(p2)) if p1.base_name.is_empty() && p1.nonnull == "false" => {
+                let pred = if e.op == "!=" { p2.nonnull } else { f"(not {p2.nonnull})" }
+                return Some(self.bool_to_bv32(pred))
+            }
+            (Some(p1), Some(p2)) if p1.base_name == p2.base_name => {
+                let eq = f"(and (= {p1.nonnull} {p2.nonnull}) (=> {p1.nonnull} (= {p1.off} {p2.off})))"
+                let pred = if e.op == "==" { eq } else { f"(not {eq})" }
+                return Some(self.bool_to_bv32(pred))
+            }
+            _ => None
+        }
+    }
+
+    /// Merges `ptr_envs` and `ptr_mems` across a conditional split `(cb ? then : else)`.
+    pub pure fn merge_ptr_states(
+        inout self,
+        cb Text,
+        base_ptrs collections.Map[Text, BvPtrSlice],
+        then_ptrs collections.Map[Text, BvPtrSlice],
+        else_ptrs collections.Map[Text, BvPtrSlice],
+        base_mems collections.Map[Text, Text],
+        then_mems collections.Map[Text, Text],
+        else_mems collections.Map[Text, Text]
+    ) {
+        var merged_ptrs = collections.Map[Text, BvPtrSlice].new()
+        let pkeys = base_ptrs.keys()
+        var pi = 0
+        while pi < len(pkeys) {
+            let k = pkeys[pi]
+            match base_ptrs.get(k) {
+                Some(bp) => {
+                    let tp = then_ptrs.get(k).unwrap_or(bp)
+                    let ep = else_ptrs.get(k).unwrap_or(bp)
+                    let m_nn = if tp.nonnull == ep.nonnull {
+                        tp.nonnull
+                    } else {
+                        self.fresh_bool(f"mpn_{k}", f"(ite {cb} {tp.nonnull} {ep.nonnull})")
+                    }
+                    let m_off = if tp.off == ep.off {
+                        tp.off
+                    } else {
+                        self.fresh(f"mpo_{k}", BW_64, f"(ite {cb} {tp.off} {ep.off})")
+                    }
+                    merged_ptrs.set(
+                        k,
+                        BvPtrSlice {
+                            base_name = bp.base_name,
+                            elem_width = bp.elem_width,
+                            elem_signed = bp.elem_signed,
+                            nonnull = m_nn,
+                            off = m_off,
+                            len_term = bp.len_term,
+                        }
+                    )
+                }
+                None => {}
+            }
+            pi += 1
+        }
+        self.ptr_envs = merged_ptrs
+
+        var merged_mems = collections.Map[Text, Text].new()
+        let mkeys = base_mems.keys()
+        var mi = 0
+        while mi < len(mkeys) {
+            let mk = mkeys[mi]
+            let bm = base_mems.get(mk).unwrap_or("")
+            let tm = then_mems.get(mk).unwrap_or(bm)
+            let em = else_mems.get(mk).unwrap_or(bm)
+            if tm == em {
+                merged_mems.set(mk, tm)
+            } else {
+                let ew = match self.ptr_envs.get(mk) {
+                    Some(ps) => ps.elem_width
+                    None => BW_32
+                }
+                let sc = self.sym_counter.raw()
+                let nm = f"mm_{mk}_{sc}"
+                self.sym_counter = SmtSymIdx.from(sc + 1)
+                self.decls.push(f"(define-fun {nm} () (Array (_ BitVec 64) (_ BitVec {ew.raw()})) (ite {cb} {tm} {em}))")
+                merged_mems.set(mk, nm)
+            }
+            mi += 1
+        }
+        self.ptr_mems = merged_mems
+    }
+}

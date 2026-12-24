@@ -58,11 +58,12 @@ impl ConstVal {
         }
     }
 
+    @deny(wildcard_match)
     pub pure fn is_nonzero(self) Bool {
         match self.kind {
             ConstKind.Complex => self.flt_val != 0.0 || self.imag_val != 0.0
             ConstKind.Float => self.flt_val != 0.0
-            _ => self.int_val != 0
+            ConstKind.Int => self.int_val != 0
         }
     }
 }
@@ -127,6 +128,7 @@ impl ConstVal {
     }
 
     /// Converts a `ConstVal` to a target `SemaType` (exact int/uint/float/double/complex/bool conversion!).
+    @deny(wildcard_match)
     pub pure fn cast_to(self, ty SemaType) ConstVal {
         match ty.kind {
             SemaTypeKind.Bool => ConstVal.from_int(if self.is_nonzero() { 1 } else { 0 }, 1, false)
@@ -134,7 +136,13 @@ impl ConstVal {
             SemaTypeKind.Double | SemaTypeKind.LDouble => ConstVal.from_float(self.to_float(), false)
             SemaTypeKind.ComplexFloat => ConstVal.from_complex(self.to_float(), self.to_imag(), true)
             SemaTypeKind.ComplexDouble => ConstVal.from_complex(self.to_float(), self.to_imag(), false)
-            _ => {
+            SemaTypeKind.Void | SemaTypeKind.Char | SemaTypeKind.SChar | SemaTypeKind.UChar
+                | SemaTypeKind.Char8 | SemaTypeKind.Short | SemaTypeKind.UShort | SemaTypeKind.Int
+                | SemaTypeKind.UInt | SemaTypeKind.Long | SemaTypeKind.ULong | SemaTypeKind.LLong
+                | SemaTypeKind.ULLong | SemaTypeKind.BitInt | SemaTypeKind.Ptr | SemaTypeKind.Array
+                | SemaTypeKind.Func | SemaTypeKind.Struct | SemaTypeKind.Union | SemaTypeKind.Enum
+                | SemaTypeKind.NullPtr | SemaTypeKind.Ref | SemaTypeKind.RValueRef
+                | SemaTypeKind.MemberPtr => {
                 let bw = if ty.kind == SemaTypeKind.BitInt && ty.bit_width > 0 && ty.bit_width <= 64 {
                     ty.bit_width
                 } else if ty.size > 0 && ty.size <= 8 {
@@ -309,13 +317,16 @@ impl ConstVal {
         }
     }
 
+    @deny(wildcard_match)
     pure fn from_int_lit(cu CheckedUnit, e front.ExprNode) ConstVal {
         let long_bits = cu.opts.target.long_size * 8
         let (bw, sgn) = match e.int_suf {
             front.IntSuffix.Long => (long_bits, !e.is_unsigned)
             front.IntSuffix.LLong => (64, !e.is_unsigned)
             front.IntSuffix.Size => (cu.opts.target.size_t_size * 8, !e.is_unsigned)
-            _ => {
+            front.IntSuffix.None | front.IntSuffix.StrWide | front.IntSuffix.StrUtf16
+                | front.IntSuffix.StrUtf32 | front.IntSuffix.CharU8 | front.IntSuffix.CharPlain
+                | front.IntSuffix.ImagF64 | front.IntSuffix.ImagF32 | front.IntSuffix.Udl => {
                 if e.is_unsigned {
                     if e.int_val < 0 || e.int_val > 4294967295 { (64, false) } else { (32, false) }
                 } else {
@@ -441,37 +452,37 @@ impl CheckedUnit {
                     None => {}
                 }
                 var matched_gid = -1
-                var walk_rid = self.cur_owner_rec_id.raw()
+                var walk_rid = self.state.cur_owner_rec_id.raw()
                 var wd = 0
-                while walk_rid >= 0 && walk_rid < len(self.records) && wd < 8 && matched_gid < 0 {
-                    let owr = self.records[walk_rid]
+                while walk_rid >= 0 && walk_rid < len(self.syms.records) && wd < 8 && matched_gid < 0 {
+                    let owr = self.syms.records[walk_rid]
                     let own_qn = join_scopes(append_text(owr.scopes, owr.name), e.text_val)
-                    matched_gid = self.global_by_name.get(own_qn).unwrap_or(-1)
+                    matched_gid = self.syms.global_by_name.get(own_qn).unwrap_or(-1)
                     walk_rid = owr.enclosing_rec_id
                     wd += 1
                 }
-                var plen = len(self.cur_eval_scopes)
+                var plen = len(self.state.cur_eval_scopes)
                 while plen > 0 && matched_gid < 0 {
                     var pref List[Text] = []
                     var pi = 0
                     while pi < plen {
-                        pref.push(self.cur_eval_scopes[pi])
+                        pref.push(self.state.cur_eval_scopes[pi])
                         pi += 1
                     }
                     let cands = self.expand_inline_ns_candidates(pref)
                     var ci = 0
                     while ci < len(cands) && matched_gid < 0 {
                         let qn = join_scopes(cands[ci], e.text_val)
-                        matched_gid = self.global_by_name.get(qn).unwrap_or(-1)
+                        matched_gid = self.syms.global_by_name.get(qn).unwrap_or(-1)
                         ci += 1
                     }
                     plen -= 1
                 }
                 if matched_gid < 0 {
-                    matched_gid = self.global_by_name.get(e.text_val).unwrap_or(-1)
+                    matched_gid = self.syms.global_by_name.get(e.text_val).unwrap_or(-1)
                 }
                 if matched_gid >= 0 {
-                    let g = self.globals[matched_gid]
+                    let g = self.syms.globals[matched_gid]
                     let gt = self.type_of(g.type_id)
                     if (g.is_const || g.is_constexpr) && (self.is_float(g.type_id) || self.is_complex(g.type_id))
                         && g.init_expr >= 0 {
@@ -506,9 +517,23 @@ impl CheckedUnit {
                     Some(off) => { return Some(ConstVal.from_int(off, self.opts.target.size_t_size * 8, false)) }
                     None => {}
                 }
-                let inner = self.eval_const_val_guarded(e.a, local_consts, visiting, depth + 1)?
                 let tid = self.resolve_ast_type(e.type_id)
-                Some(inner.cast_to(self.type_of(tid)))
+                let tt = self.type_of(tid)
+                let src_ty_q = self.infer_expr_type_quick(e.a)
+                let has_conv = self.cxx.call_target_fn.contains_key(expr_id)
+                    || self.is_aggregate(self.strip_ref(src_ty_q))
+                if has_conv {
+                    match self.eval_constexpr_cast(expr_id, local_consts) {
+                        Some(cv) => {
+                            let bw = if tt.kind == SemaTypeKind.Bool { 1 } else if tt.size > 0
+                                && tt.size <= 8 { tt.size * 8 } else { 32 }
+                            return Some(ConstVal.from_int(cv, bw, tt.is_signed))
+                        }
+                        None => {}
+                    }
+                }
+                let inner = self.eval_const_val_guarded(e.a, local_consts, visiting, depth + 1)?
+                Some(inner.cast_to(tt))
             }
             front.ExprKind.CompoundLit if e.op == "ctor" => {
                 let tid = self.resolve_ast_type(e.type_id)
@@ -633,8 +658,9 @@ impl CheckedUnit {
                     Some(ov) => Some(sel_k.convert_cond_branch_common(sel_i, sel_f, sel_im, sel_bw, sel_sgn, ov.kind, ov.bit_width, ov.is_signed))
                     None => {
                         // Untaken branch failed eval (e.g. `1 ? -1 : (1u / 0)`); still preserve its static arithmetic type!
-                        let ot_id = if oth_eid >= 0 && oth_eid < len(self.expr_types) && self.expr_types[oth_eid] >= 0 {
-                            self.expr_types[oth_eid]
+                        let ot_id = if oth_eid >= 0 && oth_eid < len(self.cxx.expr_types)
+                            && self.cxx.expr_types[oth_eid] >= 0 {
+                            self.cxx.expr_types[oth_eid]
                         } else {
                             self.infer_expr_type_quick(oth_eid)
                         }
@@ -691,7 +717,19 @@ impl CheckedUnit {
                 let iv = self.eval_const_int_leaf(expr_id, local_consts)?
                 Some(ConstVal.from_int(iv, if iv < -2147483648 || iv > 2147483647 { 64 } else { 32 }, true))
             }
-            _ => {
+            front.ExprKind.StrLit | front.ExprKind.ScopedIdent | front.ExprKind.This
+                | front.ExprKind.Assign | front.ExprKind.Comma | front.ExprKind.Member
+                | front.ExprKind.Index | front.ExprKind.InitList | front.ExprKind.CompoundLit
+                | front.ExprKind.StmtExpr | front.ExprKind.VaStart | front.ExprKind.VaArg
+                | front.ExprKind.VaEnd | front.ExprKind.VaCopy | front.ExprKind.Throw
+                | front.ExprKind.TypeidType | front.ExprKind.TypeidExpr
+                | front.ExprKind.AddrOfLabel | front.ExprKind.NewExpr | front.ExprKind.DeleteExpr
+                | front.ExprKind.LambdaExpr | front.ExprKind.FoldExpr | front.ExprKind.NoexceptExpr
+                | front.ExprKind.DynamicCast | front.ExprKind.PackExpand
+                | front.ExprKind.RequiresExpr | front.ExprKind.CoAwait | front.ExprKind.CoYield
+                | front.ExprKind.TypeTrait | front.ExprKind.AutoDecayCopy
+                | front.ExprKind.PackIndexExpr | front.ExprKind.Reflect | front.ExprKind.SpliceExpr
+                | front.ExprKind.MetaQuery => {
                 let iv = self.eval_const_int_leaf(expr_id, local_consts)?
                 Some(ConstVal.from_int(iv, if iv < -2147483648 || iv > 2147483647 { 64 } else { 32 }, true))
             }

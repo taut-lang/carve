@@ -40,6 +40,7 @@ fn print_help() {
     io.println("  -x <lang>             c | c++ | c-header | c++-header | none")
     io.println("  -E / -fsyntax-only    Preprocess only / syntax & semantic check only")
     io.println("  -S / --emit-kir <f>   Emit verified Kova KIR v0.1 text")
+    io.println("  --emit-kbc [f]        Emit verified binary Kova KBC v1 directly via taut_kit.kova_sdk")
     io.println("  -c                    Compile to native object file (.o / .obj)")
     io.println("  -o <file>             Write output to <file>")
     io.println("  -O0|-O1|-O2|-O3|-Oz   Optimization level")
@@ -79,17 +80,21 @@ pure fn strip_ext(path Text) Text {
     if last_dot > last_sep { path[..last_dot] } else { path }
 }
 
+@deny(wildcard_match)
 pure fn default_output_name(in_path Text, opts options.LangOptions) Text {
     if opts.precompile_pcm {
         return f"{strip_ext(in_path)}.pcm"
     }
     match opts.stop_stage {
         options.PipelineStop.EmitKir => f"{strip_ext(in_path)}.kir"
+        options.PipelineStop.EmitKbc => f"{strip_ext(in_path)}.kbc"
         options.PipelineStop.CompileObj => {
             let ext = if opts.target.is_windows { "obj" } else { "o" }
             f"{strip_ext(in_path)}.{ext}"
         }
-        _ => if opts.target.is_windows { "a.exe" } else { "a.out" }
+        options.PipelineStop.LinkExe | options.PipelineStop.Preprocess | options.PipelineStop.SyntaxOnly => {
+            if opts.target.is_windows { "a.exe" } else { "a.out" }
+        }
     }
 }
 
@@ -131,6 +136,8 @@ fn emit_depfile_if_requested(
 
 record CompiledUnit {
     kir_text       Text
+    kbc_bytes      Bytes
+    has_kbc        Bool
     ir_mod         ir.IrModule
     has_externs    Bool
     needs_obj_link Bool
@@ -300,12 +307,28 @@ pure fn effective_unit_opts(
     opts
 }
 
+/// Returns `true` iff any live external symbol requires linking a C++ standard/ABI runtime library
+/// (`libc++`, `libc++abi`, `libstdc++`, or MSVC C++ runtime) rather than plain host libc (`libSystem`).
+pure fn ir_mod_needs_cxx_runtime_link(m ir.IrModule) Bool {
+    for _, ex in m.externs {
+        let nm = ex.name
+        if nm.starts_with("_Z") || nm.starts_with("__cxa_") || nm.starts_with("__gxx_")
+            || nm.starts_with("_Unwind_") || nm.starts_with("?")
+        {
+            return true
+        }
+    }
+    false
+}
+
 fn compile_single_unit(
     in_path Text,
     raw_opts options.LangOptions,
     auto_cxx_isystems List[Text],
     emit_data_reloc Bool,
     keep_ir_mod Bool,
+    allow_kbc_direct Bool,
+    is_multi_tu Bool,
     inout pcm_map collections.Map[Text, Text]
 ) Result[CompiledUnit, Text] {
     // P2-08: resolve per-source-file effective language & default standard when `-x`/`-std=` not forced!
@@ -322,6 +345,8 @@ fn compile_single_unit(
         }
         return Ok(CompiledUnit {
                 kir_text = pp.output,
+                kbc_bytes = Bytes.new(0),
+                has_kbc = false,
                 ir_mod = empty_mod,
                 has_externs = false,
                 needs_obj_link = false,
@@ -334,6 +359,8 @@ fn compile_single_unit(
     if opts.stop_stage == options.PipelineStop.SyntaxOnly {
         return Ok(CompiledUnit {
                 kir_text = "",
+                kbc_bytes = Bytes.new(0),
+                has_kbc = false,
                 ir_mod = empty_mod,
                 has_externs = false,
                 needs_obj_link = false,
@@ -355,8 +382,11 @@ fn compile_single_unit(
     }
     let single_tu_exe = !emit_data_reloc && opts.stop_stage == options.PipelineStop.LinkExe && !opts.shared_lib
     ir_mod.optimize(single_tu_exe)
+    ir_mod.prune_unused_cabi_tables()
     if opts.opt_level != options.OptLevel.O0 {
         ir_mod.inline_tiny_leaf_funcs(single_tu_exe)
+        ir_mod.prune_dead_after_inline(single_tu_exe)
+        ir_mod.run_alias_and_assume_passes()
         ir_mod.optimize_loops()
     }
     match ir_mod.verify() {
@@ -373,11 +403,38 @@ fn compile_single_unit(
     }
     let has_externs = len(ir_mod.externs) > 0
     let needs_obj_link = ir_mod.has_tls || ir_mod.has_weak || ir_mod.has_custom_section
-        || len(ir_mod.cabi_structs) > 0 || len(ir_mod.cabi_sigs) > 0
         || ir_mod.uses_cxx_eh || ir_mod.uses_rtti_abi || len(ir_mod.ext_data_syms) > 0
-    let kir_text = kova.emit_kir_module(ir_mod)
+        || ir_mod_needs_cxx_runtime_link(ir_mod)
+    let want_strict_kbc = opts.stop_stage == options.PipelineStop.EmitKbc || !opts.emit_kbc_path.is_empty()
+    let want_kir_text = opts.stop_stage == options.PipelineStop.EmitKir || !opts.emit_kir_path.is_empty()
+        || opts.debug_info || opts.pic || opts.verify_mode
+    var kbc_bytes = Bytes.new(0)
+    var has_kbc = false
+    if want_strict_kbc {
+        kbc_bytes = match kova.try_emit_kbc_module(ir_mod) {
+            Ok(kb) => kb
+            Err(msg) => { return Err(f"carve: binary KBC emission failed: {msg}\n") }
+        }
+        has_kbc = true
+    } else if allow_kbc_direct && !want_kir_text && (!is_multi_tu || kova.kbc_can_emit_multi_tu(ir_mod)) {
+        match kova.try_emit_kbc_module(ir_mod) {
+            Ok(kb) => {
+                kbc_bytes = kb
+                has_kbc = true
+            }
+            Err(_) => {}
+        }
+    }
+    let kir_text = if want_kir_text || !has_kbc {
+        match kova.try_emit_kir_module(ir_mod) {
+            Ok(k) => k
+            Err(msg) => { return Err(f"carve: internal KIR emission failed: {msg}\n") }
+        }
+    } else {
+        ""
+    }
     let out_mod = if keep_ir_mod { ir_mod } else { empty_mod }
-    Ok(CompiledUnit { kir_text, ir_mod = out_mod, has_externs, needs_obj_link, deps })
+    Ok(CompiledUnit { kir_text, kbc_bytes, has_kbc, ir_mod = out_mod, has_externs, needs_obj_link, deps })
 }
 
 /// On Windows PE-COFF (where COFF weak externals require aux records), resolves multi-TU weak
@@ -487,6 +544,122 @@ pure fn resolve_windows_multitu_weak(inout mods List[ir.IrModule]) {
     }
 }
 
+@target(os = "macos")
+fn discover_host_cxx_isystems(opts options.LangOptions) List[Text] {
+    var auto_isys List[Text] = []
+    var has_v1 = false
+    for _, d in opts.isystem_dirs {
+        if d.contains("c++/v1") { has_v1 = true }
+    }
+    if !has_v1 {
+        let v1_cands List[Text] = [
+            "/opt/homebrew/opt/llvm/include/c++/v1",
+            "/usr/local/opt/llvm/include/c++/v1",
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1",
+        ]
+        for _, vc in v1_cands {
+            if fs.exists(f"{vc}/__config") {
+                auto_isys.push(vc)
+                has_v1 = true
+                break
+            }
+        }
+    }
+    if has_v1 {
+        let sdk_cands List[Text] = [
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include",
+            "/usr/include",
+        ]
+        for _, sc in sdk_cands {
+            if fs.exists(f"{sc}/stdio.h") {
+                auto_isys.push(sc)
+                break
+            }
+        }
+    }
+    auto_isys
+}
+
+@target(os = "linux")
+fn discover_host_cxx_isystems(opts options.LangOptions) List[Text] {
+    var auto_isys List[Text] = []
+    var has_v1 = false
+    for _, d in opts.isystem_dirs {
+        if d.contains("c++/v1") { has_v1 = true }
+    }
+    if !has_v1 {
+        let v1_cands List[Text] = [
+            "/usr/local/opt/llvm/include/c++/v1",
+            "/usr/include/c++/v1",
+        ]
+        for _, vc in v1_cands {
+            if fs.exists(f"{vc}/__config") {
+                auto_isys.push(vc)
+                has_v1 = true
+                break
+            }
+        }
+    }
+    if has_v1 {
+        let multiarch_cands List[Text] = [
+            "/usr/include/x86_64-linux-gnu",
+            "/usr/include/aarch64-linux-gnu",
+        ]
+        for _, ma in multiarch_cands {
+            if fs.exists(f"{ma}/bits/libc-header-start.h") {
+                auto_isys.push(ma)
+            }
+        }
+        if fs.exists("/usr/include/stdio.h") {
+            auto_isys.push("/usr/include")
+        }
+    }
+    auto_isys
+}
+
+@target(os = "windows")
+fn discover_host_cxx_isystems(opts options.LangOptions) List[Text] {
+    var auto_isys List[Text] = []
+    let inc_env = env.Env.get("INCLUDE").unwrap_or("")
+    let vc_dir = env.Env.get("VCToolsInstallDir").unwrap_or("")
+    let sdk_dir = env.Env.get("WindowsSdkDir").unwrap_or("")
+    var sdk_ver = env.Env.get("WindowsSDKVersion").unwrap_or("")
+    let mingw_pfx = env.Env.get("MINGW_PREFIX").unwrap_or("")
+
+    // If `WindowsSdkDir` is set without `WindowsSDKVersion`, probe `<WindowsSdkDir>\Include\*` for latest UCRT SDK.
+    if !sdk_dir.is_empty() && sdk_ver.trim().is_empty() {
+        let inc_root = f"{sdk_dir}\\Include"
+        if fs.exists(inc_root) {
+            var best = ""
+            for _, entry in fs.read_dir(inc_root) {
+                if fs.exists(f"{inc_root}\\{entry}\\ucrt\\stdio.h") && entry > best {
+                    best = entry
+                }
+            }
+            sdk_ver = best
+        }
+    }
+
+    let cands = options.build_windows_sdk_candidates(inc_env, vc_dir, sdk_dir, sdk_ver, mingw_pfx)
+    for _, cand in cands {
+        if fs.exists(cand) {
+            var already = false
+            for _, ex in opts.isystem_dirs {
+                if ex == cand {
+                    already = true
+                    break
+                }
+            }
+            if !already {
+                auto_isys.push(cand)
+            }
+        }
+    }
+    auto_isys
+}
+
 pub fn main() Int {
     let raw_argv = args.argv()
     let argv0 = if len(raw_argv) > 0 { raw_argv[0] } else { "carve" }
@@ -505,57 +678,17 @@ pub fn main() Int {
         }
     }
     // F7: detect whether ANY input translation unit requires C++ includes & C++ runtime linking,
-    // keeping auto-discovered libc++ include directories strictly isolated to C++ TUs (never polluting C TUs!).
+    // keeping auto-discovered host C++/SDK include directories strictly isolated to C++ TUs (never polluting C TUs!).
     var any_cxx_input = opts.is_cxx
     for _, inp in opts.input_files {
         if opts.for_input_file(inp).is_cxx {
             any_cxx_input = true
         }
     }
-    var auto_cxx_isystems List[Text] = []
-    if any_cxx_input && opts.cxx_stdlib == "libc++" && !opts.nostdinc && !opts.nostdincxx {
-        var has_v1 = false
-        for _, d in opts.isystem_dirs {
-            if d.contains("c++/v1") { has_v1 = true }
-        }
-        if !has_v1 {
-            let v1_cands List[Text] = [
-                "/opt/homebrew/opt/llvm/include/c++/v1",
-                "/usr/local/opt/llvm/include/c++/v1",
-                "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1",
-                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1",
-                "/usr/include/c++/v1",
-            ]
-            for _, vc in v1_cands {
-                if fs.exists(f"{vc}/__config") {
-                    auto_cxx_isystems.push(vc)
-                    has_v1 = true
-                    break
-                }
-            }
-        }
-        if has_v1 {
-            let multiarch_cands List[Text] = [
-                "/usr/include/x86_64-linux-gnu",
-                "/usr/include/aarch64-linux-gnu",
-            ]
-            for _, ma in multiarch_cands {
-                if fs.exists(f"{ma}/bits/libc-header-start.h") {
-                    auto_cxx_isystems.push(ma)
-                }
-            }
-            let sdk_cands List[Text] = [
-                "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include",
-                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include",
-                "/usr/include",
-            ]
-            for _, sc in sdk_cands {
-                if fs.exists(f"{sc}/stdio.h") {
-                    auto_cxx_isystems.push(sc)
-                    break
-                }
-            }
-        }
+    let auto_cxx_isystems = if any_cxx_input && opts.cxx_stdlib == "libc++" && !opts.nostdinc && !opts.nostdincxx {
+        discover_host_cxx_isystems(opts)
+    } else {
+        []
     }
 
     if opts.show_version {
@@ -719,7 +852,7 @@ pub fn main() Int {
 
     // Handle `-E` / `-M` / `-MM`
     if opts.stop_stage == options.PipelineStop.Preprocess {
-        let cu0 = match compile_single_unit(primary, opts, auto_cxx_isystems, false, false, pcm_map) {
+        let cu0 = match compile_single_unit(primary, opts, auto_cxx_isystems, false, false, false, false, pcm_map) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)
@@ -783,7 +916,7 @@ pub fn main() Int {
         }
         var si = 0
         while si < len(src_files) {
-            match compile_single_unit(src_files[si], opts, auto_cxx_isystems, false, false, pcm_map) {
+            match compile_single_unit(src_files[si], opts, auto_cxx_isystems, false, false, false, false, pcm_map) {
                 Ok(cu_s) => {
                     let dep_out = if len(src_files) > 1 && opts.output_path.is_empty() {
                         f"{strip_ext(src_files[si])}.o"
@@ -808,7 +941,7 @@ pub fn main() Int {
         return 0
     }
 
-    let drv = match kova.KovaDriver.discover() {
+    var drv = match kova.KovaDriver.discover() {
         Ok(d) => d
         Err(msg) => {
             io.eprintln(f"carve: kova driver error: {msg}")
@@ -817,7 +950,11 @@ pub fn main() Int {
     }
 
     let is_obj = opts.stop_stage == options.PipelineStop.CompileObj
+    let is_kbc = opts.stop_stage == options.PipelineStop.EmitKbc
     let is_multi_tu = len(src_files) > 1 || len(obj_files) > 0
+    let force_kir = env.Env.get("CARVE_BACKEND").unwrap_or("") == "kir"
+    let allow_kbc_direct = !force_kir && !opts.debug_info && !opts.pic && !opts.verify_mode
+        && opts.emit_kir_path.is_empty() && opts.stop_stage != options.PipelineStop.EmitKir
 
     // Handle multi-file `-c` (`carve -c a.c b.c`) cleanly
     if is_obj && len(src_files) > 1 {
@@ -860,7 +997,16 @@ pub fn main() Int {
         var si = 0
         while si < len(src_files) {
             let sf = src_files[si]
-            let cu_i = match compile_single_unit(sf, opts, auto_cxx_isystems, true, false, pcm_map) {
+            let cu_i = match compile_single_unit(
+                sf,
+                opts,
+                auto_cxx_isystems,
+                true,
+                false,
+                allow_kbc_direct,
+                true,
+                pcm_map
+            ) {
                 Ok(v) => v
                 Err(msg) => {
                     io.eprint(msg)
@@ -876,21 +1022,31 @@ pub fn main() Int {
                     return 1
                 }
             }
-            let k_p = f"{o_p}.carve.kir"
-            match fs.write(k_p, cu_i.kir_text) {
-                Ok(_) => {}
-                Err(e) => {
-                    io.eprintln(f"carve: error writing `{k_p}`: {e.message()}")
-                    return 1
+            if cu_i.has_kbc && allow_kbc_direct {
+                match drv.compile_kbc_object(cu_i.kbc_bytes, "", o_p, opts) {
+                    Ok(_) => {}
+                    Err(msg) => {
+                        io.eprintln(f"carve: object compile (kbc) failed for `{sf}`:\n{msg}")
+                        return 1
+                    }
                 }
-            }
-            let c_res = drv.compile_object(cu_i.kir_text, k_p, o_p, opts)
-            discard fs.remove_file(k_p)
-            match c_res {
-                Ok(_) => {}
-                Err(msg) => {
-                    io.eprintln(f"carve: object compile failed for `{sf}`:\n{msg}")
-                    return 1
+            } else {
+                let k_p = f"{o_p}.carve.kir"
+                match fs.write(k_p, cu_i.kir_text) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        io.eprintln(f"carve: error writing `{k_p}`: {e.message()}")
+                        return 1
+                    }
+                }
+                let c_res = drv.compile_object(cu_i.kir_text, k_p, o_p, opts)
+                discard fs.remove_file(k_p)
+                match c_res {
+                    Ok(_) => {}
+                    Err(msg) => {
+                        io.eprintln(f"carve: object compile failed for `{sf}`:\n{msg}")
+                        return 1
+                    }
                 }
             }
             si += 1
@@ -907,8 +1063,10 @@ pub fn main() Int {
             src_files[si],
             opts,
             auto_cxx_isystems,
-            is_obj || is_multi_tu,
+            is_obj || is_multi_tu || is_kbc,
             need_win_weak,
+            allow_kbc_direct && !need_win_weak,
+            is_multi_tu,
             pcm_map
         ) {
             Ok(v) => v
@@ -934,7 +1092,15 @@ pub fn main() Int {
         while mi < len(compiled) {
             var c = compiled[mi]
             c.ir_mod = mods[mi]
-            c.kir_text = kova.emit_kir_module(mods[mi])
+            c.has_kbc = false
+            c.kbc_bytes = Bytes.new(0)
+            c.kir_text = match kova.try_emit_kir_module(mods[mi]) {
+                Ok(k) => k
+                Err(msg) => {
+                    io.eprintln(f"carve: internal KIR emission failed: {msg}")
+                    return 1
+                }
+            }
             compiled[mi] = c
             mi += 1
         }
@@ -949,6 +1115,34 @@ pub fn main() Int {
         Err(msg) => {
             io.eprint(msg)
             return 1
+        }
+    }
+
+    if !opts.emit_kbc_path.is_empty() {
+        match fs.write_bytes(opts.emit_kbc_path, primary_cu.kbc_bytes) {
+            Ok(_) => {}
+            Err(e) => {
+                io.eprintln(f"carve: error writing `{opts.emit_kbc_path}`: {e.message()}")
+                return 1
+            }
+        }
+    }
+
+    // Handle `--emit-kbc` (emit verified binary `.kbc` v1 directly via `taut_kit.kova_sdk`)
+    if is_kbc {
+        match fs.write_bytes(out_path, primary_cu.kbc_bytes) {
+            Ok(_) => {}
+            Err(e) => {
+                io.eprintln(f"carve: error writing `{out_path}`: {e.message()}")
+                return 1
+            }
+        }
+        match drv.verify_kbc(primary_cu.kbc_bytes, out_path, opts.verify_mode) {
+            Ok(_) => { return 0 }
+            Err(msg) => {
+                io.eprintln(f"carve: KBC verification failed:\n{msg}")
+                return 1
+            }
         }
     }
 
@@ -980,93 +1174,144 @@ pub fn main() Int {
         }
     }
 
-    let tmp_kir = if !opts.emit_kir_path.is_empty() { opts.emit_kir_path } else { f"{out_path}.carve.kir" }
-    match fs.write(tmp_kir, kir_text) {
-        Ok(_) => {}
-        Err(e) => {
-            io.eprintln(f"carve: error writing `{tmp_kir}`: {e.message()}")
-            return 1
-        }
-    }
-
-    match drv.verify_kir(kir_text, tmp_kir, opts.verify_mode) {
-        Ok(_) => {}
-        Err(msg) => {
-            if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
-            io.eprintln(f"carve: KIR verification failed:\n{msg}")
-            return 1
-        }
-    }
-
-    // Handle `-c` (single native object emission)
-    if is_obj {
-        let rc = match drv.compile_object(kir_text, tmp_kir, out_path, opts) {
+    // Direct binary `.kbc` v1 compile path (eliminates KIR text serialization & re-parse round-trips!)
+    let use_direct_kbc = primary_cu.has_kbc && allow_kbc_direct
+    if is_obj && use_direct_kbc {
+        return match drv.compile_kbc_object(primary_cu.kbc_bytes, opts.emit_kbc_path, out_path, opts) {
             Ok(_) => 0
             Err(msg) => {
-                io.eprintln(f"carve: object compile failed:\n{msg}")
+                io.eprintln(f"carve: object compile (kbc) failed:\n{msg}")
                 1
             }
         }
-        if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
-        return rc
+    }
+
+    let link_opts = if any_cxx_input && !opts.is_cxx {
+        opts.with_cxx_linking()
+    } else {
+        opts
+    }
+    let fast_kova_exe = !opts.verify_mode && !is_obj && len(compiled) == 1
+        && drv.will_use_kova_exe(has_externs, needs_obj_link, obj_files, link_opts)
+    var tmp_kir = ""
+    if !use_direct_kbc {
+        tmp_kir = if !opts.emit_kir_path.is_empty() { opts.emit_kir_path } else { f"{out_path}.carve.kir" }
+        match fs.write(tmp_kir, kir_text) {
+            Ok(_) => {}
+            Err(e) => {
+                io.eprintln(f"carve: error writing `{tmp_kir}`: {e.message()}")
+                return 1
+            }
+        }
+        // When routing directly to `kova exe` (without `--verify`), `kova exe` itself parses & verifies KIR fail-closed;
+        // skip the redundant double-parse & 9MB `libkova` load on the single-TU executable fast-path!
+        if !fast_kova_exe {
+            match drv.verify_kir(kir_text, tmp_kir, opts.verify_mode) {
+                Ok(_) => {}
+                Err(msg) => {
+                    if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+                    io.eprintln(f"carve: KIR verification failed:\n{msg}")
+                    return 1
+                }
+            }
+        }
+        if is_obj {
+            let rc = match drv.compile_object(kir_text, tmp_kir, out_path, opts) {
+                Ok(_) => 0
+                Err(msg) => {
+                    io.eprintln(f"carve: object compile failed:\n{msg}")
+                    1
+                }
+            }
+            if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+            return rc
+        }
     }
 
     // Compile additional `.c`/`.cpp` inputs into temporary objects when multi-TU linking
     var temp_objs List[Text] = []
     var extra_si = 1
     while extra_si < len(compiled) {
-        let ekir = compiled[extra_si].kir_text
-        let ekir_p = f"{out_path}.tu{extra_si}.kir"
+        let ecu = compiled[extra_si]
         let eobj_ext = if opts.target.is_windows { "obj" } else { "o" }
         let eobj_p = f"{out_path}.tu{extra_si}.{eobj_ext}"
-        match fs.write(ekir_p, ekir) {
-            Ok(_) => {}
-            Err(e) => {
-                if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
-                for _, tobj in temp_objs { discard fs.remove_file(tobj) }
-                io.eprintln(f"carve: error writing `{ekir_p}`: {e.message()}")
-                return 1
+        if ecu.has_kbc && allow_kbc_direct {
+            match drv.compile_kbc_object(ecu.kbc_bytes, "", eobj_p, opts) {
+                Ok(_) => {
+                    obj_files.push(eobj_p)
+                    temp_objs.push(eobj_p)
+                }
+                Err(msg) => {
+                    if !use_direct_kbc && opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+                    for _, tobj in temp_objs { discard fs.remove_file(tobj) }
+                    io.eprintln(f"carve: multi-TU compile (kbc) failed:\n{msg}")
+                    return 1
+                }
             }
+        } else {
+            let ekir_p = f"{out_path}.tu{extra_si}.kir"
+            match fs.write(ekir_p, ecu.kir_text) {
+                Ok(_) => {}
+                Err(e) => {
+                    if !use_direct_kbc && opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+                    for _, tobj in temp_objs { discard fs.remove_file(tobj) }
+                    io.eprintln(f"carve: error writing `{ekir_p}`: {e.message()}")
+                    return 1
+                }
+            }
+            match drv.compile_object(ecu.kir_text, ekir_p, eobj_p, opts) {
+                Ok(_) => {
+                    obj_files.push(eobj_p)
+                    temp_objs.push(eobj_p)
+                }
+                Err(msg) => {
+                    discard fs.remove_file(ekir_p)
+                    if !use_direct_kbc && opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+                    for _, tobj in temp_objs { discard fs.remove_file(tobj) }
+                    io.eprintln(f"carve: multi-TU compile failed:\n{msg}")
+                    return 1
+                }
+            }
+            discard fs.remove_file(ekir_p)
         }
-        match drv.compile_object(ekir, ekir_p, eobj_p, opts) {
-            Ok(_) => {
-                obj_files.push(eobj_p)
-                temp_objs.push(eobj_p)
-            }
-            Err(msg) => {
-                discard fs.remove_file(ekir_p)
-                if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
-                for _, tobj in temp_objs { discard fs.remove_file(tobj) }
-                io.eprintln(f"carve: multi-TU compile failed:\n{msg}")
-                return 1
-            }
-        }
-        discard fs.remove_file(ekir_p)
         extra_si += 1
     }
 
     // Link final native executable (using C++ linker driver whenever ANY input unit is C++; F7)!
-    let link_opts = if any_cxx_input && !opts.is_cxx {
-        opts.with_cxx_linking()
+    let link_rc = if use_direct_kbc {
+        match drv.build_executable_kbc(
+            primary_cu.kbc_bytes,
+            opts.emit_kbc_path,
+            out_path,
+            has_externs,
+            needs_obj_link,
+            obj_files,
+            link_opts
+        ) {
+            Ok(_) => 0
+            Err(msg) => {
+                io.eprintln(f"carve: link (kbc) failed:\n{msg}")
+                1
+            }
+        }
     } else {
-        opts
-    }
-    let link_rc = match drv.build_executable(
-        kir_text,
-        tmp_kir,
-        out_path,
-        has_externs,
-        needs_obj_link,
-        obj_files,
-        link_opts
-    ) {
-        Ok(_) => 0
-        Err(msg) => {
-            io.eprintln(f"carve: link failed:\n{msg}")
-            1
+        match drv.build_executable(
+            kir_text,
+            tmp_kir,
+            out_path,
+            has_externs,
+            needs_obj_link,
+            obj_files,
+            link_opts
+        ) {
+            Ok(_) => 0
+            Err(msg) => {
+                io.eprintln(f"carve: link failed:\n{msg}")
+                1
+            }
         }
     }
-    if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+    if !use_direct_kbc && opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
     for _, tobj in temp_objs {
         discard fs.remove_file(tobj)
     }

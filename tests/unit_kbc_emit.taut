@@ -1,0 +1,306 @@
+// tests/unit_kbc_emit.taut — Wave IR-1b Binary `.kbc` v1 Emitter (`taut_kit.kova_sdk`) Unit & Negative Control Tests
+//
+// Verifies Carve's direct `ir.IrModule -> taut_kit.kova_sdk` binary `.kbc` v1 emitter:
+//   - Exhaustive `@deny(wildcard_match)` target, predicate, intrinsic, atomic & ordering maps (positive + negative)
+//   - CLI parsing for `--emit-kbc`, `--emit-kbc <out.kbc>`, and `--emit-kbc=<out.kbc>`
+//   - Valid `.kbc` v1 emission & `KbcHeaderInfo.validate` across C & C++ programs:
+//       scalars, structs (via pointer/stack), pointers, control flow, switches, floats (incl. `FCmpNe`),
+//       globals & `KbcDataReloc` entries, user & extern variadic calls, C11 atomics (`load`/`store`/`add`/`xchg`/`and`/`or`/`fence`),
+//       bit intrinsics (`clz`/`ctz`/`popcnt`/`bswap`), and C++ classes/methods/templates
+//   - Strict fail-closed `Err(...)` negative controls on ops/metadata not supported by `taut_kit.kova_sdk@891b6a8f`:
+//       `AtomicCas`, non-Windows `Tls`, declarative `cabi_struct`, Itanium C++ EH (`Invoke`/`LandingPad`),
+//       >32-bit switch case keys, custom sections, and `Arm32` target
+//   - In-memory `libkova` binary `.kbc` compilation check (when `libkova` is available on host)
+
+import layout
+import options
+import preproc
+import front
+import sema
+import ir
+import backend.kova as kova
+import taut_kit.kova_sdk as ksdk
+
+fn lower_src_for_kbc(
+    name Text,
+    src Text,
+    opts options.LangOptions,
+    emit_data_reloc Bool,
+) ir.IrModule {
+    let pp = preproc.preprocess_source(name, src, opts)
+    assert !pp.diags.has_errors()
+    var dg = pp.diags
+    let toks = front.lex_c_tokens(pp.output, name, opts, dg)
+    assert !dg.has_errors()
+    let (ast_u, pd) = front.parse_translation_unit(name, toks, opts, dg)
+    assert !pd.has_errors()
+    let chk = sema.check_unit(ast_u, opts, pd)
+    assert !chk.diags.has_errors()
+    var m = ir.lower_unit(chk, emit_data_reloc)
+    assert len(m.lower_errors) == 0
+    assert m.verify().is_ok()
+    m.optimize(!emit_data_reloc)
+    assert m.verify().is_ok()
+    m
+}
+
+@test
+fn test_ir1b_kbc_helpers_and_cli_flags() {
+    // 1. TargetTriple mapping (8 supported + Arm32 fail-closed)
+    assert kova.ir_target_to_ksdk_triple(layout.TargetId.DarwinArm64).is_ok()
+    assert kova.ir_target_to_ksdk_triple(layout.TargetId.DarwinAmd64).is_ok()
+    assert kova.ir_target_to_ksdk_triple(layout.TargetId.LinuxArm64).is_ok()
+    assert kova.ir_target_to_ksdk_triple(layout.TargetId.LinuxAmd64).is_ok()
+    assert kova.ir_target_to_ksdk_triple(layout.TargetId.LinuxRiscv64).is_ok()
+    assert kova.ir_target_to_ksdk_triple(layout.TargetId.WindowsAmd64).is_ok()
+    assert kova.ir_target_to_ksdk_triple(layout.TargetId.WindowsArm64).is_ok()
+    assert kova.ir_target_to_ksdk_triple(layout.TargetId.Wasm32).is_ok()
+    assert kova.ir_target_to_ksdk_triple(layout.TargetId.Arm32).is_err()
+
+    // 2. Integer & float predicates, bit intrinsics, atomic RMW & ordering maps (positive + negative)
+    assert kova.kbc_icmp_pred(ir.IrOp.CmpEq) == Ok(ksdk.K_ICMP_EQ)
+    assert kova.kbc_icmp_pred(ir.IrOp.CmpUge) == Ok(ksdk.K_ICMP_UGE)
+    assert kova.kbc_icmp_pred(ir.IrOp.Add).is_err()
+
+    assert kova.kbc_fcmp_pred(ir.IrOp.FCmpEq) == Ok(ksdk.K_FCMP_OEQ)
+    assert kova.kbc_fcmp_pred(ir.IrOp.FCmpGe) == Ok(ksdk.K_FCMP_OGE)
+    assert kova.kbc_fcmp_pred(ir.IrOp.FCmpNe).is_err()
+
+    assert kova.kbc_bit_intrin_id(ir.IrOp.IntrinClz) == Ok(ksdk.K_INTRIN_CLZ)
+    assert kova.kbc_bit_intrin_id(ir.IrOp.IntrinBswap) == Ok(ksdk.K_INTRIN_BSWAP)
+    assert kova.kbc_bit_intrin_id(ir.IrOp.Add).is_err()
+
+    assert kova.kbc_atomic_rmw_op(ir.IrOp.AtomicAdd) == Ok(ksdk.K_OP_ATOMIC_ADD)
+    assert kova.kbc_atomic_rmw_op(ir.IrOp.AtomicXchg) == Ok(ksdk.K_OP_ATOMIC_XCHG)
+    assert kova.kbc_atomic_rmw_op(ir.IrOp.AtomicAnd) == Ok(ksdk.K_OP_ATOMIC_AND)
+    assert kova.kbc_atomic_rmw_op(ir.IrOp.AtomicOr) == Ok(ksdk.K_OP_ATOMIC_OR)
+    assert kova.kbc_atomic_rmw_op(ir.IrOp.AtomicCas).is_err()
+
+    assert kova.kbc_atomic_width_ty(1, ir.IrOp.AtomicLoad) == Ok(ksdk.K_TY_I8)
+    assert kova.kbc_atomic_width_ty(2, ir.IrOp.AtomicLoad) == Ok(ksdk.K_TY_I16)
+    assert kova.kbc_atomic_width_ty(4, ir.IrOp.AtomicLoad) == Ok(ksdk.K_TY_I32)
+    assert kova.kbc_atomic_width_ty(8, ir.IrOp.AtomicLoad) == Ok(ksdk.K_TY_I64)
+    assert kova.kbc_atomic_width_ty(3, ir.IrOp.AtomicLoad).is_err()
+
+    assert kova.kbc_mem_order(ir.MemOrder.Relaxed, ir.IrOp.AtomicLoad) == Ok(ksdk.K_ORD_RELAXED)
+    assert kova.kbc_mem_order(ir.MemOrder.SeqCst, ir.IrOp.AtomicLoad) == Ok(ksdk.K_ORD_SEQ_CST)
+    assert kova.kbc_mem_order(ir.MemOrder.NonAtomic, ir.IrOp.AtomicLoad).is_err()
+
+    // 3. CLI `--emit-kbc` flag parsing
+    let o_stop = must_opts("carve", ["--emit-kbc", "foo.c", "-o", "foo.kbc"])
+    assert o_stop.stop_stage == options.PipelineStop.EmitKbc
+    assert o_stop.output_path == "foo.kbc"
+
+    let o_side = must_opts("carve", ["--emit-kbc", "side.kbc", "-c", "foo.c", "-o", "foo.o"])
+    assert o_side.stop_stage == options.PipelineStop.CompileObj
+    assert o_side.emit_kbc_path == "side.kbc"
+
+    let o_eq = must_opts("carve", ["--emit-kbc=eq.kbc", "foo.c"])
+    assert o_eq.emit_kbc_path == "eq.kbc"
+}
+
+@test
+fn test_ir1b_kbc_emit_c_and_cxx_programs() {
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let c17 = options.LangOptions.for_std(options.LangStd.Gnu17, tgt)
+
+    // 1. Rich C program: scalars, structs via ptr, pointers, globals + relocs, switch, floats, bit intrinsics,
+    //    user-defined variadic + extern variadic (`printf`), and C11 atomics (load/store/add/xchg/and/or/fence)
+    let c_src = "#include <stdarg.h>\n#include <stdatomic.h>\n"
+        ++ "extern int printf(const char *fmt, ...);\n"
+        ++ "struct Pair { int a; double b; };\n"
+        ++ "int g_val = 10;\n"
+        ++ "int *g_ptr = &g_val;\n"
+        ++ "static int sum_va(int n, ...) {\n"
+        ++ "  va_list ap; va_start(ap, n); int acc = 0;\n"
+        ++ "  for (int i = 0; i < n; i++) acc += va_arg(ap, int);\n"
+        ++ "  va_end(ap); return acc;\n"
+        ++ "}\n"
+        ++ "static int classify(int x) {\n"
+        ++ "  switch (x) {\n"
+        ++ "    case 0: return 11;\n"
+        ++ "    case 1: return 22;\n"
+        ++ "    case 2: return 33;\n"
+        ++ "    default: return x + 1;\n"
+        ++ "  }\n"
+        ++ "}\n"
+        ++ "static double mix_f(struct Pair *p, double y) {\n"
+        ++ "  double d = p->b * y + (double)p->a;\n"
+        ++ "  return (d != 0.0) ? d : 1.0;\n"
+        ++ "}\n"
+        ++ "int main(void) {\n"
+        ++ "  struct Pair p = { 3, 2.5 };\n"
+        ++ "  double fv = mix_f(&p, 4.0);\n"
+        ++ "  atomic_int a; atomic_store(&a, 10);\n"
+        ++ "  atomic_fetch_add(&a, 5); atomic_fetch_or(&a, 2); atomic_fetch_and(&a, 31);\n"
+        ++ "  atomic_exchange(&a, atomic_load(&a) + 1);\n"
+        ++ "  atomic_thread_fence(memory_order_seq_cst);\n"
+        ++ "  int bits = __builtin_popcount(0x55u) + __builtin_clz(16u);\n"
+        ++ "  int total = *g_ptr + classify(2) + sum_va(3, 1, 2, 3) + (int)fv + atomic_load(&a) + bits;\n"
+        ++ "  printf(\"%d\\n\", total);\n"
+        ++ "  return total - total;\n"
+        ++ "}\n"
+    let c_mod = lower_src_for_kbc("kbc_c_full.c", c_src, c17, true)
+    let c_kbc = match kova.try_emit_kbc_module(c_mod) {
+        Ok(b) => b
+        Err(msg) => {
+            assert false, msg
+            Bytes.new(0)
+        }
+    }
+    let c_hdr = match ksdk.KbcHeaderInfo.validate(c_kbc) {
+        Ok(h) => h
+        Err(msg) => {
+            assert false, msg
+            ksdk.KbcHeaderInfo { version = 0, flags = 0, fn_count = 0 }
+        }
+    }
+    assert c_hdr.version == ksdk.KBC_VER_VAL
+    assert c_hdr.fn_count >= 5
+
+    // 2. C++17 program (`-fno-exceptions -fno-rtti`): namespaces, classes, constructors, templates, function pointers
+    let cxx_opts = must_opts("carve++", ["-std=c++17", "-fno-exceptions", "-fno-rtti", "--target", "darwin-arm64", "t.cpp"])
+    let cxx_src = "namespace math {\n"
+        ++ "template<typename T> T clamp_add(T a, T b) { return a + b; }\n"
+        ++ "class Acc {\n"
+        ++ "  int v;\n"
+        ++ "public:\n"
+        ++ "  Acc(int init) : v(init) {}\n"
+        ++ "  void add(int d) { v += d; }\n"
+        ++ "  int get() const { return v; }\n"
+        ++ "};\n"
+        ++ "}\n"
+        ++ "int main() {\n"
+        ++ "  math::Acc a(10);\n"
+        ++ "  a.add(math::clamp_add<int>(12, 20));\n"
+        ++ "  return a.get() - 42;\n"
+        ++ "}\n"
+    let cxx_mod = lower_src_for_kbc("kbc_cxx.cpp", cxx_src, cxx_opts, true)
+    let cxx_kbc = match kova.try_emit_kbc_module(cxx_mod) {
+        Ok(b) => b
+        Err(msg) => {
+            assert false, msg
+            Bytes.new(0)
+        }
+    }
+    let cxx_hdr = match ksdk.KbcHeaderInfo.validate(cxx_kbc) {
+        Ok(h) => h
+        Err(msg) => {
+            assert false, msg
+            ksdk.KbcHeaderInfo { version = 0, flags = 0, fn_count = 0 }
+        }
+    }
+    assert cxx_hdr.version == ksdk.KBC_VER_VAL
+    assert cxx_hdr.fn_count >= 2
+
+    // 3. If host `libkova` is installed, verify in-memory binary `.kbc` -> native object compilation succeeds!
+    let lk_opts = ksdk.LibKovaLoadOptions.for_project("CARVE", "ANVIL")
+    match ksdk.LibKova.try_load_with(lk_opts) {
+        Ok(lk) => {
+            if lk.supports_kbc_mem() {
+                let host_triple = match kova.ir_target_to_ksdk_triple(layout.host_target_id()) {
+                    Ok(tr) => tr
+                    Err(_) => ksdk.TargetTriple.macos_arm64()
+                }
+                let obj_c = lk.compile_kbc_mem(c_kbc, host_triple.name(), ksdk.KovaOptLevel.O2)
+                assert obj_c.is_ok()
+                let obj_cxx = lk.compile_kbc_mem(cxx_kbc, host_triple.name(), ksdk.KovaOptLevel.O2)
+                assert obj_cxx.is_ok()
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+@test
+fn test_ir1b_kbc_emit_fail_closed_negative_controls() {
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let c11 = options.LangOptions.for_std(options.LangStd.C11, tgt)
+    let bb0 = ir.IrBlockId.from(0)
+
+    // 1. AtomicCas (opcode 93 not supported by `taut_kit.kova_sdk@891b6a8f`) MUST fail closed
+    let cas_src = "#include <stdatomic.h>\nint f(void) { atomic_int a; atomic_store(&a, 1); int e = 1; return atomic_compare_exchange_strong(&a, &e, 2); }\n"
+    let cas_mod = lower_src_for_kbc("neg_cas.c", cas_src, c11, false)
+    match kova.try_emit_kbc_module(cas_mod) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("AtomicCas") }
+    }
+
+    // 2. Non-Windows TLS (`_Thread_local`) MUST fail closed
+    let tls_src = "_Thread_local int tl = 5;\nint f(void) { return tl; }\n"
+    let tls_mod = lower_src_for_kbc("neg_tls.c", tls_src, c11, false)
+    match kova.try_emit_kbc_module(tls_mod) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("TLS") }
+    }
+
+    // 3. Declarative `cabi_struct` (by-value C struct param) MUST fail closed
+    let cabi_src = "struct S { int x; int y; int z; };\nint sum_s(struct S s) { return s.x + s.y + s.z; }\n"
+    let cabi_mod = lower_src_for_kbc("neg_cabi.c", cabi_src, c11, false)
+    assert len(cabi_mod.cabi_structs) > 0
+    match kova.try_emit_kbc_module(cabi_mod) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("cabi_struct") }
+    }
+
+    // 4. Itanium C++ EH (`Invoke` / `personality_sym`) MUST fail closed
+    var eh_mod = make_test_ir_mod("neg_eh", tgt)
+    var eh_fn = ir.IrFunc.new_def("eh_f", [], [])
+    eh_fn.personality_sym = "__gxx_personality_v0"
+    discard eh_fn.emit_in_id(bb0, ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void))
+    eh_mod.funcs.push(eh_fn)
+    match kova.try_emit_kbc_module(eh_mod) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("personality") }
+    }
+
+    // 5. >32-bit switch case value MUST fail closed
+    var sw_mod = make_test_ir_mod("neg_sw64", tgt)
+    var sw_fn = ir.IrFunc.new_def("sw64", [ir.IrTy.I64], [ir.IrTy.I64])
+    let bb1 = sw_fn.add_block_id()
+    let bb2 = sw_fn.add_block_id()
+    var p0 = ir.IrInst.new(0, ir.IrOp.Param, ir.IrTy.I64)
+    p0.int_val = 0
+    let p0_id = sw_fn.emit_in_id(bb0, p0).raw()
+    var sw = ir.IrInst.new(0, ir.IrOp.Switch, ir.IrTy.Void)
+    sw.a0 = p0_id
+    sw.a1 = bb2.raw()
+    sw.sw_vals = [5000000000]
+    sw.sw_bbs = [bb1.raw()]
+    discard sw_fn.emit_in_id(bb0, sw)
+    var c1 = ir.IrInst.new(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    c1.int_val = 1
+    let c1_id = sw_fn.emit_in_id(bb1, c1).raw()
+    var r1 = ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void)
+    r1.args = [c1_id]
+    discard sw_fn.emit_in_id(bb1, r1)
+    var c2 = ir.IrInst.new(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    c2.int_val = 0
+    let c2_id = sw_fn.emit_in_id(bb2, c2).raw()
+    var r2 = ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void)
+    r2.args = [c2_id]
+    discard sw_fn.emit_in_id(bb2, r2)
+    sw_mod.funcs.push(sw_fn)
+    match kova.try_emit_kbc_module(sw_mod) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("Int32") }
+    }
+
+    // 6. Custom section on function MUST fail closed
+    var sec_mod = make_test_ir_mod("neg_sec", tgt)
+    var sec_fn = ir.IrFunc.new_def("sec_f", [], [])
+    sec_fn.section_name = ".text.hot"
+    discard sec_fn.emit_in_id(bb0, ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void))
+    sec_mod.funcs.push(sec_fn)
+    match kova.try_emit_kbc_module(sec_mod) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("custom section") }
+    }
+
+    // 7. Unsupported `Arm32` target MUST fail closed
+    let arm32_mod = make_test_ir_mod("neg_arm32", layout.TargetSpec.for_target(layout.TargetId.Arm32))
+    match kova.try_emit_kbc_module(arm32_mod) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("arm32") }
+    }
+}

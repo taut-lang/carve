@@ -961,3 +961,282 @@ impl StateMachine for Win64SjljEhState {
         }
     }
 }
+
+// =========================================================================
+// 9. Sound Bounded-Loop Verification Protocol (`VerifyCLoopUnrollState`)
+//    Models `verify_c/bounds_encode.taut` + `verify_c/runner.taut`:
+//      - Unrolls up to `MAX_K = 3` iterations, checking UB/OOB on each active step.
+//      - After iteration `MAX_K`, checks whether iteration `MAX_K + 1` is reachable (`bound_hit`).
+//      - Verdict (`0=Running, 1=Proved, 2=Refuted, 3=Unknown`):
+//        MUST NEVER emit `Proved` (`1`) when either `ub_hit == true` OR `bound_hit == true`!
+//    Fault control `FaultClaimProvedWhenBoundHit` proves omitting the exhaustion check breaks
+//    `inv_verify_c_loop_sound`!
+// =========================================================================
+pub enum VerifyLoopEvent {
+    StepSafe
+    StepHitUb
+    ExitLoopEarly
+    ReachBoundLimit
+    FinalizeVerdict
+    FaultClaimProvedWhenBoundHit
+}
+
+pub record VerifyCLoopUnrollState {
+    step_idx  Int  // current unrolled iteration (0..=3)
+    exited    Bool // loop exited cleanly before bound
+    ub_hit    Bool // UB/OOB/contract violation observed on an active step
+    bound_hit Bool // iteration K+1 still reachable after K steps
+    verdict   Int  // 0=running, 1=proved, 2=refuted, 3=unknown
+    where 0 <= self.step_idx && self.step_idx <= 3
+    where 0 <= self.verdict && self.verdict <= 3
+}
+
+pub pure fn init_verify_c_loop() VerifyCLoopUnrollState {
+    VerifyCLoopUnrollState { step_idx = 0, exited = false, ub_hit = false, bound_hit = false, verdict = 0 }
+}
+
+pub pure fn verify_c_loop_safe_events(s VerifyCLoopUnrollState) List[VerifyLoopEvent] {
+    [StepSafe, StepHitUb, ExitLoopEarly, ReachBoundLimit, FinalizeVerdict]
+}
+
+pub pure fn verify_c_loop_fault_events(s VerifyCLoopUnrollState) List[VerifyLoopEvent] {
+    [StepSafe, StepHitUb, ExitLoopEarly, ReachBoundLimit, FinalizeVerdict, FaultClaimProvedWhenBoundHit]
+}
+
+pub pure fn inv_verify_c_loop_sound(s VerifyCLoopUnrollState) Bool {
+    // 1. NEVER claim Proved (1) if any UB was hit OR the unroll bound was reached!
+    (s.verdict != 1 || (!s.ub_hit && !s.bound_hit && s.exited))
+    // 2. Claiming Refuted (2) requires an actual UB/OOB hit.
+        && (s.verdict != 2 || s.ub_hit)
+    // 3. Claiming Unknown (3) requires bound exhaustion without earlier UB refutation.
+        && (s.verdict != 3 || (!s.ub_hit && s.bound_hit))
+}
+
+@verify.model_check(
+    name = "verify_c_loop_unroll_sound_safe",
+    init = init_verify_c_loop,
+    events = verify_c_loop_safe_events,
+    invariants = [inv_verify_c_loop_sound],
+    max_states = 128
+)
+@verify.model_check(
+    name = "verify_c_loop_unroll_fault_unsound_proved",
+    baseline = verify_c_loop_unroll_sound_safe,
+    fault_action = FaultClaimProvedWhenBoundHit,
+    init = init_verify_c_loop,
+    events = verify_c_loop_fault_events,
+    invariants = [inv_verify_c_loop_sound],
+    expect_violation = "inv_verify_c_loop_sound",
+    max_states = 128
+)
+impl StateMachine for VerifyCLoopUnrollState {
+    type Event = VerifyLoopEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev VerifyLoopEvent) Result[VerifyCLoopUnrollState, ProtoReject] {
+        match ev {
+            StepSafe => {
+                if self.verdict == 0 && !self.exited && !self.bound_hit && self.step_idx < 3 {
+                    Ok(VerifyCLoopUnrollState { ..self, step_idx = self.step_idx + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            StepHitUb => {
+                if self.verdict == 0 && !self.exited && !self.bound_hit && self.step_idx < 3 {
+                    Ok(VerifyCLoopUnrollState { ..self, step_idx = self.step_idx + 1, ub_hit = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            ExitLoopEarly => {
+                if self.verdict == 0 && !self.exited && !self.bound_hit {
+                    Ok(VerifyCLoopUnrollState { ..self, exited = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            ReachBoundLimit => {
+                if self.verdict == 0 && !self.exited && !self.bound_hit && self.step_idx == 3 {
+                    Ok(VerifyCLoopUnrollState { ..self, bound_hit = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FinalizeVerdict => {
+                if self.verdict == 0 && (self.exited || self.bound_hit || self.ub_hit) {
+                    let v = if self.ub_hit {
+                        2
+                    } else if self.bound_hit {
+                        3
+                    } else {
+                        1
+                    }
+                    Ok(VerifyCLoopUnrollState { ..self, verdict = v })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultClaimProvedWhenBoundHit => {
+                // Fault: claim Proved (1) after hitting unroll limit without proving loop exhaustion!
+                if self.verdict == 0 && self.bound_hit && !self.ub_hit {
+                    Ok(VerifyCLoopUnrollState { ..self, verdict = 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 10. Sound Contracted Pointer-Slice Verification Protocol (`VerifyCPtrSliceState`)
+//     Models `verify_c/struct_ptr_encode.taut` (`BvPtrSlice`) + `verify_c/runner.taut`:
+//       - Tracks pointer provenance (`nonnull`, `off`, `slice_len`) across pointer arithmetic
+//         (`p + 1`, `p - 1`) and dereference (`p[0]` / `*p`).
+//       - Dereferencing when `!nonnull` MUST record `ub_kind = 1` (`ub_null_deref`).
+//       - Dereferencing when `nonnull` and `off < 0 || slice_len <= 0 || off >= slice_len`
+//         MUST record `ub_kind = 2` (`ub_array_oob`).
+//       - Final verdict (`1=Proved`) MUST NEVER be emitted when any UB was observed (`ub_kind != 0`)
+//         or a null/OOB dereference occurred!
+//     Fault control `FaultSkipNullCheck` proves skipping the null-pointer UB obligation breaks
+//     `inv_verify_c_ptr_slice_sound`!
+// =========================================================================
+pub enum VerifyPtrSliceEvent {
+    AssumeNonnull
+    AssumeLenTwo
+    AdvancePtrPos
+    AdvancePtrNeg
+    DerefPtr
+    FinalizePtrVerdict
+    FaultSkipNullCheck
+}
+
+pub record VerifyCPtrSliceState {
+    nonnull        Bool
+    off            Int  // current offset from slice base (-1..=3)
+    slice_len      Int  // slice length (0 or 2)
+    deref_was_null Bool
+    deref_was_oob  Bool
+    ub_kind        Int  // 0=none, 1=ub_null_deref, 2=ub_array_oob
+    verdict        Int  // 0=running, 1=proved, 2=refuted
+    where -1 <= self.off && self.off <= 3
+    where 0 <= self.slice_len && self.slice_len <= 2
+    where 0 <= self.ub_kind && self.ub_kind <= 2
+    where 0 <= self.verdict && self.verdict <= 2
+}
+
+pub pure fn init_verify_c_ptr_slice() VerifyCPtrSliceState {
+    VerifyCPtrSliceState {
+        nonnull = false,
+        off = 0,
+        slice_len = 0,
+        deref_was_null = false,
+        deref_was_oob = false,
+        ub_kind = 0,
+        verdict = 0,
+    }
+}
+
+pub pure fn verify_c_ptr_slice_safe_events(s VerifyCPtrSliceState) List[VerifyPtrSliceEvent] {
+    [AssumeNonnull, AssumeLenTwo, AdvancePtrPos, AdvancePtrNeg, DerefPtr, FinalizePtrVerdict]
+}
+
+pub pure fn verify_c_ptr_slice_fault_events(s VerifyCPtrSliceState) List[VerifyPtrSliceEvent] {
+    [AssumeNonnull, AssumeLenTwo, AdvancePtrPos, AdvancePtrNeg, DerefPtr, FinalizePtrVerdict, FaultSkipNullCheck]
+}
+
+pub pure fn inv_verify_c_ptr_slice_sound(s VerifyCPtrSliceState) Bool {
+    // 1. Null dereference MUST always be classified as UB (`ub_kind != 0`), never silently ignored.
+    (!s.deref_was_null || s.ub_kind != 0)
+    // 2. OOB dereference MUST always be classified as UB (`ub_kind != 0`).
+        && (!s.deref_was_oob || s.ub_kind != 0)
+    // 3. NEVER claim Proved (1) if any UB, null deref, or OOB deref occurred!
+        && (s.verdict != 1 || (s.ub_kind == 0 && !s.deref_was_null && !s.deref_was_oob))
+    // 4. Claiming Refuted (2) requires a real UB hit.
+        && (s.verdict != 2 || s.ub_kind != 0)
+}
+
+@verify.model_check(
+    name = "verify_c_ptr_slice_sound_safe",
+    init = init_verify_c_ptr_slice,
+    events = verify_c_ptr_slice_safe_events,
+    invariants = [inv_verify_c_ptr_slice_sound],
+    max_states = 256
+)
+@verify.model_check(
+    name = "verify_c_ptr_slice_fault_skip_null",
+    baseline = verify_c_ptr_slice_sound_safe,
+    fault_action = FaultSkipNullCheck,
+    init = init_verify_c_ptr_slice,
+    events = verify_c_ptr_slice_fault_events,
+    invariants = [inv_verify_c_ptr_slice_sound],
+    expect_violation = "inv_verify_c_ptr_slice_sound",
+    max_states = 256
+)
+impl StateMachine for VerifyCPtrSliceState {
+    type Event = VerifyPtrSliceEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev VerifyPtrSliceEvent) Result[VerifyCPtrSliceState, ProtoReject] {
+        match ev {
+            AssumeNonnull => {
+                if self.verdict == 0 && !self.nonnull && self.ub_kind == 0 {
+                    Ok(VerifyCPtrSliceState { ..self, nonnull = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            AssumeLenTwo => {
+                if self.verdict == 0 && self.slice_len == 0 && self.ub_kind == 0 {
+                    Ok(VerifyCPtrSliceState { ..self, slice_len = 2 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            AdvancePtrPos => {
+                if self.verdict == 0 && self.ub_kind == 0 && self.off < 2 {
+                    Ok(VerifyCPtrSliceState { ..self, off = self.off + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            AdvancePtrNeg => {
+                if self.verdict == 0 && self.ub_kind == 0 && self.off > -1 {
+                    Ok(VerifyCPtrSliceState { ..self, off = self.off - 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            DerefPtr => {
+                if self.verdict == 0 && self.ub_kind == 0 {
+                    if !self.nonnull {
+                        Ok(VerifyCPtrSliceState { ..self, deref_was_null = true, ub_kind = 1 })
+                    } else if self.off < 0 || self.slice_len <= 0 || self.off >= self.slice_len {
+                        Ok(VerifyCPtrSliceState { ..self, deref_was_oob = true, ub_kind = 2 })
+                    } else {
+                        Ok(self)
+                    }
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FinalizePtrVerdict => {
+                if self.verdict == 0 {
+                    let v = if self.ub_kind != 0 { 2 } else { 1 }
+                    Ok(VerifyCPtrSliceState { ..self, verdict = v })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultSkipNullCheck => {
+                // Fault: dereference nullable pointer without emitting ub_null_deref!
+                if self.verdict == 0 && !self.nonnull && self.ub_kind == 0 {
+                    Ok(VerifyCPtrSliceState { ..self, deref_was_null = true, ub_kind = 0 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
+    }
+}

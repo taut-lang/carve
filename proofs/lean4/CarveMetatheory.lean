@@ -1617,6 +1617,267 @@ theorem atomic_cas_order_join_comm_assoc (a b c : Nat) (ha : a ≤ 4) (hb : b �
   rcases hc' with rfl | rfl | rfl | rfl | rfl <;>
   decide
 
+-- =========================================================================
+-- 10. C++ Covariant Return, Union Lifetime, Delegating Ctor & `--verify-c` Bounds Theorems
+-- =========================================================================
+
+/-- Covariant return thunk offset adjustment: preserves nullptr (`0`) and shifts non-null pointers/refs by `baseOff`. -/
+def covariantRetAdj (isPtr isNull : Bool) (baseOff : Nat) : Nat :=
+  if isPtr && isNull then 0 else baseOff
+
+theorem covariant_return_adj_preserves_null (baseOff : Nat) :
+    covariantRetAdj true true baseOff = 0 := by
+  simp [covariantRetAdj]
+
+theorem covariant_return_adj_nonnull_exact (isPtr isNull : Bool) (baseOff : Nat)
+    (h : isPtr = false ∨ isNull = false) :
+    covariantRetAdj isPtr isNull baseOff = baseOff := by
+  cases isPtr <;> cases isNull <;> simp [covariantRetAdj] at h ⊢
+
+/-- ISO C++ `[class.dtor]/7` union member automatic lifetime exclusion. -/
+def unionMemberAutoDtor (inUnion : Bool) : Bool := !inUnion
+
+theorem union_member_auto_dtor_iff (inUnion : Bool) :
+    unionMemberAutoDtor inUnion = true ↔ inUnion = false := by
+  cases inUnion <;> simp [unionMemberAutoDtor]
+
+/-- ISO C++11 `[except.ctor]/3` delegating constructor exception-unwind destructor requirement. -/
+def delegatingCtorUnwindDtor (delegateCompleted bodyThrew : Bool) : Bool :=
+  delegateCompleted && bodyThrew
+
+theorem delegating_ctor_unwind_dtor_iff (delegateCompleted bodyThrew : Bool) :
+    delegatingCtorUnwindDtor delegateCompleted bodyThrew = true ↔
+    (delegateCompleted = true ∧ bodyThrew = true) := by
+  cases delegateCompleted <;> cases bodyThrew <;> simp [delegatingCtorUnwindDtor]
+
+/-- ISO C++14/20 generic lambda closure `operator()` template predicate. -/
+def lambdaHasTemplateOp (nExplicitTparams nAutoParams : Nat) : Bool :=
+  (nExplicitTparams > 0) || (nAutoParams > 0)
+
+theorem lambda_has_template_op_iff (nExp nAuto : Nat) :
+    lambdaHasTemplateOp nExp nAuto = true ↔ (nExp > 0 ∨ nAuto > 0) := by
+  simp [lambdaHasTemplateOp]
+
+/-- ISO C++ `[class.base.init]/2` base member-initializer alias resolution. -/
+def ctorBaseInitMatches (directMatch aliasMatch : Bool) : Bool :=
+  directMatch || aliasMatch
+
+theorem ctor_base_init_alias_matches_iff (directMatch aliasMatch : Bool) :
+    ctorBaseInitMatches directMatch aliasMatch = true ↔ (directMatch = true ∨ aliasMatch = true) := by
+  cases directMatch <;> cases aliasMatch <;> simp [ctorBaseInitMatches]
+
+/-- Pre-optimization fixed-array out-of-bounds predicate (`idx < 0 ∨ idx ≥ arrLen`). -/
+def verifyCArrayIndexOob (idx : Int) (arrLen : Int) : Bool :=
+  decide (idx < 0 ∨ idx ≥ arrLen)
+
+theorem verify_c_array_index_oob_iff (idx arrLen : Int) :
+    verifyCArrayIndexOob idx arrLen = true ↔ (idx < 0 ∨ idx ≥ arrLen) := by
+  simp [verifyCArrayIndexOob]
+
+theorem verify_c_array_index_safe_iff (idx arrLen : Int) :
+    verifyCArrayIndexOob idx arrLen = false ↔ (0 ≤ idx ∧ idx < arrLen) := by
+  simp [verifyCArrayIndexOob]
+
+/-- Sound fail-closed bounded-loop verification verdict (`0 = Proved, 1 = Refuted, 2 = Unknown`). -/
+def verifyCLoopVerdict (ubSat boundSat : Bool) : Nat :=
+  if ubSat then 1 else if boundSat then 2 else 0
+
+theorem verify_c_loop_verdict_proved_iff (ubSat boundSat : Bool) :
+    verifyCLoopVerdict ubSat boundSat = 0 ↔ (ubSat = false ∧ boundSat = false) := by
+  cases ubSat <;> cases boundSat <;> simp [verifyCLoopVerdict]
+
+theorem verify_c_loop_verdict_bound_never_proved (ubSat : Bool) :
+    verifyCLoopVerdict ubSat true ≠ 0 := by
+  cases ubSat <;> simp [verifyCLoopVerdict]
+
+/-- Pre-optimization compound assignment UB classifier (`0=none, 1=signed_ovf, 2=div_zero, 3=shift`). -/
+def verifyCCompoundUbKind (opKind : Nat) (isSigned wrapv : Bool) : Nat :=
+  if opKind = 0 then (if isSigned && !wrapv then 1 else 0)
+  else if opKind = 1 then 2
+  else if opKind = 2 ∨ opKind = 3 then 3
+  else 0
+
+theorem verify_c_compound_ub_div_and_shift_always_active (isSigned wrapv : Bool) :
+    verifyCCompoundUbKind 1 isSigned wrapv = 2 ∧
+    verifyCCompoundUbKind 2 isSigned wrapv = 3 ∧
+    verifyCCompoundUbKind 3 isSigned wrapv = 3 ∧
+    verifyCCompoundUbKind 4 isSigned wrapv = 0 := by
+  cases isSigned <;> cases wrapv <;> simp [verifyCCompoundUbKind]
+
+theorem verify_c_compound_ub_arith_wrapv_iff (isSigned wrapv : Bool) :
+    verifyCCompoundUbKind 0 isSigned wrapv = 1 ↔ (isSigned = true ∧ wrapv = false) := by
+  cases isSigned <;> cases wrapv <;> simp [verifyCCompoundUbKind]
+
+-- =========================================================================
+-- 11. Upstream C++ UDL/Atomic/Fn-Type Qualifiers & `--verify-c` Struct/N-D/Ptr-Slice Theorems
+-- =========================================================================
+
+/-- ISO C++11 `[over.literal]` UDL suffix token predicate (`operator""if`, `operator""s`). -/
+def udlSuffixTokenAllowed (isIdent isIdentKw : Bool) : Bool :=
+  isIdent || isIdentKw
+
+theorem udl_suffix_token_allowed_iff (isIdent isIdentKw : Bool) :
+    udlSuffixTokenAllowed isIdent isIdentKw = true ↔ (isIdent = true ∨ isIdentKw = true) := by
+  cases isIdent <;> cases isIdentKw <;> simp [udlSuffixTokenAllowed]
+
+/-- Hardware lock-free atomic size classifier (`1`, `2`, `4`, or `8` bytes). -/
+def atomicSizeAlwaysLockFree (sz : Nat) : Bool :=
+  decide (sz = 1 ∨ sz = 2 ∨ sz = 4 ∨ sz = 8)
+
+theorem atomic_size_always_lock_free_iff (sz : Nat) :
+    atomicSizeAlwaysLockFree sz = true ↔ (sz = 1 ∨ sz = 2 ∨ sz = 4 ∨ sz = 8) := by
+  simp [atomicSizeAlwaysLockFree]
+
+theorem atomic_size_non_word_not_lock_free (sz : Nat) (h : sz = 0 ∨ sz = 3 ∨ sz > 8) :
+    atomicSizeAlwaysLockFree sz = false := by
+  unfold atomicSizeAlwaysLockFree
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Abstract function declarator trailing qualifier predicate (`[dcl.fct]`). -/
+def cxxFnTypeAllowsQuals (isCxx hasInner inTargs isAbstract : Bool) : Bool :=
+  isCxx && (hasInner || inTargs || isAbstract)
+
+theorem cxx_fn_type_allows_quals_iff (isCxx hasInner inTargs isAbstract : Bool) :
+    cxxFnTypeAllowsQuals isCxx hasInner inTargs isAbstract = true ↔
+      (isCxx = true ∧ (hasInner = true ∨ inTargs = true ∨ isAbstract = true)) := by
+  cases isCxx <;> cases hasInner <;> cases inTargs <;> cases isAbstract <;>
+    simp [cxxFnTypeAllowsQuals]
+
+theorem cxx_fn_type_c_mode_forbids_quals (hasInner inTargs isAbstract : Bool) :
+    cxxFnTypeAllowsQuals false hasInner inTargs isAbstract = false := by
+  cases hasInner <;> cases inTargs <;> cases isAbstract <;> simp [cxxFnTypeAllowsQuals]
+
+/-- Pre-optimization 2D / nested array out-of-bounds predicate (`a[i0][i1]` on `T a[d0][d1]`). -/
+def verifyCNdArrayIndexOob (i0 d0 i1 d1 : Int) : Bool :=
+  decide (i0 < 0 ∨ i0 ≥ d0 ∨ i1 < 0 ∨ i1 ≥ d1)
+
+theorem verify_c_nd_array_index_oob_iff (i0 d0 i1 d1 : Int) :
+    verifyCNdArrayIndexOob i0 d0 i1 d1 = true ↔ (i0 < 0 ∨ i0 ≥ d0 ∨ i1 < 0 ∨ i1 ≥ d1) := by
+  simp [verifyCNdArrayIndexOob]
+
+/-- Row-major 2D flattening soundness: when `verifyCNdArrayIndexOob` is false on positive bounds,
+    the flattened offset `i0 * d1 + i1` lies strictly within `[0, d0 * d1)`. -/
+theorem verify_c_nd_array_flat_offset_in_bounds (i0 d0 i1 d1 : Nat)
+    (h0 : i0 < d0) (h1 : i1 < d1) :
+    i0 * d1 + i1 < d0 * d1 := by
+  have hle : i0 + 1 ≤ d0 := h0
+  have hmul : (i0 + 1) * d1 ≤ d0 * d1 := Nat.mul_le_mul_right d1 hle
+  rw [Nat.add_mul, Nat.one_mul] at hmul
+  omega
+
+/-- Row-major 2D flattening injectivity: distinct in-bounds `(i0, i1)` pairs map to distinct flat slots. -/
+theorem verify_c_nd_array_flat_offset_injective (i0 j0 i1 j1 d1 : Nat)
+    (hi1 : i1 < d1) (hj1 : j1 < d1) (heq : i0 * d1 + i1 = j0 * d1 + j1) :
+    i0 = j0 ∧ i1 = j1 := by
+  have hd : d1 > 0 := by omega
+  have hq : i0 = j0 := by
+    have h1 := congrArg (· / d1) heq
+    rw [Nat.mul_comm i0 d1, Nat.mul_comm j0 d1, Nat.mul_add_div hd, Nat.mul_add_div hd,
+      Nat.div_eq_of_lt hi1, Nat.div_eq_of_lt hj1] at h1
+    omega
+  subst hq
+  exact ⟨rfl, by omega⟩
+
+/-- Struct field slot bounds predicate (`0 ≤ fieldIdx < numFields`). -/
+def verifyCStructFieldSlotOk (fieldIdx numFields : Int) : Bool :=
+  decide (fieldIdx ≥ 0 ∧ fieldIdx < numFields)
+
+theorem verify_c_struct_field_slot_ok_iff (fieldIdx numFields : Int) :
+    verifyCStructFieldSlotOk fieldIdx numFields = true ↔ (0 ≤ fieldIdx ∧ fieldIdx < numFields) := by
+  simp [verifyCStructFieldSlotOk]
+
+/-- Pointer-slice dereference UB classifier (`0=safe, 1=ub_null_deref, 2=ub_array_oob`). -/
+def verifyCPtrDerefUbKind (isNonnull : Bool) (off sliceLen : Int) : Nat :=
+  if !isNonnull then 1
+  else if off < 0 ∨ sliceLen ≤ 0 ∨ off ≥ sliceLen then 2
+  else 0
+
+theorem verify_c_ptr_deref_null_always_ub (off sliceLen : Int) :
+    verifyCPtrDerefUbKind false off sliceLen = 1 := by
+  simp [verifyCPtrDerefUbKind]
+
+theorem verify_c_ptr_deref_safe_iff (isNonnull : Bool) (off sliceLen : Int) :
+    verifyCPtrDerefUbKind isNonnull off sliceLen = 0 ↔
+      (isNonnull = true ∧ 0 ≤ off ∧ sliceLen > 0 ∧ off < sliceLen) := by
+  cases isNonnull
+  · simp [verifyCPtrDerefUbKind]
+  · unfold verifyCPtrDerefUbKind
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    split
+    · rename_i h
+      constructor
+      · intro h2; cases h2
+      · intro ⟨_, hlo, hpos, hhi⟩; omega
+    · rename_i h
+      constructor
+      · intro _; exact ⟨trivial, by omega, by omega, by omega⟩
+      · intro _; rfl
+
+theorem verify_c_ptr_deref_ub_partition (isNonnull : Bool) (off sliceLen : Int) :
+    verifyCPtrDerefUbKind isNonnull off sliceLen ≤ 2 ∧
+    (verifyCPtrDerefUbKind isNonnull off sliceLen = 1 ↔ isNonnull = false) ∧
+    (verifyCPtrDerefUbKind isNonnull off sliceLen = 2 ↔
+      (isNonnull = true ∧ (off < 0 ∨ sliceLen ≤ 0 ∨ off ≥ sliceLen))) := by
+  cases isNonnull
+  · simp [verifyCPtrDerefUbKind]
+  · unfold verifyCPtrDerefUbKind
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    split
+    · rename_i h; exact ⟨by omega, by simp, by simp [h]⟩
+    · rename_i h; exact ⟨by omega, by simp, by simp [h]⟩
+
+/-- Pointer-arithmetic provenance predicate (`0 ≤ baseOff + delta ≤ sliceLen`). -/
+def verifyCPtrArithInBounds (baseOff delta sliceLen : Int) : Bool :=
+  decide (0 ≤ baseOff + delta ∧ baseOff + delta ≤ sliceLen)
+
+theorem verify_c_ptr_arith_in_bounds_iff (baseOff delta sliceLen : Int) :
+    verifyCPtrArithInBounds baseOff delta sliceLen = true ↔
+      (0 ≤ baseOff + delta ∧ baseOff + delta ≤ sliceLen) := by
+  simp [verifyCPtrArithInBounds]
+
+theorem verify_c_ptr_arith_deref_implies_in_bounds (baseOff delta sliceLen : Int)
+    (h : verifyCPtrDerefUbKind true (baseOff + delta) sliceLen = 0) :
+    verifyCPtrArithInBounds baseOff delta sliceLen = true := by
+  rw [verify_c_ptr_deref_safe_iff] at h
+  rw [verify_c_ptr_arith_in_bounds_iff]
+  omega
+
+-- ============================================================================
+-- 22. ISO C++20 Overload Ranking (`[over.match.best]/2`) & Constexpr Object Handle Soundness
+-- ============================================================================
+
+/-- ISO C++ `[over.match.best]/2`: template candidate beats non-template iff strictly lower conversion score. -/
+def cxxOverloadPreferTemplate (nonTplScore tplScore : Nat) : Bool :=
+  decide (tplScore < nonTplScore)
+
+theorem cxx_overload_prefer_template_iff (nonTplScore tplScore : Nat) :
+    cxxOverloadPreferTemplate nonTplScore tplScore = true ↔ tplScore < nonTplScore := by
+  simp [cxxOverloadPreferTemplate]
+
+/-- Tie-breaking soundness: when conversion scores are equal or non-template is better, non-template ALWAYS wins. -/
+theorem cxx_overload_non_tpl_tiebreak (nonTplScore tplScore : Nat) (h : nonTplScore ≤ tplScore) :
+    cxxOverloadPreferTemplate nonTplScore tplScore = false := by
+  unfold cxxOverloadPreferTemplate
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- `ConstexprHeap` class/struct object handle bounds predicate. -/
+def constexprObjHandleValid (handle objBase objCount : Int) : Bool :=
+  decide (handle ≥ objBase ∧ handle - objBase < objCount)
+
+theorem constexpr_obj_handle_valid_iff (handle objBase objCount : Int) :
+    constexprObjHandleValid handle objBase objCount = true ↔
+      (handle ≥ objBase ∧ handle - objBase < objCount) := by
+  simp [constexprObjHandleValid]
+
+/-- Disjointness: any scalar below `objBase` (e.g. `16/32`-bit chrono calendar scalars) NEVER aliases an object handle. -/
+theorem constexpr_obj_handle_disjoint_from_scalars (handle objBase objCount : Int) (h : handle < objBase) :
+    constexprObjHandleValid handle objBase objCount = false := by
+  unfold constexprObjHandleValid
+  simp only [decide_eq_false_iff_not]
+  omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -1751,5 +2012,35 @@ theorem atomic_cas_order_join_comm_assoc (a b c : Nat) (ha : a ≤ 4) (hb : b �
 #print axioms mem_access_effective_align_packed_forces_1
 #print axioms atomic_cas_order_join_upper_bound
 #print axioms atomic_cas_order_join_comm_assoc
+#print axioms covariant_return_adj_preserves_null
+#print axioms covariant_return_adj_nonnull_exact
+#print axioms union_member_auto_dtor_iff
+#print axioms delegating_ctor_unwind_dtor_iff
+#print axioms lambda_has_template_op_iff
+#print axioms ctor_base_init_alias_matches_iff
+#print axioms verify_c_array_index_oob_iff
+#print axioms verify_c_array_index_safe_iff
+#print axioms verify_c_loop_verdict_proved_iff
+#print axioms verify_c_loop_verdict_bound_never_proved
+#print axioms verify_c_compound_ub_div_and_shift_always_active
+#print axioms verify_c_compound_ub_arith_wrapv_iff
+#print axioms udl_suffix_token_allowed_iff
+#print axioms atomic_size_always_lock_free_iff
+#print axioms atomic_size_non_word_not_lock_free
+#print axioms cxx_fn_type_allows_quals_iff
+#print axioms cxx_fn_type_c_mode_forbids_quals
+#print axioms verify_c_nd_array_index_oob_iff
+#print axioms verify_c_nd_array_flat_offset_in_bounds
+#print axioms verify_c_nd_array_flat_offset_injective
+#print axioms verify_c_struct_field_slot_ok_iff
+#print axioms verify_c_ptr_deref_null_always_ub
+#print axioms verify_c_ptr_deref_safe_iff
+#print axioms verify_c_ptr_deref_ub_partition
+#print axioms verify_c_ptr_arith_in_bounds_iff
+#print axioms verify_c_ptr_arith_deref_implies_in_bounds
+#print axioms cxx_overload_prefer_template_iff
+#print axioms cxx_overload_non_tpl_tiebreak
+#print axioms constexpr_obj_handle_valid_iff
+#print axioms constexpr_obj_handle_disjoint_from_scalars
 
 end CarveMetatheory

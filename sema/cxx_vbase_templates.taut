@@ -21,8 +21,8 @@ impl CheckedUnit {
         var i = 0
         while i < len(direct_bases) {
             let (brid, acc, is_virt) = direct_bases[i]
-            if brid >= 0 && brid < len(self.records) {
-                let brec = self.records[brid]
+            if brid >= 0 && brid < len(self.syms.records) {
+                let brec = self.syms.records[brid]
                 // First inherit any virtual bases already required by `brec`
                 var vi = 0
                 while vi < len(brec.vbases) {
@@ -63,10 +63,10 @@ impl CheckedUnit {
     /// Checks if converting `src_rid` -> `dst_rid` traverses a virtual base of `src_rid`.
     /// Returns `(is_via_vbase, vb_idx_in_src, sub_offset_inside_vbase)`.
     pub pure fn find_vbase_conversion(self, src_rid Int, dst_rid Int) (Bool, Int, Int) {
-        if src_rid < 0 || src_rid >= len(self.records) || dst_rid < 0 || src_rid == dst_rid {
+        if src_rid < 0 || src_rid >= len(self.syms.records) || dst_rid < 0 || src_rid == dst_rid {
             return (false, -1, 0)
         }
-        let rec = self.records[src_rid]
+        let rec = self.syms.records[src_rid]
         var vi = 0
         while vi < len(rec.vbases) {
             let vb = rec.vbases[vi]
@@ -94,7 +94,7 @@ impl CheckedUnit {
             return -1
         }
         let cls_name = sub.scopes[len(sub.scopes) - 1]
-        let rid = match self.rec_by_name.get(cls_name) {
+        let rid = match self.syms.rec_by_name.get(cls_name) {
             Some(r) => r
             None => { return -1 }
         }
@@ -102,7 +102,7 @@ impl CheckedUnit {
         match self.find_field(rid, sub.text_val) {
             Some(fl) if fl.name != "__vptr" => {
                 let mty = self.make_member_ptr(rid, self.strip_ref(fl.type_id))
-                self.expr_mptr_init.set(
+                self.cxx.expr_mptr_init.set(
                     expr_id,
                     MemberPtrInit {
                         is_func = false,
@@ -121,7 +121,7 @@ impl CheckedUnit {
         let mcands = self.collect_method_candidates(rid, sub.text_val)
         if len(mcands) > 0 {
             let (fid, adj) = mcands[0]
-            let mf = self.funcs[fid]
+            let mf = self.syms.funcs[fid]
             if mf.is_method && !mf.is_static {
                 var ptys List[Int] = []
                 var pi = 1 // skip implicit `this`
@@ -138,7 +138,7 @@ impl CheckedUnit {
                 let fty_id = self.add_type(ft)
                 let mty = self.make_member_ptr(rid, fty_id)
                 self.mark_func_odr_used(fid)
-                self.expr_mptr_init.set(
+                self.cxx.expr_mptr_init.set(
                     expr_id,
                     MemberPtrInit {
                         is_func = true,
@@ -162,7 +162,7 @@ impl CheckedUnit {
             return rt.inner
         }
         self.diags.error("E_CXX_MEMPTR", file, line, col, "right operand of `.*`/`->*` must be a pointer to member")
-        self.ty_int
+        self.tys.ty_int
     }
 
     /// Type-checks `lhs .* rhs` / `lhs ->* rhs` and propagates `const`/`volatile` from the object operand.
@@ -266,8 +266,35 @@ impl CheckedUnit {
         }
         if pat.kind == front.AstTypeKind.Array {
             if arg_t.kind != SemaTypeKind.Array || arg_t.inner < 0 { return (false, 0) }
+            var bound_sc = 0
+            if pat.expr_id < 0 {
+                // Unbounded array pattern `T[]` only matches incomplete array `arg_t.array_len < 0`
+                if arg_t.array_len >= 0 { return (false, 0) }
+                bound_sc = 8
+            } else {
+                // Bounded array pattern `T[N]` / `T[K]` requires known array bound `arg_t.array_len >= 0`
+                if arg_t.array_len < 0 || pat.expr_id >= len(self.unit.exprs) { return (false, 0) }
+                let pe = self.unit.exprs[pat.expr_id]
+                if pe.kind == front.ExprKind.Ident && st.val_tp_names.contains(pe.text_val) {
+                    match st.deduced_vals.get(pe.text_val) {
+                        Some(prev_v) => {
+                            if prev_v != arg_t.array_len { return (false, 0) }
+                            bound_sc = 15
+                        }
+                        None => {
+                            st.deduced_vals.set(pe.text_val, arg_t.array_len)
+                            bound_sc = 10
+                        }
+                    }
+                } else {
+                    match self.eval_const_int(pat.expr_id, collections.Map[Text, Int].new()) {
+                        Some(cv) if cv == arg_t.array_len => { bound_sc = 20 }
+                        _ => { return (false, 0) }
+                    }
+                }
+            }
             let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, st)
-            return (ok, if ok { 10 + sub_sc } else { 0 })
+            return (ok, if ok { 10 + bound_sc + sub_sc } else { 0 })
         }
         if pat.kind == front.AstTypeKind.MemberPtr {
             if arg_t.kind != SemaTypeKind.MemberPtr || arg_t.inner < 0 || arg_t.rec_id < 0 {
@@ -275,7 +302,7 @@ impl CheckedUnit {
             }
             var cls_sc = 12
             if st.tp_names.contains(pat.tag_name) {
-                let rec_r = self.records[arg_t.rec_id]
+                let rec_r = self.syms.records[arg_t.rec_id]
                 var cls_st = SemaType.new(
                     if rec_r.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
                     rec_r.size,
@@ -294,7 +321,7 @@ impl CheckedUnit {
                     }
                 }
             } else {
-                let exp_rid = self.rec_by_name.get(pat.tag_name).unwrap_or(-1)
+                let exp_rid = self.syms.rec_by_name.get(pat.tag_name).unwrap_or(-1)
                 if exp_rid != arg_t.rec_id { return (false, 0) }
                 cls_sc = 25
             }
@@ -325,8 +352,8 @@ impl CheckedUnit {
         }
         if pat.kind == front.AstTypeKind.TemplateSpec {
             // Nested class template pattern (e.g. `array<_Tp, _Size>`, `tuple<_Tp...>`, `variant<_Types...>`)
-            if arg_t.rec_id >= 0 && arg_t.rec_id < len(self.records) {
-                let arec = self.records[arg_t.rec_id]
+            if arg_t.rec_id >= 0 && arg_t.rec_id < len(self.syms.records) {
+                let arec = self.syms.records[arg_t.rec_id]
                 if arec.orig_tpl_name == pat.tag_name {
                     var sub_sc = 25
                     var tk = 0
@@ -465,7 +492,7 @@ impl CheckedUnit {
                 }
             }
             // Never instantiate an un-substituted dependent template-id pattern (prevents recursion on `variant<_Types...>`)
-            if ast_type_is_dependent(self.unit, pat_ast_id, 0) || self.template_aliases.contains_key(pat.tag_name) {
+            if ast_type_is_dependent(self.unit, pat_ast_id, 0) || self.tpl.template_aliases.contains_key(pat.tag_name) {
                 return (false, 0)
             }
             var has_tp_arg = false
@@ -547,8 +574,8 @@ impl CheckedUnit {
         }
 
         let empty_c = collections.Map[Text, Int].new()
-        let prev_ps_sc = self.cur_eval_scopes
-        if len(cand.scopes) > 0 { self.cur_eval_scopes = cand.scopes }
+        let prev_ps_sc = self.state.cur_eval_scopes
+        if len(cand.scopes) > 0 { self.state.cur_eval_scopes = cand.scopes }
         var total_score = 0
         var deferred_ks List[Int] = []
         var k = 0
@@ -570,14 +597,14 @@ impl CheckedUnit {
                     }
                 }
                 if pk_name.is_empty() {
-                    self.cur_eval_scopes = prev_ps_sc
+                    self.state.cur_eval_scopes = prev_ps_sc
                     return (false, 0, 0, sm)
                 }
                 var rest List[Int] = []
                 var ak = k
                 while ak < len(arg_is_ty) {
                     if !arg_is_ty[ak] {
-                        self.cur_eval_scopes = prev_ps_sc
+                        self.state.cur_eval_scopes = prev_ps_sc
                         return (false, 0, 0, sm)
                     }
                     rest.push(arg_sema_tys[ak])
@@ -588,12 +615,12 @@ impl CheckedUnit {
                 break
             }
             if k >= len(arg_is_ty) {
-                self.cur_eval_scopes = prev_ps_sc
+                self.state.cur_eval_scopes = prev_ps_sc
                 return (false, 0, 0, sm)
             }
             if arg_is_ty[k] {
                 if !st.is_type {
-                    self.cur_eval_scopes = prev_ps_sc
+                    self.state.cur_eval_scopes = prev_ps_sc
                     return (false, 0, 0, sm)
                 }
                 // Template-template parameter match (`_Op` against `arg_ttp_asts[k]`)
@@ -609,7 +636,7 @@ impl CheckedUnit {
                             k += 1
                             continue
                         }
-                        self.cur_eval_scopes = prev_ps_sc
+                        self.state.cur_eval_scopes = prev_ps_sc
                         return (false, 0, 0, sm)
                     }
                     // Non-deduced SFINAE alias / decltype pattern (`__void_t<_Op<_Args...>>`, `decltype((void)expr)`) -> Pass B!
@@ -621,8 +648,8 @@ impl CheckedUnit {
                     var match_pat_tid = st.type_id
                     if st_ty.kind == front.AstTypeKind.TemplateSpec {
                         let tqn = self.resolve_nested_tpl_name(st_ty.scopes, st_ty.tag_name)
-                        if self.template_aliases.contains_key(tqn)
-                            || self.template_aliases.contains_key(st_ty.tag_name) {
+                        if self.tpl.template_aliases.contains_key(tqn)
+                            || self.tpl.template_aliases.contains_key(st_ty.tag_name) {
                             let exp_pat = self.try_expand_alias_in_spec_pattern(st_ty)
                             if exp_pat >= 0 {
                                 match_pat_tid = exp_pat
@@ -635,21 +662,21 @@ impl CheckedUnit {
                     }
                     let (ok, sc) = self.match_type_pattern(match_pat_tid, arg_sema_tys[k], pst)
                     if !ok {
-                        self.cur_eval_scopes = prev_ps_sc
+                        self.state.cur_eval_scopes = prev_ps_sc
                         return (false, 0, 0, sm)
                     }
                     total_score += sc
                 } else {
                     let (ok, sc) = self.match_type_pattern(st.type_id, arg_sema_tys[k], pst)
                     if !ok {
-                        self.cur_eval_scopes = prev_ps_sc
+                        self.state.cur_eval_scopes = prev_ps_sc
                         return (false, 0, 0, sm)
                     }
                     total_score += sc
                 }
             } else {
                 if st.is_type {
-                    self.cur_eval_scopes = prev_ps_sc
+                    self.state.cur_eval_scopes = prev_ps_sc
                     return (false, 0, 0, sm)
                 }
                 let pe = self.unit.exprs[st.expr_id]
@@ -657,7 +684,7 @@ impl CheckedUnit {
                     match pst.deduced_vals.get(pe.text_val) {
                         Some(prev_v) => {
                             if prev_v != arg_vals[k] {
-                                self.cur_eval_scopes = prev_ps_sc
+                                self.state.cur_eval_scopes = prev_ps_sc
                                 return (false, 0, 0, sm)
                             }
                             total_score += 12
@@ -671,7 +698,7 @@ impl CheckedUnit {
                     match self.eval_const_int(st.expr_id, empty_c) {
                         Some(cv) if cv == arg_vals[k] => { total_score += 20 }
                         _ => {
-                            self.cur_eval_scopes = prev_ps_sc
+                            self.state.cur_eval_scopes = prev_ps_sc
                             return (false, 0, 0, sm)
                         }
                     }
@@ -679,7 +706,7 @@ impl CheckedUnit {
             }
             k += 1
         }
-        self.cur_eval_scopes = prev_ps_sc
+        self.state.cur_eval_scopes = prev_ps_sc
 
         // Populate `sm` from deduced type, template-template, non-type value, and pack bindings!
         ti = 0
@@ -742,41 +769,41 @@ impl CheckedUnit {
         }
         // Pass B: Verify deferred SFINAE alias patterns (`__void_t<_Op<_Args...>>`, `enable_if_t<...>`)
         if len(deferred_ks) > 0 {
-            let prev_db_sc = self.cur_eval_scopes
-            let prev_db_pr = self.in_sfinae_probe
-            let prev_db_fl = self.sfinae_failed
-            if len(cand.scopes) > 0 { self.cur_eval_scopes = cand.scopes }
-            self.in_sfinae_probe = true
-            self.sfinae_failed = false
+            let prev_db_sc = self.state.cur_eval_scopes
+            let prev_db_pr = self.tpl.in_sfinae_probe
+            let prev_db_fl = self.tpl.sfinae_failed
+            if len(cand.scopes) > 0 { self.state.cur_eval_scopes = cand.scopes }
+            self.tpl.in_sfinae_probe = true
+            self.tpl.sfinae_failed = false
             var di2 = 0
             while di2 < len(deferred_ks) {
                 let dk = deferred_ks[di2]
                 let sub_pat = self.subst_ast_type(cand.spec_targs[dk].type_id, sm)
                 let conc_pat = self.resolve_ast_type(sub_pat)
-                if self.sfinae_failed || !self.types_equal_unqual(conc_pat, arg_sema_tys[dk]) {
-                    self.in_sfinae_probe = prev_db_pr
-                    self.sfinae_failed = prev_db_fl
-                    self.cur_eval_scopes = prev_db_sc
+                if self.tpl.sfinae_failed || !self.types_equal_unqual(conc_pat, arg_sema_tys[dk]) {
+                    self.tpl.in_sfinae_probe = prev_db_pr
+                    self.tpl.sfinae_failed = prev_db_fl
+                    self.state.cur_eval_scopes = prev_db_sc
                     return (false, 0, 0, sm)
                 }
                 total_score += 20
                 di2 += 1
             }
-            self.in_sfinae_probe = prev_db_pr
-            self.sfinae_failed = prev_db_fl
-            self.cur_eval_scopes = prev_db_sc
+            self.tpl.in_sfinae_probe = prev_db_pr
+            self.tpl.sfinae_failed = prev_db_fl
+            self.state.cur_eval_scopes = prev_db_sc
         }
         // Check C++20 concept / requires constraints on class partial specialization under SFINAE + cand.scopes!
-        let prev_cp_sc = self.cur_eval_scopes
-        let prev_cp_pr = self.in_sfinae_probe
-        let prev_cp_fl = self.sfinae_failed
-        if len(cand.scopes) > 0 { self.cur_eval_scopes = cand.scopes }
-        self.in_sfinae_probe = true
-        self.sfinae_failed = false
+        let prev_cp_sc = self.state.cur_eval_scopes
+        let prev_cp_pr = self.tpl.in_sfinae_probe
+        let prev_cp_fl = self.tpl.sfinae_failed
+        if len(cand.scopes) > 0 { self.state.cur_eval_scopes = cand.scopes }
+        self.tpl.in_sfinae_probe = true
+        self.tpl.sfinae_failed = false
         let (csat, cspec) = self.check_template_constraints(cand, sm)
-        self.in_sfinae_probe = prev_cp_pr
-        self.sfinae_failed = prev_cp_fl
-        self.cur_eval_scopes = prev_cp_sc
+        self.tpl.in_sfinae_probe = prev_cp_pr
+        self.tpl.sfinae_failed = prev_cp_fl
+        self.state.cur_eval_scopes = prev_cp_sc
         if !csat { return (false, 0, 0, sm) }
         (true, total_score, cspec, sm)
     }
@@ -807,14 +834,14 @@ impl CheckedUnit {
             }
             let ct = self.type_of(cur)
             var scs List[Text] = []
-            if ct.rec_id >= 0 && ct.rec_id < len(self.records) {
-                let r_adl = self.records[ct.rec_id]
+            if ct.rec_id >= 0 && ct.rec_id < len(self.syms.records) {
+                let r_adl = self.syms.records[ct.rec_id]
                 scs = r_adl.scopes
                 var bi_adl = 0
                 while bi_adl < len(r_adl.bases) {
                     let brid = r_adl.bases[bi_adl].base_rec_id
-                    if brid >= 0 && brid < len(self.records) {
-                        let bscs = self.records[brid].scopes
+                    if brid >= 0 && brid < len(self.syms.records) {
+                        let bscs = self.syms.records[brid].scopes
                         if len(bscs) > 0 {
                             let bkey = join_scopes(bscs, "")
                             if !seen.contains(bkey) {
@@ -825,14 +852,33 @@ impl CheckedUnit {
                     }
                     bi_adl += 1
                 }
-            } else if ct.enum_id >= 0 && ct.enum_id < len(self.enums) {
-                scs = self.enums[ct.enum_id].scopes
+            } else if ct.enum_id >= 0 && ct.enum_id < len(self.syms.enums) {
+                scs = self.syms.enums[ct.enum_id].scopes
             }
             if len(scs) > 0 {
                 let key = join_scopes(scs, "")
                 if !seen.contains(key) {
                     seen.insert(key)
                     out.push(scs)
+                }
+                // ISO C++ [basic.lookup.argdep]/2: if nested inside a class (`ns::Outer::Inner`),
+                // also associate the innermost enclosing namespace (`ns`)!
+                var sl = len(scs) - 1
+                while sl > 0 {
+                    var pref List[Text] = []
+                    var si = 0
+                    while si < sl {
+                        pref.push(scs[si])
+                        si += 1
+                    }
+                    let pk = join_scopes(pref, "")
+                    if !seen.contains(pk) && self.syms.rec_by_name.contains_key(join_scopes(pref, scs[sl])) {
+                        seen.insert(pk)
+                        out.push(pref)
+                    } else {
+                        break
+                    }
+                    sl -= 1
                 }
             }
             i += 1
@@ -851,7 +897,7 @@ impl CheckedUnit {
         var ni = 0
         while ni < len(nss) {
             let qn = join_scopes(nss[ni], name)
-            match self.fn_overloads.get(qn) {
+            match self.syms.fn_overloads.get(qn) {
                 Some(lst) => {
                     var i = 0
                     while i < len(lst) {
@@ -873,7 +919,7 @@ impl CheckedUnit {
         var ni = 0
         while ni < len(nss) {
             let qn = join_scopes(nss[ni], name)
-            match self.template_funcs.get(qn) {
+            match self.tpl.template_funcs.get(qn) {
                 Some(lst) => {
                     var i = 0
                     while i < len(lst) {
@@ -1057,18 +1103,18 @@ impl CheckedUnit {
                 )
             }
             if !pat.tag_name.is_empty() && tp_names.contains(pat.tag_name) && !deduced.contains_key(pat.tag_name)
-                && arg_t.rec_id >= 0 && arg_t.rec_id < len(self.records)
+                && arg_t.rec_id >= 0 && arg_t.rec_id < len(self.syms.records)
             {
                 deduced.set(pat.tag_name, self.make_record_sema_type(arg_t.rec_id))
             }
             return
         }
-        if pat.kind == front.AstTypeKind.TemplateSpec && arg_t.rec_id >= 0 && arg_t.rec_id < len(self.records) {
+        if pat.kind == front.AstTypeKind.TemplateSpec && arg_t.rec_id >= 0 && arg_t.rec_id < len(self.syms.records) {
             let match_rid = self.find_matching_base_tpl_rec_id(arg_t.rec_id, pat.tag_name, len(pat.template_args), 0)
             let is_same = if match_rid == arg_t.rec_id { 1 } else { 0 }
             let is_base = if match_rid >= 0 && match_rid != arg_t.rec_id { 1 } else { 0 }
             if spec.derived_to_base_tpl_deduct_ok(is_same, is_base) == 1 && match_rid >= 0 {
-                let arec = self.records[match_rid]
+                let arec = self.syms.records[match_rid]
                 var tk = 0
                 while tk < len(pat.template_args) && tk < len(arec.orig_tpl_arg_tys) {
                     if pat.template_args[tk].is_type {
@@ -1115,7 +1161,7 @@ impl CheckedUnit {
         arg_xvals List[Bool]
     ) (Bool, Int, SubstMap, List[Text]) {
         var sm = SubstMap.empty(); var key_codes List[Text] = []
-        if self.template_depth.raw() >= MAX_TEMPLATE_DEPTH { return (false, 999999, sm, key_codes) }
+        if self.tpl.template_depth.raw() >= MAX_TEMPLATE_DEPTH { return (false, 999999, sm, key_codes) }
         var has_pack = false
         var fixed_params = 0
         var min_req_params = 0
@@ -1133,7 +1179,7 @@ impl CheckedUnit {
         if (!has_pack && (n_args < min_req_params || n_args > fixed_params)) || (has_pack && n_args < min_req_params) {
             return (false, 999999, sm, key_codes)
         }
-        self.template_depth = TemplateDepth.from(self.template_depth.raw() + 1)
+        self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() + 1)
 
         var tp_names = collections.Set[Text].new()
         var val_tp_names = collections.Set[Text].new()
@@ -1151,20 +1197,22 @@ impl CheckedUnit {
             tpi += 1
         }
 
-        let prev_probe = self.in_sfinae_probe
-        let prev_fail = self.sfinae_failed
-        let prev_ev_sc = self.cur_eval_scopes
-        let prev_pr_orid = self.cur_owner_rec_id
+        let prev_probe = self.tpl.in_sfinae_probe
+        let prev_fail = self.tpl.sfinae_failed
+        let prev_ev_sc = self.state.cur_eval_scopes
+        let prev_pr_orid = self.state.cur_owner_rec_id
         let fr_orid = self.friend_tpl_owner_rec_id(prim)
-        if fr_orid >= 0 { self.cur_owner_rec_id = RecordId.from(fr_orid) }
-        if len(prim.scopes) > 0 { self.cur_eval_scopes = prim.scopes }
-        self.in_sfinae_probe = true
-        self.sfinae_failed = false
+        if fr_orid >= 0 { self.state.cur_owner_rec_id = RecordId.from(fr_orid) }
+        if len(prim.scopes) > 0 { self.state.cur_eval_scopes = prim.scopes }
+        self.tpl.in_sfinae_probe = true
+        self.tpl.sfinae_failed = false
 
-        // 1. Bind explicit template arguments first (including explicit variadic type packs!)
+        // 1. Bind explicit template arguments first (including explicit variadic type packs & unnamed params!)
         var deduced_tys = collections.Map[Text, Int].new()
         var deduced_vals = collections.Map[Text, Int].new()
         var nttp_codes = collections.Map[Text, Text].new()
+        var explicit_ty_pos = collections.Map[Int, Int].new()
+        var explicit_nttp_pos = collections.Map[Int, Text].new()
         var pack_sema_tys List[Int] = []
         let empty_c = collections.Map[Text, Int].new()
         var ei = 0
@@ -1182,12 +1230,14 @@ impl CheckedUnit {
             }
             if tp.is_type && explicit_targs[ei].is_type {
                 let st = self.resolve_ast_type(explicit_targs[ei].type_id)
+                explicit_ty_pos.set(ei, st)
                 if !tp.name.is_empty() { deduced_tys.set(tp.name, st) }
             } else if !tp.is_type && !explicit_targs[ei].is_type {
                 let (kc, _, _) = self.bind_nontype_template_arg(tp, explicit_targs[ei].expr_id, empty_c, sm)
+                explicit_nttp_pos.set(ei, kc)
                 if !tp.name.is_empty() { nttp_codes.set(tp.name, kc) }
             } else {
-                self.sfinae_failed = true
+                self.tpl.sfinae_failed = true
                 break
             }
             ei += 1
@@ -1267,29 +1317,33 @@ impl CheckedUnit {
                 }
                 sm.pack_ast_tys = pk_asts
             } else if tp.is_type {
-                var st = self.ty_int
-                if !tp.name.is_empty() && deduced_tys.contains_key(tp.name) {
-                    st = deduced_tys.get(tp.name).unwrap_or(self.ty_int)
+                var st = self.tys.ty_int
+                if explicit_ty_pos.contains_key(tpi) {
+                    st = explicit_ty_pos.get(tpi).unwrap_or(self.tys.ty_int)
+                } else if !tp.name.is_empty() && deduced_tys.contains_key(tp.name) {
+                    st = deduced_tys.get(tp.name).unwrap_or(self.tys.ty_int)
                 } else if tp.default_ty >= 0 {
                     let sub_def = self.subst_ast_type(tp.default_ty, sm)
                     st = self.resolve_ast_type(sub_def)
                 } else {
                     // Template type parameter neither explicitly supplied, deduced, nor defaulted -> nonviable (P1-07)!
-                    self.sfinae_failed = true
+                    self.tpl.sfinae_failed = true
                     break
                 }
-                if self.sfinae_failed { break }
+                if self.tpl.sfinae_failed { break }
                 if !tp.name.is_empty() {
                     sm.type_map.set(tp.name, self.sema_type_to_ast_type(st))
-                    key_codes.push(self.mangle_tpl_type_arg(st))
                 }
+                key_codes.push(self.mangle_tpl_type_arg(st))
             } else {
                 if tp.non_type_ty >= 0 {
                     let sub_nt = self.subst_ast_type(tp.non_type_ty, sm)
                     discard self.resolve_ast_type(sub_nt)
-                    if self.sfinae_failed { break }
+                    if self.tpl.sfinae_failed { break }
                 }
-                if !tp.name.is_empty() && nttp_codes.contains_key(tp.name) {
+                if explicit_nttp_pos.contains_key(tpi) {
+                    key_codes.push(explicit_nttp_pos.get(tpi).unwrap_or("Li0E"))
+                } else if !tp.name.is_empty() && nttp_codes.contains_key(tp.name) {
                     key_codes.push(nttp_codes.get(tp.name).unwrap_or("Li0E"))
                 } else {
                     var cv = 0
@@ -1301,7 +1355,7 @@ impl CheckedUnit {
                         let sub_e = self.subst_ast_expr(tp.default_expr, sm)
                         cv = self.eval_const_int(sub_e, empty_c).unwrap_or(0)
                     } else {
-                        self.sfinae_failed = true
+                        self.tpl.sfinae_failed = true
                         break
                     }
                     if !tp.name.is_empty() {
@@ -1315,10 +1369,10 @@ impl CheckedUnit {
 
         // 3.5. Check C++20 concepts & `requires`-clauses (fails SFINAE if unsatisfied; rewards higher specificity!)
         var concept_bonus = 0
-        if !self.sfinae_failed {
+        if !self.tpl.sfinae_failed {
             let (csat, cspec) = self.check_template_constraints(prim, sm)
             if !csat {
-                self.sfinae_failed = true
+                self.tpl.sfinae_failed = true
             } else {
                 concept_bonus = cspec * 50
             }
@@ -1328,42 +1382,42 @@ impl CheckedUnit {
         var score = (if has_pack { 100 + (n_args - fixed_params) * 5 } else { 0 }) - concept_bonus
         var p_names List[Text] = []
         var p_tys List[Int] = []
-        if !self.sfinae_failed {
+        if !self.tpl.sfinae_failed {
             pi = 0
             while pi < len(prim.params) && pi < len(arg_tys) {
                 if prim.params[pi].is_pack { break }
                 let sub_pt = self.subst_ast_type(prim.params[pi].type_id, sm)
                 let conc_pt = self.resolve_ast_type(sub_pt)
-                if self.sfinae_failed { break }
+                if self.tpl.sfinae_failed { break }
                 p_names.push(prim.params[pi].name); p_tys.push(conc_pt)
                 let lv = if pi < len(arg_lvals) { arg_lvals[pi] } else { false }
                 let xv = if pi < len(arg_xvals) { arg_xvals[pi] } else { false }
                 let r = self.rank_arg_conversion(conc_pt, arg_tys[pi], lv, xv)
                 if r < 0 {
-                    self.sfinae_failed = true
+                    self.tpl.sfinae_failed = true
                     break
                 }
                 score += r * 10
                 pi += 1
             }
         }
-        if !self.sfinae_failed {
+        if !self.tpl.sfinae_failed {
             self.probe_tpl_ret_ty_with_params(prim.type_id, sm, p_names, p_tys, prim.scopes)
         }
 
-        let ok = !self.sfinae_failed
-        self.cur_eval_scopes = prev_ev_sc
-        self.cur_owner_rec_id = prev_pr_orid
-        self.in_sfinae_probe = prev_probe
-        self.sfinae_failed = prev_fail
-        self.template_depth = TemplateDepth.from(self.template_depth.raw() - 1)
+        let ok = !self.tpl.sfinae_failed
+        self.state.cur_eval_scopes = prev_ev_sc
+        self.state.cur_owner_rec_id = prev_pr_orid
+        self.tpl.in_sfinae_probe = prev_probe
+        self.tpl.sfinae_failed = prev_fail
+        self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() - 1)
         (ok, score, sm, key_codes)
     }
 
     pure fn find_method_by_mangled(self, sym Text) Int {
         var i = 0
-        while i < len(self.funcs) {
-            if self.funcs[i].mangled_name == sym {
+        while i < len(self.syms.funcs) {
+            if self.syms.funcs[i].mangled_name == sym {
                 return i
             }
             i += 1

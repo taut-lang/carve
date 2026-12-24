@@ -115,6 +115,7 @@ record LowerCtx {
     coro                 CoroLowerState
 }
 
+@deny(wildcard_match)
 pure fn scalar_ir_ty(cu sema.CheckedUnit, ty_id Int) IrTy {
     let t = cu.type_of(ty_id)
     match t.kind {
@@ -130,7 +131,10 @@ pure fn scalar_ir_ty(cu sema.CheckedUnit, ty_id Int) IrTy {
         sema.SemaTypeKind.Enum => if t.size <= 4 { IrTy.I32 } else { IrTy.I64 }
         sema.SemaTypeKind.Bool | sema.SemaTypeKind.Char | sema.SemaTypeKind.SChar
             | sema.SemaTypeKind.UChar | sema.SemaTypeKind.Short | sema.SemaTypeKind.UShort => IrTy.I32
-        _ => IrTy.I64
+        sema.SemaTypeKind.Char8 | sema.SemaTypeKind.LLong | sema.SemaTypeKind.ULLong
+            | sema.SemaTypeKind.BitInt | sema.SemaTypeKind.Func | sema.SemaTypeKind.Struct
+            | sema.SemaTypeKind.Union | sema.SemaTypeKind.MemberPtr
+            | sema.SemaTypeKind.ComplexFloat | sema.SemaTypeKind.ComplexDouble => IrTy.I64
     }
 }
 
@@ -323,8 +327,8 @@ impl LowerCtx {
             self.defined_syms.insert(self.mod.globals[self.defined_globs_synced].name)
             self.defined_globs_synced += 1
         }
-        while self.defined_cu_fns_sync < len(self.cu.funcs) {
-            let sf = self.cu.funcs[self.defined_cu_fns_sync]
+        while self.defined_cu_fns_sync < len(self.cu.syms.funcs) {
+            let sf = self.cu.syms.funcs[self.defined_cu_fns_sync]
             if sf.has_body { self.defined_syms.insert(sf.mangled_name) }
             self.defined_cu_fns_sync += 1
         }
@@ -342,8 +346,8 @@ impl LowerCtx {
             i += 1
         }
         i = self.defined_cu_fns_sync
-        while i < len(self.cu.funcs) {
-            if self.cu.funcs[i].mangled_name == sym && self.cu.funcs[i].has_body { return true }
+        while i < len(self.cu.syms.funcs) {
+            if self.cu.syms.funcs[i].mangled_name == sym && self.cu.syms.funcs[i].has_body { return true }
             i += 1
         }
         i = self.defined_mod_fns_sync
@@ -428,7 +432,7 @@ impl LowerCtx {
         match s.kind {
             front.StmtKind.Empty | front.StmtKind.StaticAssert => {}
             front.StmtKind.UsingDir => {
-                if len(s.bind_names) > 0 { self.cu.using_namespaces.push(s.bind_names) }
+                if len(s.bind_names) > 0 { self.cu.syms.using_namespaces.push(s.bind_names) }
             }
             front.StmtKind.Expr => {
                 discard self.lower_full_expr(s.expr_a)
@@ -450,7 +454,7 @@ impl LowerCtx {
                         di += 1
                         continue
                     }
-                    let vty = self.cu.local_var_types.get(f"{stmt_id}:{di}").unwrap_or(self.cu.ty_int)
+                    let vty = self.cu.cxx.local_var_types.get(f"{stmt_id}:{di}").unwrap_or(self.cu.tys.ty_int)
                     let vt = self.cu.type_of(vty)
                     if vt.kind == sema.SemaTypeKind.Func {
                         di += 1
@@ -545,7 +549,7 @@ impl LowerCtx {
                         let is_nrvo_var = !self.coro.active && self.cur_sret_val >= 0 && !self.nrvo_var_name.is_empty()
                             && d.name == self.nrvo_var_name && len(self.local_scopes) == 2
                         let slot = if is_nrvo_var { self.cur_sret_val } else { self.coro_or_stack_var_slot(stmt_id, di, sz, al) }
-                        let bind_nm = self.cu.placeholder_names.get(f"{stmt_id}:{di}").unwrap_or(d.name)
+                        let bind_nm = self.cu.meta.placeholder_names.get(f"{stmt_id}:{di}").unwrap_or(d.name)
                         self.define_local(bind_nm, LocalSlot {
                                 addr_val = slot,
                                 type_id = vty,
@@ -554,7 +558,7 @@ impl LowerCtx {
                                 vla_size_val = -1,
                                 sym_name = "",
                         })
-                        let var_ctor = self.cu.stmt_var_ctor.get(f"{stmt_id}:{di}").unwrap_or(-1)
+                        let var_ctor = self.cu.cxx.stmt_var_ctor.get(f"{stmt_id}:{di}").unwrap_or(-1)
                         let init_temps = self.cu.opts.is_cxx && !self.coro.active && !self.in_call_temp_scope
                         let prev_td = len(self.raii_scopes)
                         if self.cu.is_ref(vty) && d.init_expr >= 0 {
@@ -565,7 +569,7 @@ impl LowerCtx {
                             }
                             let inner_ty = self.cu.strip_ref(vty)
                             let inner_t = self.cu.type_of(inner_ty)
-                            let arg_raw_ty = self.cu.strip_ref(self.cu.expr_types[d.init_expr])
+                            let arg_raw_ty = self.cu.strip_ref(self.cu.cxx.expr_types[d.init_expr])
                             let arg_t = self.cu.type_of(arg_raw_ty)
                             var ext_temp_addr = -1
                             var r_addr = if self.cu.is_xvalue_expr(d.init_expr) {
@@ -575,7 +579,7 @@ impl LowerCtx {
                                 self.lower_lval_addr(d.init_expr)
                             } else if self.cu.is_aggregate(arg_raw_ty) {
                                 let (av, _) = self.lower_expr(d.init_expr)
-                                if !self.cu.is_ref(self.cu.expr_types[d.init_expr]) {
+                                if !self.cu.is_ref(self.cu.cxx.expr_types[d.init_expr]) {
                                     ext_temp_addr = av
                                     self.register_local_raii(av, arg_raw_ty)
                                 }
@@ -611,11 +615,11 @@ impl LowerCtx {
                             // C++17 guaranteed copy elision for prvalue initialization `T x = f();` of same class!
                             var elided_prvalue = false
                             var elided_addr = -1
-                            if d.init_expr >= 0 && vt.rec_id >= 0 && vt.rec_id < len(self.cu.records) {
-                                let prec = self.cu.records[vt.rec_id]
+                            if d.init_expr >= 0 && vt.rec_id >= 0 && vt.rec_id < len(self.cu.syms.records) {
+                                let prec = self.cu.syms.records[vt.rec_id]
                                 let is_copy_or_move = var_ctor == prec.copy_ctor_id || var_ctor == prec.move_ctor_id
                                 let ie = self.cu.unit.exprs[d.init_expr]
-                                let init_ty = self.cu.expr_types[d.init_expr]
+                                let init_ty = self.cu.cxx.expr_types[d.init_expr]
                                 if is_copy_or_move && !self.cu.is_ref(init_ty)
                                     && self.cu.type_of(init_ty).rec_id == vt.rec_id
                                     && (ie.kind == front.ExprKind.Call || ie.kind == front.ExprKind.CompoundLit)
@@ -655,15 +659,19 @@ impl LowerCtx {
                                 self.pop_full_expr_temps_promote(prev_td, elided_addr, false)
                             }
                             self.register_local_raii_with_coro(stmt_id, di, slot, vty)
+                        } else if self.cu.cxx.stmt_var_conv_op.contains_key(f"{stmt_id}:{di}") && d.init_expr >= 0 {
+                            let var_conv = self.cu.cxx.stmt_var_conv_op.get(f"{stmt_id}:{di}").unwrap_or(-1)
+                            self.lower_var_conv_op_init(slot, vty, sz, var_conv, d.init_expr)
+                            self.register_local_raii_with_coro(stmt_id, di, slot, vty)
                         } else if self.lower_cxx_array_construct_and_register(slot, vty, d.init_expr, true) {
                             // Automatic C++ object array (`X a[2];`, `X m[2][3];`) constructed + RAII-registered (`P0-12`)!
                         } else {
                             if d.init_expr >= 0 {
                                 if d.is_constexpr && !self.cu.is_aggregate(vty)
-                                    && self.cu.expr_meta_int.contains_key(d.init_expr) {
-                                    let cv = self.cu.expr_meta_int.get(d.init_expr).unwrap_or(0)
+                                    && self.cu.meta.expr_meta_int.contains_key(d.init_expr) {
+                                    let cv = self.cu.meta.expr_meta_int.get(d.init_expr).unwrap_or(0)
                                     let cv_id = self.const_i64(cv)
-                                    self.store_ty(slot, cv_id, self.cu.ty_llong, vty)
+                                    self.store_ty(slot, cv_id, self.cu.tys.ty_llong, vty)
                                 } else {
                                     if init_temps {
                                         self.raii_scopes.push([])
@@ -673,8 +681,8 @@ impl LowerCtx {
                                     let ie_n = self.cu.unit.exprs[d.init_expr]
                                     if self.cu.opts.is_cxx && self.cu.is_aggregate(vty)
                                         && (ie_n.kind == front.ExprKind.Call || ie_n.kind == front.ExprKind.CompoundLit)
-                                        && !self.cu.is_ref(self.cu.expr_types[d.init_expr])
-                                        && self.cu.type_of(self.cu.expr_types[d.init_expr]).rec_id == vt.rec_id
+                                        && !self.cu.is_ref(self.cu.cxx.expr_types[d.init_expr])
+                                        && self.cu.type_of(self.cu.cxx.expr_types[d.init_expr]).rec_id == vt.rec_id
                                     {
                                         self.sret_target_slot = slot
                                         self.sret_target_ty = vty
@@ -724,12 +732,10 @@ impl LowerCtx {
                 }
             }
             front.StmtKind.If => {
-                let (cv, ct) = self.lower_full_expr(s.expr_a)
-                let cond = self.lower_to_bool_i64(cv, ct)
                 let then_bb = self.cur_f.add_block()
                 let else_bb = if s.stmt_b >= 0 { self.cur_f.add_block() } else { -1 }
                 let end_bb = self.cur_f.add_block()
-                self.br(cond, then_bb, if else_bb >= 0 { else_bb } else { end_bb })
+                self.lower_cond_branch(s.expr_a, then_bb, if else_bb >= 0 { else_bb } else { end_bb })
 
                 self.cur_bb = then_bb
                 self.lower_stmt(s.stmt_a)
@@ -749,9 +755,7 @@ impl LowerCtx {
                 self.jmp(cond_bb)
 
                 self.cur_bb = cond_bb
-                let (cv, ct) = self.lower_full_expr(s.expr_a)
-                let cond_b = self.lower_to_bool_i64(cv, ct)
-                self.br(cond_b, body_bb, end_bb)
+                self.lower_cond_branch(s.expr_a, body_bb, end_bb)
 
                 self.break_stack.push(end_bb)
                 self.break_scope_depths.push(len(self.raii_scopes))
@@ -786,9 +790,7 @@ impl LowerCtx {
                 discard self.cont_scope_depths.pop()
 
                 self.cur_bb = cond_bb
-                let (cv, ct) = self.lower_full_expr(s.expr_a)
-                let cond_b = self.lower_to_bool_i64(cv, ct)
-                self.br(cond_b, body_bb, end_bb)
+                self.lower_cond_branch(s.expr_a, body_bb, end_bb)
 
                 self.cur_bb = end_bb
             }
@@ -805,9 +807,7 @@ impl LowerCtx {
 
                 self.cur_bb = cond_bb
                 if s.expr_b >= 0 {
-                    let (cv, ct) = self.lower_full_expr(s.expr_b)
-                    let cond_b = self.lower_to_bool_i64(cv, ct)
-                    self.br(cond_b, body_bb, end_bb)
+                    self.lower_cond_branch(s.expr_b, body_bb, end_bb)
                 } else {
                     self.jmp(body_bb)
                 }
@@ -833,7 +833,7 @@ impl LowerCtx {
             }
             front.StmtKind.Switch => {
                 let (sv, st) = self.lower_full_expr(s.expr_a)
-                let sval = self.lower_coerce(sv, st, self.cu.ty_llong)
+                let sval = self.lower_coerce(sv, st, self.cu.tys.ty_llong)
                 let end_bb = self.cur_f.add_block()
                 var sw = SwitchCtx {
                     case_bbs = collections.Map[Int, Int].new(),
@@ -951,7 +951,7 @@ impl LowerCtx {
             }
             front.StmtKind.TryCatch => self.lower_cxx_try_catch(stmt_id)
             front.StmtKind.IfConstexpr => {
-                let taken = self.cu.if_constexpr_taken.get(stmt_id).unwrap_or(0)
+                let taken = self.cu.cxx.if_constexpr_taken.get(stmt_id).unwrap_or(0)
                 if taken != 0 {
                     self.lower_stmt(s.stmt_a)
                 } else if s.stmt_b >= 0 {
@@ -964,7 +964,7 @@ impl LowerCtx {
             front.StmtKind.CoReturn => self.lower_coro_co_return(s.expr_a)
             front.StmtKind.IfConsteval => self.lower_cxx23_if_consteval(s)
             front.StmtKind.Assume => self.lower_cxx23_assume_stmt(s.expr_a)
-            front.StmtKind.ContractAssert => self.lower_cxx26_contract_check(s.expr_a, false, "", -1, self.cu.ty_void)
+            front.StmtKind.ContractAssert => self.lower_cxx26_contract_check(s.expr_a, false, "", -1, self.cu.tys.ty_void)
             front.StmtKind.TemplateFor => self.lower_cxx26_template_for(stmt_id)
         }
     }
@@ -1010,7 +1010,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         cur_sret_val = -1,
         cur_va_ptr = -1,
         cur_param1_slot = -1,
-        cur_ret_ty = cu.ty_void,
+        cur_ret_ty = cu.tys.ty_void,
         cur_rec_id = -1,
         cur_fn_scopes = [],
         local_scopes = [],
@@ -1048,8 +1048,8 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
 
     // 1. Pre-compute C-ABI signatures for every function & detect hosted stdio usage
     var fi = 0
-    while fi < len(lc.cu.funcs) {
-        let sf = lc.cu.funcs[fi]
+    while fi < len(lc.cu.syms.funcs) {
+        let sf = lc.cu.syms.funcs[fi]
         let abi = lc.compute_fn_abi(sf)
         if abi.uses_cabi_attrs {
             lc.cabi_fn_syms.insert(sf.mangled_name)
@@ -1068,6 +1068,9 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
                 var ef = IrFunc.new_extern(sf.mangled_name, abi.param_tys, abi.ret_tys, fpc)
                 ef.param_attrs = abi.param_attrs
                 ef.is_stdcall = sf.is_stdcall
+                if sf.mangled_name.match("setjmp" | "_setjmp" | "__sigsetjmp" | "sigsetjmp" | "_setjmpex") {
+                    ef.is_returns_twice = true
+                }
                 lc.mod.externs.push(ef)
             }
         }
@@ -1076,8 +1079,8 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
 
     // 2. Serialize all global variables into `.rodata` / `.data` / `.bss` / `.tls`
     var gi = 0
-    while gi < len(lc.cu.globals) {
-        let g = lc.cu.globals[gi]
+    while gi < len(lc.cu.syms.globals) {
+        let g = lc.cu.syms.globals[gi]
         if g.is_extern && g.init_expr < 0 {
             // Pure `extern` global declaration (defined in another TU or host dylib!)
             if lc.cu.opts.target.is_windows {
@@ -1171,10 +1174,10 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
 
     // 3. Lower every defined function body (incl. synthesized ctors/dtors & multiple-inheritance thunks!)
     fi = 0
-    while fi < len(lc.cu.funcs) {
-        let sf = lc.cu.funcs[fi]
+    while fi < len(lc.cu.syms.funcs) {
+        let sf = lc.cu.syms.funcs[fi]
         if sf.is_deleted || sf.is_pure_virtual
-            || (lc.cu.lazy_class_tpl_methods.contains(fi) && !lc.cu.odr_used_tpl_methods.contains(fi))
+            || (lc.cu.tpl.lazy_class_tpl_methods.contains(fi) && !lc.cu.tpl.odr_used_tpl_methods.contains(fi))
         {
             fi += 1
             continue
@@ -1191,7 +1194,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             fi += 1
             continue
         }
-        match lc.cu.coro_promise_by_fid.get(fi) {
+        match lc.cu.cxx.coro_promise_by_fid.get(fi) {
             Some(p_ty) => {
                 lc.lower_coroutine_function(fi, p_ty)
                 fi += 1
@@ -1204,6 +1207,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         let emit_fn_name = if !abi.internal_va_sym.is_empty() { abi.internal_va_sym } else { sf.mangled_name }
         lc.cur_f = IrFunc.new_def(emit_fn_name, abi.param_tys, abi.ret_tys)
         lc.cur_f.param_attrs = abi.param_attrs
+        lc.apply_fn_param_alias_meta(sf, abi)
         // ISO C99 bare `inline` & GNU/SDK `extern __inline` (e.g. macOS `__header_always_inline __sputc`)
         // use local/weak linkage so shared system headers never clash across TUs; in single-TU standalone
         // executables, C++ inline/template functions also use `local` linkage so Kova Wave 16 can inline them!
@@ -1212,8 +1216,8 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             && !lc.cu.opts.shared_lib
         let is_lambda_fn = sf.mangled_name.contains("__carve_lambda_")
         let is_tpl_mem_fn = lc.cu.opts.is_cxx && sf.owner_rec_id >= 0
-            && sf.owner_rec_id < len(lc.cu.records)
-            && !lc.cu.records[sf.owner_rec_id].orig_tpl_name.is_empty()
+            && sf.owner_rec_id < len(lc.cu.syms.records)
+            && !lc.cu.syms.records[sf.owner_rec_id].orig_tpl_name.is_empty()
         let hdr_inline = (sf.is_inline || is_tpl_mem_fn) && !sf.is_static && sf.mangled_name != "main"
         let c_extern_inline = !lc.cu.opts.is_cxx && sf.is_inline && sf.is_extern && sf.mangled_name != "main"
         lc.cur_f.is_local = !abi.internal_va_sym.is_empty() || sf.is_static || c_extern_inline
@@ -1235,8 +1239,8 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         lc.cur_ret_ty = sf.ret_type
         lc.cur_rec_id = sf.owner_rec_id
         lc.cur_fn_scopes = sf.scopes
-        lc.cu.cur_owner_rec_id = if sf.owner_rec_id >= 0 { sema.RecordId.from(sf.owner_rec_id) } else { sema.NO_RECORD }
-        lc.cu.cur_eval_scopes = sf.scopes
+        lc.cu.state.cur_owner_rec_id = if sf.owner_rec_id >= 0 { sema.RecordId.from(sf.owner_rec_id) } else { sema.NO_RECORD }
+        lc.cu.state.cur_eval_scopes = sf.scopes
         lc.local_scopes = []
         lc.vla_scopes = []
         lc.vla_dim_vals = collections.Map[Int, Int].new()
@@ -1377,17 +1381,17 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             }
         }
         lc.lower_cxx26_entry_pre_contracts(sf)
-        let saved_uns = len(lc.cu.using_namespaces)
+        let saved_uns = len(lc.cu.syms.using_namespaces)
         if sf.body_stmt >= 0 {
             lc.prescan_labels(sf.body_stmt)
             lc.lower_stmt(sf.body_stmt)
         } else {
-            match lc.cu.default_cmp_methods.get(fi) {
+            match lc.cu.cxx.default_cmp_methods.get(fi) {
                 Some(cm) => lc.lower_cxx20_defaulted_cmp_body(sf, cm)
                 None => lc.try_lower_defaulted_copy_move_assign(sf)
             }
         }
-        while len(lc.cu.using_namespaces) > saved_uns { discard lc.cu.using_namespaces.pop() }
+        while len(lc.cu.syms.using_namespaces) > saved_uns { discard lc.cu.syms.using_namespaces.pop() }
 
         // Ensure implicit return at fallthrough end of function (ISO C99/C++ `main` returns 0!)
         if !lc.cur_f.block_terminated(lc.cur_bb) {
@@ -1403,7 +1407,11 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         fi += 1
     }
 
-    // 4. Emit `@__carve_init_globals()` AFTER lowering all bodies so local `static` & compound-literal
+    // 4. Prune provably-nounwind C++ EH invokes & landing pads BEFORE RTTI/global init emission so
+    //    exception-free C++ programs using RAII (`std::vector`, etc.) avoid spurious `personality`/EH ABI!
+    lc.mod.prune_eh_nounwind()
+
+    // 5. Emit `@__carve_init_globals()` AFTER lowering all bodies so local `static` & compound-literal
     //    pointer relocations (including static `&&label` jump tables) are all initialized!
     lc.emit_global_reloc_init_fn()
     if lc.has_glob_init {

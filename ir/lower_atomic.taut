@@ -5,6 +5,8 @@
 //   - Full C11 `_Atomic` `seq_cst` loads, stores, `++`/`--`, and compound assignments across
 //     integers, pointers, `_Bool`, `float`, `double`, and 1/2/4/8B structs (fail-closed on >8B).
 
+import std.collections
+import spec
 import sema
 
 impl LowerCtx {
@@ -258,7 +260,7 @@ impl LowerCtx {
             var add = IrInst.new(0, IrOp.Add, IrTy.I64)
             add.a0 = old_v; add.a1 = self.const_i64(delta)
             let add_v = self.emit(add)
-            let new_v = self.lower_coerce(add_v, self.cu.ty_int, l_ty)
+            let new_v = self.lower_coerce(add_v, self.cu.tys.ty_int, l_ty)
             var cas = IrInst.new(0, IrOp.AtomicCas, IrTy.I64)
             cas.a0 = addr; cas.a1 = old_v; cas.args = [new_v]; cas.aux = 1
             cas.mem = MemQual.atomic_vol(lt.is_volatile, MemOrder.SeqCst, 1); cas.sw_vals = [0]
@@ -291,7 +293,7 @@ impl LowerCtx {
         var add = IrInst.new(0, IrOp.Add, IrTy.I64)
         add.a0 = old_v; add.a1 = self.const_i64(delta)
         let add_v = self.emit(add)
-        (self.lower_coerce(add_v, self.cu.ty_llong, l_ty), l_ty)
+        (self.lower_coerce(add_v, self.cu.tys.ty_llong, l_ty), l_ty)
     }
 
     /// C11 `_Atomic` implicit `seq_cst` compound assignment (`+=`, `-=`, `&=`, `|=`, CAS loop for others — `P0-10`).
@@ -402,6 +404,146 @@ impl LowerCtx {
         var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld.a0 = res_slot; ld.aux = 8
         (self.emit(ld), l_ty)
+    }
+
+    /// Lowers GCC/Clang pointer-based atomic builtins (`__atomic_load`, `__atomic_store`, `__atomic_exchange`,
+    /// `__atomic_compare_exchange`), lock-free size queries, and `__builtin_source_location`.
+    pub pure fn try_lower_gcc_ptr_atomic_builtin(
+        inout self,
+        name Text,
+        args List[Int]
+    ) Option[(Int, Int)] {
+        if (name == "__atomic_always_lock_free" || name == "__atomic_is_lock_free") && len(args) >= 1 {
+            let (sz_v, _) = self.lower_expr(args[0])
+            if len(args) >= 2 { discard self.lower_expr(args[1]) }
+            let empty_c = collections.Map[Text, Int].new()
+            match self.cu.eval_const_int(args[0], empty_c) {
+                Some(sz) if sz >= 0 && sz <= 65536 => {
+                    return Some((self.const_i64(spec.atomic_size_always_lock_free(sz)), self.cu.tys.ty_bool))
+                }
+                _ => {
+                    var c1 = IrInst.new(0, IrOp.CmpEq, IrTy.I64); c1.a0 = sz_v; c1.a1 = self.const_i64(1)
+                    var c2 = IrInst.new(0, IrOp.CmpEq, IrTy.I64); c2.a0 = sz_v; c2.a1 = self.const_i64(2)
+                    var c4 = IrInst.new(0, IrOp.CmpEq, IrTy.I64); c4.a0 = sz_v; c4.a1 = self.const_i64(4)
+                    var c8 = IrInst.new(0, IrOp.CmpEq, IrTy.I64); c8.a0 = sz_v; c8.a1 = self.const_i64(8)
+                    var o12 = IrInst.new(0, IrOp.BitOr, IrTy.I64); o12.a0 = self.emit(c1); o12.a1 = self.emit(c2)
+                    var o48 = IrInst.new(0, IrOp.BitOr, IrTy.I64); o48.a0 = self.emit(c4); o48.a1 = self.emit(c8)
+                    var oall = IrInst.new(0, IrOp.BitOr, IrTy.I64); oall.a0 = self.emit(o12); oall.a1 = self.emit(o48)
+                    return Some((self.emit(oall), self.cu.tys.ty_bool))
+                }
+            }
+        }
+        if name == "__builtin_source_location" {
+            return Some((self.const_i64(0), self.cu.tys.ty_void_ptr))
+        }
+        if name == "__atomic_load" && len(args) >= 2 {
+            let (ptr_v, ptr_t) = self.lower_expr(args[0])
+            let (dst_v, dst_t) = self.lower_expr(args[1])
+            let ord = self.eval_mem_order_arg(args, 2)
+            let (w, is_sgn, elem_ty) = self.pointee_width_signed(ptr_t)
+            let (_, _, dst_elem_ty) = self.pointee_width_signed(dst_t)
+            let et = self.cu.type_of(elem_ty)
+            if !et.size.match(1 | 2 | 4 | 8) {
+                self.mod.lower_errors.push(f"error[E_ATOMIC_UNSUPPORTED_SIZE]: __atomic_load of unsupported size {et.size}")
+                return Some((self.const_i64(0), self.cu.tys.ty_void))
+            }
+            var ins = IrInst.new(0, IrOp.AtomicLoad, IrTy.I64)
+            ins.a0 = ptr_v; ins.aux = w; ins.mem = MemQual.atomic_vol(et.is_volatile, ord, w)
+            ins.sw_vals = [if is_sgn && !self.cu.is_float(elem_ty) { 1 } else { 0 }]
+            let raw_v = self.emit(ins)
+            if self.cu.is_float(elem_ty) {
+                let fv = self.bits_to_f64(raw_v, w)
+                self.store_ty(dst_v, fv, elem_ty, dst_elem_ty)
+            } else {
+                var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+                st.a0 = dst_v; st.a1 = raw_v; st.aux = w
+                discard self.emit(st)
+            }
+            return Some((self.const_i64(0), self.cu.tys.ty_void))
+        }
+        if name == "__atomic_store" && len(args) >= 2 {
+            let (ptr_v, ptr_t) = self.lower_expr(args[0])
+            let (src_v, _) = self.lower_expr(args[1])
+            let ord = self.eval_mem_order_arg(args, 2)
+            let (w, _, elem_ty) = self.pointee_width_signed(ptr_t)
+            let et = self.cu.type_of(elem_ty)
+            if !et.size.match(1 | 2 | 4 | 8) {
+                self.mod.lower_errors.push(f"error[E_ATOMIC_UNSUPPORTED_SIZE]: __atomic_store of unsupported size {et.size}")
+                return Some((self.const_i64(0), self.cu.tys.ty_void))
+            }
+            var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ld.a0 = src_v; ld.aux = w; ld.int_val = 0
+            let raw_v = self.emit(ld)
+            var ins = IrInst.new(0, IrOp.AtomicStore, IrTy.Void)
+            ins.a0 = ptr_v; ins.a1 = raw_v; ins.aux = w; ins.mem = MemQual.atomic_vol(et.is_volatile, ord, w)
+            return Some((self.emit(ins), self.cu.tys.ty_void))
+        }
+        if name == "__atomic_exchange" && len(args) >= 3 {
+            let (ptr_v, ptr_t) = self.lower_expr(args[0])
+            let (src_v, _) = self.lower_expr(args[1])
+            let (dst_v, _) = self.lower_expr(args[2])
+            let ord = self.eval_mem_order_arg(args, 3)
+            let (w, is_sgn, elem_ty) = self.pointee_width_signed(ptr_t)
+            let et = self.cu.type_of(elem_ty)
+            if !et.size.match(1 | 2 | 4 | 8) {
+                self.mod.lower_errors.push(f"error[E_ATOMIC_UNSUPPORTED_SIZE]: __atomic_exchange of unsupported size {et.size}")
+                return Some((self.const_i64(0), self.cu.tys.ty_void))
+            }
+            var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ld.a0 = src_v; ld.aux = w; ld.int_val = 0
+            let raw_v = self.emit(ld)
+            var ins = IrInst.new(0, IrOp.AtomicXchg, IrTy.I64)
+            ins.a0 = ptr_v; ins.a1 = raw_v; ins.aux = w; ins.mem = MemQual.atomic_vol(et.is_volatile, ord, w)
+            ins.sw_vals = [if is_sgn && !self.cu.is_float(elem_ty) { 1 } else { 0 }]
+            let old_v = self.emit(ins)
+            var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st.a0 = dst_v; st.a1 = old_v; st.aux = w
+            discard self.emit(st)
+            return Some((self.const_i64(0), self.cu.tys.ty_void))
+        }
+        if name == "__atomic_compare_exchange" && len(args) >= 3 {
+            let (obj_v, obj_t) = self.lower_expr(args[0])
+            let (exp_ptr, _) = self.lower_expr(args[1])
+            let (des_ptr, _) = self.lower_expr(args[2])
+            let succ_ord = self.eval_mem_order_arg(args, 4)
+            let fail_ord = self.eval_mem_order_arg_opt(args, 5, MemOrder.Relaxed)
+            let ord = succ_ord.join_cas(fail_ord)
+            let (w, is_sgn, elem_ty) = self.pointee_width_signed(obj_t)
+            let et_vol = self.cu.type_of(elem_ty).is_volatile
+            var ld_e = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ld_e.a0 = exp_ptr; ld_e.aux = w; ld_e.int_val = if is_sgn { 1 } else { 0 }
+            let exp_val = self.emit(ld_e)
+            var ld_d = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ld_d.a0 = des_ptr; ld_d.aux = w; ld_d.int_val = if is_sgn { 1 } else { 0 }
+            let des_val = self.emit(ld_d)
+            var cas = IrInst.new(0, IrOp.AtomicCas, IrTy.I64)
+            cas.a0 = obj_v; cas.a1 = exp_val; cas.args = [des_val]; cas.aux = w
+            cas.mem = MemQual.atomic_vol(et_vol, ord, w)
+            cas.sw_vals = [if is_sgn { 1 } else { 0 }]
+            let got = self.emit(cas)
+            let c_exp = self.trunc_extend_i64(exp_val, w * 8, is_sgn)
+            let c_got = self.trunc_extend_i64(got, w * 8, is_sgn)
+            var eq = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
+            eq.a0 = c_got; eq.a1 = c_exp
+            let eq_v = self.emit(eq)
+            let res_slot = self.alloca(8, 8)
+            var st_r = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_r.a0 = res_slot; st_r.a1 = eq_v; st_r.aux = 8
+            discard self.emit(st_r)
+            let ok_bb = self.cur_f.add_block()
+            let fail_bb = self.cur_f.add_block()
+            self.br(eq_v, ok_bb, fail_bb)
+            self.cur_bb = fail_bb
+            var st_e = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_e.a0 = exp_ptr; st_e.a1 = got; st_e.aux = w
+            discard self.emit(st_e)
+            self.jmp(ok_bb)
+            self.cur_bb = ok_bb
+            var ld_r = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ld_r.a0 = res_slot; ld_r.aux = 8
+            return Some((self.emit(ld_r), self.cu.tys.ty_bool))
+        }
+        None
     }
 }
 

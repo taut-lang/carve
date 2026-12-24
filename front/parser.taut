@@ -18,6 +18,7 @@ record DeclStep {
     kind        DeclStepKind
     is_const    Bool
     is_volatile Bool
+    is_restrict Bool
     ref_qual    RefQual
     size_expr   Int       // Array size expr (-1 if unsized)
     params      List[ParamItem]
@@ -122,6 +123,7 @@ record Parser {
     concept_names               collections.Set[Text]
     ns_aliases            collections.Map[Text, List[Text]]
     in_template_args      Bool
+    in_requires_clause    Bool
     pack_stack            List[PackAlign]
     cur_pack              PackAlign
     scopes                List[Text]
@@ -130,6 +132,7 @@ record Parser {
     last_decl_spec_targs  List[TemplateArg]
     shr_split_undo        List[Int]
     fwd_tpl_defaults      collections.Map[Text, List[TemplateParam]]
+    typedef_base_class    collections.Map[Text, Text]
 }
 
 impl Parser {
@@ -302,6 +305,7 @@ impl Parser {
                 }
                 self.is_typedef_name(t.text)
             }
+            // @allow(wildcard_match: 150-variant TokKind predicate; non-type-specifier tokens return false)
             _ => false
         }
     }
@@ -584,7 +588,7 @@ impl Parser {
                     }
                     let already_has_base = custom_ty >= 0 || has_void || has_bool || has_char
                         || has_short || has_int || long_cnt > 0 || has_signed || has_unsigned
-                        || has_float || has_double
+                        || has_float || has_double || (has_auto && self.opts.cxx_auto_deduct)
                     if !already_has_base && self.opts.is_cxx && is_cxx_type_transform_builtin(t.text)
                         && self.peek_at(1).kind == TokKind.LParen {
                         custom_ty = self.parse_cxx_type_transform_type()
@@ -694,6 +698,7 @@ impl Parser {
                         break
                     }
                 }
+                // @allow(wildcard_match: 150-variant TokKind decl-specifier loop ends on any non-specifier token)
                 _ => { break }
             }
         }
@@ -797,6 +802,19 @@ impl Parser {
             spec_targs = self.parse_template_arg_list()
             is_spec = true
         }
+        var outer_owners List[Text] = []
+        while self.opts.is_cxx && !tag.is_empty() && self.match_tok(TokKind.ColonColon) {
+            outer_owners.push(tag)
+            if self.check(TokKind.Ident) {
+                tag = self.advance().text
+            }
+            spec_targs = []
+            is_spec = false
+            if self.check(TokKind.Lt) {
+                spec_targs = self.parse_template_arg_list()
+                is_spec = true
+            }
+        }
         // Check whether a body follows (accounting for optional attrs & class properties) WITHOUT consuming
         // declaration attributes on bodyless references like `struct S __attribute__((aligned(32))) obj;`!
         let la_after_attr = self.skip_attr_lookahead(0)
@@ -848,6 +866,12 @@ impl Parser {
 
         var decl_id = -1
         if has_body {
+            var ooi = 0
+            while ooi < len(outer_owners) {
+                self.push_out_of_line_owner_scope(outer_owners[ooi])
+                self.scopes.push(outer_owners[ooi])
+                ooi += 1
+            }
             decl_id = self.parse_record_body_impl(
                 kw,
                 tag,
@@ -858,15 +882,22 @@ impl Parser {
                 is_spec,
                 spec_targs
             )
+            ooi = 0
+            while ooi < len(outer_owners) {
+                discard self.scopes.pop()
+                self.pop_member_tpl_scope()
+                ooi += 1
+            }
         }
 
         var rt = AstType.simple(if is_union { AstTypeKind.UnionRef } else { AstTypeKind.StructRef })
         rt.tag_name = tag
+        if len(outer_owners) > 0 { rt.scopes = outer_owners }
         rt.decl_id = decl_id
         self.unit.add_type(rt)
     }
 
-    /// Parses `enum [class] [Name] [: UnderlyingType] [{ A = 1, B }]`.
+    /// Parses `enum [class] [attrs] [Name] [: UnderlyingType] [{ A = 1, B }]`.
     pure fn parse_enum_spec(inout self) Int {
         let kw = self.advance()
         var is_scoped = false
@@ -883,10 +914,13 @@ impl Parser {
                 )
             }
         }
+        var e_attrs = AttrInfo.new()
+        self.parse_attributes(e_attrs)
         var tag = ""
         if self.check(TokKind.Ident) {
             tag = self.advance().text
         }
+        self.parse_attributes(e_attrs)
         if tag.is_empty() {
             let ac = self.anon_counter.raw()
             tag = f"__anon_enum_{ac}"
@@ -1040,6 +1074,7 @@ impl Parser {
                             kind = DeclStepKind.MemberPtr,
                             is_const = ic,
                             is_volatile = iv,
+                            is_restrict = false,
                             ref_qual = RefQual.None,
                             size_expr = -1,
                             params = [],
@@ -1073,6 +1108,7 @@ impl Parser {
             }
             var ic = false
             var iv = false
+            var ir_r = false
             while true {
                 let qa_b = self.pos
                 var pqa = AttrInfo.new()
@@ -1088,6 +1124,7 @@ impl Parser {
                     let qt = self.advance()
                     if qt.kind == TokKind.KwConst { ic = true }
                     if qt.kind == TokKind.KwVolatile { iv = true }
+                    if qt.kind == TokKind.KwRestrict { ir_r = true }
                     continue
                 }
                 break
@@ -1096,6 +1133,7 @@ impl Parser {
                     kind = step_k,
                     is_const = ic,
                     is_volatile = iv,
+                    is_restrict = ir_r,
                     ref_qual = RefQual.None,
                     size_expr = -1,
                     params = [],
@@ -1108,6 +1146,7 @@ impl Parser {
                     kind = DeclStepKind.Pack,
                     is_const = false,
                     is_volatile = false,
+                    is_restrict = false,
                     ref_qual = RefQual.None,
                     size_expr = -1,
                     params = [],
@@ -1158,11 +1197,12 @@ impl Parser {
         while true {
             if self.check(TokKind.LBracket) && self.peek_at(1).kind != TokKind.LBracket {
                 discard self.advance()
-                // Skip C99 `[static const N]` qualifiers inside parameter array brackets
+                // Capture C99 `[static const restrict N]` qualifiers inside parameter array brackets
+                var arr_r = false
                 while self.check(TokKind.KwStatic) || self.check(TokKind.KwConst)
                     || self.check(TokKind.KwRestrict) || self.check(TokKind.KwVolatile)
                 {
-                    discard self.advance()
+                    if self.advance().kind == TokKind.KwRestrict { arr_r = true }
                 }
                 var sz_e = -1
                 if self.check(TokKind.Star) && self.peek_at(1).kind == TokKind.RBracket {
@@ -1175,6 +1215,7 @@ impl Parser {
                         kind = DeclStepKind.Array,
                         is_const = false,
                         is_volatile = false,
+                        is_restrict = arr_r,
                         ref_qual = RefQual.None,
                         size_expr = sz_e,
                         params = [],
@@ -1193,7 +1234,12 @@ impl Parser {
                 var fn_const = false
                 var fn_vol = false
                 var fn_rq = RefQual.None
-                let allow_fn_quals = self.opts.is_cxx && (len(inner_steps) > 0 || self.in_template_args)
+                let allow_fn_quals = spec.cxx_fn_type_allows_quals(
+                    if self.opts.is_cxx { 1 } else { 0 },
+                    if len(inner_steps) > 0 { 1 } else { 0 },
+                    if self.in_template_args { 1 } else { 0 },
+                    if out_name.is_empty() { 1 } else { 0 },
+                ) == 1
                 if allow_fn_quals {
                     while true {
                         if self.match_tok(TokKind.KwConst) {
@@ -1223,6 +1269,7 @@ impl Parser {
                         kind = DeclStepKind.Func,
                         is_const = fn_const,
                         is_volatile = fn_vol,
+                        is_restrict = false,
                         ref_qual = fn_rq,
                         size_expr = -1,
                         params = fps,
@@ -1263,64 +1310,6 @@ impl Parser {
         }
     }
 
-    pure fn looks_like_param_list_start(self) Bool {
-        // At `(`, decide if this starts a function parameter list `(void)`, `()`, `(int ...)` vs grouped declarator `(*fp)`
-        let s_off = self.skip_attr_lookahead(1)
-        let nx = self.peek_at(s_off)
-        if nx.kind == TokKind.RParen || nx.kind == TokKind.Ellipsis
-            || (self.opts.is_cxx && nx.kind == TokKind.KwThis && self.looks_like_deducing_this_next(s_off + 1))
-        {
-            return true
-        }
-        if nx.kind.match(TokKind.Star | TokKind.Amp | TokKind.LParen) {
-            return false
-        }
-        if self.opts.ms_extensions && nx.kind == TokKind.Ident
-            && nx.text.match("__cdecl" | "__stdcall" | "__fastcall")
-            && self.peek_at(s_off + 1).kind == TokKind.Star
-        {
-            return false
-        }
-        // Check if nx starts a type
-        match nx.kind {
-            TokKind.KwVoid | TokKind.KwBool | TokKind.KwChar | TokKind.KwShort | TokKind.KwInt
-                | TokKind.KwLong | TokKind.KwSigned | TokKind.KwUnsigned | TokKind.KwFloat
-                | TokKind.KwDouble | TokKind.KwComplex | TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass
-                | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict
-                | TokKind.KwAuto | TokKind.KwDecltype | TokKind.KwTypename => true
-            TokKind.ColonColon if self.opts.is_cxx => {
-                var off = s_off + 1
-                while self.peek_at(off).kind == TokKind.Ident && self.peek_at(off + 1).kind == TokKind.ColonColon {
-                    off += 2
-                }
-                self.peek_at(off).kind == TokKind.Ident && self.is_typedef_name(self.peek_at(off).text)
-            }
-            TokKind.Ident => {
-                if self.opts.is_cxx && self.peek_at(s_off + 1).kind == TokKind.ColonColon {
-                    var off = s_off
-                    while self.peek_at(off).kind == TokKind.Ident && self.peek_at(off + 1).kind == TokKind.ColonColon {
-                        off += 2
-                    }
-                    if self.peek_at(off).kind == TokKind.Star {
-                        return false // grouped member-pointer declarator `(Class::*fp)`!
-                    }
-                    if self.peek_at(off).kind == TokKind.Ident {
-                        let tnm = self.peek_at(off).text
-                        if self.is_typedef_name(tnm) || (self.opts.cxx_concepts && self.is_concept_name(tnm)) {
-                            return !self.looks_like_cxx_temp_ctor_after_type(off + 1)
-                        }
-                        return false
-                    }
-                }
-                if self.is_typedef_name(nx.text) || (self.opts.cxx_concepts && self.is_concept_name(nx.text)) {
-                    return !self.opts.is_cxx || !self.looks_like_cxx_temp_ctor_after_type(s_off + 1)
-                }
-                false
-            }
-            _ => false
-        }
-    }
-
     /// Parses a full declarator (named or abstract) around `base_type`.
     /// Returns `(name, resolved_type_id, fn_params, is_variadic, is_direct_func)`.
     pure fn parse_declarator(inout self, base_type Int) (Text, Int, List[ParamItem], Bool, Bool) {
@@ -1341,6 +1330,7 @@ impl Parser {
                 pt.inner = cur_ty
                 pt.is_const = st.is_const
                 pt.is_volatile = st.is_volatile
+                pt.is_restrict = st.is_restrict
                 cur_ty = self.unit.add_type(pt)
             } else if st.kind == DeclStepKind.Ref {
                 var rt = AstType.simple(AstTypeKind.Ref)
@@ -1359,6 +1349,7 @@ impl Parser {
             } else if st.kind == DeclStepKind.Array {
                 var at = AstType.simple(AstTypeKind.Array)
                 at.inner = cur_ty
+                at.is_restrict = st.is_restrict
                 at.expr_id = st.size_expr
                 cur_ty = self.unit.add_type(at)
             } else if st.kind == DeclStepKind.Func {

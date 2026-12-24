@@ -1,0 +1,501 @@
+// sema/cxx_nested_tpl.taut — In-Class & Out-of-Line Nested Class Template Instantiation
+// (Multi-Level Nesting, Partial Specializations & `static constexpr` Member Pre-Registration)
+//
+// Handles ISO C++ `[temp.mem.class]` nested class templates inside class templates to arbitrary
+// nesting depth (e.g. `std::chrono::duration::__no_overflow<R1, R2>::__mul<X, Y, Ovf>` with
+// partial specialization `__mul<X, Y, true>`) and pre-registration of `static constexpr` helper
+// methods (`std::chrono::hh_mm_ss::__width` / `__pow10`) before static-member/typedef evaluation.
+
+import std.collections
+import spec
+import front
+
+impl CheckedUnit {
+    /// Returns true if concrete method declaration `md_id` was already registered on record `rid`
+    /// (e.g. during `preregister_static_constexpr_methods`).
+    pub pure fn method_decl_already_registered(self, rid Int, md front.DeclNode, md_id Int) Bool {
+        match self.syms.method_overloads.get(f"{rid}:{md.name}") {
+            Some(mlst) => {
+                var i = 0
+                while i < len(mlst) {
+                    let fid = mlst[i]
+                    if fid >= 0 && fid < len(self.syms.funcs) && self.syms.funcs[fid].decl_id == md_id {
+                        return true
+                    }
+                    i += 1
+                }
+                false
+            }
+            None => false
+        }
+    }
+
+    /// Pre-registers non-template `static constexpr`/`consteval` helper methods of record `rid`
+    /// (e.g. `hh_mm_ss::__width` and `hh_mm_ss::__pow10`) after initial `member_typedefs` so
+    /// `static constexpr` data members and subsequent dependent `using` aliases can invoke them.
+    pub pure fn preregister_static_constexpr_methods(inout self, rid Int, d front.DeclNode) {
+        if !self.opts.is_cxx || len(d.method_decls) == 0 { return }
+        var mi = 0
+        while mi < len(d.method_decls) {
+            let md_id = d.method_decls[mi]
+            if md_id >= 0 && md_id < len(self.unit.decls) {
+                let md = self.unit.decls[md_id]
+                if md.kind == front.DeclKind.Func
+                    && md.is_static
+                    && (md.is_constexpr || md.is_consteval)
+                    && md.has_body
+                    && len(md.template_params) == 0
+                    && !self.method_decl_already_registered(rid, md, md_id)
+                {
+                    let prev_n = len(self.syms.funcs)
+                    self.register_func_decl(md, md_id)
+                    if len(self.syms.funcs) > prev_n {
+                        let new_fid = len(self.syms.funcs) - 1
+                        self.tpl.lazy_class_tpl_methods.insert(new_fid)
+                    }
+                }
+            }
+            mi += 1
+        }
+    }
+
+    pure fn subst_template_args(inout self, args List[front.TemplateArg], sm SubstMap) List[front.TemplateArg] {
+        var out List[front.TemplateArg] = []
+        var i = 0
+        while i < len(args) {
+            let a = args[i]
+            if a.is_type {
+                out.push(front.TemplateArg { is_type = true, type_id = self.subst_ast_type(a.type_id, sm), expr_id = -1 })
+            } else {
+                out.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = self.subst_ast_expr(a.expr_id, sm) })
+            }
+            i += 1
+        }
+        out
+    }
+
+    /// Substitutes outer template parameters `ext_sm` into nested class template `nd` (stripping
+    /// the first `n_outer_tp` outer template params) and preserves partial-specialization metadata.
+    pure fn subst_nested_tpl_class_decl(
+        inout self,
+        nd front.DeclNode,
+        n_outer_tp Int,
+        new_scopes List[Text],
+        new_name Text,
+        ext_sm SubstMap
+    ) Int {
+        var nr = nd
+        nr.name = new_name
+        nr.scopes = new_scopes
+        nr.is_template_spec = nd.is_template_spec
+        nr.spec_targs = self.subst_template_args(nd.spec_targs, ext_sm)
+        var own_tps List[front.TemplateParam] = []
+        var k = n_outer_tp
+        while k < len(nd.template_params) {
+            own_tps.push(self.subst_template_param(nd.template_params[k], ext_sm))
+            k += 1
+        }
+        nr.template_params = own_tps
+        nr.requires_expr = if spec.nested_ool_requires_subst_ok(
+            if nd.requires_expr >= 0 { 1 } else { 0 },
+            1
+        ) == 1 {
+            self.subst_ast_expr(nd.requires_expr, ext_sm)
+        } else {
+            -1
+        }
+        var nfields List[front.FieldItem] = []
+        var fi = 0
+        while fi < len(nd.fields) {
+            let f = nd.fields[fi]
+            nfields.push(front.FieldItem {
+                    name = f.name,
+                    type_id = self.subst_ast_type(f.type_id, ext_sm),
+                    is_bitfield = f.is_bitfield,
+                    bit_width_expr = self.subst_ast_expr(f.bit_width_expr, ext_sm),
+                    align_expr = self.subst_ast_expr(f.align_expr, ext_sm),
+                    access = f.access,
+                    is_static = f.is_static,
+                    is_mutable = f.is_mutable,
+                    is_no_unique_address = f.is_no_unique_address,
+                    init_expr = self.subst_ast_expr(f.init_expr, ext_sm),
+            })
+            fi += 1
+        }
+        nr.fields = nfields
+        nr.bases = self.subst_base_specs(nd.bases, ext_sm)
+        var n_mtds List[front.MemberTypedefItem] = []
+        var mti = 0
+        while mti < len(nd.member_typedefs) {
+            let mtd = nd.member_typedefs[mti]
+            n_mtds.push(front.MemberTypedefItem {
+                    name = mtd.name,
+                    type_id = self.subst_ast_type(mtd.type_id, ext_sm),
+            })
+            mti += 1
+        }
+        nr.member_typedefs = n_mtds
+        nr.member_enum_decls = self.subst_member_enum_decls(nd.member_enum_decls, ext_sm, new_scopes, new_name)
+        nr.member_tpl_aliases = self.subst_member_tpl_aliases(nd.member_tpl_aliases, ext_sm, new_scopes, new_name)
+
+        var sub_mids List[Int] = []
+        var mi = 0
+        while mi < len(nd.method_decls) {
+            let orig_md = self.unit.decls[nd.method_decls[mi]]
+            var msub = self.subst_func_decl(orig_md, ext_sm)
+            var m_rem_tps List[front.TemplateParam] = []
+            var mk = n_outer_tp
+            while mk < len(orig_md.template_params) {
+                m_rem_tps.push(self.subst_template_param(orig_md.template_params[mk], ext_sm))
+                mk += 1
+            }
+            msub.template_params = m_rem_tps
+            sub_mids.push(self.unit.add_decl(msub))
+            mi += 1
+        }
+        nr.method_decls = sub_mids
+        self.unit.add_decl(nr)
+    }
+
+    /// Remaps outer template parameter names from an out-of-line declaration `ool_tps[0..n]`
+    /// onto `chosen_tps[0..n]` so renamed outer template parameters substitute cleanly.
+    pure fn remap_outer_ool_subst(
+        self,
+        ool_tps List[front.TemplateParam],
+        chosen_tps List[front.TemplateParam],
+        ext_sm SubstMap
+    ) SubstMap {
+        var sm = ext_sm
+        var ti = 0
+        while ti < len(ool_tps) && ti < len(chosen_tps) {
+            let o_nm = ool_tps[ti].name
+            let c_nm = chosen_tps[ti].name
+            if !o_nm.is_empty() && o_nm != c_nm {
+                match ext_sm.type_map.get(c_nm) {
+                    Some(tid) => { sm.type_map.set(o_nm, tid) }
+                    None => {}
+                }
+                match ext_sm.val_map.get(c_nm) {
+                    Some(v) => { sm.val_map.set(o_nm, v) }
+                    None => {}
+                }
+                match ext_sm.ttp_map.get(c_nm) {
+                    Some(tid) => { sm.ttp_map.set(o_nm, tid) }
+                    None => {}
+                }
+            }
+            ti += 1
+        }
+        sm
+    }
+
+    /// Propagates out-of-line template methods and static data members declared for nested class
+    /// template `orig_qkey` (e.g. `sched::MatrixBag::Cell`) onto partially-substituted key
+    /// `join_scopes(new_scopes, new_name)` (e.g. `sched::MatrixBag__IiE__Cell`), stripping the
+    /// already-bound outer `chosen_tps` parameters so inner instantiation attaches them cleanly.
+    pure fn propagate_nested_ool_members(
+        inout self,
+        orig_qkey Text,
+        new_scopes List[Text],
+        new_name Text,
+        chosen_tps List[front.TemplateParam],
+        ext_sm SubstMap
+    ) {
+        let n_outer_tp = len(chosen_tps)
+        let new_qkey = join_scopes(new_scopes, new_name)
+        let mids = self.tpl.out_of_line_tpl_methods.get(orig_qkey).unwrap_or([])
+        if len(mids) > 0 {
+            var out_m = self.tpl.out_of_line_tpl_methods.get(new_qkey).unwrap_or([])
+            var i = 0
+            while i < len(mids) {
+                let mid = mids[i]
+                if mid >= 0 && mid < len(self.unit.decls) {
+                    let ool = self.unit.decls[mid]
+                    if len(ool.template_params) >= n_outer_tp {
+                        let sub_sm = self.remap_outer_ool_subst(ool.template_params, chosen_tps, ext_sm)
+                        var msub = self.subst_func_decl(ool, sub_sm)
+                        var rem_tps List[front.TemplateParam] = []
+                        var k = n_outer_tp
+                        while k < len(ool.template_params) {
+                            rem_tps.push(self.subst_template_param(ool.template_params[k], sub_sm))
+                            k += 1
+                        }
+                        msub.template_params = rem_tps
+                        msub.spec_targs = self.subst_template_args(ool.spec_targs, sub_sm)
+                        msub.owner_record = new_name
+                        msub.scopes = append_text(new_scopes, new_name)
+                        out_m.push(self.unit.add_decl(msub))
+                    }
+                }
+                i += 1
+            }
+            self.tpl.out_of_line_tpl_methods.set(new_qkey, out_m)
+        }
+        let sids = self.tpl.out_of_line_tpl_statics.get(orig_qkey).unwrap_or([])
+        if len(sids) > 0 {
+            var out_s = self.tpl.out_of_line_tpl_statics.get(new_qkey).unwrap_or([])
+            var i = 0
+            while i < len(sids) {
+                let sid = sids[i]
+                if sid >= 0 && sid < len(self.unit.decls) {
+                    let sd = self.unit.decls[sid]
+                    if len(sd.template_params) >= n_outer_tp {
+                        let sub_sm = self.remap_outer_ool_subst(sd.template_params, chosen_tps, ext_sm)
+                        var ssub = sd
+                        ssub.type_id = self.subst_ast_type(sd.type_id, sub_sm)
+                        ssub.init_expr = self.subst_ast_expr(sd.init_expr, sub_sm)
+                        var rem_tps List[front.TemplateParam] = []
+                        var k = n_outer_tp
+                        while k < len(sd.template_params) {
+                            rem_tps.push(self.subst_template_param(sd.template_params[k], sub_sm))
+                            k += 1
+                        }
+                        ssub.template_params = rem_tps
+                        ssub.spec_targs = self.subst_template_args(sd.spec_targs, sub_sm)
+                        ssub.owner_record = new_name
+                        ssub.scopes = append_text(new_scopes, new_name)
+                        out_s.push(self.unit.add_decl(ssub))
+                    }
+                }
+                i += 1
+            }
+            self.tpl.out_of_line_tpl_statics.set(new_qkey, out_s)
+        }
+    }
+
+    /// Recursively propagates nested class templates inside a nested class template
+    /// (e.g. `duration::__no_overflow::__mul` primary + partial specializations) onto the newly
+    /// partially-substituted outer key so arbitrary nesting depths instantiate cleanly.
+    pure fn propagate_nested_tpl_children(
+        inout self,
+        orig_qkey Text,
+        new_parent_scopes List[Text],
+        new_parent_name Text,
+        chosen_tps List[front.TemplateParam],
+        ext_sm SubstMap,
+        depth Int
+    ) {
+        if depth > 4 { return }
+        let n_outer_tp = len(chosen_tps)
+        let kids = self.tpl.out_of_line_tpl_classes.get(orig_qkey).unwrap_or([])
+        if len(kids) == 0 { return }
+        let new_qkey = join_scopes(new_parent_scopes, new_parent_name)
+        let child_scopes = append_text(new_parent_scopes, new_parent_name)
+        var out_kids = self.tpl.out_of_line_tpl_classes.get(new_qkey).unwrap_or([])
+        var seen_sub = collections.Set[Text].new()
+        var ki = 0
+        while ki < len(kids) {
+            let kdid = kids[ki]
+            if kdid >= 0 && kdid < len(self.unit.decls) {
+                let kd = self.unit.decls[kdid]
+                let sub_id = self.subst_nested_tpl_class_decl(kd, n_outer_tp, child_scopes, kd.name, ext_sm)
+                out_kids.push(sub_id)
+                let kd_qkey = join_scopes(kd.scopes, kd.name)
+                if !seen_sub.contains(kd_qkey) {
+                    seen_sub.insert(kd_qkey)
+                    self.propagate_nested_ool_members(kd_qkey, child_scopes, kd.name, chosen_tps, ext_sm)
+                    self.propagate_nested_tpl_children(kd_qkey, child_scopes, kd.name, chosen_tps, ext_sm, depth + 1)
+                }
+            }
+            ki += 1
+        }
+        self.tpl.out_of_line_tpl_classes.set(new_qkey, out_kids)
+    }
+
+    /// Attaches all nested class templates (`mode != 1`, including primary + partial specializations)
+    /// to record `outer_rid` BEFORE `finalize_record_decl`, so member typedefs and static constexpr
+    /// fields of `outer_rid` (e.g. `typedef ratio<__mul<...>::value, ...> type;`) resolve them cleanly.
+    pub pure fn attach_nested_tpl_classes_pre(
+        inout self,
+        chosen front.DeclNode,
+        outer_rid Int,
+        conc_name Text,
+        use_sm SubstMap
+    ) {
+        let outer_qkey = if len(chosen.scopes) > 0 { join_scopes(chosen.scopes, chosen.name) } else { chosen.name }
+        let ool_cls = self.tpl.out_of_line_tpl_classes.get(outer_qkey).unwrap_or([])
+        if len(ool_cls) == 0 { return }
+        let n_outer_tp = len(chosen.template_params)
+        var ext_sm = use_sm
+        let outer_sty = self.make_record_sema_type(outer_rid)
+        ext_sm.type_map.set(chosen.name, self.sema_type_to_ast_type(outer_sty))
+
+        var prop_done = collections.Set[Text].new()
+        var ci = 0
+        while ci < len(ool_cls) {
+            let nd = self.unit.decls[ool_cls[ci]]
+            let n_nd_c = if len(nd.template_params) > 64 { 64 } else { len(nd.template_params) }
+            let n_out_c = if n_outer_tp > 64 { 64 } else { n_outer_tp }
+            let mode = spec.nested_ool_tpl_class_mode(n_nd_c, n_out_c)
+            if mode != 1 || nd.is_template_spec {
+                let n_conc = f"{conc_name}__{nd.name}"
+                let nr_id = self.subst_nested_tpl_class_decl(nd, n_outer_tp, chosen.scopes, n_conc, ext_sm)
+                let mcls_key = f"__mcls_{outer_rid}__{nd.name}"
+                var mlist = self.tpl.template_records.get(mcls_key).unwrap_or([])
+                mlist.push(nr_id)
+                self.tpl.template_records.set(mcls_key, mlist)
+                self.tpl.member_tpl_classes.set(f"{outer_rid}:{nd.name}", mcls_key)
+                self.tpl.member_tpl_owner_rec.set(mcls_key, outer_rid)
+                self.tpl.member_tpl_leaf_name.set(mcls_key, nd.name)
+                let nd_orig_qkey = join_scopes(nd.scopes, nd.name)
+                if !prop_done.contains(nd_orig_qkey) {
+                    prop_done.insert(nd_orig_qkey)
+                    self.propagate_nested_ool_members(
+                        nd_orig_qkey,
+                        chosen.scopes,
+                        n_conc,
+                        chosen.template_params,
+                        ext_sm
+                    )
+                    self.propagate_nested_tpl_children(
+                        nd_orig_qkey,
+                        chosen.scopes,
+                        n_conc,
+                        chosen.template_params,
+                        ext_sm,
+                        0
+                    )
+                }
+            }
+            ci += 1
+        }
+    }
+
+    /// Walks a chain of nested member typedefs starting at record `start_rid` for `scopes[start_idx..]`
+    /// (e.g. `__CommonType::period` -> `ratio<1, 1000>`, or `no_ovf<...>::type` -> `ratio<60, 1>`).
+    pub pure fn expand_member_typedef_scope_chain(
+        self,
+        start_rid Int,
+        scopes List[Text],
+        start_idx Int
+    ) Option[List[Text]] {
+        var cur_rid = start_rid
+        var cur_eid = -1
+        var k = start_idx
+        while k < len(scopes) {
+            if cur_rid < 0 || cur_rid >= len(self.syms.records) { return None }
+            match self.lookup_member_typedef_with_bases(cur_rid, scopes[k], 0) {
+                Some(mt_ty) => {
+                    let mt = self.type_of(self.strip_ref(mt_ty))
+                    if mt.rec_id >= 0 && mt.rec_id < len(self.syms.records) {
+                        cur_rid = mt.rec_id
+                        cur_eid = -1
+                    } else if mt.enum_id >= 0 && mt.enum_id < len(self.syms.enums) && k + 1 == len(scopes) {
+                        cur_rid = -1
+                        cur_eid = mt.enum_id
+                    } else {
+                        return None
+                    }
+                }
+                None => { return None }
+            }
+            k += 1
+        }
+        if cur_rid >= 0 && cur_rid < len(self.syms.records) {
+            let r = self.syms.records[cur_rid]
+            return Some(append_text(r.scopes, r.name))
+        }
+        if cur_eid >= 0 && cur_eid < len(self.syms.enums) {
+            let en = self.syms.enums[cur_eid]
+            return Some(append_text(en.scopes, en.name))
+        }
+        None
+    }
+
+    /// Resolves the effective scope path of a `ScopedIdent` expression, supporting:
+    ///   - Nested class/alias templates (`__no_overflow<Period2, period>::type::den`, `hms<D>::prec::den`)
+    ///   - Trailing member-typedef chains after a template-id (`::type`, `::period`, `::prec`)
+    ///   - Plain multi-level member-typedef chains (`__CommonType::period::den`)
+    pub pure fn resolve_scoped_ident_eff_scopes(inout self, e front.ExprNode) List[Text] {
+        var eff_scopes = e.scopes
+        if (len(e.template_args) > 0 || e.int_val == 1) && len(e.scopes) >= 1 {
+            // Find the rightmost segment in `e.scopes` that names a class or alias template!
+            var tpl_idx = len(e.scopes) - 1
+            var eff_tpl = ""
+            var ti = len(e.scopes) - 1
+            while ti >= 0 {
+                var pfx_sc List[Text] = []
+                var pi = 0
+                while pi < ti {
+                    pfx_sc.push(e.scopes[pi])
+                    pi += 1
+                }
+                let cand = self.resolve_nested_tpl_name(pfx_sc, e.scopes[ti])
+                if self.tpl.template_records.contains_key(cand) || self.tpl.template_aliases.contains_key(cand) {
+                    tpl_idx = ti
+                    eff_tpl = cand
+                    break
+                }
+                ti -= 1
+            }
+            if eff_tpl.is_empty() {
+                var pfx_sc List[Text] = []
+                var pi = 0
+                while pi + 1 < len(e.scopes) {
+                    pfx_sc.push(e.scopes[pi])
+                    pi += 1
+                }
+                eff_tpl = self.resolve_nested_tpl_name(pfx_sc, e.scopes[len(e.scopes) - 1])
+                tpl_idx = len(e.scopes) - 1
+            }
+            let ts_ty = self.instantiate_template_spec_type(eff_tpl, e.template_args, e.file, e.line, e.col)
+            let trid = self.type_of(ts_ty).rec_id
+            if trid >= 0 && trid < len(self.syms.records) {
+                if tpl_idx + 1 < len(e.scopes) {
+                    match self.expand_member_typedef_scope_chain(trid, e.scopes, tpl_idx + 1) {
+                        Some(ch_sc) => { return ch_sc }
+                        None => {}
+                    }
+                }
+                let r = self.syms.records[trid]
+                eff_scopes = append_text(r.scopes, r.name)
+                var k = tpl_idx + 1
+                while k < len(e.scopes) {
+                    eff_scopes.push(e.scopes[k])
+                    k += 1
+                }
+            }
+        } else if len(eff_scopes) >= 1 {
+            eff_scopes = self.expand_scoped_typedef_prefix(eff_scopes)
+        }
+        eff_scopes
+    }
+
+    /// ISO C++ `[basic.lookup.unqual]` / `[basic.scope.class]`: inside a member function or
+    /// constructor initializer list, an unqualified `name(args...)` parsed as `CompoundLit(ctor)`
+    /// because an outer typedef/type shares `name` (e.g. `hours()`, `minutes()`, `seconds()` in
+    /// `std::chrono::hh_mm_ss`'s constructor) MUST resolve to `this->name(args...)` when the
+    /// enclosing class declares a member function `name` and no shadowing member typedef `name`.
+    pub pure fn try_disambig_unqual_member_call(
+        inout self,
+        ctx CheckCtx,
+        expr_id Int,
+        e front.ExprNode,
+        il front.ExprNode,
+        at front.AstType
+    ) Bool {
+        if ctx.cur_rec_id < 0 || ctx.cur_rec_id >= len(self.syms.records) { return false }
+        if self.lookup_member_typedef_in_chain(ctx.cur_rec_id, at.tag_name).is_some() { return false }
+        let has_mem_fn = len(self.collect_method_candidates(ctx.cur_rec_id, at.tag_name)) > 0
+            || self.tpl.template_methods.contains_key(f"{ctx.cur_rec_id}:{at.tag_name}")
+        if !has_mem_fn { return false }
+        var ie = front.ExprNode.empty(front.ExprKind.Ident, e.file, e.line, e.col)
+        ie.text_val = at.tag_name
+        let callee_id = self.unit.add_expr(ie)
+        var call_args List[Int] = []
+        var k = 0
+        while k < len(il.init_elems) {
+            call_args.push(il.init_elems[k].value)
+            k += 1
+        }
+        var ne = e
+        ne.kind = front.ExprKind.Call
+        ne.op = ""
+        ne.type_id = -1
+        ne.a = callee_id
+        ne.args = call_args
+        self.unit.exprs[expr_id] = ne
+        self.sync_expr_arrays()
+        true
+    }
+}

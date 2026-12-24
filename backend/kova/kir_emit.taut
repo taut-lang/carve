@@ -25,6 +25,7 @@ impl KirTempId {
     }
 }
 
+@deny(wildcard_match)
 pure fn kir_ty_name(t ir.IrTy) Text {
     match t {
         ir.IrTy.Void => "void"
@@ -71,6 +72,7 @@ pure fn push_escaped_bytes(tb text.TextBuilder, raw Bytes) {
     tb.push("\"")
 }
 
+@deny(wildcard_match)
 pure fn push_ir_param_attr(tb text.TextBuilder, cabi_structs List[layout.CabiStructDecl], pa ir.IrParamAttr) {
     match pa.kind {
         ir.IrParamAttrKind.None => {}
@@ -97,8 +99,8 @@ pure fn push_ir_param_attr(tb text.TextBuilder, cabi_structs List[layout.CabiStr
     }
 }
 
-/// Emits a complete Kova KIR v0.1 text module from `ir.IrModule`.
-pub pure fn emit_kir_module(m ir.IrModule) Text {
+/// Emits a complete Kova KIR v0.1 text module from `ir.IrModule`, failing closed on invalid IR opcodes/widths.
+pub pure fn try_emit_kir_module(m ir.IrModule) Result[Text, Text] {
     let tb = text.TextBuilder.new()
     tb.push("module \"")
     tb.push(m.name)
@@ -273,17 +275,33 @@ pub pure fn emit_kir_module(m ir.IrModule) Text {
     }
 
     // 2.5 Emit tiny local atomic RMW/CAS & memory-builtin helper wrappers
-    emit_atomic_helpers(tb, m, cc_name)
+    discard emit_atomic_helpers(tb, m, cc_name)?
     emit_mem_helpers(tb, m, cc_name)
 
     // 3. Defined functions
     fi = 0
     while fi < len(m.funcs) {
         tb.push("\n")
-        emit_kir_func(tb, m.funcs[fi], m.cabi_structs, cc_name, allow_weak, m.target.is_windows, m.target.ptr_size)
+        discard emit_kir_func(
+            tb,
+            m.funcs[fi],
+            m.cabi_structs,
+            cc_name,
+            allow_weak,
+            m.target.is_windows,
+            m.target.ptr_size,
+        )?
         fi += 1
     }
-    tb.finish()
+    Ok(tb.finish())
+}
+
+/// Emits a Kova KIR v0.1 text module, surfacing any emission error as an invalid KIR diagnostic marker.
+pub pure fn emit_kir_module(m ir.IrModule) Text {
+    match try_emit_kir_module(m) {
+        Ok(k) => k
+        Err(msg) => f"; KIR_EMIT_ERROR: {msg}\n"
+    }
 }
 
 pure fn vref(id Int, aliases collections.Map[Int, Text]) Text {
@@ -298,7 +316,7 @@ pure fn emit_kir_func(
     allow_weak Bool,
     is_win Bool,
     ptr_size Int
-) {
+) Result[Bool, Text] {
     if f.is_local { tb.push("local ") }
     if allow_weak && f.is_weak { tb.push("weak ") }
     if f.is_hidden { tb.push("hidden ") }
@@ -316,6 +334,9 @@ pure fn emit_kir_func(
         if pi > 0 { tb.push(", ") }
         if pi < len(f.param_attrs) {
             push_ir_param_attr(tb, cabi_structs, f.param_attrs[pi])
+        }
+        if pi < len(f.param_noalias) && f.param_noalias[pi] && f.param_tys[pi] == ir.IrTy.Ptr {
+            tb.push("noalias ")
         }
         tb.push(kir_ty_name(f.param_tys[pi]))
         pi += 1
@@ -433,6 +454,7 @@ pure fn emit_kir_func(
     let needs_i64 = compute_needs_i64(f, reachable)
 
     let direct_ptr = find_direct_ptr_allocas(f, ptr_size)
+    let non_escaping = find_non_escaping_allocas(f, direct_ptr)
     var tmp_id = KirTempId.from(0)
     var param_aliases = collections.Map[Int, Text].new()
     bi = 0
@@ -451,6 +473,9 @@ pure fn emit_kir_func(
                 if pi > 0 { tb.push(", ") }
                 if pi < len(f.param_attrs) {
                     push_ir_param_attr(tb, cabi_structs, f.param_attrs[pi])
+                }
+                if pi < len(f.param_noalias) && f.param_noalias[pi] && f.param_tys[pi] == ir.IrTy.Ptr {
+                    tb.push("noalias ")
                 }
                 tb.push(kir_ty_name(f.param_tys[pi]))
                 tb.push(" %p")
@@ -476,7 +501,8 @@ pure fn emit_kir_func(
                 let sz = if ins.int_val > 0 { ins.int_val } else { 8 }
                 let al = if ins.aux > 0 { ins.aux } else { 8 }
                 if direct_ptr.contains(ins.id) {
-                    tb.push(f"    %v{ins.id} = stack_slot.ptr<as0> {sz}, align {al}\n")
+                    let noesc = if non_escaping.contains(ins.id) { ".noescape" } else { "" }
+                    tb.push(f"    %v{ins.id} = stack_slot{noesc}.ptr<as0> {sz}, align {al}\n")
                 } else {
                     let raw_t = tmp_id.next()
                     tb.push(f"    %t{raw_t} = stack_slot.ptr<as0> {sz}, align {al}\n")
@@ -512,7 +538,7 @@ pure fn emit_kir_func(
                 continue
             }
             let nval = ins.id >= 0 && ins.id < n_insts && needs_i64[ins.id]
-            emit_kir_inst(tb, ins, f, direct_ptr, param_aliases, cmp_i1, nval, tmp_id)
+            discard emit_kir_inst(tb, ins, f, direct_ptr, param_aliases, cmp_i1, nval, tmp_id)?
             if ins.op.is_terminator() {
                 terminated = true
                 break
@@ -546,8 +572,10 @@ pure fn emit_kir_func(
         bi += 1
     }
     tb.push("}\n")
+    Ok(true)
 }
 
+@deny(wildcard_match)
 pure fn emit_kir_inst(
     tb text.TextBuilder,
     ins ir.IrInst,
@@ -557,7 +585,7 @@ pure fn emit_kir_inst(
     inout cmp_i1 collections.Map[Int, Int],
     needs_val Bool,
     inout tmp_id_ref KirTempId
-) {
+) Result[Bool, Text] {
     var tmp_id = tmp_id_ref.raw()
     let vid = ins.id
     match ins.op {
@@ -595,8 +623,8 @@ pure fn emit_kir_inst(
                 ir.IrTy.I16 | ir.IrTy.I8 => {
                     tb.push(f"    %v{vid} = sext.i64 %p{pidx}\n")
                 }
-                _ => {
-                    // Direct alias to `%p{pidx}` (exact for I64, F32, F64 with zero overhead!)
+                ir.IrTy.I64 | ir.IrTy.F32 | ir.IrTy.F64 | ir.IrTy.V128 | ir.IrTy.Void => {
+                    // Direct alias to `%p{pidx}` (exact for I64, F32, F64, V128 with zero overhead!)
                     aliases.set(vid, f"%p{pidx}")
                 }
             }
@@ -876,18 +904,7 @@ pure fn emit_kir_inst(
         ir.IrOp.CmpEq | ir.IrOp.CmpNe | ir.IrOp.CmpSlt | ir.IrOp.CmpSle
             | ir.IrOp.CmpSgt | ir.IrOp.CmpSge | ir.IrOp.CmpUlt | ir.IrOp.CmpUle
             | ir.IrOp.CmpUgt | ir.IrOp.CmpUge => {
-            let pred = match ins.op {
-                ir.IrOp.CmpEq => "eq"
-                ir.IrOp.CmpNe => "ne"
-                ir.IrOp.CmpSlt => "slt"
-                ir.IrOp.CmpSle => "sle"
-                ir.IrOp.CmpSgt => "sgt"
-                ir.IrOp.CmpSge => "sge"
-                ir.IrOp.CmpUlt => "ult"
-                ir.IrOp.CmpUle => "ule"
-                ir.IrOp.CmpUgt => "ugt"
-                _ => "uge"
-            }
+            let pred = kir_icmp_pred(ins.op)?
             let c = tmp_id; tmp_id += 1
             tb.push(f"    %t{c} = icmp.{pred}.i1 {vref(ins.a0, aliases)}, {vref(ins.a1, aliases)}\n")
             if needs_val { tb.push(f"    %v{vid} = zext.i64 %t{c}\n") }
@@ -916,13 +933,7 @@ pure fn emit_kir_inst(
                 tb.push(f"    %t{cbr} = icmp.eq.i1 %t{z0}, %t{zzero}\n")
                 cmp_i1.set(vid, cbr)
             } else {
-                let pred = match ins.op {
-                    ir.IrOp.FCmpEq => "oeq"
-                    ir.IrOp.FCmpLt => "olt"
-                    ir.IrOp.FCmpLe => "ole"
-                    ir.IrOp.FCmpGt => "ogt"
-                    _ => "oge"
-                }
+                let pred = kir_fcmp_pred(ins.op)?
                 let c = tmp_id; tmp_id += 1
                 tb.push(f"    %t{c} = fcmp.{pred}.i1 {vref(ins.a0, aliases)}, {vref(ins.a1, aliases)}\n")
                 if needs_val { tb.push(f"    %v{vid} = zext.i64 %t{c}\n") }
@@ -980,7 +991,7 @@ pure fn emit_kir_inst(
                             cargs.push(ar)
                         }
                     }
-                    _ => cargs.push(ar)
+                    ir.IrTy.F32 | ir.IrTy.F64 | ir.IrTy.V128 | ir.IrTy.Void => cargs.push(ar)
                 }
                 ai += 1
             }
@@ -1127,7 +1138,7 @@ pure fn emit_kir_inst(
                                 rlist.push(f"%t{t}")
                             }
                         }
-                        _ => rlist.push(rv)
+                        ir.IrTy.I64 | ir.IrTy.F32 | ir.IrTy.F64 | ir.IrTy.V128 | ir.IrTy.Void => rlist.push(rv)
                     }
                     rk += 1
                 }
@@ -1157,6 +1168,7 @@ pure fn emit_kir_inst(
         ir.IrOp.AtomicLoad => {
             let ord_s = ins.mem.order.kir_name()
             let w = ins.aux
+            let it = kir_atomic_width_ty(w, ins.op)?
             let is_sgn = len(ins.sw_vals) > 0 && ins.sw_vals[0] != 0
             let ext = if is_sgn { "sext" } else { "zext" }
             let pt = tmp_id; tmp_id += 1
@@ -1164,7 +1176,6 @@ pure fn emit_kir_inst(
             if w == 8 {
                 tb.push(f"    %v{vid} = atomic_load.{ord_s}.i64 %t{pt}\n")
             } else {
-                let it = if w == 1 { "i8" } else if w == 2 { "i16" } else { "i32" }
                 let r = tmp_id; tmp_id += 1
                 tb.push(f"    %t{r} = atomic_load.{ord_s}.{it} %t{pt}\n")
                 tb.push(f"    %v{vid} = {ext}.i64 %t{r}\n")
@@ -1173,13 +1184,13 @@ pure fn emit_kir_inst(
         ir.IrOp.AtomicStore => {
             let ord_s = ins.mem.order.kir_name()
             let w = ins.aux
+            let it = kir_atomic_width_ty(w, ins.op)?
             let pt = tmp_id; tmp_id += 1
             tb.push(f"    %t{pt} = bitcast.ptr<as0> {vref(ins.a0, aliases)}\n")
             let a1 = vref(ins.a1, aliases)
             if w == 8 {
                 tb.push(f"    atomic_store.{ord_s}.i64 %t{pt}, {a1}\n")
             } else {
-                let it = if w == 1 { "i8" } else if w == 2 { "i16" } else { "i32" }
                 let tv = tmp_id; tmp_id += 1
                 tb.push(f"    %t{tv} = trunc.{it} {a1}\n")
                 tb.push(f"    atomic_store.{ord_s}.{it} %t{pt}, %t{tv}\n")
@@ -1188,6 +1199,7 @@ pure fn emit_kir_inst(
         ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd | ir.IrOp.AtomicOr => {
             let ord = ins.mem.order
             let w = ins.aux
+            let it = kir_atomic_width_ty(w, ins.op)?
             let is_sgn = len(ins.sw_vals) > 0 && ins.sw_vals[0] != 0
             let ext = if is_sgn { "sext" } else { "zext" }
             let pt = tmp_id; tmp_id += 1
@@ -1195,14 +1207,13 @@ pure fn emit_kir_inst(
             let a1 = vref(ins.a1, aliases)
             if w == 8 {
                 tb.push(f"    %v{vid} = call.i64 @")
-                push_atomic_helper_name(tb, ins.op, ord, w)
+                discard push_atomic_helper_name(tb, ins.op, ord, w)?
                 tb.push(f"(%t{pt}, {a1})\n")
             } else {
-                let it = if w == 1 { "i8" } else if w == 2 { "i16" } else { "i32" }
                 let tv = tmp_id; let r = tmp_id + 1; tmp_id += 2
                 tb.push(f"    %t{tv} = trunc.{it} {a1}\n")
                 tb.push(f"    %t{r} = call.{it} @")
-                push_atomic_helper_name(tb, ins.op, ord, w)
+                discard push_atomic_helper_name(tb, ins.op, ord, w)?
                 tb.push(f"(%t{pt}, %t{tv})\n")
                 tb.push(f"    %v{vid} = {ext}.i64 %t{r}\n")
             }
@@ -1210,6 +1221,7 @@ pure fn emit_kir_inst(
         ir.IrOp.AtomicCas => {
             let ord = ins.mem.order
             let w = ins.aux
+            let it = kir_atomic_width_ty(w, ins.op)?
             let is_sgn = len(ins.sw_vals) > 0 && ins.sw_vals[0] != 0
             let ext = if is_sgn { "sext" } else { "zext" }
             let pt = tmp_id; tmp_id += 1
@@ -1218,15 +1230,14 @@ pure fn emit_kir_inst(
             let des_r = if len(ins.args) > 0 { vref(ins.args[0], aliases) } else { exp_r }
             if w == 8 {
                 tb.push(f"    %v{vid} = call.i64 @")
-                push_atomic_helper_name(tb, ins.op, ord, w)
+                discard push_atomic_helper_name(tb, ins.op, ord, w)?
                 tb.push(f"(%t{pt}, {exp_r}, {des_r})\n")
             } else {
-                let it = if w == 1 { "i8" } else if w == 2 { "i16" } else { "i32" }
                 let te = tmp_id; let td = tmp_id + 1; let r = tmp_id + 2; tmp_id += 3
                 tb.push(f"    %t{te} = trunc.{it} {exp_r}\n")
                 tb.push(f"    %t{td} = trunc.{it} {des_r}\n")
                 tb.push(f"    %t{r} = call.{it} @")
-                push_atomic_helper_name(tb, ins.op, ord, w)
+                discard push_atomic_helper_name(tb, ins.op, ord, w)?
                 tb.push(f"(%t{pt}, %t{te}, %t{td})\n")
                 tb.push(f"    %v{vid} = {ext}.i64 %t{r}\n")
             }
@@ -1235,12 +1246,7 @@ pure fn emit_kir_inst(
             tb.push("    barrier\n")
         }
         ir.IrOp.IntrinClz | ir.IrOp.IntrinCtz | ir.IrOp.IntrinPopcnt | ir.IrOp.IntrinBswap => {
-            let nm = match ins.op {
-                ir.IrOp.IntrinClz => "clz"
-                ir.IrOp.IntrinCtz => "ctz"
-                ir.IrOp.IntrinPopcnt => "popcnt"
-                _ => "bswap"
-            }
+            let nm = kir_bit_intrin_name(ins.op)?
             let a0 = vref(ins.a0, aliases)
             if ins.aux == 16 {
                 let tv = tmp_id; let r = tmp_id + 1; tmp_id += 2
@@ -1312,7 +1318,7 @@ pure fn emit_kir_inst(
                         tb.push(f"    %t{t} = trunc.i8 {ar}\n")
                         cargs.push(f"%t{t}")
                     }
-                    _ => cargs.push(ar)
+                    ir.IrTy.I64 | ir.IrTy.F32 | ir.IrTy.F64 | ir.IrTy.V128 | ir.IrTy.Void => cargs.push(ar)
                 }
                 ai += 1
             }
@@ -1415,9 +1421,10 @@ pure fn emit_kir_inst(
             let c_ref = if len(ins.args) > 0 { vref(ins.args[0], aliases) } else { "%v0" }
             tb.push(f"    %v{vid} = intrin.v128_fma_f64.v128 {vref(ins.a0, aliases)}, {vref(ins.a1, aliases)}, {c_ref}\n")
         }
-        _ => {}
+        ir.IrOp.Nop | ir.IrOp.Alloca | ir.IrOp.BlockParam => {}
     }
     tmp_id_ref = KirTempId.from(tmp_id)
+    Ok(true)
 }
 
 pure fn push_comma(tb text.TextBuilder, xs List[Text]) {

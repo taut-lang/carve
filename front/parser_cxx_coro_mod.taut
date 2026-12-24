@@ -48,6 +48,24 @@ impl Parser {
         }
         discard self.match_tok(TokKind.Semi)
         if !dname.is_empty() {
+            // Out-of-line static data member definition of a class template: `template<...> T Cls<...>::member = init;`
+            // Must NOT hijack qualified namespace variable template specializations like `ranges::enable_borrowed_range<span<...>>`!
+            let ool_owner = cxx_qual_owner_seg(dname)
+            if !ool_owner.is_empty() && self.is_tpl_cls(ool_owner) {
+                var gv = DeclNode.empty(DeclKind.GlobalVar, start_tok.file, start_tok.line, start_tok.col)
+                gv.apply_cxx_qualified_decl_name(dname, self.scopes)
+                gv.type_id = dty
+                gv.init_expr = init_e
+                gv.is_const = dspec.is_const
+                gv.is_constexpr = dspec.is_constexpr
+                gv.is_inline = dspec.is_inline
+                gv.is_weak = true
+                gv.template_params = tparams
+                gv.is_template_spec = has_spec_args
+                gv.spec_targs = if len(spec_targs) > 0 { spec_targs } else { self.last_decl_spec_targs }
+                discard self.unit.add_decl(gv)
+                return
+            }
             // Register boolean/constexpr variable templates (and their explicit/partial specializations!)
             self.concept_names.insert(dname)
             var cd = DeclNode.empty(DeclKind.Concept, start_tok.file, start_tok.line, start_tok.col)
@@ -63,6 +81,34 @@ impl Parser {
             discard self.unit.add_decl(cd)
         }
     }
+}
+
+/// Extracts the immediately-enclosing scope segment before the final `::` in `dname` (e.g. `ns::Cls::m` -> `Cls`).
+pure fn cxx_qual_owner_seg(dname Text) Text {
+    let n = dname.len()
+    var last_cc = -1
+    var i = 0
+    while i + 1 < n {
+        if dname.byte_at(i) == 58 && dname.byte_at(i + 1) == 58 {
+            last_cc = i
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if last_cc <= 0 { return "" }
+    var prev_cc = -1
+    i = 0
+    while i + 1 < last_cc {
+        if dname.byte_at(i) == 58 && dname.byte_at(i + 1) == 58 {
+            prev_cc = i
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    let start = if prev_cc >= 0 { prev_cc + 2 } else { 0 }
+    dname[start..last_cc]
 }
 
 /// Returns true if `name` is a Clang/GCC/LLVM `libc++` type-transforming compiler builtin (`__remove_reference_t(T)`, etc.).
@@ -472,6 +518,7 @@ impl Parser {
     pure fn push_out_of_line_owner_scope(inout self, owner_record Text) {
         self.push_member_tpl_scope(owner_record)
         if owner_record.is_empty() { return }
+        self.activate_ool_nested_owner_segments(owner_record)
         var resolved_key = ""
         var depth = len(self.scopes)
         while depth >= 0 {
@@ -950,6 +997,7 @@ impl Parser {
         var bname = ""
         var btargs List[TemplateArg] = []
         var has_btargs = false
+        var saw_template_kw = false
         while self.check(TokKind.Ident) {
             let id = self.advance().text
             if self.opts.is_cxx && self.check(TokKind.Lt) {
@@ -960,14 +1008,16 @@ impl Parser {
             }
             if self.match_tok(TokKind.ColonColon) {
                 scs.push(id)
-                discard self.match_tok(TokKind.KwTemplate)
+                if self.match_tok(TokKind.KwTemplate) { saw_template_kw = true }
             } else {
                 bname = id
                 break
             }
         }
         var cur_ty = -1
-        if has_btargs {
+        let is_dep_member_tpl = has_btargs && len(scs) > 0
+            && (saw_template_kw || self.is_tpl_type_param(scs[len(scs) - 1]))
+        if has_btargs && !is_dep_member_tpl {
             var ts = AstType.simple(AstTypeKind.TemplateSpec)
             ts.tag_name = bname
             ts.scopes = scs
@@ -989,7 +1039,9 @@ impl Parser {
             var dm = AstType.simple(AstTypeKind.DependentMemberType)
             dm.inner = self.unit.add_type(ot)
             dm.tag_name = bname
-            if self.opts.is_cxx && self.check(TokKind.Lt) {
+            if is_dep_member_tpl {
+                dm.template_args = btargs
+            } else if self.opts.is_cxx && self.check(TokKind.Lt) {
                 dm.template_args = self.parse_template_arg_list()
             }
             cur_ty = self.unit.add_type(dm)
@@ -1063,8 +1115,18 @@ impl Parser {
 
         // Optional C++20 explicit template parameter list `<typename T, ...>`
         var has_ltpl = false
+        var ltpl_params List[TemplateParam] = []
         if self.check(TokKind.Lt) {
-            discard self.advance() // '<'
+            let lgt = self.advance() // '<'
+            if self.opts.std_year < 2020 {
+                self.diags.error(
+                    "E_CXX20_LAMBDA_TPL",
+                    lgt.file,
+                    lgt.line,
+                    lgt.col,
+                    "explicit template parameter lists on lambdas require C++20 (`-std=c++20`)",
+                )
+            }
             self.push_tpl_scope()
             has_ltpl = true
             let prev_in = self.in_template_args
@@ -1072,16 +1134,44 @@ impl Parser {
             while !self.check(TokKind.Gt) && !self.check(TokKind.Shr) && !self.check(TokKind.Eof) {
                 if self.check(TokKind.KwClass) || self.check(TokKind.KwTypename) {
                     discard self.advance()
-                    discard self.match_tok(TokKind.Ellipsis)
+                    let is_pk = self.match_tok(TokKind.Ellipsis)
+                    var tp_nm = ""
                     if self.check(TokKind.Ident) {
-                        let tp_nm = self.advance().text
+                        tp_nm = self.advance().text
                         self.add_tpl_param(tp_nm)
                     }
-                    if self.match_tok(TokKind.Assign) { discard self.parse_type_name() }
+                    var def_ty = -1
+                    if self.match_tok(TokKind.Assign) { def_ty = self.parse_type_name() }
+                    ltpl_params.push(TemplateParam {
+                            name = tp_nm,
+                            is_type = true,
+                            is_pack = is_pk,
+                            is_tpl_tpl = false,
+                            non_type_ty = -1,
+                            default_ty = def_ty,
+                            default_expr = -1,
+                            concept_name = "",
+                            concept_scopes = [],
+                            concept_args = [],
+                    })
                 } else {
                     let ds = self.parse_decl_spec()
-                    let (_, _, _, _, _) = self.parse_declarator(ds.base_type)
-                    if self.match_tok(TokKind.Assign) { discard self.parse_cond_expr() }
+                    let is_pk = self.match_tok(TokKind.Ellipsis)
+                    let (nt_nm, nt_ty, _, _, _) = self.parse_declarator(ds.base_type)
+                    var def_e = -1
+                    if self.match_tok(TokKind.Assign) { def_e = self.parse_cond_expr() }
+                    ltpl_params.push(TemplateParam {
+                            name = nt_nm,
+                            is_type = false,
+                            is_pack = is_pk,
+                            is_tpl_tpl = false,
+                            non_type_ty = nt_ty,
+                            default_ty = -1,
+                            default_expr = def_e,
+                            concept_name = "",
+                            concept_scopes = [],
+                            concept_args = [],
+                    })
                 }
                 if !self.match_tok(TokKind.Comma) { break }
             }
@@ -1145,6 +1235,7 @@ impl Parser {
         le.captures = captures
         le.default_cap = default_cap
         le.lambda_params = lparams
+        le.lambda_tpl_params = ltpl_params
         le.type_id = ret_ty
         le.stmt_id = body
         le.is_unsigned = is_mut
@@ -1234,6 +1325,7 @@ impl Parser {
         discard self.advance() // 'friend'
         if self.check(TokKind.KwClass) || self.check(TokKind.KwStruct) || self.check(TokKind.KwUnion) {
             discard self.advance()
+            self.parse_record_prefix_attrs(fa)
             discard self.match_tok(TokKind.ColonColon)
             var fnm = ""
             while self.check(TokKind.Ident) {
