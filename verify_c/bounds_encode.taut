@@ -62,6 +62,19 @@ pure fn or_cond(a Text, b Text) Text {
 }
 
 impl EncCtx {
+    /// Returns SMT Bool predicate holding iff neither `break` nor `continue` has fired
+    /// (already-returned paths keep `ret_flag`/`ret_val` frozen and guard all UB via `not_exited_cond()`).
+    pub pure fn not_branch_exited_cond(self) Text {
+        var c = "true"
+        if self.brk_flag != "false" {
+            c = and_cond(c, f"(not {self.brk_flag})")
+        }
+        if self.cont_flag != "false" {
+            c = and_cond(c, f"(not {self.cont_flag})")
+        }
+        c
+    }
+
     /// Returns SMT Bool predicate holding iff neither `return`, `break`, nor `continue` has fired.
     pub pure fn not_exited_cond(self) Text {
         var c = if self.ret_flag == "false" { "true" } else { f"(not {self.ret_flag})" }
@@ -94,6 +107,24 @@ impl EncCtx {
         then_cf Text,
         else_cf Text
     ) {
+        if cb == "true" {
+            self.env = then_env
+            self.arr_envs = then_arrs
+            self.ret_flag = then_rf
+            self.ret_val = then_rv
+            self.brk_flag = then_bf
+            self.cont_flag = then_cf
+            return
+        }
+        if cb == "false" {
+            self.env = else_env
+            self.arr_envs = else_arrs
+            self.ret_flag = else_rf
+            self.ret_val = else_rv
+            self.brk_flag = else_bf
+            self.cont_flag = else_cf
+            return
+        }
         var merged_env = collections.Map[Text, BvVal].new()
         let bkeys = base_env.keys()
         var ki = 0
@@ -256,8 +287,37 @@ impl EncCtx {
             if k == 0 {
                 flat_t = i64.term
             } else {
-                let mul_t = self.fresh("ndm", BW_64, f"(bvmul {flat_t} {bv_const(dk, BW_64)})")
-                flat_t = self.fresh("nda", BW_64, f"(bvadd {mul_t} {i64.term})")
+                match (try_parse_bv_const(flat_t, BW_64, true), try_parse_bv_const(i64.term, BW_64, true)) {
+                    (Some(fc), Some(ic)) if fc >= 0 && ic >= 0 && dk > 0 && fc <= 1048576 => {
+                        flat_t = bv_const(fc * dk + ic, BW_64)
+                    }
+                    _ => {
+                        let mul_t = if dk >= 1 && dk <= 64 {
+                            // Binary shift-add avoids 64x64 `bvmul` bit-blasting on older Z3 (4.8.x)
+                            var acc_m = ""
+                            var bit = 0
+                            while bit < 7 {
+                                if ((dk >> bit) & 1) != 0 {
+                                    let term_b = if bit == 0 {
+                                        flat_t
+                                    } else {
+                                        self.fresh("nds", BW_64, f"(bvshl {flat_t} {bv_const(bit, BW_64)})")
+                                    }
+                                    acc_m = if acc_m.is_empty() {
+                                        term_b
+                                    } else {
+                                        self.fresh("ndm", BW_64, f"(bvadd {acc_m} {term_b})")
+                                    }
+                                }
+                                bit += 1
+                            }
+                            if acc_m.is_empty() { bv_const(0, BW_64) } else { acc_m }
+                        } else {
+                            self.fresh("ndm", BW_64, f"(bvmul {flat_t} {bv_const(dk, BW_64)})")
+                        }
+                        flat_t = self.fresh("nda", BW_64, f"(bvadd {mul_t} {i64.term})")
+                    }
+                }
             }
             k += 1
         }
@@ -300,6 +360,12 @@ impl EncCtx {
         let (idx_t, iw) = self.check_and_flatten_nd_indices(
             u, aname, arr, idx_eids, path_cond, is_contract, e.file, e.line, e.col
         )
+        match try_parse_bv_const(idx_t, iw, true) {
+            Some(ci) if ci >= 0 && ci < arr.arr_len => {
+                return BvVal { term = arr.elems[ci], width = arr.elem_width, is_signed = arr.elem_signed }
+            }
+            _ => {}
+        }
         var acc = arr.elems[arr.arr_len - 1]
         var i = arr.arr_len - 2
         while i >= 0 {
@@ -471,28 +537,48 @@ impl EncCtx {
         let (idx_t, iw) = self.check_and_flatten_nd_indices(
             u, aname, arr, idx_eids, path_cond, false, lhs_e.file, lhs_e.line, lhs_e.col
         )
+        let const_idx = match try_parse_bv_const(idx_t, iw, true) {
+            Some(ci) if ci >= 0 && ci < arr.arr_len => ci
+            _ => -1
+        }
         let rhs_v = self.encode_expr_u(u, e.b, path_cond, false)
         let new_val = if e.op == "=" {
             self.bv_cast(rhs_v, arr.elem_width, arr.elem_signed)
         } else {
-            var old_acc = arr.elems[arr.arr_len - 1]
-            var oi = arr.arr_len - 2
-            while oi >= 0 {
-                old_acc = f"(ite (= {idx_t} {bv_const(oi, iw)}) {arr.elems[oi]} {old_acc})"
-                oi -= 1
+            let old_t = if const_idx >= 0 {
+                arr.elems[const_idx]
+            } else {
+                var old_acc = arr.elems[arr.arr_len - 1]
+                var oi = arr.arr_len - 2
+                while oi >= 0 {
+                    old_acc = f"(ite (= {idx_t} {bv_const(oi, iw)}) {arr.elems[oi]} {old_acc})"
+                    oi -= 1
+                }
+                self.fresh("aold", arr.elem_width, old_acc)
             }
-            let old_t = self.fresh("aold", arr.elem_width, old_acc)
             let old_v = BvVal { term = old_t, width = arr.elem_width, is_signed = arr.elem_signed }
             self.encode_compound_assign_op(e.op, old_v, rhs_v, path_cond, e.file, e.line, e.col)
         }
-        let live_guard = self.not_exited_cond()
+        let live_guard = self.not_branch_exited_cond()
         var next_elems List[Text] = []
         var j = 0
         while j < arr.arr_len {
-            let match_j = f"(= {idx_t} {bv_const(j, iw)})"
-            let wr_cond = and_cond(live_guard, match_j)
-            let upd = self.fresh(f"aw_{j}", arr.elem_width, f"(ite {wr_cond} {new_val.term} {arr.elems[j]})")
-            next_elems.push(upd)
+            if const_idx >= 0 {
+                if j == const_idx {
+                    if live_guard == "true" {
+                        next_elems.push(new_val.term)
+                    } else {
+                        next_elems.push(self.fresh(f"aw_{j}", arr.elem_width, f"(ite {live_guard} {new_val.term} {arr.elems[j]})"))
+                    }
+                } else {
+                    next_elems.push(arr.elems[j])
+                }
+            } else {
+                let match_j = f"(= {idx_t} {bv_const(j, iw)})"
+                let wr_cond = and_cond(live_guard, match_j)
+                let upd = self.fresh(f"aw_{j}", arr.elem_width, f"(ite {wr_cond} {new_val.term} {arr.elems[j]})")
+                next_elems.push(upd)
+            }
             j += 1
         }
         self.arr_envs.set(
@@ -537,6 +623,7 @@ impl EncCtx {
         let body_stmt = if is_for { s.stmt_b } else { s.stmt_a }
         let step_expr = if is_for { s.expr_c } else { -1 }
 
+        let entry_rf = self.ret_flag
         var loop_active = "true"
         var iter = 0
         while iter < MAX_LOOP_UNROLL && self.supported {
@@ -555,8 +642,24 @@ impl EncCtx {
             } else {
                 "true"
             }
-            let iter_active = self.fresh_bool("la", and_cond(loop_active, and_cond(cb, self.not_exited_cond())))
-            let iter_path = and_cond(path_cond, iter_active)
+            if cb == "false" {
+                loop_active = "false"
+                break
+            }
+            let in_loop_live = if self.ret_flag == entry_rf {
+                self.not_branch_exited_cond()
+            } else {
+                self.not_exited_cond()
+            }
+            let state_active = self.fresh_bool("la", and_cond(loop_active, and_cond(cb, in_loop_live)))
+            if state_active == "false" {
+                loop_active = "false"
+                break
+            }
+            let iter_path = and_cond(
+                path_cond,
+                and_cond(state_active, if entry_rf == "false" { "true" } else { f"(not {entry_rf})" })
+            )
 
             self.cont_flag = "false"
             self.encode_stmt(body_stmt, iter_path)
@@ -576,7 +679,7 @@ impl EncCtx {
             let post_bf = self.brk_flag
 
             self.merge_states(
-                iter_active,
+                state_active,
                 pre_env,
                 post_env,
                 pre_env,
@@ -592,13 +695,14 @@ impl EncCtx {
                 "false",
                 "false"
             )
-            self.merge_ptr_states(iter_active, pre_ptrs, post_ptrs, pre_ptrs, pre_mems, post_mems, pre_mems)
-            loop_active = iter_active
+            self.merge_ptr_states(state_active, pre_ptrs, post_ptrs, pre_ptrs, pre_mems, post_mems, pre_mems)
+            loop_active = state_active
             iter += 1
         }
 
         // Soundness check: can the loop execute a (MAX_LOOP_UNROLL + 1)-th iteration?
-        if self.supported {
+        // If `loop_active == "false"`, constant-bound folding proved exact termination within `<= MAX_LOOP_UNROLL`.
+        if self.supported && loop_active != "false" {
             let final_guard = and_cond(path_cond, and_cond(loop_active, self.not_exited_cond()))
             let still_cb = if cond_expr >= 0 {
                 let cv = self.encode_expr_u(u, cond_expr, final_guard, false)

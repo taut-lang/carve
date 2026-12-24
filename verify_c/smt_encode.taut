@@ -108,6 +108,43 @@ pub pure fn bv_const(val Int, width BitWidth) Text {
     f"(_ bv{u} {w})"
 }
 
+pub pure fn try_parse_bv_const(term Text, width BitWidth, is_signed Bool) Option[Int] {
+    if !term.starts_with("(_ bv") || !term.ends_with(")") { return None }
+    let n = term.len()
+    var i = 5
+    var u = 0
+    var has_dig = false
+    while i < n && term.byte_at(i) != 32 {
+        let b = term.byte_at(i)
+        if b < 48 || b > 57 { return None }
+        if u > 100000000000 { return None }
+        u = u * 10 + (b - 48)
+        has_dig = true
+        i += 1
+    }
+    if !has_dig || i >= n || term.byte_at(i) != 32 { return None }
+    i += 1
+    var pw = 0
+    var has_w = false
+    while i < n - 1 {
+        let b = term.byte_at(i)
+        if b < 48 || b > 57 { return None }
+        if pw > 1024 { return None }
+        pw = pw * 10 + (b - 48)
+        has_w = true
+        i += 1
+    }
+    let w = if width.raw() > 0 { width.raw() } else { 32 }
+    if !has_w || pw != w { return None }
+    if is_signed && w > 0 && w < 64 {
+        let sign_bit = 1 << (w - 1)
+        if u >= sign_bit {
+            return Some(u - (sign_bit * 2))
+        }
+    }
+    Some(u)
+}
+
 impl BitWidth {
     pure fn min_signed(self) Text {
         let w = if self.raw() > 0 { self.raw() } else { 32 }
@@ -224,6 +261,7 @@ impl EncCtx {
     }
 
     pure fn fresh_bool(inout self, prefix Text, rhs Text) Text {
+        if rhs == "true" || rhs == "false" { return rhs }
         let sc = self.sym_counter.raw()
         let nm = f"{prefix}_{sc}"
         self.sym_counter = SmtSymIdx.from(sc + 1)
@@ -234,6 +272,12 @@ impl EncCtx {
     pure fn bv_cast(inout self, v BvVal, dst_w BitWidth, dst_signed Bool) BvVal {
         if v.width == dst_w {
             return BvVal { term = v.term, width = dst_w, is_signed = dst_signed }
+        }
+        match try_parse_bv_const(v.term, v.width, v.is_signed) {
+            Some(c) => {
+                return BvVal { term = bv_const(c, dst_w), width = dst_w, is_signed = dst_signed }
+            }
+            None => {}
         }
         let expr = if dst_w.raw() > v.width.raw() {
             let diff = dst_w.raw() - v.width.raw()
@@ -275,18 +319,28 @@ impl EncCtx {
 
 impl BvVal {
     pure fn to_bool(self) Text {
-        f"(not (= {self.term} {bv_const(0, self.width)}))"
+        match try_parse_bv_const(self.term, self.width, false) {
+            Some(v) => if v != 0 { "true" } else { "false" }
+            None => f"(not (= {self.term} {bv_const(0, self.width)}))"
+        }
     }
 }
 
 impl EncCtx {
     pure fn bool_to_bv32(inout self, b_term Text) BvVal {
+        if b_term == "true" {
+            return BvVal { term = bv_const(1, BW_32), width = BW_32, is_signed = true }
+        }
+        if b_term == "false" {
+            return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+        }
         let nm = self.fresh("b2i", BW_32, f"(ite {b_term} (_ bv1 32) (_ bv0 32))")
         BvVal { term = nm, width = BW_32, is_signed = true }
     }
 }
 
 pure fn and_cond(a Text, b Text) Text {
+    if a == "false" || b == "false" { return "false" }
     if a == "true" { return b }
     if b == "true" { return a }
     f"(and {a} {b})"
@@ -467,8 +521,12 @@ impl EncCtx {
                             f"pre-optimization signed {old_v.width.raw()}-bit overflow in `{e.op}`"
                         )
                     }
-                    let next_t = self.fresh("inc", old_v.width, f"({bop} {old_v.term} {one})")
-                    let live_g = self.not_exited_cond()
+                    let live_g = self.not_branch_exited_cond()
+                    let next_t = match try_parse_bv_const(old_v.term, old_v.width, old_v.is_signed) {
+                        Some(ov) if ov > -1000000000 && ov < 1000000000 =>
+                        bv_const(if is_inc { ov + 1 } else { ov - 1 }, old_v.width)
+                        _ => self.fresh("inc", old_v.width, f"({bop} {old_v.term} {one})")
+                    }
                     let final_t = if live_g == "true" {
                         next_t
                     } else {
@@ -578,8 +636,22 @@ impl EncCtx {
                 }
 
                 let (la, ra, w, is_s) = self.bv_usual_arith(lv_raw, rv_raw)
-                // Comparisons
+                // Comparisons (constant-fold exact bitvector literals for crisp bounded-loop termination)
                 if e.op.match("==" | "!=" | "<" | "<=" | ">" | ">=") {
+                    match (try_parse_bv_const(la.term, w, is_s), try_parse_bv_const(ra.term, w, is_s)) {
+                        (Some(lc), Some(rc)) => {
+                            let res_b = match e.op {
+                                "==" => lc == rc
+                                "!=" => lc != rc
+                                "<" => lc < rc
+                                "<=" => lc <= rc
+                                ">" => lc > rc
+                                _ => lc >= rc
+                            }
+                            return self.bool_to_bv32(if res_b { "true" } else { "false" })
+                        }
+                        _ => {}
+                    }
                     let cmp = match e.op {
                         "==" => f"(= {la.term} {ra.term})"
                         "!=" => f"(not (= {la.term} {ra.term}))"
@@ -740,8 +812,9 @@ impl EncCtx {
                 } else {
                     self.encode_compound_assign_op(e.op, lhs_cur, rhs_v, path_cond, e.file, e.line, e.col)
                 }
-                // Respect already-returned / broken / continued paths (`ite live_g new old`)
-                let live_g = self.not_exited_cond()
+                // Respect broken / continued paths (`ite live_g new old`); already-returned paths
+                // keep `ret_flag`/`ret_val` frozen and guard every subsequent UB via `not_exited_cond()`.
+                let live_g = self.not_branch_exited_cond()
                 let merged = if live_g == "true" {
                     res_v
                 } else {
