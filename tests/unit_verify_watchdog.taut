@@ -1,0 +1,383 @@
+// tests/unit_verify_watchdog.taut — FTDD Unit & Negative-Control Tests for `--verify-c` Slow-Verify Watchdog
+//
+// Verifies:
+//   1. Z3 version banner parsing (`4.8.12` legacy vs `4.12.0`/`4.13.4`/`5.4.2` modern vs malformed)
+//   2. Exact SMT outcome classification (`SmtUnsat`, `SmtSat`, `SmtTimeout`, `SmtRlimit`, `SmtUnknown`, `SmtError`)
+//   3. All 6 structural & solver root-cause heuristics + fast-clean ZERO-noise & ZERO-Z3-probe negative controls
+//   4. Deterministic `--verify-rlimit` SMT2 option emission & Z3 CLI argument selection
+//   5. Flushed heartbeat cadence, soft-budget `--verify-timeout` report & Top-N slow-fn deterministic ranking
+//   6. CLI flag parsing (`--verify-timeout`, `--verify-slow-ms`, `--verify-rlimit`, `--no-verify-watchdog`) + malformed errors
+
+import std.text
+import layout
+import options
+import preproc
+import front
+import sema
+import verify_c
+
+pure fn has_root_cause(advices List[verify_c.RootCauseAdvice], want verify_c.RootCauseKind) Bool {
+    var i = 0
+    while i < len(advices) {
+        if advices[i].kind == want { return true }
+        i += 1
+    }
+    false
+}
+
+@test
+fn test_verify_watchdog_z3_version_parsing() {
+    // Legacy Z3 (< 4.12, e.g. Ubuntu 22.04 Z3 4.8.12)
+    let v48 = verify_c.Z3Version.parse("Z3 version 4.8.12 - 64 bit")
+    assert v48.valid
+    assert v48.major.raw() == 4 && v48.minor.raw() == 8 && v48.patch == 12
+    assert v48.is_legacy()
+    assert v48.display() == "4.8.12"
+
+    let v411 = verify_c.Z3Version.parse("Z3 version 4.11.2 - 64 bit")
+    assert v411.valid && v411.is_legacy()
+
+    // Modern Z3 (>= 4.12)
+    let v412 = verify_c.Z3Version.parse("Z3 version 4.12.0 - 64 bit")
+    assert v412.valid && !v412.is_legacy()
+    assert v412.display() == "4.12.0"
+
+    let v413 = verify_c.Z3Version.parse("Z3 version 4.13.4 - 64 bit")
+    assert v413.valid
+    assert v413.major.raw() == 4 && v413.minor.raw() == 13 && v413.patch == 4
+    assert !v413.is_legacy()
+
+    let v54 = verify_c.Z3Version.parse("Z3 version 5.4.2 - 64 bit\n")
+    assert v54.valid && !v54.is_legacy()
+    assert v54.major.raw() == 5 && v54.minor.raw() == 4 && v54.patch == 2
+
+    let v2part = verify_c.Z3Version.parse("Z3 version 4.12")
+    assert v2part.valid && v2part.patch == 0 && !v2part.is_legacy()
+
+    // FTDD Negative controls: malformed banners MUST fail closed (`valid == false`, NEVER falsely legacy!)
+    let bad_banners List[Text] = [
+        "",
+        "   ",
+        "not a solver banner",
+        "foo version 4.8.12",
+        "Z3 version abc.def",
+        "Z3 version 4.",
+        "Z3 version .8.12",
+        "Z3 version 4.8.x",
+        "Z3 version 4.8.12extra",
+    ]
+    var i = 0
+    while i < len(bad_banners) {
+        let bv = verify_c.Z3Version.parse(bad_banners[i])
+        assert !bv.valid
+        assert !bv.is_legacy()
+        assert bv.display() == "unknown"
+        i += 1
+    }
+}
+
+@test
+fn test_verify_watchdog_smt_outcome_classification() {
+    // Decisive outcomes
+    let r_unsat = verify_c.Z3QueryResult.from_process(
+        "unsat\n(:reason-unknown \"\")\n(error \"line 9: model is not available\")\n",
+        "",
+        false,
+        options.VerifyMs.from(12)
+    )
+    assert r_unsat.outcome == verify_c.SmtOutcome.SmtUnsat
+    assert r_unsat.outcome.is_decisive()
+    assert !r_unsat.outcome.is_timeout_or_limit()
+    assert r_unsat.outcome.label() == "unsat"
+
+    let r_sat = verify_c.Z3QueryResult.from_process(
+        "sat\n(:reason-unknown \"\")\n((p_a #x7fffffff))\n",
+        "",
+        false,
+        options.VerifyMs.from(18)
+    )
+    assert r_sat.outcome == verify_c.SmtOutcome.SmtSat
+    assert r_sat.outcome.is_decisive()
+
+    // Timeout outcomes (both direct `-T` banner and `:reason-unknown`)
+    let r_to1 = verify_c.Z3QueryResult.from_process("timeout\n", "", false, options.VerifyMs.from(5001))
+    assert r_to1.outcome == verify_c.SmtOutcome.SmtTimeout
+    assert !r_to1.outcome.is_decisive()
+    assert r_to1.outcome.is_timeout_or_limit()
+
+    let r_to2 = verify_c.Z3QueryResult.from_process(
+        "unknown\n(:reason-unknown \"timeout\")\n",
+        "",
+        false,
+        options.VerifyMs.from(5000)
+    )
+    assert r_to2.outcome == verify_c.SmtOutcome.SmtTimeout
+
+    // Deterministic rlimit exceeded
+    let r_rl = verify_c.Z3QueryResult.from_process(
+        "unknown\n(:reason-unknown \"max. resource limit exceeded\")\n",
+        "",
+        true,
+        options.VerifyMs.from(420)
+    )
+    assert r_rl.outcome == verify_c.SmtOutcome.SmtRlimit
+    assert !r_rl.outcome.is_decisive()
+    assert r_rl.outcome.is_timeout_or_limit()
+    assert r_rl.outcome.label() == "rlimit"
+
+    // Generic unknown
+    let r_unk = verify_c.Z3QueryResult.from_process(
+        "unknown\n(:reason-unknown \"incomplete\")\n",
+        "",
+        false,
+        options.VerifyMs.from(90)
+    )
+    assert r_unk.outcome == verify_c.SmtOutcome.SmtUnknown
+    assert !r_unk.outcome.is_decisive()
+    assert !r_unk.outcome.is_timeout_or_limit()
+
+    // Error outcomes
+    let r_err = verify_c.Z3QueryResult.from_process("", "z3: syntax error", false, options.VerifyMs.from(3))
+    assert r_err.outcome == verify_c.SmtOutcome.SmtError
+    assert r_err.err_msg.contains("syntax error")
+}
+
+@test
+fn test_verify_watchdog_all_6_root_causes_and_zero_noise_controls() {
+    let legacy_z3 = verify_c.Z3Version.parse("Z3 version 4.8.12 - 64 bit")
+    let modern_z3 = verify_c.Z3Version.parse("Z3 version 4.13.4 - 64 bit")
+
+    // Build an oversized SMT script (> 64 KiB) with bvmul + 64-bit BV
+    let tb = text.TextBuilder.new()
+    tb.push("(set-logic QF_BV)\n(declare-const p_x (_ BitVec 64))\n")
+    var pad_i = 0
+    while pad_i < 1600 {
+        tb.push("(define-fun t_0 () (_ BitVec 64) (bvmul p_x (_ bv3 64)))\n")
+        pad_i += 1
+    }
+    tb.push("(assert (= p_x (_ bv1 64)))\n(check-sat)\n")
+    let big_smt = tb.finish()
+    let big_prof = verify_c.SmtQueryProfile.analyze_smt(big_smt, 3, 1, true)
+    assert big_prof.bytes.raw() > verify_c.OVERSIZED_QUERY_BYTES
+    assert big_prof.has_bvmul_or_div
+    assert big_prof.has_wide_bv
+    assert big_prof.unrolled_loops == 3
+    assert big_prof.is_oversized()
+
+    // 1. FTDD Negative Control: Fast clean function MUST emit ZERO diagnoses even if profile has loops/bvmul/legacy Z3!
+    let fast_clean = verify_c.FnWatchdogInput {
+        fn_name = "fast_safe_fn",
+        elapsed_ms = options.VerifyMs.from(45),
+        slow_ms = options.VerifyMs.from(1500),
+        outcome = verify_c.SmtOutcome.SmtUnsat,
+        budget_exhausted = false,
+        z3_ver = legacy_z3,
+        profile = big_prof,
+    }
+    assert !fast_clean.should_trigger()
+    assert len(fast_clean.diagnose()) == 0
+
+    let fast_sat = verify_c.FnWatchdogInput { ..fast_clean, outcome = verify_c.SmtOutcome.SmtSat }
+    assert !fast_sat.should_trigger()
+    assert len(fast_sat.diagnose()) == 0
+
+    // 2. Trigger ALL 6 root causes simultaneously on a slow timed-out budget-exhausted function
+    let all6 = verify_c.FnWatchdogInput {
+        fn_name = "hard_kernel",
+        elapsed_ms = options.VerifyMs.from(5100),
+        slow_ms = options.VerifyMs.from(1500),
+        outcome = verify_c.SmtOutcome.SmtTimeout,
+        budget_exhausted = true,
+        z3_ver = legacy_z3,
+        profile = big_prof,
+    }
+    assert all6.should_trigger()
+    let d6 = all6.diagnose()
+    assert len(d6) == 6
+    assert has_root_cause(d6, verify_c.RootCauseKind.LegacyZ3)
+    assert has_root_cause(d6, verify_c.RootCauseKind.LoopPathExplosion)
+    assert has_root_cause(d6, verify_c.RootCauseKind.NonlinearWideBv)
+    assert has_root_cause(d6, verify_c.RootCauseKind.OversizedUnbatchedQuery)
+    assert has_root_cause(d6, verify_c.RootCauseKind.WallTimeoutNoRlimit)
+    assert has_root_cause(d6, verify_c.RootCauseKind.SoftBudgetExhausted)
+    let adv_txt = all6.format_advisory(d6)
+    assert adv_txt.contains("legacy_z3")
+    assert adv_txt.contains("--verify-rlimit")
+    assert adv_txt.contains("carve_assume")
+
+    // 3. Individual trigger isolation & negative controls (modern Z3 + rlimit + small linear 32-bit query -> 0 false causes!)
+    let linear_smt = "(set-logic QF_BV)\n(declare-const p_a (_ BitVec 32))\n(assert (bvslt p_a (_ bv10 32)))\n(check-sat)\n"
+    let clean_prof = verify_c.SmtQueryProfile.analyze_smt(linear_smt, 0, 1, false)
+    assert !clean_prof.has_bvmul_or_div
+    assert !clean_prof.has_wide_bv
+    assert !clean_prof.is_oversized()
+    assert clean_prof.assert_count.raw() == 1
+
+    let slow_clean_env = verify_c.FnWatchdogInput {
+        fn_name = "slow_but_clean_env",
+        elapsed_ms = options.VerifyMs.from(2000),
+        slow_ms = options.VerifyMs.from(1500),
+        outcome = verify_c.SmtOutcome.SmtRlimit,
+        budget_exhausted = false,
+        z3_ver = modern_z3,
+        profile = clean_prof,
+    }
+    assert slow_clean_env.should_trigger()
+    assert len(slow_clean_env.diagnose()) == 0
+
+    // High assertion count (>= 64) triggers OversizedUnbatchedQuery even if bytes <= 64 KiB
+    let many_asserts = verify_c.SmtQueryProfile {
+        ..clean_prof,
+        assert_count = verify_c.AssertCount.from(64),
+    }
+    let d_asserts = verify_c.FnWatchdogInput { ..slow_clean_env, profile = many_asserts }.diagnose()
+    assert len(d_asserts) == 1 && has_root_cause(d_asserts, verify_c.RootCauseKind.OversizedUnbatchedQuery)
+
+    // Widened 32x32 -> 64-bit sign_extend + bvurem triggers NonlinearWideBv
+    let div_smt = "(set-logic QF_BV)\n(assert (= (bvurem ((_ sign_extend 32) p_a) (_ bv7 64)) (_ bv0 64)))\n"
+    let div_prof = verify_c.SmtQueryProfile.analyze_smt(div_smt, 0, 1, false)
+    assert div_prof.has_bvmul_or_div && div_prof.has_wide_bv
+    let d_nl = verify_c.FnWatchdogInput { ..slow_clean_env, profile = div_prof }.diagnose()
+    assert len(d_nl) == 1 && has_root_cause(d_nl, verify_c.RootCauseKind.NonlinearWideBv)
+}
+
+@test
+fn test_verify_watchdog_rlimit_emission_and_cli_args() {
+    // 1. CLI flag defaults (Default-ON watchdog!) and explicit flag parsing
+    let def_opts = must_opts("carve", ["--verify-c", "a.c"])
+    assert def_opts.verify_c_mode
+    assert def_opts.verify_c_watchdog
+    assert def_opts.verify_c_timeout_ms.raw() == 0
+    assert def_opts.verify_c_slow_ms.raw() == 1500
+    assert def_opts.verify_c_rlimit.raw() == 0
+
+    let sp_opts = must_opts(
+        "carve",
+        [
+            "--verify-c",
+            "--verify-timeout",
+            "8000",
+            "--verify-slow-ms",
+            "250",
+            "--verify-rlimit",
+            "500000",
+            "--no-verify-watchdog",
+            "a.c",
+        ]
+    )
+    assert !sp_opts.verify_c_watchdog
+    assert sp_opts.verify_c_timeout_ms.raw() == 8000
+    assert sp_opts.verify_c_slow_ms.raw() == 250
+    assert sp_opts.verify_c_rlimit.raw() == 500000
+
+    let eq_opts = must_opts(
+        "carve",
+        [
+            "--verify-c",
+            "--verify-timeout=4000",
+            "--verify-slow-ms=100",
+            "--verify-rlimit=250000",
+            "a.c",
+        ]
+    )
+    assert eq_opts.verify_c_watchdog
+    assert eq_opts.verify_c_timeout_ms.raw() == 4000
+    assert eq_opts.verify_c_slow_ms.raw() == 100
+    assert eq_opts.verify_c_rlimit.raw() == 250000
+
+    // Negative controls: malformed numeric args fail closed with Err
+    assert options.parse_cli_args("carve", ["--verify-c", "--verify-timeout"]).is_err()
+    assert options.parse_cli_args("carve", ["--verify-c", "--verify-timeout", "-1"]).is_err()
+    assert options.parse_cli_args("carve", ["--verify-c", "--verify-slow-ms=abc", "a.c"]).is_err()
+    assert options.parse_cli_args("carve", ["--verify-c", "--verify-rlimit=", "a.c"]).is_err()
+
+    // 2. SMT2 `(set-option :rlimit N)` emission on real EncodedFn + `unrolled_loops` tracking
+    let c17 = must_opts("carve", ["-std=c17", "loop.c"])
+    let src = "int sum4(int x) {\n  if (x < 0 || x > 10) return 0;\n  int s = 0;\n  for (int i = 0; i < 4; ++i) s += x;\n  return s;\n}\nint id(int x) { return x; }\n"
+    let pp = preproc.preprocess_source("loop.c", src, c17)
+    var dg = pp.diags
+    let toks = front.lex_c_tokens(pp.output, "loop.c", c17, dg)
+    let (ast_u, pd) = front.parse_translation_unit("loop.c", toks, c17, dg)
+    let cu = sema.check_unit(ast_u, c17, pd)
+    let ef_loop = verify_c.encode_c_function(cu, cu.syms.funcs[0])
+    let ef_id = verify_c.encode_c_function(cu, cu.syms.funcs[1])
+    assert ef_loop.supported && ef_loop.unrolled_loops == 1
+    assert ef_id.supported && ef_id.unrolled_loops == 0
+
+    let smt_no_rl = ef_loop.build_smt_script_opts([], "true", false, options.VERIFY_RLIMIT_UNLIMITED)
+    assert !smt_no_rl.contains(":rlimit")
+    assert smt_no_rl.contains("(get-info :reason-unknown)")
+
+    let smt_rl = ef_loop.build_smt_script_opts([], "true", false, options.VerifyRlimit.from(500000))
+    assert smt_rl.contains("(set-option :rlimit 500000)")
+    assert smt_rl.contains("(get-info :reason-unknown)")
+
+    // 3. Z3 CLI arg selection (`-T` omitted under pure deterministic rlimit; clamped under soft budget)
+    let args_wall = verify_c.WatchdogConfig.z3_cli_args(options.VERIFY_RLIMIT_UNLIMITED, 0, "q.smt2")
+    assert len(args_wall) == 3 && args_wall[0] == "-smt2" && args_wall[1] == "-T:5" && args_wall[2] == "q.smt2"
+
+    let args_wall_cap = verify_c.WatchdogConfig.z3_cli_args(options.VERIFY_RLIMIT_UNLIMITED, 1500, "q.smt2")
+    assert len(args_wall_cap) == 3 && args_wall_cap[1] == "-T:2"
+
+    let args_det = verify_c.WatchdogConfig.z3_cli_args(options.VerifyRlimit.from(500000), 0, "q.smt2")
+    assert len(args_det) == 2 && args_det[0] == "-smt2" && args_det[1] == "q.smt2"
+
+    let args_det_cap = verify_c.WatchdogConfig.z3_cli_args(options.VerifyRlimit.from(500000), 2500, "q.smt2")
+    assert len(args_det_cap) == 3 && args_det_cap[1] == "-T:3"
+}
+
+@test
+fn test_verify_watchdog_budget_heartbeat_topn_and_lazy_probe() {
+    let cfg = verify_c.WatchdogConfig {
+        enabled = true,
+        timeout_ms = options.VerifyMs.from(1000),
+        slow_ms = options.VerifyMs.from(1500),
+        rlimit = options.VERIFY_RLIMIT_UNLIMITED,
+        heartbeat_cadence_ms = verify_c.HEARTBEAT_CADENCE_MS,
+    }
+    var sess = verify_c.WatchdogSession.new_with_start_ns(cfg, 0)
+
+    // 1. Heartbeat cadence check & formatting
+    assert !sess.should_emit_heartbeat_at(4999)
+    assert sess.should_emit_heartbeat_at(5000)
+    let hb = verify_c.WatchdogSession.format_heartbeat(3, 12, 5040, "compute_crc")
+    assert hb == "[verify-c] progress: verified 3/12 fn(s) (elapsed 5040ms, current=compute_crc)"
+
+    // Quiet mode (`--no-verify-watchdog`) suppresses heartbeats
+    let quiet_sess = verify_c.WatchdogSession.new_with_start_ns(
+        verify_c.WatchdogConfig { ..cfg, enabled = false },
+        0
+    )
+    assert !quiet_sess.should_emit_heartbeat_at(99999)
+
+    // 2. Soft budget checks
+    assert !sess.is_budget_exhausted_at(999)
+    assert sess.is_budget_exhausted_at(1000)
+    assert sess.remaining_budget_ms_at(400) == 600
+    assert sess.remaining_budget_ms_at(1200) == 0
+
+    // 3. Fast clean observation MUST NOT spawn `z3 --version` (`z3_version_probed == false`)!
+    let tiny_prof = verify_c.SmtQueryProfile.analyze_smt("(assert true)", 0, 1, true)
+    sess.observe_fn("fn_fast_a", options.VerifyMs.from(15), verify_c.SmtOutcome.SmtUnsat, tiny_prof)
+    sess.observe_fn("fn_fast_b", options.VerifyMs.from(400), verify_c.SmtOutcome.SmtSat, tiny_prof)
+    assert !sess.z3_version_probed
+    assert sess.advisory_count == 0
+
+    // 4. Deterministic Top-N slow-fn ranking (including tie-break by name) & soft-budget report
+    sess.record_timing("fn_mid_b", options.VerifyMs.from(400), verify_c.SmtOutcome.SmtUnsat, tiny_prof)
+    sess.record_timing("fn_slowest", options.VerifyMs.from(920), verify_c.SmtOutcome.SmtTimeout, tiny_prof)
+    sess.record_timing("fn_tiny", options.VerifyMs.from(5), verify_c.SmtOutcome.SmtUnsat, tiny_prof)
+
+    let top3 = sess.top_slow_fns(3)
+    assert len(top3) == 3
+    assert top3[0].fn_name == "fn_slowest" && top3[0].elapsed_ms.raw() == 920
+    assert top3[1].fn_name == "fn_fast_b" && top3[1].elapsed_ms.raw() == 400
+    assert top3[2].fn_name == "fn_mid_b" && top3[2].elapsed_ms.raw() == 400
+
+    sess.mark_budget_exhausted(4)
+    let report = sess.format_budget_report(9, 5, 1025, 3)
+    assert report.contains("soft budget exhausted: 1025ms >= --verify-timeout 1000ms")
+    assert report.contains("verified 5/9 fn(s), skipped 4")
+    assert report.contains("top 3 slowest function(s):")
+    assert report.contains("#1 fn_slowest: 920ms")
+}

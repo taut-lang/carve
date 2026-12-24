@@ -1,8 +1,9 @@
-// verify_c/runner.taut — Z3 QF_BV Driver & Transparent D-53 Receipt Emitter for `carve --verify-c`
+// verify_c/runner.taut — Z3 QF_BV Driver, Slow-Verify Watchdog Integration & Transparent D-53 Receipt Emitter
 //
-// Checks every pre-optimization UB obligation AND optional `--contract <expr>` via Z3 (`QF_BV`),
-// extracting runnable concrete witnesses (`a=2147483647, b=0 -> result=2147483647`) and printing
-// explicit trust boundaries (strictly obeying Taut `D-53` transparent reporting!).
+// Checks every pre-optimization UB obligation AND optional `--contract <expr>` via Z3 (`QF_BV`/`QF_ABV`),
+// extracting runnable concrete witnesses (`a=2147483647, b=0 -> result=2147483647`), honoring deterministic
+// `--verify-rlimit` / soft `--verify-timeout` / default-ON slow-verify watchdog, and printing explicit trust
+// boundaries (strictly obeying Taut `D-53` transparent reporting!).
 
 import std.os.fs
 import std.os.io
@@ -15,15 +16,74 @@ import front
 import sema
 
 pub record FnVerifyReceipt {
-    fn_name         Text
-    verdict         Text // "proved" | "refuted" | "unknown" | "unsupported"
-    kind            Text // "ok" | "ub_signed_overflow" | "ub_div_zero" | "ub_shift_range" | "contract_violation" | "unsupported"
-    ub_checked      Int
-    ub_proved       Int
-    contract        Text
-    location        Text
-    witness         Text
-    reason          Text
+    fn_name    Text
+    verdict    Text // "proved" | "refuted" | "unknown" | "unsupported"
+    kind       Text // "ok" | "ub_signed_overflow" | "ub_div_zero" | "ub_shift_range" | "contract_violation" | "verify_timeout" | "unsupported"
+    ub_checked Int
+    ub_proved  Int
+    contract   Text
+    location   Text
+    witness    Text
+    reason     Text
+    elapsed_ms options.VerifyMs
+    outcome    SmtOutcome
+}
+
+impl FnVerifyReceipt {
+    pub pure fn budget_skipped(fn_name Text, contract Text, budget_ms options.VerifyMs) FnVerifyReceipt {
+        FnVerifyReceipt {
+            fn_name,
+            verdict = "unknown",
+            kind = "verify_timeout",
+            ub_checked = 0,
+            ub_proved = 0,
+            contract,
+            location = "",
+            witness = "",
+            reason = f"skipped after soft verification budget (--verify-timeout {budget_ms.raw()}ms) exhausted",
+            elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+            outcome = SmtOutcome.SmtTimeout,
+        }
+    }
+
+    pub pure fn budget_interrupted(
+        fn_name Text,
+        contract Text,
+        ub_checked Int,
+        ub_proved Int,
+        budget_ms options.VerifyMs
+    ) FnVerifyReceipt {
+        FnVerifyReceipt {
+            fn_name,
+            verdict = "unknown",
+            kind = "verify_timeout",
+            ub_checked,
+            ub_proved,
+            contract,
+            location = "",
+            witness = "",
+            reason = f"soft verification budget (--verify-timeout {budget_ms.raw()}ms) exhausted",
+            elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+            outcome = SmtOutcome.SmtTimeout,
+        }
+    }
+}
+
+@deny(wildcard_match)
+pure fn format_nondecisive_reason(
+    outcome SmtOutcome,
+    status Text,
+    rlimit options.VerifyRlimit,
+    desc Text,
+    err_msg Text
+) Text {
+    match outcome {
+        SmtOutcome.SmtTimeout => f"Z3 wall-clock timeout on {desc}"
+        SmtOutcome.SmtRlimit => f"Z3 rlimit ({rlimit.raw()}) exceeded on {desc}"
+        SmtOutcome.SmtUnknown => f"solver returned `{status}` on {desc}"
+        SmtOutcome.SmtError => err_msg
+        SmtOutcome.SmtUnsat | SmtOutcome.SmtSat => f"solver returned `{status}` on {desc}"
+    }
 }
 
 pure fn hex_digit_val(b Int) Int {
@@ -115,34 +175,50 @@ pure fn format_witness(z3_out Text, ef EncodedFn, include_result Bool) Text {
     tb.finish()
 }
 
-fn run_z3_query(smt_script Text) Result[(Text, Text), Text] {
-    let tmp = f".__carve_verify_c_query_{time.monotonic_ns()}.smt2"
+fn run_z3_query(smt_script Text, rlimit options.VerifyRlimit, rem_budget_ms Int) Z3QueryResult {
+    let t0 = time.monotonic_ns()
+    let tmp = f".__carve_verify_c_query_{t0}.smt2"
     match fs.write(tmp, smt_script) {
         Ok(_) => {}
-        Err(e) => { return Err(f"failed to write SMT query: {e.message()}") }
+        Err(e) => {
+            let ems = options.VerifyMs.clamped((time.monotonic_ns() - t0) / 1000000)
+            return Z3QueryResult.error(f"failed to write SMT query: {e.message()}", ems)
+        }
     }
-    let res = process.Process.spawn_capture("z3", ["-smt2", "-T:5", tmp])
+    let args = WatchdogConfig.z3_cli_args(rlimit, rem_budget_ms, tmp)
+    let res = process.Process.spawn_capture("z3", args)
     discard fs.remove_file(tmp)
-    let out = res.stdout.trim()
-    if out.is_empty() && !res.stderr.trim().is_empty() {
-        return Err(f"z3 error: {res.stderr.trim()}")
-    }
-    let n = out.len()
-    var nl = 0
-    while nl < n {
-        let c = out.byte_at(nl)
-        if c == 10 || c == 13 { break }
-        nl += 1
-    }
-    let status = if nl < n { out[0..nl].trim() } else { out }
-    Ok((status, out))
+    let ems = options.VerifyMs.clamped((time.monotonic_ns() - t0) / 1000000)
+    Z3QueryResult.from_process(res.stdout, res.stderr, rlimit.raw() > 0, ems)
+}
+
+fn exec_tracked_z3(
+    query Text,
+    inout profile SmtQueryProfile,
+    inout session WatchdogSession,
+    fn_idx Int,
+    total_fns Int,
+    fn_name Text
+) Z3QueryResult {
+    session.maybe_emit_heartbeat(fn_idx, total_fns, fn_name)
+    profile = profile.record_query(query)
+    let rlimit = session.config.rlimit
+    let rem_ms = session.remaining_budget_ms()
+    run_z3_query(query, rlimit, rem_ms)
 }
 
 impl EncodedFn {
-    pure fn build_smt_script(self, extra_decls List[Text], assert_expr Text, want_result Bool) Text {
+    pub pure fn build_smt_script_opts(
+        self,
+        extra_decls List[Text],
+        assert_expr Text,
+        want_result Bool,
+        rlimit options.VerifyRlimit
+    ) Text {
         let tb = text.TextBuilder.new()
         let logic = if self.use_abv { "QF_ABV" } else { "QF_BV" }
         tb.push(f"(set-logic {logic})\n(set-option :produce-models true)\n")
+        tb.push(WatchdogConfig.format_rlimit_option(rlimit))
         var i = 0
         while i < len(self.decls) {
             tb.push(self.decls[i])
@@ -155,7 +231,7 @@ impl EncodedFn {
             tb.push("\n")
             i += 1
         }
-        tb.push(f"(assert {assert_expr})\n(check-sat)\n")
+        tb.push(f"(assert {assert_expr})\n(check-sat)\n(get-info :reason-unknown)\n")
         if len(self.param_smt_names) > 0 || want_result {
             tb.push("(get-value (")
             i = 0
@@ -172,27 +248,42 @@ impl EncodedFn {
         }
         tb.finish()
     }
+
+    pub pure fn build_smt_script(self, extra_decls List[Text], assert_expr Text, want_result Bool) Text {
+        self.build_smt_script_opts(extra_decls, assert_expr, want_result, options.VERIFY_RLIMIT_UNLIMITED)
+    }
 }
 
 fn verify_single_fn(
     cu sema.CheckedUnit,
     sf sema.SemaFunc,
-    contract Text
-) FnVerifyReceipt {
+    contract Text,
+    inout session WatchdogSession,
+    fn_idx Int,
+    total_fns Int
+) (FnVerifyReceipt, SmtQueryProfile) {
     let ef = encode_c_function(cu, sf)
+    var profile = SmtQueryProfile.empty(ef.unrolled_loops, session.config.used_wall_timeout_only())
     if !ef.supported {
-        return FnVerifyReceipt {
-            fn_name = sf.name,
-            verdict = "unsupported",
-            kind = "unsupported",
-            ub_checked = 0,
-            ub_proved = 0,
-            contract,
-            location = "",
-            witness = "",
-            reason = ef.unsupported_why,
-        }
+        return (
+            FnVerifyReceipt {
+                fn_name = sf.name,
+                verdict = "unsupported",
+                kind = "unsupported",
+                ub_checked = 0,
+                ub_proved = 0,
+                contract,
+                location = "",
+                witness = "",
+                reason = ef.unsupported_why,
+                elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                outcome = SmtOutcome.SmtUnknown,
+            },
+            profile
+        )
     }
+
+    let rlimit = session.config.rlimit
 
     // 1. Check EVERY pre-optimization UB obligation (honoring verified `-fwrapv` classifier)!
     //    Sound batched disjunction fast-path: `¬∃x.(pre ∧ ⋁ᵢ(pathᵢ ∧ ubᵢ)) ⇔ ∀i. ¬∃x.(pre ∧ pathᵢ ∧ ubᵢ)`.
@@ -219,16 +310,18 @@ fn verify_single_fn(
             proved_ub = total_ub
             batched_ub_proved = true
         } else {
+            if session.is_budget_exhausted() {
+                return (
+                    FnVerifyReceipt.budget_interrupted(sf.name, contract, 0, 0, session.config.timeout_ms),
+                    profile
+                )
+            }
             let disj = if active_ub == 1 { tb.finish() } else { f"(or {tb.finish()})" }
-            let bquery = ef.build_smt_script([], and_cond(ef.pre_cond, disj), false)
-            match run_z3_query(bquery) {
-                Ok((status, _)) => {
-                    if status == "unsat" {
-                        proved_ub = total_ub
-                        batched_ub_proved = true
-                    }
-                }
-                Err(_) => {}
+            let bquery = ef.build_smt_script_opts([], and_cond(ef.pre_cond, disj), false, rlimit)
+            let bres = exec_tracked_z3(bquery, profile, session, fn_idx, total_fns, sf.name)
+            if bres.outcome == SmtOutcome.SmtUnsat {
+                proved_ub = total_ub
+                batched_ub_proved = true
             }
         }
     }
@@ -240,51 +333,58 @@ fn verify_single_fn(
             ui += 1
             continue
         }
-        let query = ef.build_smt_script([], and_cond(ef.pre_cond, and_cond(ob.path_cond, ob.ub_cond)), false)
-        match run_z3_query(query) {
-            Ok((status, raw_out)) => {
-                if status == "unsat" {
-                    proved_ub += 1
-                } else if status == "sat" {
-                    let wit = format_witness(raw_out, ef, false)
-                    return FnVerifyReceipt {
-                        fn_name = sf.name,
-                        verdict = "refuted",
-                        kind = ob.kind,
-                        ub_checked = ui + 1,
-                        ub_proved = proved_ub,
-                        contract,
-                        location = f"{ob.file}:{ob.line}:{ob.col}",
-                        witness = wit,
-                        reason = ob.desc,
-                    }
-                } else {
-                    return FnVerifyReceipt {
-                        fn_name = sf.name,
-                        verdict = "unknown",
-                        kind = ob.kind,
-                        ub_checked = ui + 1,
-                        ub_proved = proved_ub,
-                        contract,
-                        location = f"{ob.file}:{ob.line}:{ob.col}",
-                        witness = "",
-                        reason = f"solver returned `{status}` on {ob.desc}",
-                    }
-                }
-            }
-            Err(emsg) => {
-                return FnVerifyReceipt {
+        if session.is_budget_exhausted() {
+            return (
+                FnVerifyReceipt.budget_interrupted(sf.name, contract, ui, proved_ub, session.config.timeout_ms),
+                profile
+            )
+        }
+        let query = ef.build_smt_script_opts(
+            [],
+            and_cond(ef.pre_cond, and_cond(ob.path_cond, ob.ub_cond)),
+            false,
+            rlimit
+        )
+        let qres = exec_tracked_z3(query, profile, session, fn_idx, total_fns, sf.name)
+        if qres.outcome == SmtOutcome.SmtUnsat {
+            proved_ub += 1
+        } else if qres.outcome == SmtOutcome.SmtSat {
+            let wit = format_witness(qres.raw_out, ef, false)
+            return (
+                FnVerifyReceipt {
                     fn_name = sf.name,
-                    verdict = "unknown",
-                    kind = "solver_error",
-                    ub_checked = ui,
+                    verdict = "refuted",
+                    kind = ob.kind,
+                    ub_checked = ui + 1,
                     ub_proved = proved_ub,
                     contract,
-                    location = "",
+                    location = f"{ob.file}:{ob.line}:{ob.col}",
+                    witness = wit,
+                    reason = ob.desc,
+                    elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                    outcome = qres.outcome,
+                },
+                profile
+            )
+        } else {
+            let rk = if qres.outcome == SmtOutcome.SmtError { "solver_error" } else { ob.kind }
+            let loc = if qres.outcome == SmtOutcome.SmtError { "" } else { f"{ob.file}:{ob.line}:{ob.col}" }
+            return (
+                FnVerifyReceipt {
+                    fn_name = sf.name,
+                    verdict = "unknown",
+                    kind = rk,
+                    ub_checked = ui + 1,
+                    ub_proved = proved_ub,
+                    contract,
+                    location = loc,
                     witness = "",
-                    reason = emsg,
-                }
-            }
+                    reason = format_nondecisive_reason(qres.outcome, qres.status, rlimit, ob.desc, qres.err_msg),
+                    elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                    outcome = qres.outcome,
+                },
+                profile
+            )
         }
         ui += 1
     }
@@ -294,6 +394,12 @@ fn verify_single_fn(
     let total_bounds = len(ef.bound_obligations)
     var batched_bounds_proved = false
     if total_bounds > 1 {
+        if session.is_budget_exhausted() {
+            return (
+                FnVerifyReceipt.budget_interrupted(sf.name, contract, total_ub, proved_ub, session.config.timeout_ms),
+                profile
+            )
+        }
         let tb = text.TextBuilder.new()
         var bi0 = 0
         while bi0 < total_bounds {
@@ -302,55 +408,74 @@ fn verify_single_fn(
             tb.push(and_cond(bob.path_cond, bob.ub_cond))
             bi0 += 1
         }
-        let bquery = ef.build_smt_script([], and_cond(ef.pre_cond, f"(or {tb.finish()})"), false)
-        match run_z3_query(bquery) {
-            Ok((status, _)) => {
-                if status == "unsat" && spec.verify_c_loop_unroll_verdict(0, 0) == 0 {
-                    batched_bounds_proved = true
-                }
-            }
-            Err(_) => {}
+        let bquery = ef.build_smt_script_opts([], and_cond(ef.pre_cond, f"(or {tb.finish()})"), false, rlimit)
+        let bres = exec_tracked_z3(bquery, profile, session, fn_idx, total_fns, sf.name)
+        if bres.outcome == SmtOutcome.SmtUnsat && spec.verify_c_loop_unroll_verdict(0, 0) == 0 {
+            batched_bounds_proved = true
         }
     }
     var bi = if batched_bounds_proved { total_bounds } else { 0 }
     while bi < total_bounds {
         let bob = ef.bound_obligations[bi]
-        let query = ef.build_smt_script([], and_cond(ef.pre_cond, and_cond(bob.path_cond, bob.ub_cond)), false)
-        match run_z3_query(query) {
-            Ok((status, raw_out)) => {
-                let verdict_code = if status == "unsat" {
-                    spec.verify_c_loop_unroll_verdict(0, 0)
-                } else {
-                    spec.verify_c_loop_unroll_verdict(0, 1)
-                }
-                if verdict_code != 0 {
-                    let wit = if status == "sat" { format_witness(raw_out, ef, false) } else { "" }
-                    return FnVerifyReceipt {
+        if session.is_budget_exhausted() {
+            return (
+                FnVerifyReceipt.budget_interrupted(sf.name, contract, total_ub, proved_ub, session.config.timeout_ms),
+                profile
+            )
+        }
+        let query = ef.build_smt_script_opts(
+            [],
+            and_cond(ef.pre_cond, and_cond(bob.path_cond, bob.ub_cond)),
+            false,
+            rlimit
+        )
+        let qres = exec_tracked_z3(query, profile, session, fn_idx, total_fns, sf.name)
+        let verdict_code = if qres.outcome == SmtOutcome.SmtUnsat {
+            spec.verify_c_loop_unroll_verdict(0, 0)
+        } else {
+            spec.verify_c_loop_unroll_verdict(0, 1)
+        }
+        if verdict_code != 0 {
+            if qres.outcome == SmtOutcome.SmtError {
+                return (
+                    FnVerifyReceipt {
                         fn_name = sf.name,
                         verdict = "unknown",
-                        kind = bob.kind,
+                        kind = "solver_error",
                         ub_checked = total_ub,
                         ub_proved = proved_ub,
                         contract,
-                        location = f"{bob.file}:{bob.line}:{bob.col}",
-                        witness = wit,
-                        reason = bob.desc,
-                    }
-                }
+                        location = "",
+                        witness = "",
+                        reason = qres.err_msg,
+                        elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                        outcome = qres.outcome,
+                    },
+                    profile
+                )
             }
-            Err(emsg) => {
-                return FnVerifyReceipt {
+            let wit = if qres.outcome == SmtOutcome.SmtSat { format_witness(qres.raw_out, ef, false) } else { "" }
+            let rsn = if qres.outcome == SmtOutcome.SmtSat {
+                bob.desc
+            } else {
+                format_nondecisive_reason(qres.outcome, qres.status, rlimit, bob.desc, qres.err_msg)
+            }
+            return (
+                FnVerifyReceipt {
                     fn_name = sf.name,
                     verdict = "unknown",
-                    kind = "solver_error",
+                    kind = bob.kind,
                     ub_checked = total_ub,
                     ub_proved = proved_ub,
                     contract,
-                    location = "",
-                    witness = "",
-                    reason = emsg,
-                }
-            }
+                    location = f"{bob.file}:{bob.line}:{bob.col}",
+                    witness = wit,
+                    reason = rsn,
+                    elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                    outcome = qres.outcome,
+                },
+                profile
+            )
         }
         bi += 1
     }
@@ -360,51 +485,53 @@ fn verify_single_fn(
     var pi = 0
     while pi < len(ef.post_obligations) {
         let pob = ef.post_obligations[pi]
-        let query = ef.build_smt_script([], and_cond(ef.pre_cond, pob.ub_cond), true)
-        match run_z3_query(query) {
-            Ok((status, raw_out)) => {
-                if status == "unsat" {
-                    post_proved += 1
-                } else if status == "sat" {
-                    let wit = format_witness(raw_out, ef, true)
-                    return FnVerifyReceipt {
-                        fn_name = sf.name,
-                        verdict = "refuted",
-                        kind = pob.kind,
-                        ub_checked = total_ub,
-                        ub_proved = proved_ub,
-                        contract = "post",
-                        location = f"{pob.file}:{pob.line}:{pob.col}",
-                        witness = wit,
-                        reason = pob.desc,
-                    }
-                } else {
-                    return FnVerifyReceipt {
-                        fn_name = sf.name,
-                        verdict = "unknown",
-                        kind = pob.kind,
-                        ub_checked = total_ub,
-                        ub_proved = proved_ub,
-                        contract = "post",
-                        location = f"{pob.file}:{pob.line}:{pob.col}",
-                        witness = "",
-                        reason = f"solver returned `{status}` on {pob.desc}",
-                    }
-                }
-            }
-            Err(emsg) => {
-                return FnVerifyReceipt {
+        if session.is_budget_exhausted() {
+            return (
+                FnVerifyReceipt.budget_interrupted(sf.name, "post", total_ub, proved_ub, session.config.timeout_ms),
+                profile
+            )
+        }
+        let query = ef.build_smt_script_opts([], and_cond(ef.pre_cond, pob.ub_cond), true, rlimit)
+        let qres = exec_tracked_z3(query, profile, session, fn_idx, total_fns, sf.name)
+        if qres.outcome == SmtOutcome.SmtUnsat {
+            post_proved += 1
+        } else if qres.outcome == SmtOutcome.SmtSat {
+            let wit = format_witness(qres.raw_out, ef, true)
+            return (
+                FnVerifyReceipt {
                     fn_name = sf.name,
-                    verdict = "unknown",
-                    kind = "solver_error",
+                    verdict = "refuted",
+                    kind = pob.kind,
                     ub_checked = total_ub,
                     ub_proved = proved_ub,
                     contract = "post",
-                    location = "",
+                    location = f"{pob.file}:{pob.line}:{pob.col}",
+                    witness = wit,
+                    reason = pob.desc,
+                    elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                    outcome = qres.outcome,
+                },
+                profile
+            )
+        } else {
+            let rk = if qres.outcome == SmtOutcome.SmtError { "solver_error" } else { pob.kind }
+            let loc = if qres.outcome == SmtOutcome.SmtError { "" } else { f"{pob.file}:{pob.line}:{pob.col}" }
+            return (
+                FnVerifyReceipt {
+                    fn_name = sf.name,
+                    verdict = "unknown",
+                    kind = rk,
+                    ub_checked = total_ub,
+                    ub_proved = proved_ub,
+                    contract = "post",
+                    location = loc,
                     witness = "",
-                    reason = emsg,
-                }
-            }
+                    reason = format_nondecisive_reason(qres.outcome, qres.status, rlimit, pob.desc, qres.err_msg),
+                    elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                    outcome = qres.outcome,
+                },
+                profile
+            )
         }
         pi += 1
     }
@@ -413,97 +540,125 @@ fn verify_single_fn(
     if !contract.is_empty() {
         match encode_contract_expr(cu, ef, contract) {
             Ok((cdecls, cpred)) => {
-                let query = ef.build_smt_script(cdecls, and_cond(ef.pre_cond, f"(not {cpred})"), true)
-                match run_z3_query(query) {
-                    Ok((status, raw_out)) => {
-                        if status == "unsat" {
-                            return FnVerifyReceipt {
-                                fn_name = sf.name,
-                                verdict = "proved",
-                                kind = "ok",
-                                ub_checked = total_ub,
-                                ub_proved = proved_ub,
-                                contract,
-                                location = "",
-                                witness = "",
-                                reason = f"UB-free ({proved_ub}/{total_ub}) & contract proved across entire QF_BV domain",
-                            }
-                        } else if status == "sat" {
-                            let wit = format_witness(raw_out, ef, true)
-                            let decl_loc = if sf.decl_id >= 0 && sf.decl_id < len(cu.unit.decls) {
-                                let d = cu.unit.decls[sf.decl_id]
-                                f"{d.file}:{d.line}:{d.col}"
-                            } else {
-                                ""
-                            }
-                            return FnVerifyReceipt {
-                                fn_name = sf.name,
-                                verdict = "refuted",
-                                kind = "contract_violation",
-                                ub_checked = total_ub,
-                                ub_proved = proved_ub,
-                                contract,
-                                location = decl_loc,
-                                witness = wit,
-                                reason = f"contract `{contract}` refuted by concrete counterexample",
-                            }
-                        } else {
-                            return FnVerifyReceipt {
-                                fn_name = sf.name,
-                                verdict = "unknown",
-                                kind = "contract_unknown",
-                                ub_checked = total_ub,
-                                ub_proved = proved_ub,
-                                contract,
-                                location = "",
-                                witness = "",
-                                reason = f"solver returned `{status}` on contract `{contract}`",
-                            }
-                        }
-                    }
-                    Err(emsg) => {
-                        return FnVerifyReceipt {
+                if session.is_budget_exhausted() {
+                    return (
+                        FnVerifyReceipt.budget_interrupted(
+                            sf.name,
+                            contract,
+                            total_ub,
+                            proved_ub,
+                            session.config.timeout_ms
+                        ),
+                        profile
+                    )
+                }
+                let query = ef.build_smt_script_opts(cdecls, and_cond(ef.pre_cond, f"(not {cpred})"), true, rlimit)
+                let qres = exec_tracked_z3(query, profile, session, fn_idx, total_fns, sf.name)
+                if qres.outcome == SmtOutcome.SmtUnsat {
+                    return (
+                        FnVerifyReceipt {
                             fn_name = sf.name,
-                            verdict = "unknown",
-                            kind = "solver_error",
+                            verdict = "proved",
+                            kind = "ok",
                             ub_checked = total_ub,
                             ub_proved = proved_ub,
                             contract,
                             location = "",
                             witness = "",
-                            reason = emsg,
-                        }
+                            reason = f"UB-free ({proved_ub}/{total_ub}) & contract proved across entire QF_BV domain",
+                            elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                            outcome = qres.outcome,
+                        },
+                        profile
+                    )
+                } else if qres.outcome == SmtOutcome.SmtSat {
+                    let wit = format_witness(qres.raw_out, ef, true)
+                    let decl_loc = if sf.decl_id >= 0 && sf.decl_id < len(cu.unit.decls) {
+                        let d = cu.unit.decls[sf.decl_id]
+                        f"{d.file}:{d.line}:{d.col}"
+                    } else {
+                        ""
                     }
+                    return (
+                        FnVerifyReceipt {
+                            fn_name = sf.name,
+                            verdict = "refuted",
+                            kind = "contract_violation",
+                            ub_checked = total_ub,
+                            ub_proved = proved_ub,
+                            contract,
+                            location = decl_loc,
+                            witness = wit,
+                            reason = f"contract `{contract}` refuted by concrete counterexample",
+                            elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                            outcome = qres.outcome,
+                        },
+                        profile
+                    )
+                } else {
+                    let rk = if qres.outcome == SmtOutcome.SmtError { "solver_error" } else { "contract_unknown" }
+                    return (
+                        FnVerifyReceipt {
+                            fn_name = sf.name,
+                            verdict = "unknown",
+                            kind = rk,
+                            ub_checked = total_ub,
+                            ub_proved = proved_ub,
+                            contract,
+                            location = "",
+                            witness = "",
+                            reason = format_nondecisive_reason(
+                                qres.outcome,
+                                qres.status,
+                                rlimit,
+                                f"contract `{contract}`",
+                                qres.err_msg
+                            ),
+                            elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                            outcome = qres.outcome,
+                        },
+                        profile
+                    )
                 }
             }
             Err(emsg) => {
-                return FnVerifyReceipt {
-                    fn_name = sf.name,
-                    verdict = "unsupported",
-                    kind = "contract_parse_error",
-                    ub_checked = total_ub,
-                    ub_proved = proved_ub,
-                    contract,
-                    location = "",
-                    witness = "",
-                    reason = emsg,
-                }
+                return (
+                    FnVerifyReceipt {
+                        fn_name = sf.name,
+                        verdict = "unsupported",
+                        kind = "contract_parse_error",
+                        ub_checked = total_ub,
+                        ub_proved = proved_ub,
+                        contract,
+                        location = "",
+                        witness = "",
+                        reason = emsg,
+                        elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+                        outcome = SmtOutcome.SmtUnknown,
+                    },
+                    profile
+                )
             }
         }
     }
 
     let post_note = if post_proved > 0 { f" & {post_proved} C++26 post-contract(s)" } else { "" }
-    FnVerifyReceipt {
-        fn_name = sf.name,
-        verdict = "proved",
-        kind = "ok",
-        ub_checked = total_ub,
-        ub_proved = proved_ub,
-        contract = if post_proved > 0 { "C++26 pre/post" } else { "" },
-        location = "",
-        witness = "",
-        reason = f"pre-optimization UB-free ({proved_ub}/{total_ub} obligations{post_note} proved across QF_BV domain)",
-    }
+    (
+        FnVerifyReceipt {
+            fn_name = sf.name,
+            verdict = "proved",
+            kind = "ok",
+            ub_checked = total_ub,
+            ub_proved = proved_ub,
+            contract = if post_proved > 0 { "C++26 pre/post" } else { "" },
+            location = "",
+            witness = "",
+            reason = f"pre-optimization UB-free ({proved_ub}/{total_ub} obligations{post_note} proved across QF_BV domain)",
+            elapsed_ms = options.VERIFY_TIMEOUT_UNLIMITED,
+            outcome = SmtOutcome.SmtUnsat,
+        },
+        profile
+    )
 }
 
 pure fn json_escape(s Text) Text {
@@ -549,21 +704,61 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
         return 1
     }
 
+    var session = WatchdogSession.new(WatchdogConfig.from_opts(opts))
     var receipts List[FnVerifyReceipt] = []
     var n_proved = 0
     var n_refuted = 0
     var n_unknown = 0
     var n_unsup = 0
+    var verified_count = 0
+    let total_targets = len(targets)
     var ti = 0
-    while ti < len(targets) {
+    while ti < total_targets {
         let sf = cu.syms.funcs[targets[ti]]
-        let r = verify_single_fn(cu, sf, opts.verify_c_contract)
+        if session.is_budget_exhausted() {
+            session.mark_budget_exhausted(total_targets - ti)
+            var si = ti
+            while si < total_targets {
+                let ssf = cu.syms.funcs[targets[si]]
+                receipts.push(FnVerifyReceipt.budget_skipped(ssf.name, opts.verify_c_contract, opts.verify_c_timeout_ms))
+                n_unknown += 1
+                si += 1
+            }
+            break
+        }
+        session.maybe_emit_heartbeat(ti, total_targets, sf.name)
+        let fn_t0 = time.monotonic_ns()
+        let (raw_r, fn_profile) = verify_single_fn(cu, sf, opts.verify_c_contract, session, ti, total_targets)
+        let fn_ms = options.VerifyMs.clamped((time.monotonic_ns() - fn_t0) / 1000000)
+        let r = FnVerifyReceipt { ..raw_r, elapsed_ms = fn_ms }
         if r.verdict == "proved" { n_proved += 1 }
         else if r.verdict == "refuted" { n_refuted += 1 }
         else if r.verdict == "unknown" { n_unknown += 1 }
         else { n_unsup += 1 }
         receipts.push(r)
+        verified_count += 1
+        if r.verdict != "unsupported" {
+            if r.kind == "verify_timeout" {
+                session.mark_budget_exhausted(total_targets - (ti + 1))
+            }
+            session.observe_fn(sf.name, fn_ms, r.outcome, fn_profile)
+        }
+        if r.kind == "verify_timeout" {
+            var si = ti + 1
+            while si < total_targets {
+                let ssf = cu.syms.funcs[targets[si]]
+                receipts.push(FnVerifyReceipt.budget_skipped(ssf.name, opts.verify_c_contract, opts.verify_c_timeout_ms))
+                n_unknown += 1
+                si += 1
+            }
+            break
+        }
         ti += 1
+    }
+
+    let total_elapsed_ms = session.elapsed_ms()
+    if session.budget_exhausted && session.config.enabled {
+        io.eprint(session.format_budget_report(total_targets, verified_count, total_elapsed_ms, 5))
     }
 
     if opts.verify_c_json {
@@ -574,6 +769,15 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
         tb.push(f"  \"target\": \"{json_escape(opts.target.triple)}\",\n")
         tb.push(f"  \"wrapv\": {if opts.wrapv { "true" } else { "false" }},\n")
         tb.push("  \"solver\": \"z3 QF_BV (pre-optimization AST/Sema)\",\n")
+        tb.push("  \"watchdog\": {")
+        tb.push(f"\"enabled\": {if session.config.enabled { "true" } else { "false" }}, ")
+        tb.push(f"\"slow_ms\": {session.config.slow_ms.raw()}, ")
+        tb.push(f"\"timeout_ms\": {session.config.timeout_ms.raw()}, ")
+        tb.push(f"\"rlimit\": {session.config.rlimit.raw()}, ")
+        tb.push(f"\"budget_exhausted\": {if session.budget_exhausted { "true" } else { "false" }}, ")
+        tb.push(f"\"skipped\": {session.skipped_fns}, ")
+        tb.push(f"\"elapsed_ms\": {total_elapsed_ms}")
+        tb.push("},\n")
         tb.push("  \"trust_boundaries\": [\n")
         tb.push("    \"pre-optimization typed C AST/Sema (zero UB-erasing optimization passes)\",\n")
         tb.push("    \"bit-exact QF_BV SMT solver (Z3) matching target LP64/LLP64 widths\",\n")
@@ -593,7 +797,9 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
             tb.push(f"\"contract\": \"{json_escape(r.contract)}\", ")
             tb.push(f"\"location\": \"{json_escape(r.location)}\", ")
             tb.push(f"\"witness\": \"{json_escape(r.witness)}\", ")
-            tb.push(f"\"reason\": \"{json_escape(r.reason)}\"")
+            tb.push(f"\"reason\": \"{json_escape(r.reason)}\", ")
+            tb.push(f"\"elapsed_ms\": {r.elapsed_ms.raw()}, ")
+            tb.push(f"\"outcome\": \"{r.outcome.label()}\"")
             tb.push(if ri + 1 < len(receipts) { "},\n" } else { "}\n" })
             ri += 1
         }
@@ -622,5 +828,5 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
         io.println("Trust boundaries: pre-opt typed C AST/Sema (no UB-erasing opts) | Z3 QF_BV/QF_ABV | pure-int + struct + N-D fixed-array + contracted-slice + sound-bounded-loop subset (fail-closed)")
     }
 
-    if n_refuted == 0 && n_unknown == 0 && n_unsup == 0 { 0 } else { 1 }
+    if n_refuted == 0 && n_unknown == 0 && n_unsup == 0 && !session.budget_exhausted { 0 } else { 1 }
 }
