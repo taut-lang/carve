@@ -10,8 +10,10 @@
 
 import std.collections
 import layout
+import options
 import front
 import sema
+import spec
 
 /// Returns `true` iff `expr_id` is guaranteed to invoke no C++ calls/overloaded operators and create no
 /// C++ full-expression temporaries with non-trivial destructors.
@@ -57,7 +59,8 @@ pure fn cond_expr_is_shortcircuit_root(unit front.AstUnit, expr_id Int) Bool {
 }
 
 impl LowerCtx {
-    /// Populates `cur_f.param_noalias` (C99 `restrict`) and `cur_f.param_readonly` (`const T*`/`const T&`)
+    /// Populates `cur_f.param_noalias` (C99 `restrict`) and `cur_f.param_readonly` (`const T* restrict` ONLY;
+    /// plain non-`restrict` `const T*`/`const T&` may alias mutable pointers in ISO C/C++ and MUST stay `false`!)
     /// aligned 1:1 with `abi.param_tys`.
     pure fn apply_fn_param_alias_meta(inout self, sf sema.SemaFunc, abi FnSigAbi) {
         let np = len(abi.param_tys)
@@ -75,19 +78,12 @@ impl LowerCtx {
                     if raw_t.is_restrict {
                         p_na[slot] = true
                         any_na = true
-                    }
-                    if raw_t.inner >= 0 && self.cu.is_const_type(raw_t.inner)
-                        && !self.cu.type_of(raw_t.inner).is_volatile
-                    {
-                        p_ro[slot] = true
-                        any_ro = true
-                    }
-                } else if raw_t.kind == sema.SemaTypeKind.Ref || raw_t.kind == sema.SemaTypeKind.RValueRef {
-                    if raw_t.inner >= 0 && self.cu.is_const_type(raw_t.inner)
-                        && !self.cu.type_of(raw_t.inner).is_volatile
-                    {
-                        p_ro[slot] = true
-                        any_ro = true
+                        if raw_t.inner >= 0 && self.cu.is_const_type(raw_t.inner)
+                            && !self.cu.type_of(raw_t.inner).is_volatile
+                        {
+                            p_ro[slot] = true
+                            any_ro = true
+                        }
                     }
                 }
             }
@@ -97,16 +93,52 @@ impl LowerCtx {
         if any_ro { self.cur_f.param_readonly = p_ro }
     }
 
+    /// Populates linkage, visibility, ABI, inline-hint (`noinline`/`always_inline`), and section flags on `cur_f`.
+    pure fn apply_fn_linkage_and_hints(inout self, sf sema.SemaFunc, abi FnSigAbi) {
+        let single_tu_exe = len(self.cu.opts.input_files) <= 1
+            && self.cu.opts.stop_stage == options.PipelineStop.LinkExe
+            && !self.cu.opts.shared_lib
+        let is_lambda_fn = sf.mangled_name.contains("__carve_lambda_")
+        let is_tpl_mem_fn = self.cu.opts.is_cxx && sf.owner_rec_id >= 0
+            && sf.owner_rec_id < len(self.cu.syms.records)
+            && !self.cu.syms.records[sf.owner_rec_id].orig_tpl_name.is_empty()
+        let hdr_inline = (sf.is_inline || is_tpl_mem_fn) && !sf.is_static && sf.mangled_name != "main"
+        let c_extern_inline = !self.cu.opts.is_cxx && sf.is_inline && sf.is_extern && sf.mangled_name != "main"
+        self.cur_f.is_local = !abi.internal_va_sym.is_empty() || sf.is_static || c_extern_inline
+            || is_lambda_fn || (hdr_inline && (self.cu.opts.target.is_windows || single_tu_exe))
+        self.cur_f.is_weak = abi.internal_va_sym.is_empty() && !is_lambda_fn && (sf.is_weak
+            || (hdr_inline && !c_extern_inline && !self.cu.opts.target.is_windows && !single_tu_exe))
+        self.cur_f.is_hidden = !sf.is_static && sf.mangled_name != "main"
+            && (sf.is_hidden || self.cu.opts.visibility == options.Visibility.Hidden)
+        self.cur_f.is_stdcall = sf.is_stdcall
+        self.cur_f.is_noinline = sf.is_noinline
+        self.cur_f.is_always_inline = sf.is_always_inline
+        self.cur_f.is_cxx_inline = self.cu.opts.is_cxx && sf.is_inline && !sf.is_weak && !sf.is_virtual
+            && !sf.is_extern_c && sf.mangled_name != "main"
+        self.cur_f.section_name = sf.section_name
+        if self.cur_f.is_weak { self.mod.has_weak = true }
+        if !sf.section_name.is_empty() { self.mod.has_custom_section = true }
+    }
+
     pure fn lower_cond_branch_rec(inout self, expr_id Int, true_bb Int, false_bb Int) {
         if expr_id >= 0 && expr_id < len(self.cu.unit.exprs) {
             let e = self.cu.unit.exprs[expr_id]
-            if e.kind == front.ExprKind.Binary && (e.op == "&&" || e.op == "||") {
-                let rhs_bb = self.cur_f.add_block()
-                if e.op == "&&" {
-                    self.lower_cond_branch_rec(e.a, rhs_bb, false_bb)
-                } else {
-                    self.lower_cond_branch_rec(e.a, true_bb, rhs_bb)
+            if e.kind == front.ExprKind.Binary && e.op == "||" {
+                if self.try_lower_or_eq_bitmask(expr_id, true_bb, false_bb) {
+                    return
                 }
+                let rhs_bb = self.cur_f.add_block()
+                self.lower_cond_branch_rec(e.a, true_bb, rhs_bb)
+                self.cur_bb = rhs_bb
+                self.lower_cond_branch_rec(e.b, true_bb, false_bb)
+                return
+            }
+            if e.kind == front.ExprKind.Binary && e.op == "&&" {
+                if self.try_lower_and_range(e.a, e.b, true_bb, false_bb) {
+                    return
+                }
+                let rhs_bb = self.cur_f.add_block()
+                self.lower_cond_branch_rec(e.a, rhs_bb, false_bb)
                 self.cur_bb = rhs_bb
                 self.lower_cond_branch_rec(e.b, true_bb, false_bb)
                 return
@@ -149,12 +181,14 @@ impl IrFunc {
         var is_na = List.filled(n, false)
         var is_ro = List.filled(n, false)
         var is_rd = List.filled(n, false)
+        var src_param = List.filled(n, -1)
 
         var i = 0
         while i < n {
             let ins = self.insts[i]
             if ins.op == IrOp.Param {
                 let pi = ins.int_val
+                src_param[i] = pi
                 if pi >= 0 && pi < len(self.param_noalias) && self.param_noalias[pi] { is_na[i] = true }
                 if pi >= 0 && pi < len(self.param_readonly) && self.param_readonly[pi] { is_ro[i] = true }
             } else if ins.op == IrOp.SymAddr {
@@ -167,6 +201,40 @@ impl IrFunc {
                     if is_na[ins.a0] { is_na[i] = true }
                     if is_ro[ins.a0] { is_ro[i] = true }
                     if is_rd[ins.a0] { is_rd[i] = true }
+                    if src_param[ins.a0] >= 0 { src_param[i] = src_param[ins.a0] }
+                }
+            }
+            i += 1
+        }
+
+        // A-08: Taint any `const T* restrict` parameter whose derived pointer is written or escaped!
+        var mutated_param = collections.Set[Int].new()
+        i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if !ins.op.match(
+                IrOp.Load | IrOp.V128Load | IrOp.PtrAdd | IrOp.PtrAddImm | IrOp.Param | IrOp.Nop
+                | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr | IrOp.Alloca | IrOp.BlockParam
+            ) {
+                if ins.a0 >= 0 && ins.a0 < n && src_param[ins.a0] >= 0
+                    && !ins.op.match(IrOp.Jump | IrOp.Invoke | IrOp.InvokeIndirect)
+                {
+                    mutated_param.insert(src_param[ins.a0])
+                }
+                if ins.a1 >= 0 && ins.a1 < n && src_param[ins.a1] >= 0
+                    && !ins.op.match(IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect)
+                {
+                    mutated_param.insert(src_param[ins.a1])
+                }
+                if ins.op == IrOp.InvokeIndirect && ins.int_val >= 0 && ins.int_val < n
+                    && src_param[ins.int_val] >= 0
+                {
+                    mutated_param.insert(src_param[ins.int_val])
+                }
+                for _, av in ins.args {
+                    if av >= 0 && av < n && src_param[av] >= 0 {
+                        mutated_param.insert(src_param[av])
+                    }
                 }
             }
             i += 1
@@ -177,8 +245,15 @@ impl IrFunc {
             let ins = self.insts[i]
             if ins.op == IrOp.Load && ins.a0 >= 0 && ins.a0 < n && ins.mem.may_opt_elide() {
                 let na = is_na[ins.a0]
-                let ro = is_ro[ins.a0]
                 let inv = is_rd[ins.a0]
+                let sp = src_param[ins.a0]
+                let mut_f = if sp >= 0 && mutated_param.contains(sp) { 1 } else { 0 }
+                let ro = spec.ptr_load_readonly_allowed(
+                    if inv { 1 } else { 0 },
+                    if is_ro[ins.a0] { 1 } else { 0 },
+                    if na { 1 } else { 0 },
+                    mut_f
+                ) == 1
                 if na || ro || inv {
                     var ni = ins
                     if na { ni.mem.is_noalias = true }
@@ -272,7 +347,7 @@ impl IrFunc {
                     | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
                     | IrOp.Invoke | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
                     | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
-                    | IrOp.V128FmaF64 => {
+                    | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
                     if ins.a0 >= 0 && ins.a0 < n && derived_param[ins.a0] >= 0
                         && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect
                     {
@@ -444,14 +519,32 @@ impl IrFunc {
                         if matched && self.insts[ld_id].mem.may_opt_elide() && self.insts[ld_id].res_ty == IrTy.I64 {
                             let ld_i = self.insts[ld_id]
                             let slot = ld_i.a0
-                            let (ok_s, _, st_bb) = single_store_for_slot(self, slot)
-                            if ok_s && block_dominates(self, st_bb, bi) {
-                                assume_bbs.push(bi)
-                                assume_pos.push(k)
-                                assume_slots.push(slot)
-                                assume_vals.push(c_val)
-                                assume_aux.push(ld_i.aux)
-                                assume_sgn.push(ld_i.int_val)
+                            let (ok_s, st_id, st_bb) = single_store_for_slot(self, slot)
+                            if ok_s {
+                                // A-08: When the single store is in the SAME block `bi`, verify `st_pos < k`
+                                // (store strictly precedes `[[assume]]`) via verified `spec.assume_store_precedes_ok`!
+                                var st_pos = 1000000
+                                var ld_pos = -1
+                                var pi_s = 0
+                                while pi_s < len(ids) {
+                                    if st_bb == bi && ids[pi_s] == st_id { st_pos = pi_s }
+                                    if ids[pi_s] == ld_id { ld_pos = pi_s }
+                                    pi_s += 1
+                                }
+                                let same_b = if st_bb == bi { 1 } else { 0 }
+                                let strict_d = if st_bb != bi && block_dominates(self, st_bb, bi) { 1 } else { 0 }
+                                let st_p_clamped = if st_pos >= 0 && st_pos <= 1000000 { st_pos } else { 1000000 }
+                                let k_clamped = if k >= 0 && k <= 1000000 { k } else { 0 }
+                                let ld_ok = ld_pos >= 0 && ld_pos < k && (st_bb != bi || st_pos < ld_pos)
+                                if ld_ok
+                                    && spec.assume_store_precedes_ok(same_b, st_p_clamped, k_clamped, strict_d) == 1 {
+                                    assume_bbs.push(bi)
+                                    assume_pos.push(k)
+                                    assume_slots.push(slot)
+                                    assume_vals.push(c_val)
+                                    assume_aux.push(ld_i.aux)
+                                    assume_sgn.push(ld_i.int_val)
+                                }
                             }
                         }
                     }

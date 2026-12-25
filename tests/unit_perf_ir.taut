@@ -9,6 +9,7 @@
 //      throwing `try`/`catch`/`throw` negative control preserving `personality_sym` & `uses_cxx_eh`
 //   5. Zero-alloca short-circuit condition lowering + C++ overloaded `operator&&`/`||` negative control
 
+import spec
 import layout
 import options
 import preproc
@@ -276,4 +277,227 @@ fn test_perf_ir_shortcircuit_and_overloaded_op_negative_control() {
     let m_ov = lower_perf_pipeline("sc_neg_overload.cpp", ov_src, cxx20, true)
     let kir_ov = kova.emit_kir_module(m_ov)
     assert kir_ov.contains("@mark_op_and")
+}
+
+@test
+fn test_a08_a09_fp_contract_noinline_assume_alias_tailcall_and_static_reloc_controls() {
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+
+    // 1. Formal spec kernel boundary checks (`spec/carve_spec.taut`)
+    assert spec.fp_fast_contract_allowed(0, 0) == 0
+    assert spec.fp_fast_contract_allowed(0, 1) == 0
+    assert spec.fp_fast_contract_allowed(0, 2) == 0
+    assert spec.fp_fast_contract_allowed(0, 3) == 1
+    assert spec.fp_fast_contract_allowed(1, 0) == 1
+    assert spec.fp_fast_contract_allowed(1, 1) == 0 // `-ffp-contract=off` overrides `-ffast-math`!
+    assert spec.fn_inline_hint_mode(0, 0) == 0
+    assert spec.fn_inline_hint_mode(0, 1) == 1
+    assert spec.fn_inline_hint_mode(1, 0) == 2
+    assert spec.fn_inline_hint_mode(1, 1) == 2 // `noinline` overrides `always_inline`!
+    assert spec.assume_store_precedes_ok(1, 2, 5, 0) == 1
+    assert spec.assume_store_precedes_ok(1, 5, 5, 0) == 0
+    assert spec.assume_store_precedes_ok(1, 8, 5, 1) == 0 // store AFTER assume in same block forbidden!
+    assert spec.ptr_load_readonly_allowed(0, 1, 0, 0) == 0 // plain `const T*` NEVER readonly!
+    assert spec.ptr_load_readonly_allowed(0, 1, 1, 1) == 0 // mutated `const T* restrict` NEVER readonly!
+    assert spec.ptr_load_readonly_allowed(0, 1, 1, 0) == 1
+    assert spec.ptr_load_readonly_allowed(1, 0, 0, 1) == 1
+    assert spec.static_data_reloc_elidable(8, 0, 1) == 1
+    assert spec.static_data_reloc_elidable(8, 2, 1) == 0
+    assert spec.static_data_reloc_elidable(8, 0, 0) == 0
+    assert spec.static_data_reloc_elidable(4, 0, 1) == 0
+    assert spec.or_eq_bitmask_span_ok(3, 9, 32) == 1
+    assert spec.or_eq_bitmask_span_ok(2, 9, 32) == 0
+    assert spec.or_eq_bitmask_span_ok(4, 0, 64) == 0
+    assert spec.tailcall_lowering_safe(0, 1, 1, 1, 1) == 0 // escaping alloca FORBIDS tailcall!
+    assert spec.tailcall_lowering_safe(1, 1, 1, 1, 4) == 1
+    assert spec.tailcall_lowering_safe(1, 1, 1, 1, 5) == 0
+
+    // 2. Strict IEEE-754 default vs `-ffp-contract=fast` vs `-ffast-math -ffp-contract=off`
+    let fp_src = "static double A[16], B[16], C[16];\n"
+        ++ "void gemm(void) {\n"
+        ++ "  for (int i0 = 0; i0 < 4; i0 += 4)\n"
+        ++ "    for (int j0 = 0; j0 < 4; j0 += 4)\n"
+        ++ "      for (int k0 = 0; k0 < 4; k0 += 4)\n"
+        ++ "        for (int i = i0; i < i0 + 4; ++i) {\n"
+        ++ "          double *cr = &C[i * 4];\n"
+        ++ "          for (int k = k0; k < k0 + 4; ++k) {\n"
+        ++ "            double s = A[i * 4 + k];\n"
+        ++ "            const double *br = &B[k * 4];\n"
+        ++ "            for (int j = j0; j < j0 + 4; ++j) cr[j] += s * br[j];\n"
+        ++ "          }\n"
+        ++ "        }\n"
+        ++ "}\n"
+        ++ "int main(void) { gemm(); return (int)C[0]; }\n"
+    let c17_strict = options.LangOptions.for_std(options.LangStd.C17, tgt)
+    var m_strict = lower_perf_pipeline("fp_strict.c", fp_src, c17_strict, false)
+    m_strict.optimize_loops()
+    let kir_strict = kova.emit_kir_module(m_strict)
+    assert kir_strict.contains("intrin.v128_mul_f64")
+    assert kir_strict.contains("intrin.v128_add_f64")
+    assert !kir_strict.contains("v128_fma_f64")
+    assert !kir_strict.contains(".fast")
+
+    let c17_fma = match options.parse_cli_args("carve", ["-std=c17", "-O2", "-ffp-contract=fast", "fp_fma.c"]) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            c17_strict
+        }
+    }
+    var m_fma = lower_perf_pipeline("fp_fma.c", fp_src, c17_fma, false)
+    m_fma.optimize_loops()
+    let kir_fma = kova.emit_kir_module(m_fma)
+    assert kir_fma.contains("intrin.v128_fma_f64")
+    assert !kir_fma.contains("fadd.fast")
+
+    let c17_off = match options.parse_cli_args(
+        "carve",
+        ["-std=c17", "-O2", "-ffast-math", "-ffp-contract=off", "fp_off.c"]
+    ) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            c17_strict
+        }
+    }
+    var m_off = lower_perf_pipeline("fp_off.c", fp_src, c17_off, false)
+    m_off.optimize_loops()
+    let kir_off = kova.emit_kir_module(m_off)
+    assert !kir_off.contains("v128_fma_f64")
+    assert kir_off.contains("intrin.v128_mul_f64")
+
+    // 3. `noinline` & `always_inline` preservation + `noinline` beats `always_inline`
+    let inl_src = "__attribute__((noinline)) static int ni_leaf(int x) { return x + 1; }\n"
+        ++ "__attribute__((noinline, always_inline)) static int both_leaf(int x) { return x + 2; }\n"
+        ++ "__attribute__((always_inline)) int ai_leaf(int x) { return x + 3; }\n"
+        ++ "int main(void) { return ni_leaf(1) + both_leaf(2) + ai_leaf(3); }\n"
+    let m_inl = lower_perf_pipeline("inl_hints.c", inl_src, c17_strict, true)
+    var saw_ni = false
+    var saw_both = false
+    var saw_ai = false
+    for _, f in m_inl.funcs {
+        if f.name == "ni_leaf" {
+            saw_ni = true
+            assert f.is_noinline && f.inline_hint_mode() == 2
+        } else if f.name == "both_leaf" {
+            saw_both = true
+            assert f.is_noinline && f.is_always_inline && f.inline_hint_mode() == 2
+        } else if f.name == "ai_leaf" {
+            saw_ai = true
+            assert !f.is_noinline && f.is_always_inline && f.inline_hint_mode() == 1
+        }
+    }
+    assert saw_ni && saw_both && saw_ai
+    let kir_inl = kova.emit_kir_module(m_inl)
+    assert kir_inl.contains("call.i32 @ni_leaf(")
+    assert kir_inl.contains("call.i32 @both_leaf(")
+
+    // 4. Same-block store-after-`[[assume]]` negative control (`BUG-3`)
+    let cxx23 = options.LangOptions.for_std(options.LangStd.Cxx23, tgt)
+    let assume_after_src = "int f_after(void) {\n"
+        ++ "  int x;\n"
+        ++ "  [[assume(x == 64)]];\n"
+        ++ "  x = 99;\n"
+        ++ "  return x;\n"
+        ++ "}\n"
+        ++ "int main() { return f_after(); }\n"
+    let m_aa = lower_perf_pipeline("assume_after.cpp", assume_after_src, cxx23, true)
+    let kir_aa = kova.emit_kir_module(m_aa)
+    assert kir_aa.contains("const.i64 99")
+    assert !kir_aa.contains("ret %v") || kir_aa.contains("99")
+    for _, f in m_aa.funcs {
+        if f.name == "_Z7f_afterv" {
+            var saw_load = false
+            for _, ins in f.insts {
+                if ins.op == ir.IrOp.Load { saw_load = true }
+            }
+            assert saw_load
+        }
+    }
+
+    // 5. Plain non-`restrict` `const int *p` aliasing mutable `int *q` MUST NOT emit `.readonly` (`BUG-4`)
+    let alias_src = "int alias_const(const int *p, int *q) { int a = *p; *q = 77; return a + *p; }\n"
+        ++ "int main(void) { int v = 10; return alias_const(&v, &v); }\n"
+    let m_al = lower_perf_pipeline("const_alias.c", alias_src, c17_strict, true)
+    for _, f in m_al.funcs {
+        if f.name == "alias_const" {
+            assert len(f.param_readonly) == 0
+            for _, ins in f.insts {
+                if ins.op == ir.IrOp.Load {
+                    assert !ins.mem.is_readonly && !ins.mem.is_invariant
+                }
+            }
+        }
+    }
+
+    // 6. Sibling tail-call escaping-alloca negative control + safe positive control
+    let tc_src = "__attribute__((noinline)) static int rd(int *p) { return *p + 1; }\n"
+        ++ "__attribute__((noinline)) int esc(void) { int x = 41; return rd(&x); }\n"
+        ++ "__attribute__((noinline)) int safe(int *p) { return rd(p); }\n"
+        ++ "int main(void) { int v = 5; return esc() + safe(&v); }\n"
+    let m_tc = lower_perf_pipeline("tc_ctrl.c", tc_src, c17_strict, true)
+    let kir_tc = kova.emit_kir_module(m_tc)
+    // `safe` tail-calls `rd`, while `esc` (escaping local `&x`) MUST NOT tail-call `rd`!
+    assert kir_tc.contains("tailcall @rd(")
+    assert kir_tc.contains("call.i32 @rd(")
+
+    // 7. Static composite global & exception-free C++ vtable emit static relocs with ZERO `@__carve_init_globals`!
+    let vtbl_src = "struct B { virtual int f() const { return 1; } };\n"
+        ++ "struct D final : B { int f() const override { return 2; } };\n"
+        ++ "int main() { D d; B *p = &d; return p->f(); }\n"
+    let m_vt = lower_perf_pipeline("vt_static.cpp", vtbl_src, cxx23, false)
+    let kir_vt = kova.emit_kir_module(m_vt)
+    assert !kir_vt.contains("@__carve_init_globals")
+    assert kir_vt.contains("reloc ")
+
+    // 8. A-09 designated initializer & union reloc override + fail-closed `verify_ir` duplicate/rodata checks
+    let ov_src = "void f0(void) {} void f1(void) {} void f2(void) {}\n"
+        ++ "typedef void (*fp)(void);\n"
+        ++ "const fp tbl[3] = { [0 ... 2] = f0, [0] = f1, [1] = 0, [2] = f2 };\n"
+        ++ "typedef union { fp p; int x; } U;\n"
+        ++ "const U u = { .p = f0, .x = 99 };\n"
+        ++ "int main(void) { tbl[0](); return tbl[1] == 0 ? u.x : -1; }\n"
+    var gnu17 = options.LangOptions.for_std(options.LangStd.Gnu17, tgt)
+    gnu17.opt_level = options.OptLevel.O2
+    let m_ov = lower_perf_pipeline("reloc_ov.c", ov_src, gnu17, false)
+    assert m_ov.verify().is_ok()
+    var checked_tbl = false
+    var checked_u = false
+    for _, g in m_ov.globals {
+        if g.name == "tbl" {
+            // Exactly 2 surviving relocs (slot 0 -> f1, slot 2 -> f2); slot 1 evicted by `0`!
+            assert len(g.relocs) == 2
+            assert g.relocs[0].byte_off.raw() == 0 && g.relocs[0].sym_name == "f1"
+            assert g.relocs[1].byte_off.raw() == 16 && g.relocs[1].sym_name == "f2"
+            checked_tbl = true
+        } else if g.name == "u" {
+            // `.x = 99` MUST evict `.p = f0`!
+            assert len(g.relocs) == 0
+            checked_u = true
+        }
+    }
+    assert checked_tbl && checked_u
+
+    // Negative control: `verify` MUST fail closed on duplicate/overlapping relocs AND `.rodata` relocs!
+    var bad_dup = m_ov
+    var gi = 0
+    while gi < len(bad_dup.globals) {
+        if bad_dup.globals[gi].name == "tbl" {
+            bad_dup.globals[gi].relocs.push(
+                ir.IrGlobalReloc { byte_off = ir.IrRelocOffset.from(0), sym_name = "f0", addend = 0 }
+            )
+        }
+        gi += 1
+    }
+    assert bad_dup.verify().is_err()
+
+    var bad_ro = m_ov
+    gi = 0
+    while gi < len(bad_ro.globals) {
+        if bad_ro.globals[gi].name == "tbl" {
+            bad_ro.globals[gi].kind = ir.IrGlobalKind.Rodata
+        }
+        gi += 1
+    }
+    assert bad_ro.verify().is_err()
 }

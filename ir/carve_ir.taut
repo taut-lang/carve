@@ -7,6 +7,7 @@
 //   - Explicit `Switch`, `Trap` (UBSan / `-ftrapv`), `CallIndirect` (function pointers & `qsort`),
 //     and `Memcpy`/`Memset` aggregate operations
 
+import std.collections
 import std.ffi
 import spec
 import layout
@@ -171,6 +172,8 @@ pub enum IrOp {
     V128SplatF64 = 89     // a0=f64 -> V128 (`intrin.v128_splat_f64.v128`)
     V128FmaF64 = 90       // a0=va, a1=vb, args=[vc] -> V128 (`intrin.v128_fma_f64.v128`)
     BlockParam = 91       // SSA block parameter (`res_ty` = param type, referenced by `IrBlock.param_ids`)
+    V128MulF64 = 92       // a0=va, a1=vb -> V128 (`intrin.v128_mul_f64.v128`, strict IEEE-754)
+    V128AddF64 = 93       // a0=va, a1=vb -> V128 (`intrin.v128_add_f64.v128`, strict IEEE-754)
 }
 
 /// Explicit memory ordering for Carve IR memory ops (`NonAtomic` for plain/volatile, `Relaxed..SeqCst` for atomics).
@@ -393,7 +396,8 @@ impl IrOp {
                 | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn
                 | IrOp.IntrinMemcmpDyn | IrOp.LandingPad | IrOp.LandingPadSel
                 | IrOp.LoadExternSym | IrOp.Assume | IrOp.V128Load | IrOp.V128Store
-                | IrOp.V128SplatF64 | IrOp.V128FmaF64 | IrOp.BlockParam => false
+                | IrOp.V128SplatF64 | IrOp.V128FmaF64 | IrOp.BlockParam
+                | IrOp.V128MulF64 | IrOp.V128AddF64 => false
         }
     }
 
@@ -503,6 +507,8 @@ pub record IrFunc {
     pub is_ctor           Bool
     pub is_stdcall        Bool
     pub is_cxx_inline     Bool
+    pub is_noinline       Bool
+    pub is_always_inline  Bool
     pub is_returns_twice  Bool
     pub section_name      Text
     pub personality_sym   Text
@@ -543,6 +549,8 @@ pub record IrModule {
     pub name               Text
     pub target             layout.TargetSpec
     pub emit_data_reloc    Bool
+    pub fast_math          Bool
+    pub fp_contract_fast   Bool
     pub has_tls            Bool
     pub has_weak           Bool
     pub has_custom_section Bool
@@ -599,6 +607,8 @@ impl IrFunc {
             is_ctor = false,
             is_stdcall = false,
             is_cxx_inline = false,
+            is_noinline = false,
+            is_always_inline = false,
             is_returns_twice = false,
             section_name = "",
             personality_sym = "",
@@ -628,6 +638,8 @@ impl IrFunc {
             is_ctor = false,
             is_stdcall = false,
             is_cxx_inline = false,
+            is_noinline = false,
+            is_always_inline = false,
             is_returns_twice = false,
             section_name = "",
             personality_sym = "",
@@ -652,6 +664,36 @@ impl IrFunc {
             i += 1
         }
         false
+    }
+
+    /// Fail-closed inline hint mode (`0=Default, 1=AlwaysInline, 2=NoInline`) backed by `spec.fn_inline_hint_mode`.
+    pub pure fn inline_hint_mode(self) Int {
+        spec.fn_inline_hint_mode(
+            if self.is_noinline { 1 } else { 0 },
+            if self.is_always_inline { 1 } else { 0 }
+        )
+    }
+
+    /// Fail-closed sibling tail-call safety check backed by `spec.tailcall_lowering_safe`.
+    pub pure fn tailcall_safe(
+        self,
+        callee IrFunc,
+        no_escaping_alloca Bool,
+        ret_sig_match Bool,
+        n_args Int
+    ) Bool {
+        if n_args < 0 || n_args > 64 { return false }
+        let no_eh = self.personality_sym.is_empty() && !self.is_ctor && !self.is_returns_twice
+            && !self.has_abi_param_attrs()
+        let callee_ok = !callee.is_extern && callee.fixed_param_count < 0 && !callee.has_abi_param_attrs()
+            && callee.is_stdcall == self.is_stdcall && len(callee.param_tys) == n_args
+        spec.tailcall_lowering_safe(
+            if no_escaping_alloca { 1 } else { 0 },
+            if no_eh { 1 } else { 0 },
+            if callee_ok { 1 } else { 0 },
+            if ret_sig_match { 1 } else { 0 },
+            n_args
+        ) == 1
     }
 
     pub pure fn add_block(inout self) Int {
@@ -703,4 +745,105 @@ pub pure fn hfa_slot_width(lane_bytes Int, byte_size Int, k Int) Int {
 
 pub pure fn hfa_slot_ir_ty(lane_bytes Int, byte_size Int, k Int) IrTy {
     if hfa_slot_width(lane_bytes, byte_size, k) == 4 { IrTy.F32 } else { IrTy.F64 }
+}
+
+impl IrModule {
+    /// Collects the canonical set of statically relocatable defined symbols in `self` (defined non-extern
+    /// functions, `.rodata` globals, and `.data` globals; NEVER `.bss`, `.tls`, externs, or Windows weak/common).
+    /// Shared single source of truth between `ir/` lowering and `backend/kova/kbc_emit.taut` (`A-09`).
+    pub pure fn static_reloc_targets(self) collections.Set[Text] {
+        var out = collections.Set[Text].new()
+        let is_win = self.target.is_windows
+        for _, f in self.funcs {
+            if !f.is_extern && !f.name.is_empty() && (!is_win || !f.is_weak) {
+                out.insert(f.name)
+            }
+        }
+        for _, g in self.globals {
+            if g.kind.match(IrGlobalKind.Rodata | IrGlobalKind.Data) && !g.name.is_empty()
+                && (!is_win || (!g.is_weak && !g.is_common))
+            {
+                out.insert(g.name)
+            }
+        }
+        out
+    }
+}
+
+/// Fail-closed check whether a global relocation `(psz, addend, target_sym)` may be emitted
+/// statically in `.data`/`.rodata` and elided from `@__carve_init_globals()` (`spec.static_data_reloc_elidable`).
+pub pure fn reloc_is_static_elidable(
+    psz Int,
+    addend Int,
+    target_sym Text,
+    static_targets collections.Set[Text]
+) Bool {
+    if (psz != 4 && psz != 8) || addend < -1048576 || addend > 1048576 {
+        return false
+    }
+    spec.static_data_reloc_elidable(
+        psz,
+        addend,
+        if static_targets.contains(target_sym) { 1 } else { 0 }
+    ) == 1
+}
+
+/// Checks whether two half-open byte intervals `[off_a, off_a + len_a)` and `[off_b, off_b + len_b)` overlap,
+/// routing in-range coordinates through `spec.reloc_spans_overlap` (`A-09`).
+pub pure fn reloc_span_overlaps(off_a Int, len_a Int, off_b Int, len_b Int) Bool {
+    if len_a <= 0 || len_b <= 0 || off_a < 0 || off_b < 0 {
+        return false
+    }
+    if off_a <= 1048576 && len_a <= 1048576 && off_b <= 1048576 && len_b <= 1048576 {
+        return spec.reloc_spans_overlap(off_a, len_a, off_b, len_b) == 1
+    }
+    off_a < off_b + len_b && off_b < off_a + len_a
+}
+
+/// Evicts any existing static relocation overlapping `[off, off + span)` (`A-09` designated initializer /
+/// union override soundness: ISO C99 §6.7.8p19 requires later overrides to supersede earlier pointer slots).
+pub pure fn evict_relocs_in_range(inout relocs List[IrGlobalReloc], off Int, span Int, psz Int) {
+    if len(relocs) == 0 || span <= 0 || psz <= 0 || off < 0 { return }
+    var kept List[IrGlobalReloc] = []
+    var i = 0
+    while i < len(relocs) {
+        let r = relocs[i]
+        if !reloc_span_overlaps(r.byte_off.raw(), psz, off, span) {
+            kept.push(r)
+        }
+        i += 1
+    }
+    if len(kept) != len(relocs) {
+        relocs = kept
+    }
+}
+
+/// Records a static relocation at `off`, evicting any superseded overlapping relocations and zeroing
+/// `[off, off + psz)` in `buf` so the final relocation table contains at most one entry per byte slot (`A-09`).
+pub pure fn set_global_reloc(
+    inout relocs List[IrGlobalReloc],
+    inout buf Bytes,
+    off Int,
+    sym Text,
+    addend Int,
+    psz Int
+) {
+    evict_relocs_in_range(relocs, off, psz, psz)
+    var k = 0
+    while k < psz && off >= 0 && off + k < buf.len() {
+        buf[off + k] = 0u8
+        k += 1
+    }
+    relocs.push(IrGlobalReloc { byte_off = IrRelocOffset.from(off), sym_name = sym, addend })
+}
+
+/// Clears `[off, off + span)` in `buf` to zero and evicts any relocations overlapping that subobject (`A-09`).
+pub pure fn clear_init_range(inout buf Bytes, inout relocs List[IrGlobalReloc], off Int, span Int, psz Int) {
+    if span <= 0 || off < 0 { return }
+    evict_relocs_in_range(relocs, off, span, psz)
+    var k = 0
+    while k < span && off + k < buf.len() {
+        buf[off + k] = 0u8
+        k += 1
+    }
 }

@@ -44,6 +44,8 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
     var fn_idx_map = collections.Map[Text, Int].new()
 
     // 1. Register static data blobs (`.rodata`, `.data`, `.bss`, `.tls`) with symbol flags, sections & relocs
+    let static_targets = m.static_reloc_targets()
+    let ptr_size = m.target.ptr_size
     var gi = 0
     while gi < len(m.globals) {
         let g = m.globals[gi]
@@ -67,17 +69,32 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
         let dbytes = if dkind == ksdk.KbcDataKind.Bss { Bytes.new(0) } else { g.data }
 
         var rels List[ksdk.KbcDataReloc] = []
-        if m.emit_data_reloc && dkind != ksdk.KbcDataKind.Bss {
+        if dkind == ksdk.KbcDataKind.Rodata && len(g.relocs) > 0 {
+            return Err(f"kbc_emit: .rodata global `@{g.name}` cannot carry pointer relocations")
+        }
+        if ptr_size == 8 && dkind == ksdk.KbcDataKind.Data {
+            var seen_reloc_offs = collections.Set[Int].new()
             var ri = 0
             while ri < len(g.relocs) {
                 let rel = g.relocs[ri]
-                if rel.addend == 0 {
+                let emit_static = if m.emit_data_reloc {
+                    rel.addend == 0
+                } else {
+                    ir.reloc_is_static_elidable(ptr_size, rel.addend, rel.sym_name, static_targets)
+                }
+                if emit_static {
                     let off = rel.byte_off.raw()
                     if off < 0 || off + 8 > len(dbytes) {
                         return Err(
                             f"kbc_emit: relocation offset {off} out of bounds for global `@{g.name}` (len={len(dbytes)})"
                         )
                     }
+                    if seen_reloc_offs.contains(off) {
+                        return Err(
+                            f"kbc_emit: duplicate static relocation at offset {off} in global `@{g.name}`"
+                        )
+                    }
+                    seen_reloc_offs.insert(off)
                     rels.push(ksdk.KbcDataReloc.abs64(off, rel.sym_name, 0))
                 }
                 ri += 1
@@ -163,9 +180,11 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
 
     // 3. Pre-assign exact KBC function indices for all defined functions (mutual recursion & fn ptrs)
     let def_base_idx = len(funcs)
+    var def_fn_pos = collections.Map[Text, Int].new()
     fi = 0
     while fi < len(m.funcs) {
         fn_idx_map.set(m.funcs[fi].name, def_base_idx + fi)
+        def_fn_pos.set(m.funcs[fi].name, fi)
         fi += 1
     }
 
@@ -175,10 +194,13 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
         let f = m.funcs[fi]
         let fb = emit_kbc_func(
             f,
+            m.funcs,
+            def_fn_pos,
             cc_default,
             allow_weak,
             m.target.is_windows,
             m.target.ptr_size,
+            m.fast_math,
             n_cabi_structs,
             fn_idx_map,
             data_idx_map,
@@ -300,10 +322,13 @@ pure fn kbc_lookup_bb(ir_bb_to_kbc List[Int], ir_bb Int, fn_name Text) Result[In
 
 pure fn emit_kbc_func(
     f ir.IrFunc,
+    def_funcs List[ir.IrFunc],
+    def_fn_pos collections.Map[Text, Int],
     cc_default Int,
     allow_weak Bool,
     is_win Bool,
     ptr_size Int,
+    fast_math Bool,
     n_cabi_structs Int,
     fn_idx_map collections.Map[Text, Int],
     data_idx_map collections.Map[Text, Int],
@@ -315,6 +340,12 @@ pure fn emit_kbc_func(
     if f.is_hidden { sflags = sflags | ksdk.K_SYM_VIS_HIDDEN }
     if f.is_ctor { sflags = sflags | ksdk.K_SYM_INIT_CTOR }
     if f.is_returns_twice { sflags = sflags | ksdk.K_SYM_RETURNS_TWICE }
+    let inl_mode = f.inline_hint_mode()
+    if inl_mode == 2 {
+        sflags = sflags | ksdk.K_SYM_NO_INLINE
+    } else if inl_mode == 1 {
+        sflags = sflags | ksdk.K_SYM_ALWAYS_INLINE
+    }
     let fn_cc = if f.is_stdcall && is_win { ksdk.K_CC_STDCALL } else { cc_default }
     let pattrs = encode_ir_param_attrs(
         f.param_tys,
@@ -341,6 +372,15 @@ pure fn emit_kbc_func(
     let needs_i64 = compute_needs_i64(f, reachable)
     let direct_ptr = find_direct_ptr_allocas(f, ptr_size)
     let non_escaping = find_non_escaping_allocas(f, direct_ptr)
+    var no_escaping_alloca = true
+    var ai_chk = 0
+    while ai_chk < n_insts {
+        if f.insts[ai_chk].op == ir.IrOp.Alloca && !non_escaping.contains(ai_chk) {
+            no_escaping_alloca = false
+            break
+        }
+        ai_chk += 1
+    }
 
     // Pre-allocate every reachable KBC block in canonical RPO order (`bb0` is always `rpo[0]`)
     var ir_bb_to_kbc = List.filled(nb, -1)
@@ -453,6 +493,47 @@ pure fn emit_kbc_func(
                 continue
             }
             let nval = ins.id >= 0 && ins.id < n_insts && needs_i64[ins.id]
+            // Sound sibling tail-call lowering (`call @callee(...)` immediately followed by matching `ret`)
+            if ins.op == ir.IrOp.Call && ins.call_abi == ir.IrCallAbi.Default {
+                var next_ii = ii + 1
+                while next_ii < len(blk.insts)
+                    && f.insts[blk.insts[next_ii]].op.match(ir.IrOp.Nop | ir.IrOp.Alloca | ir.IrOp.BlockParam)
+                {
+                    next_ii += 1
+                }
+                if next_ii < len(blk.insts) && f.insts[blk.insts[next_ii]].op == ir.IrOp.Ret {
+                    let ret_ins = f.insts[blk.insts[next_ii]]
+                    match def_fn_pos.get(ins.sym_name) {
+                        Some(dpos) => {
+                            let callee = def_funcs[dpos]
+                            let ret_ok = (len(f.ret_tys) == 0 && len(callee.ret_tys) == 0
+                                && len(ins.ret_tys) == 0 && len(ret_ins.args) == 0)
+                                || (len(f.ret_tys) == 1 && len(callee.ret_tys) == 1
+                                && len(ins.ret_tys) == 1 && f.ret_tys[0] == callee.ret_tys[0]
+                                && f.ret_tys[0] == ins.ret_tys[0]
+                                && len(ret_ins.args) == 1 && ret_ins.args[0] == ins.id)
+                            if f.tailcall_safe(callee, no_escaping_alloca, ret_ok, len(ins.args)) {
+                                match fn_idx_map.get(ins.sym_name) {
+                                    Some(cidx) => {
+                                        var tc_args List[Int] = []
+                                        var tai = 0
+                                        while tai < len(ins.args) {
+                                            let aty = if tai < len(ins.arg_tys) { ins.arg_tys[tai] } else { ir.IrTy.I64 }
+                                            tc_args.push(kbc_coerce_call_arg(fb, f, direct_ptr, val_map, ins.args[tai], aty)?)
+                                            tai += 1
+                                        }
+                                        fb.emit_tailcall(cidx, tc_args)
+                                        terminated = true
+                                        break
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
             discard emit_kbc_inst(
                 fb,
                 ins,
@@ -467,6 +548,7 @@ pure fn emit_kbc_func(
                 call_raw_map,
                 cmp_i1,
                 nval,
+                fast_math,
             )?
             if ins.op.is_terminator() {
                 terminated = true
@@ -678,6 +760,7 @@ pure fn emit_kbc_inst(
     inout call_raw_map collections.Map[Int, Int],
     inout cmp_i1 collections.Map[Int, Int],
     needs_val Bool,
+    fast_math Bool,
 ) Result[Bool, Text] {
     let vid = ins.id
     match ins.op {
@@ -875,16 +958,20 @@ pure fn emit_kbc_inst(
             cmp_i1.set(vid, c)
         }
         ir.IrOp.FAdd => {
-            val_map.set(vid, fb.emit_binop(ksdk.K_OP_FADD, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+            let fp_fl = if fast_math { ksdk.K_FLAG_FAST_FP } else { ksdk.K_FLAG_NONE }
+            val_map.set(vid, fb.emit_binop_flags(ksdk.K_OP_FADD, fp_fl, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
         }
         ir.IrOp.FSub => {
-            val_map.set(vid, fb.emit_binop(ksdk.K_OP_FSUB, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+            let fp_fl = if fast_math { ksdk.K_FLAG_FAST_FP } else { ksdk.K_FLAG_NONE }
+            val_map.set(vid, fb.emit_binop_flags(ksdk.K_OP_FSUB, fp_fl, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
         }
         ir.IrOp.FMul => {
-            val_map.set(vid, fb.emit_binop(ksdk.K_OP_FMUL, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+            let fp_fl = if fast_math { ksdk.K_FLAG_FAST_FP } else { ksdk.K_FLAG_NONE }
+            val_map.set(vid, fb.emit_binop_flags(ksdk.K_OP_FMUL, fp_fl, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
         }
         ir.IrOp.FDiv => {
-            val_map.set(vid, fb.emit_binop(ksdk.K_OP_FDIV, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
+            let fp_fl = if fast_math { ksdk.K_FLAG_FAST_FP } else { ksdk.K_FLAG_NONE }
+            val_map.set(vid, fb.emit_binop_flags(ksdk.K_OP_FDIV, fp_fl, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?, kbc_lookup_vid(val_map, ins.a1, f.name)?))
         }
         ir.IrOp.FNeg => {
             val_map.set(vid, fb.emit_unop(ksdk.K_OP_FNEG, ksdk.K_TY_F64, kbc_lookup_vid(val_map, ins.a0, f.name)?))
@@ -1266,6 +1353,16 @@ pure fn emit_kbc_inst(
             let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
             let a2 = if len(ins.args) > 0 { kbc_lookup_vid(val_map, ins.args[0], f.name)? } else { a0 }
             val_map.set(vid, fb.emit_intrin(ksdk.K_INTRIN_V128_FMA_F64, ksdk.K_TY_V128, [a0, a1, a2]))
+        }
+        ir.IrOp.V128MulF64 => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            val_map.set(vid, fb.emit_intrin(ksdk.K_INTRIN_V128_MUL_F64, ksdk.K_TY_V128, [a0, a1]))
+        }
+        ir.IrOp.V128AddF64 => {
+            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
+            let a1 = kbc_lookup_vid(val_map, ins.a1, f.name)?
+            val_map.set(vid, fb.emit_intrin(ksdk.K_INTRIN_V128_ADD_F64, ksdk.K_TY_V128, [a0, a1]))
         }
         ir.IrOp.Nop | ir.IrOp.Alloca | ir.IrOp.BlockParam => {}
     }

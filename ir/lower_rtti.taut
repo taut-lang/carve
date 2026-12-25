@@ -234,13 +234,50 @@ impl IrFunc {
     }
 }
 
+pure fn ensure_init_sym_addr(inout f IrFunc, sym Text, inout cached_id Int) Int {
+    if cached_id >= 0 { return cached_id }
+    var sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+    sa.sym_name = sym
+    cached_id = f.emit_in(0, sa)
+    cached_id
+}
+
+pure fn empty_dummy_global() IrGlobal {
+    IrGlobal {
+        name = "",
+        kind = IrGlobalKind.Bss,
+        size = 0,
+        align = 1,
+        data = Bytes.new(0),
+        is_local = true,
+        is_weak = false,
+        is_hidden = false,
+        is_common = false,
+        section_name = "",
+        relocs = [],
+    }
+}
+
 impl LowerCtx {
-    /// Emits runtime initialization instructions into `@__carve_init_globals()` for all Itanium `_ZTI` & `_ZTV` tables!
-    pub pure fn emit_cxx_vtable_rtti_init_into(inout self, inout f IrFunc) Bool {
+    /// Populates Itanium `_ZTI` & `_ZTV` tables statically (constant words directly in `.data` bytes +
+    /// `addend == 0` defined-TU pointers as static `IrGlobalReloc`s via `reloc_is_static_elidable`),
+    /// falling back to `@__carve_init_globals()` ONLY for nonzero-addend or external-symbol entries!
+    pub pure fn emit_cxx_vtable_rtti_init_into(
+        inout self,
+        inout f IrFunc,
+        static_targets collections.Set[Text]
+    ) Bool {
         if !self.cu.opts.is_cxx { return false }
         let psz = self.cu.opts.target.ptr_size
         let use_unix_abi_rtti = !self.cu.opts.target.is_windows && (self.cu.cxx.uses_exceptions || self.mod.uses_cxx_eh)
         var any = false
+
+        var glob_idx = collections.Map[Text, Int].new()
+        var gi0 = 0
+        while gi0 < len(self.mod.globals) {
+            glob_idx.set(self.mod.globals[gi0].name, gi0)
+            gi0 += 1
+        }
 
         var rid = 0
         while rid < len(self.cu.syms.records) {
@@ -250,68 +287,69 @@ impl LowerCtx {
                 continue
             }
             if should_emit_class_rtti(self.cu, r) {
-                any = true
-                var ti_sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                ti_sa.sym_name = r.rtti_sym
-                let ti_addr = f.emit_in(0, ti_sa)
+                let ti_gi = glob_idx.get(r.rtti_sym).unwrap_or(-1)
+                var ti_g = if ti_gi >= 0 { self.mod.globals[ti_gi] } else { empty_dummy_global() }
+                var ti_addr = -1
 
-                let vptr_val = if use_unix_abi_rtti {
-                    self.mod.uses_rtti_abi = true
-                    let abi_vt = if len(r.bases) == 0 {
-                        "_ZTVN10__cxxabiv117__class_type_infoE"
-                    } else if len(r.bases) == 1 {
-                        "_ZTVN10__cxxabiv120__si_class_type_infoE"
+                if use_unix_abi_rtti || ti_gi < 0 {
+                    any = true
+                    let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
+                    let vptr_val = if use_unix_abi_rtti {
+                        self.mod.uses_rtti_abi = true
+                        let abi_vt = if len(r.bases) == 0 {
+                            "_ZTVN10__cxxabiv117__class_type_infoE"
+                        } else if len(r.bases) == 1 {
+                            "_ZTVN10__cxxabiv120__si_class_type_infoE"
+                        } else {
+                            "_ZTVN10__cxxabiv121__vmi_class_type_infoE"
+                        }
+                        self.ensure_ext_data_sym(abi_vt)
+                        var le = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
+                        le.sym_name = abi_vt
+                        let raw_vt = f.emit_in(0, le)
+                        var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                        pa.a0 = raw_vt; pa.int_val = 2 * psz
+                        f.emit_in(0, pa)
                     } else {
-                        "_ZTVN10__cxxabiv121__vmi_class_type_infoE"
+                        var cid = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+                        cid.int_val = r.rtti_id.raw()
+                        f.emit_in(0, cid)
                     }
-                    self.ensure_ext_data_sym(abi_vt)
-                    var le = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
-                    le.sym_name = abi_vt
-                    let raw_vt = f.emit_in(0, le)
-                    var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
-                    pa.a0 = raw_vt; pa.int_val = 2 * psz
-                    f.emit_in(0, pa)
+                    f.init_fn_store_word(IrAddrId.from(ta), 0, vptr_val, psz)
                 } else {
-                    var cid = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
-                    cid.int_val = r.rtti_id.raw()
-                    f.emit_in(0, cid)
+                    write_le_bytes(ti_g.data, 0, r.rtti_id.raw(), psz)
                 }
-                f.init_fn_store_word(IrAddrId.from(ti_addr), 0, vptr_val, psz)
 
-                var ts_sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                ts_sa.sym_name = r.rtti_name_sym
-                let ts_addr = f.emit_in(0, ts_sa)
-                f.init_fn_store_word(IrAddrId.from(ti_addr), 1, ts_addr, psz)
+                if ti_gi >= 0 && reloc_is_static_elidable(psz, 0, r.rtti_name_sym, static_targets) {
+                    ti_g.relocs.push(IrGlobalReloc {
+                            byte_off = IrRelocOffset.from(psz),
+                            sym_name = r.rtti_name_sym,
+                            addend = 0,
+                    })
+                } else {
+                    any = true
+                    let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
+                    var ts_sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+                    ts_sa.sym_name = r.rtti_name_sym
+                    let ts_addr = f.emit_in(0, ts_sa)
+                    f.init_fn_store_word(IrAddrId.from(ta), 1, ts_addr, psz)
+                }
 
                 if len(r.bases) == 1 {
                     let brid = r.bases[0].base_rec_id
                     if brid >= 0 && brid < len(self.cu.syms.records)
-                        && !self.cu.syms.records[brid].rtti_sym.is_empty() {
+                        && !self.cu.syms.records[brid].rtti_sym.is_empty()
+                    {
                         let b_sym = self.cu.syms.records[brid].rtti_sym
-                        let b_ti = if self.is_defined_local_sym(b_sym) {
-                            var bsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                            bsa.sym_name = b_sym
-                            f.emit_in(0, bsa)
+                        if ti_gi >= 0 && reloc_is_static_elidable(psz, 0, b_sym, static_targets) {
+                            ti_g.relocs.push(IrGlobalReloc {
+                                    byte_off = IrRelocOffset.from(2 * psz),
+                                    sym_name = b_sym,
+                                    addend = 0,
+                            })
                         } else {
-                            self.ensure_ext_data_sym(b_sym)
-                            var ble = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
-                            ble.sym_name = b_sym
-                            f.emit_in(0, ble)
-                        }
-                        f.init_fn_store_word(IrAddrId.from(ti_addr), 2, b_ti, psz)
-                    }
-                } else if len(r.bases) >= 2 {
-                    var fc = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
-                    fc.int_val = len(r.bases) << 32
-                    let fcv = f.emit_in(0, fc)
-                    f.init_fn_store_word(IrAddrId.from(ti_addr), 2, fcv, psz)
-                    var bi = 0
-                    while bi < len(r.bases) {
-                        let b = r.bases[bi]
-                        let brid = b.base_rec_id
-                        if brid >= 0 && brid < len(self.cu.syms.records)
-                            && !self.cu.syms.records[brid].rtti_sym.is_empty() {
-                            let b_sym = self.cu.syms.records[brid].rtti_sym
+                            any = true
+                            let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
                             let b_ti = if self.is_defined_local_sym(b_sym) {
                                 var bsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
                                 bsa.sym_name = b_sym
@@ -322,62 +360,137 @@ impl LowerCtx {
                                 ble.sym_name = b_sym
                                 f.emit_in(0, ble)
                             }
-                            f.init_fn_store_word(IrAddrId.from(ti_addr), 3 + bi * 2, b_ti, psz)
+                            f.init_fn_store_word(IrAddrId.from(ta), 2, b_ti, psz)
                         }
-                        let boff_clamped = if b.byte_offset >= 0
-                            && b.byte_offset <= 1048576 { b.byte_offset } else { 0 }
+                    }
+                } else if len(r.bases) >= 2 {
+                    if ti_gi >= 0 {
+                        write_le_bytes(ti_g.data, 2 * psz, len(r.bases) << 32, psz)
+                    } else {
+                        any = true
+                        let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
+                        var fc = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+                        fc.int_val = len(r.bases) << 32
+                        let fcv = f.emit_in(0, fc)
+                        f.init_fn_store_word(IrAddrId.from(ta), 2, fcv, psz)
+                    }
+                    var bi = 0
+                    while bi < len(r.bases) {
+                        let b = r.bases[bi]
+                        let brid = b.base_rec_id
+                        if brid >= 0 && brid < len(self.cu.syms.records)
+                            && !self.cu.syms.records[brid].rtti_sym.is_empty()
+                        {
+                            let b_sym = self.cu.syms.records[brid].rtti_sym
+                            if ti_gi >= 0 && reloc_is_static_elidable(psz, 0, b_sym, static_targets) {
+                                ti_g.relocs.push(IrGlobalReloc {
+                                        byte_off = IrRelocOffset.from((3 + bi * 2) * psz),
+                                        sym_name = b_sym,
+                                        addend = 0,
+                                })
+                            } else {
+                                any = true
+                                let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
+                                let b_ti = if self.is_defined_local_sym(b_sym) {
+                                    var bsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+                                    bsa.sym_name = b_sym
+                                    f.emit_in(0, bsa)
+                                } else {
+                                    self.ensure_ext_data_sym(b_sym)
+                                    var ble = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
+                                    ble.sym_name = b_sym
+                                    f.emit_in(0, ble)
+                                }
+                                f.init_fn_store_word(IrAddrId.from(ta), 3 + bi * 2, b_ti, psz)
+                            }
+                        }
+                        let boff_clamped = if b.byte_offset >= 0 && b.byte_offset <= 1048576 {
+                            b.byte_offset
+                        } else {
+                            0
+                        }
                         let is_pub = if b.access == front.AccessSpec.Public { 1 } else { 0 }
-                        var of = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
-                        of.int_val = abi.vmi_base_offset_flags(boff_clamped, is_pub)
-                        let ofv = f.emit_in(0, of)
-                        f.init_fn_store_word(IrAddrId.from(ti_addr), 4 + bi * 2, ofv, psz)
+                        let flags_w = abi.vmi_base_offset_flags(boff_clamped, is_pub)
+                        if ti_gi >= 0 {
+                            write_le_bytes(ti_g.data, (4 + bi * 2) * psz, flags_w, psz)
+                        } else {
+                            any = true
+                            let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
+                            var of = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+                            of.int_val = flags_w
+                            let ofv = f.emit_in(0, of)
+                            f.init_fn_store_word(IrAddrId.from(ta), 4 + bi * 2, ofv, psz)
+                        }
                         bi += 1
                     }
+                }
+                if ti_gi >= 0 {
+                    self.mod.globals[ti_gi] = ti_g
                 }
             }
 
             if r.is_polymorphic && r.vtable_plan.total_words > 0 && !r.vtable_sym.is_empty() {
-                any = true
-                var vt_sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                vt_sa.sym_name = r.vtable_sym
-                let vt_addr = f.emit_in(0, vt_sa)
-
-                var ti_sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                ti_sa.sym_name = r.rtti_sym
-                let ti_addr = f.emit_in(0, ti_sa)
-
-                var z0 = IrInst.new(0, IrOp.ConstInt, IrTy.I64); z0.int_val = 0
-                let zero_v = f.emit_in(0, z0)
+                let vt_gi = glob_idx.get(r.vtable_sym).unwrap_or(-1)
+                var vt_g = if vt_gi >= 0 { self.mod.globals[vt_gi] } else { empty_dummy_global() }
+                var vt_addr = -1
+                var ti_addr = -1
 
                 let n_pvb = len(r.vtable_plan.vbase_offsets)
                 var pvi = 0
                 while pvi < n_pvb {
-                    var vbo = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
-                    vbo.int_val = r.vtable_plan.vbase_offsets[pvi]
-                    let vbo_v = f.emit_in(0, vbo)
-                    // `vb_idx = pvi` sits at `vptr - (3 + pvi)*psz` => word `n_pvb - 1 - pvi`!
-                    f.init_fn_store_word(IrAddrId.from(vt_addr), n_pvb - 1 - pvi, vbo_v, psz)
+                    let w_idx = n_pvb - 1 - pvi
+                    let vbo_val = r.vtable_plan.vbase_offsets[pvi]
+                    if vt_gi >= 0 {
+                        write_le_bytes(vt_g.data, w_idx * psz, vbo_val, psz)
+                    } else {
+                        any = true
+                        let va = ensure_init_sym_addr(f, r.vtable_sym, vt_addr)
+                        var vbo = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+                        vbo.int_val = vbo_val
+                        let vbo_v = f.emit_in(0, vbo)
+                        f.init_fn_store_word(IrAddrId.from(va), w_idx, vbo_v, psz)
+                    }
                     pvi += 1
                 }
-                f.init_fn_store_word(IrAddrId.from(vt_addr), n_pvb, zero_v, psz)
-                f.init_fn_store_word(IrAddrId.from(vt_addr), n_pvb + 1, ti_addr, psz)
+                // Word `n_pvb` is offset-to-top = 0 (already zeroed in `.data`!).
+                if vt_gi >= 0 && reloc_is_static_elidable(psz, 0, r.rtti_sym, static_targets) {
+                    vt_g.relocs.push(IrGlobalReloc {
+                            byte_off = IrRelocOffset.from((n_pvb + 1) * psz),
+                            sym_name = r.rtti_sym,
+                            addend = 0,
+                    })
+                } else {
+                    any = true
+                    let va = ensure_init_sym_addr(f, r.vtable_sym, vt_addr)
+                    let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
+                    f.init_fn_store_word(IrAddrId.from(va), n_pvb + 1, ta, psz)
+                }
+
                 var si = 0
                 while si < len(r.vtable_plan.primary_slots) {
                     let sl = r.vtable_plan.primary_slots[si]
                     if !sl.is_pure && !sl.mangled_name.is_empty() && sl.mangled_name != "__cxa_pure_virtual" {
-                        let fn_v = if self.is_defined_local_sym(sl.mangled_name) {
-                            var fsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                            fsa.sym_name = sl.mangled_name
-                            f.emit_in(0, fsa)
+                        if vt_gi >= 0 && reloc_is_static_elidable(psz, 0, sl.mangled_name, static_targets) {
+                            vt_g.relocs.push(IrGlobalReloc {
+                                    byte_off = IrRelocOffset.from((n_pvb + 2 + si) * psz),
+                                    sym_name = sl.mangled_name,
+                                    addend = 0,
+                            })
                         } else {
-                            self.ensure_ext_data_sym(sl.mangled_name)
-                            var fle = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
-                            fle.sym_name = sl.mangled_name
-                            f.emit_in(0, fle)
+                            any = true
+                            let va = ensure_init_sym_addr(f, r.vtable_sym, vt_addr)
+                            let fn_v = if self.is_defined_local_sym(sl.mangled_name) {
+                                var fsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+                                fsa.sym_name = sl.mangled_name
+                                f.emit_in(0, fsa)
+                            } else {
+                                self.ensure_ext_data_sym(sl.mangled_name)
+                                var fle = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
+                                fle.sym_name = sl.mangled_name
+                                f.emit_in(0, fle)
+                            }
+                            f.init_fn_store_word(IrAddrId.from(va), n_pvb + 2 + si, fn_v, psz)
                         }
-                        f.init_fn_store_word(IrAddrId.from(vt_addr), n_pvb + 2 + si, fn_v, psz)
-                    } else {
-                        f.init_fn_store_word(IrAddrId.from(vt_addr), n_pvb + 2 + si, zero_v, psz)
                     }
                     si += 1
                 }
@@ -389,38 +502,75 @@ impl LowerCtx {
                     let n_svb = len(sv.vbase_offsets)
                     var svbi = 0
                     while svbi < n_svb {
-                        var vbo = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
-                        vbo.int_val = sv.vbase_offsets[svbi]
-                        let vbo_v = f.emit_in(0, vbo)
-                        f.init_fn_store_word(IrAddrId.from(vt_addr), w0 + n_svb - 1 - svbi, vbo_v, psz)
+                        let sw_idx = w0 + n_svb - 1 - svbi
+                        let vbo_val = sv.vbase_offsets[svbi]
+                        if vt_gi >= 0 {
+                            write_le_bytes(vt_g.data, sw_idx * psz, vbo_val, psz)
+                        } else {
+                            any = true
+                            let va = ensure_init_sym_addr(f, r.vtable_sym, vt_addr)
+                            var vbo = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+                            vbo.int_val = vbo_val
+                            let vbo_v = f.emit_in(0, vbo)
+                            f.init_fn_store_word(IrAddrId.from(va), sw_idx, vbo_v, psz)
+                        }
                         svbi += 1
                     }
-                    var neg_off = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
-                    neg_off.int_val = 0 - sv.base_offset
-                    let nov = f.emit_in(0, neg_off)
-                    f.init_fn_store_word(IrAddrId.from(vt_addr), w0 + n_svb, nov, psz)
-                    f.init_fn_store_word(IrAddrId.from(vt_addr), w0 + n_svb + 1, ti_addr, psz)
+                    let neg_off_val = 0 - sv.base_offset
+                    if vt_gi >= 0 {
+                        write_le_bytes(vt_g.data, (w0 + n_svb) * psz, neg_off_val, psz)
+                    } else {
+                        any = true
+                        let va = ensure_init_sym_addr(f, r.vtable_sym, vt_addr)
+                        var neg_off = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+                        neg_off.int_val = neg_off_val
+                        let nov = f.emit_in(0, neg_off)
+                        f.init_fn_store_word(IrAddrId.from(va), w0 + n_svb, nov, psz)
+                    }
+                    if vt_gi >= 0 && reloc_is_static_elidable(psz, 0, r.rtti_sym, static_targets) {
+                        vt_g.relocs.push(IrGlobalReloc {
+                                byte_off = IrRelocOffset.from((w0 + n_svb + 1) * psz),
+                                sym_name = r.rtti_sym,
+                                addend = 0,
+                        })
+                    } else {
+                        any = true
+                        let va = ensure_init_sym_addr(f, r.vtable_sym, vt_addr)
+                        let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
+                        f.init_fn_store_word(IrAddrId.from(va), w0 + n_svb + 1, ta, psz)
+                    }
                     var ssi = 0
                     while ssi < len(sv.slots) {
                         let sl = sv.slots[ssi]
                         if !sl.is_pure && !sl.mangled_name.is_empty() && sl.mangled_name != "__cxa_pure_virtual" {
-                            let fn_v = if self.is_defined_local_sym(sl.mangled_name) {
-                                var fsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                                fsa.sym_name = sl.mangled_name
-                                f.emit_in(0, fsa)
+                            if vt_gi >= 0 && reloc_is_static_elidable(psz, 0, sl.mangled_name, static_targets) {
+                                vt_g.relocs.push(IrGlobalReloc {
+                                        byte_off = IrRelocOffset.from((w0 + n_svb + 2 + ssi) * psz),
+                                        sym_name = sl.mangled_name,
+                                        addend = 0,
+                                })
                             } else {
-                                self.ensure_ext_data_sym(sl.mangled_name)
-                                var fle = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
-                                fle.sym_name = sl.mangled_name
-                                f.emit_in(0, fle)
+                                any = true
+                                let va = ensure_init_sym_addr(f, r.vtable_sym, vt_addr)
+                                let fn_v = if self.is_defined_local_sym(sl.mangled_name) {
+                                    var fsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+                                    fsa.sym_name = sl.mangled_name
+                                    f.emit_in(0, fsa)
+                                } else {
+                                    self.ensure_ext_data_sym(sl.mangled_name)
+                                    var fle = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
+                                    fle.sym_name = sl.mangled_name
+                                    f.emit_in(0, fle)
+                                }
+                                f.init_fn_store_word(IrAddrId.from(va), w0 + n_svb + 2 + ssi, fn_v, psz)
                             }
-                            f.init_fn_store_word(IrAddrId.from(vt_addr), w0 + n_svb + 2 + ssi, fn_v, psz)
-                        } else {
-                            f.init_fn_store_word(IrAddrId.from(vt_addr), w0 + n_svb + 2 + ssi, zero_v, psz)
                         }
                         ssi += 1
                     }
                     svi += 1
+                }
+                if vt_gi >= 0 {
+                    self.mod.globals[vt_gi] = vt_g
                 }
             }
             rid += 1

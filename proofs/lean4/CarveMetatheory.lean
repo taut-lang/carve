@@ -2002,6 +2002,194 @@ theorem copy_move_ctor_forbids_self_udc_iff (isCopyOrMove : Bool) (argIdx : Nat)
     copyMoveCtorForbidsSelfUdc isCopyOrMove argIdx = true ↔ (isCopyOrMove = true ∧ argIdx = 0) := by
   cases isCopyOrMove <;> simp [copyMoveCtorForbidsSelfUdc]
 
+-- ============================================================================
+-- 17. A-08/A-09 Lowering, FP Contraction, Inline Hints, Alias/Assume & Range/Bitmask Soundness
+-- ============================================================================
+
+/-- Strict IEEE-754 FMA contraction gate (`mode`: `0=Default, 1=Off, 2=On, 3=Fast`). -/
+def fpFastContractAllowed (fastMath : Bool) (fpContractMode : Nat) : Bool :=
+  if fpContractMode = 1 then false
+  else if fpContractMode = 3 || fastMath then true
+  else false
+
+theorem fp_fast_contract_default_strict :
+    fpFastContractAllowed false 0 = false ∧ fpFastContractAllowed false 2 = false := by
+  simp [fpFastContractAllowed]
+
+theorem fp_fast_contract_off_overrides (fastMath : Bool) :
+    fpFastContractAllowed fastMath 1 = false := by
+  cases fastMath <;> simp [fpFastContractAllowed]
+
+theorem fp_fast_contract_allowed_iff (fastMath : Bool) (mode : Nat) :
+    fpFastContractAllowed fastMath mode = true ↔
+      (mode = 3 ∨ (fastMath = true ∧ mode ≠ 1)) := by
+  cases fastMath <;> simp [fpFastContractAllowed] <;> omega
+
+/-- Fail-closed inline hint precedence (`0=Default, 1=AlwaysInline, 2=NoInline`). -/
+def fnInlineHintMode (isNoInline isAlwaysInline : Bool) : Nat :=
+  if isNoInline then 2 else if isAlwaysInline then 1 else 0
+
+theorem fn_inline_hint_noinline_overrides (isAlwaysInline : Bool) :
+    fnInlineHintMode true isAlwaysInline = 2 := by
+  cases isAlwaysInline <;> simp [fnInlineHintMode]
+
+theorem fn_inline_hint_partition (isNoInline isAlwaysInline : Bool) :
+    fnInlineHintMode isNoInline isAlwaysInline ≤ 2 ∧
+    (fnInlineHintMode isNoInline isAlwaysInline = 2 ↔ isNoInline = true) ∧
+    (fnInlineHintMode isNoInline isAlwaysInline = 1 ↔ (isNoInline = false ∧ isAlwaysInline = true)) ∧
+    (fnInlineHintMode isNoInline isAlwaysInline = 0 ↔ (isNoInline = false ∧ isAlwaysInline = false)) := by
+  cases isNoInline <;> cases isAlwaysInline <;> simp [fnInlineHintMode]
+
+/-- Soundness guard for dominating `[[assume]]` store-precedence (`sameBb` requires `stPos < assumePos`). -/
+def assumeStorePrecedesOk (sameBb : Bool) (stPos assumePos : Nat) (strictDom : Bool) : Bool :=
+  if sameBb then decide (stPos < assumePos) else strictDom
+
+theorem assume_store_precedes_ok_iff (sameBb : Bool) (stPos assumePos : Nat) (strictDom : Bool) :
+    assumeStorePrecedesOk sameBb stPos assumePos strictDom = true ↔
+      ((sameBb = true ∧ stPos < assumePos) ∨ (sameBb = false ∧ strictDom = true)) := by
+  cases sameBb <;> cases strictDom <;> simp [assumeStorePrecedesOk]
+
+theorem assume_store_after_assume_forbidden (stPos assumePos : Nat) (strictDom : Bool)
+    (hge : stPos ≥ assumePos) :
+    assumeStorePrecedesOk true stPos assumePos strictDom = false := by
+  simp [assumeStorePrecedesOk]
+  omega
+
+/-- Pointer load `readonly` soundness gate: plain non-`restrict` `const T*` is NEVER `readonly`. -/
+def ptrLoadReadonlyAllowed (isRodata isConstParam isRestrictParam paramMutated : Bool) : Bool :=
+  isRodata || (isConstParam && isRestrictParam && !paramMutated)
+
+theorem ptr_load_readonly_allowed_iff (isRodata isConstParam isRestrictParam paramMutated : Bool) :
+    ptrLoadReadonlyAllowed isRodata isConstParam isRestrictParam paramMutated = true ↔
+      (isRodata = true ∨ (isConstParam = true ∧ isRestrictParam = true ∧ paramMutated = false)) := by
+  cases isRodata <;> cases isConstParam <;> cases isRestrictParam <;> cases paramMutated <;>
+    simp [ptrLoadReadonlyAllowed]
+
+theorem ptr_load_plain_const_never_readonly (isConstParam paramMutated : Bool) :
+    ptrLoadReadonlyAllowed false isConstParam false paramMutated = false := by
+  cases isConstParam <;> cases paramMutated <;> simp [ptrLoadReadonlyAllowed]
+
+/-- Fail-closed static 64-bit data relocation elision gate (`ptrSize = 8 ∧ addend = 0 ∧ targetStaticOk`). -/
+def staticDataRelocElidable (ptrSize : Nat) (addend : Int) (targetStaticOk : Bool) : Bool :=
+  decide (ptrSize = 8) && decide (addend = 0) && targetStaticOk
+
+theorem static_data_reloc_elidable_iff (ptrSize : Nat) (addend : Int) (targetStaticOk : Bool) :
+    staticDataRelocElidable ptrSize addend targetStaticOk = true ↔
+      (ptrSize = 8 ∧ addend = 0 ∧ targetStaticOk = true) := by
+  cases targetStaticOk <;> simp [staticDataRelocElidable]
+
+theorem static_data_reloc_nonzero_addend_never_elided (ptrSize : Nat) (addend : Int)
+    (targetStaticOk : Bool) (hne : addend ≠ 0) :
+    staticDataRelocElidable ptrSize addend targetStaticOk = false := by
+  cases targetStaticOk <;> simp [staticDataRelocElidable, hne]
+
+/-- Bitmask folding span gate for pure `||`-of-`==` chains (`cnt ≥ 3 ∧ minC ≤ maxC ∧ maxC - minC ≤ 63`). -/
+def orEqBitmaskSpanOk (cnt : Nat) (minC maxC : Int) : Bool :=
+  decide (cnt ≥ 3) && decide (minC ≤ maxC) && decide (maxC - minC ≤ 63)
+
+theorem or_eq_bitmask_span_ok_iff (cnt : Nat) (minC maxC : Int) :
+    orEqBitmaskSpanOk cnt minC maxC = true ↔ (cnt ≥ 3 ∧ minC ≤ maxC ∧ maxC - minC ≤ 63) := by
+  simp [orEqBitmaskSpanOk, and_assoc]
+
+theorem or_eq_bitmask_shift_in_range (cnt : Nat) (minC maxC c : Int)
+    (hok : orEqBitmaskSpanOk cnt minC maxC = true) (hlo : minC ≤ c) (hhi : c ≤ maxC) :
+    0 ≤ c - minC ∧ c - minC ≤ 63 := by
+  have h := (or_eq_bitmask_span_ok_iff cnt minC maxC).mp hok
+  omega
+
+/-- Range folding span gate for pure `&&` interval checks (`lo ≤ x ≤ hi` / `lo ≤ x < hi`). -/
+def andRangeSpanOk (lo hi : Int) (isStrictHi : Bool) : Bool :=
+  if isStrictHi then decide (lo < hi) else decide (lo ≤ hi)
+
+theorem and_range_span_ok_iff (lo hi : Int) (isStrictHi : Bool) :
+    andRangeSpanOk lo hi isStrictHi = true ↔
+      ((isStrictHi = true ∧ lo < hi) ∨ (isStrictHi = false ∧ lo ≤ hi)) := by
+  cases isStrictHi <;> simp [andRangeSpanOk]
+
+/-- Modular 64-bit unsigned range-check exactness: for any bounded interval `[-1048576, 1048576]`
+    and any signed 64-bit integer `v`, `lo ≤ v ≤ hi` iff `((v - lo) mod 2^64) ≤ hi - lo`. -/
+theorem range_check_u64_exact (v lo hi : Int)
+    (hv_lo : -(2 ^ 63 : Int) ≤ v) (hv_hi : v < (2 ^ 63 : Int))
+    (hlo : -1048576 ≤ lo) (hhi : hi ≤ 1048576) (hle : lo ≤ hi) :
+    (lo ≤ v ∧ v ≤ hi) ↔ ((v - lo) % (2 ^ 64 : Int) ≤ hi - lo) := by
+  constructor
+  · intro ⟨h1, h2⟩
+    have hdiff_nonneg : 0 ≤ v - lo := by omega
+    have hdiff_lt : v - lo < (2 ^ 64 : Int) := by omega
+    rw [Int.emod_eq_of_lt hdiff_nonneg hdiff_lt]
+    omega
+  · intro hmod
+    have h1 : -(2 ^ 64 : Int) < v - lo := by omega
+    have h2 : v - lo < (2 ^ 64 : Int) := by omega
+    by_cases hneg : v - lo < 0
+    · have hadd : (v - lo) + (2 ^ 64 : Int) ≥ 0 := by omega
+      have hlt : (v - lo) + (2 ^ 64 : Int) < (2 ^ 64 : Int) := by omega
+      have heq : (v - lo) % (2 ^ 64 : Int) = (v - lo) + (2 ^ 64 : Int) := by
+        rw [← Int.add_emod_right (v - lo) (2 ^ 64 : Int)]
+        exact Int.emod_eq_of_lt hadd hlt
+      omega
+    · have hnonneg : 0 ≤ v - lo := by omega
+      rw [Int.emod_eq_of_lt hnonneg h2] at hmod
+      omega
+
+/-- Sibling tail-call lowering safety gate (`A-08`): escaping stack-frame alloca ALWAYS forbids tailcall. -/
+def tailcallLoweringSafe (noEscAlloca noEhSpecial calleeOk retSigMatch : Bool) (nArgs : Nat) : Bool :=
+  noEscAlloca && noEhSpecial && calleeOk && retSigMatch && decide (nArgs ≤ 4)
+
+theorem tailcall_lowering_safe_iff (noEscAlloca noEhSpecial calleeOk retSigMatch : Bool) (nArgs : Nat) :
+    tailcallLoweringSafe noEscAlloca noEhSpecial calleeOk retSigMatch nArgs = true ↔
+      (noEscAlloca = true ∧ noEhSpecial = true ∧ calleeOk = true ∧ retSigMatch = true ∧ nArgs ≤ 4) := by
+  cases noEscAlloca <;> cases noEhSpecial <;> cases calleeOk <;> cases retSigMatch <;>
+    simp [tailcallLoweringSafe]
+
+theorem tailcall_escaping_alloca_forbidden (noEhSpecial calleeOk retSigMatch : Bool) (nArgs : Nat) :
+    tailcallLoweringSafe false noEhSpecial calleeOk retSigMatch nArgs = false := by
+  cases noEhSpecial <;> cases calleeOk <;> cases retSigMatch <;> simp [tailcallLoweringSafe]
+
+/-- Half-open byte-span overlap gate for static global relocations (`A-09` designated initializer override soundness). -/
+def relocSpansOverlap (offA lenA offB lenB : Nat) : Bool :=
+  decide (0 < lenA ∧ 0 < lenB ∧ offA < offB + lenB ∧ offB < offA + lenA)
+
+theorem reloc_spans_overlap_iff (offA lenA offB lenB : Nat) :
+    relocSpansOverlap offA lenA offB lenB = true ↔
+      (0 < lenA ∧ 0 < lenB ∧ offA < offB + lenB ∧ offB < offA + lenA) := by
+  simp [relocSpansOverlap]
+
+theorem reloc_spans_overlap_sym (offA lenA offB lenB : Nat) :
+    relocSpansOverlap offA lenA offB lenB = relocSpansOverlap offB lenB offA lenA := by
+  unfold relocSpansOverlap
+  by_cases h : 0 < lenA ∧ 0 < lenB ∧ offA < offB + lenB ∧ offB < offA + lenA
+  · rcases h with ⟨h1, h2, h3, h4⟩
+    simp [h1, h2, h3, h4]
+  · simp [h]
+    omega
+
+/-- Completeness of O(N) equal-width bucket overlap detection in `ir/verify_ir.taut`:
+    if two width-`w` intervals `[a, a+w)` and `[b, b+w)` overlap (`w > 0`), their buckets
+    `a / w` and `b / w` differ by at most 1, so checking buckets `q-1, q, q+1` is exact. -/
+theorem reloc_bucket_check_complete (a b w : Nat) (hw : 0 < w)
+    (hov : relocSpansOverlap a w b w = true) :
+    a / w ≤ b / w + 1 ∧ b / w ≤ a / w + 1 := by
+  rw [reloc_spans_overlap_iff] at hov
+  rcases hov with ⟨_, _, h1, h2⟩
+  have ha : a = w * (a / w) + a % w := (Nat.div_add_mod a w).symm
+  have hb : b = w * (b / w) + b % w := (Nat.div_add_mod b w).symm
+  have hma : a % w < w := Nat.mod_lt a hw
+  have hmb : b % w < w := Nat.mod_lt b hw
+  constructor
+  · by_cases hle : a / w ≤ b / w + 1
+    · exact hle
+    · have hge : b / w + 2 ≤ a / w := by omega
+      have hmul : w * (b / w + 2) ≤ w * (a / w) := Nat.mul_le_mul_left w hge
+      rw [Nat.mul_add] at hmul
+      omega
+  · by_cases hle : b / w ≤ a / w + 1
+    · exact hle
+    · have hge : a / w + 2 ≤ b / w := by omega
+      have hmul : w * (a / w + 2) ≤ w * (b / w) := Nat.mul_le_mul_left w hge
+      rw [Nat.mul_add] at hmul
+      omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -2178,5 +2366,25 @@ theorem copy_move_ctor_forbids_self_udc_iff (isCopyOrMove : Bool) (argIdx : Nat)
 #print axioms sizeof_incomplete_record_sfinae_fails_iff
 #print axioms cxx_variadic_tpl_arity_ok_iff
 #print axioms copy_move_ctor_forbids_self_udc_iff
+#print axioms fp_fast_contract_default_strict
+#print axioms fp_fast_contract_off_overrides
+#print axioms fp_fast_contract_allowed_iff
+#print axioms fn_inline_hint_noinline_overrides
+#print axioms fn_inline_hint_partition
+#print axioms assume_store_precedes_ok_iff
+#print axioms assume_store_after_assume_forbidden
+#print axioms ptr_load_readonly_allowed_iff
+#print axioms ptr_load_plain_const_never_readonly
+#print axioms static_data_reloc_elidable_iff
+#print axioms static_data_reloc_nonzero_addend_never_elided
+#print axioms or_eq_bitmask_span_ok_iff
+#print axioms or_eq_bitmask_shift_in_range
+#print axioms and_range_span_ok_iff
+#print axioms range_check_u64_exact
+#print axioms tailcall_lowering_safe_iff
+#print axioms tailcall_escaping_alloca_forbidden
+#print axioms reloc_spans_overlap_iff
+#print axioms reloc_spans_overlap_sym
+#print axioms reloc_bucket_check_complete
 
 end CarveMetatheory

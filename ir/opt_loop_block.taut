@@ -87,13 +87,16 @@ pure fn single_store_for_slot(f IrFunc, slot_id Int) (Bool, Int, Int) {
                     | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn | IrOp.Invoke | IrOp.LandingPad
                     | IrOp.LandingPadSel | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
                     | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
-                    | IrOp.V128FmaF64 => {
+                    | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
                     if ins.a0 == slot_id && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect {
                         return (false, -1, -1)
                     }
                     if ins.a1 == slot_id && ins.op != IrOp.Branch && ins.op != IrOp.Switch
                         && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect
                     {
+                        return (false, -1, -1)
+                    }
+                    if ins.op == IrOp.InvokeIndirect && ins.int_val == slot_id {
                         return (false, -1, -1)
                     }
                     var ak = 0
@@ -146,7 +149,7 @@ pure fn root_sym_of(f IrFunc, id Int, depth Int) Text {
             | IrOp.IntrinMemcmpDyn | IrOp.Invoke | IrOp.LandingPad | IrOp.LandingPadSel
             | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume | IrOp.InvokeIndirect
             | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64 | IrOp.V128FmaF64
-            | IrOp.BlockParam => ""
+            | IrOp.BlockParam | IrOp.V128MulF64 | IrOp.V128AddF64 => ""
     }
 }
 
@@ -203,7 +206,7 @@ pure fn block_dominates(f IrFunc, dom_bb Int, target_bb Int) Bool {
                 | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
                 | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.LoadExternSym | IrOp.Assume
                 | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64 | IrOp.V128FmaF64
-                | IrOp.BlockParam => {}
+                | IrOp.BlockParam | IrOp.V128MulF64 | IrOp.V128AddF64 => {}
         }
         for _, nxt in succs {
             if nxt >= 0 && nxt < nb && nxt != dom_bb && !visited[nxt] {
@@ -334,7 +337,7 @@ pure fn check_slot_counted_step1(f IrFunc, iv_slot Int, max_lim Int) Bool {
             IrOp.Store => {
                 if ins.a1 == iv_slot { return false }
                 if ins.a0 == iv_slot {
-                    if !ins.mem.may_opt_elide() {
+                    if !ins.mem.may_opt_elide() || ins.aux != 8 {
                         return false
                     }
                     let (ok_c, cv) = f.is_const_int(ins.a1)
@@ -374,13 +377,14 @@ pure fn check_slot_counted_step1(f IrFunc, iv_slot Int, max_lim Int) Bool {
                 | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn | IrOp.Invoke | IrOp.LandingPad
                 | IrOp.LandingPadSel | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
                 | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
-                | IrOp.V128FmaF64 => {
+                | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
                 if ins.a0 == iv_slot && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect { return false }
                 if ins.a1 == iv_slot && ins.op != IrOp.Branch && ins.op != IrOp.Switch
                     && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect
                 {
                     return false
                 }
+                if ins.op == IrOp.InvokeIndirect && ins.int_val == iv_slot { return false }
                 var ak = 0
                 while ak < len(ins.args) {
                     if ins.args[ak] == iv_slot { return false }
@@ -509,10 +513,12 @@ impl IrFunc {
         last_cond
     }
 
-    /// General fail-closed outer-loop `v128` register blocking for counted nested FMA accumulation loops:
+    /// General fail-closed outer-loop `v128` register blocking for counted nested `f64` accumulation loops:
     ///   `for (k = ...) { ... for (j = j0; j < j0 + B; ++j) c[j] += s * b[j]; }`
     /// with constant even `B in {4, 8, 16}` and provably disjoint global root provenance (`root(c) != root(other)`).
-    pub pure fn block_outer_f64_accum_loops(inout self) {
+    /// Strict IEEE-754 (`allow_fma == false`): emits exact 2-rounding `V128MulF64 + V128AddF64`.
+    /// Opt-in FMA (`allow_fma == true`, `-ffast-math` / `-ffp-contract=fast`): emits `V128FmaF64`.
+    pub pure fn block_outer_f64_accum_loops(inout self, allow_fma Bool) {
         if !self.personality_sym.is_empty() || len(self.blocks) < 6 { return }
         let nb = len(self.blocks)
         var j_hdr = 0
@@ -577,7 +583,15 @@ impl IrFunc {
                 j_hdr += 1
                 continue
             }
-            let k_latch = self.insts[je_term].a0
+            // Handle BOTH un-threaded (`j_exit: jmp k_latch -> k_latch: k++; jmp k_hdr`)
+            // and jump-threaded (`j_exit == k_latch: k++; jmp k_hdr`) outer loop latches!
+            var je_live = 0
+            for _, jid in self.blocks[j_exit].insts {
+                if jid >= 0 && jid < len(self.insts) && self.insts[jid].op != IrOp.Nop {
+                    je_live += 1
+                }
+            }
+            let k_latch = if je_live == 1 { self.insts[je_term].a0 } else { j_exit }
             let kl_term = block_term_inst(self, k_latch)
             if kl_term < 0 || self.insts[kl_term].op != IrOp.Jump {
                 j_hdr += 1
@@ -845,9 +859,18 @@ impl IrFunc {
                 var bld = IrInst.new(0, IrOp.V128Load, IrTy.V128)
                 bld.a0 = bp_id
                 let bvec_id = self.emit_in(k_loop, bld)
-                var fma = IrInst.new(0, IrOp.V128FmaF64, IrTy.V128)
-                fma.a0 = spl_id; fma.a1 = bvec_id; fma.args = [acc_cur[v]]
-                acc_next.push(self.emit_in(k_loop, fma))
+                if allow_fma {
+                    var fma = IrInst.new(0, IrOp.V128FmaF64, IrTy.V128)
+                    fma.a0 = spl_id; fma.a1 = bvec_id; fma.args = [acc_cur[v]]
+                    acc_next.push(self.emit_in(k_loop, fma))
+                } else {
+                    var vmul = IrInst.new(0, IrOp.V128MulF64, IrTy.V128)
+                    vmul.a0 = spl_id; vmul.a1 = bvec_id
+                    let prod_id = self.emit_in(k_loop, vmul)
+                    var vadd = IrInst.new(0, IrOp.V128AddF64, IrTy.V128)
+                    vadd.a0 = acc_cur[v]; vadd.a1 = prod_id
+                    acc_next.push(self.emit_in(k_loop, vadd))
+                }
                 v += 1
             }
 
@@ -913,7 +936,7 @@ impl IrModule {
             self.funcs[fi] = IrFunc.new_def("", [], [])
             f.canonicalize_counted_ult_loops()
             if has_v128 {
-                f.block_outer_f64_accum_loops()
+                f.block_outer_f64_accum_loops(self.fp_contract_fast)
             }
             self.funcs[fi] = f
             fi += 1
