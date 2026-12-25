@@ -216,20 +216,20 @@ Carve embeds ISO C freestanding/hosted headers (`preproc/include/c/` via `prepro
 
 ## Nominal Type Safety (`D-54` `type` & `@ffi.repr` Inventory)
 
-Carve eliminates raw-`Int` handle/index/tag conflation across every compiler phase using **54 nominal `type` handles** (zero-cost distinct newtypes with static `where` refinement invariants) and **31 `@ffi.repr(UInt8)` unit tag enums** (zero raw magic tag constants):
+Carve eliminates raw-`Int` handle/index/pointer/tag conflation across every compiler phase using **61 nominal `type` handles** (zero-cost distinct newtypes with static `where` refinement invariants; `0` bare `Int`-as-pointer/address sites across all 24 packages) and **31 `@ffi.repr(UInt8)` unit tag enums** (zero raw magic tag constants):
 
 | Package | Nominal `type` Count | Nominal Compiler Types |
 |---|---:|---|
 | `options/` | 5 | `SourceLine`, `SourceCol`, `DiagCount`, `StdYear`, `DwarfVer` |
 | `layout/` | 8 | `ByteSize`, `ByteOffset`, `BitOffset`, `BitCount`, `AlignBytes`, `RegSlotCount`, `StructFieldIdx`, `KovaTargetCode` |
 | `preproc/` | 5 | `PpExprPos`, `IncludeDepth`, `SearchSlotIdx`, `MacroCounter`, `ExpandDepth` (+ `@ffi.repr(UInt8)` `PpTokKind`, `PpExprTokKind`) |
-| `abi/` | 5 | `VtableSlotIdx`, `VBaseIdx`, `VtableWordOff`, `ThisAdjBytes`, `RttiTypeId` |
+| `abi/` | 6 | `VtableSlotIdx`, `VBaseIdx`, `VtableWordOff`, `ThisAdjBytes`, `RttiTypeId`, `AbiWordPtr` |
 | `front/` | 10 | `TokPos`, `AstTypeId`, `AstExprId`, `AstStmtId`, `AstDeclId`, `ReqExprId`, `AnonCounter`, `PackAlign`, `HeaderTypeId`, `HeaderExprId` (+ `@ffi.repr(UInt8)` `IntSuffix`, `DeclStepKind`, `RequiresItemKind`, `AccessSpec`, `LambdaDefaultCap`) |
-| `sema/` | 9 | `SemaTypeId`, `RecordId`, `EnumId`, `FuncId`, `GlobalId`, `ReflectId`, `ScopeDepth`, `TemplateDepth`, `LambdaId` (+ `@ffi.repr(UInt8)` `ReflectionKind`) |
+| `sema/` | 10 | `SemaTypeId`, `RecordId`, `EnumId`, `FuncId`, `GlobalId`, `ReflectId`, `ScopeDepth`, `TemplateDepth`, `LambdaId`, `ConstHeapPtr` (+ `@ffi.repr(UInt8)` `ReflectionKind`) |
 | `verify_c/` | 2 | `BitWidth`, `SmtSymIdx` |
-| `ir/` | 8 | `IrInstId`, `IrBlockId`, `IrParamIdx`, `IrRelocOffset`, `CoroFrameOff`, `CoroStateId`, `StrSymId`, `StaticSymId` (+ `@ffi.repr(UInt8)` `IrGlobalKind`) |
-| `backend/kova/` | 5 | `DlHandle`, `FnPtrAddr`, `KovaAbiVer`, `KovaOptCode`, `KirTempId` |
-| **Total** | **57** | Verified across all 10 compiler packages + `test_distinct_nominal_type_inventory` (Perceus `live=0`) |
+| `ir/` | 9 | `IrInstId`, `IrAddrId`, `IrBlockId`, `IrParamIdx`, `IrRelocOffset`, `CoroFrameOff`, `CoroStateId`, `StrSymId`, `StaticSymId` (+ `@ffi.repr(UInt8)` `IrGlobalKind`) |
+| `backend/kova/` | 6 | `DlHandle`, `FnPtrAddr`, `KovaAbiVer`, `KovaOptCode`, `KirTempId`, `KbcPtrVid` |
+| **Total** | **61** | Verified across all 10 compiler packages + `test_distinct_nominal_type_inventory` (Perceus `live=0`) |
 
 ---
 
@@ -238,7 +238,7 @@ Carve eliminates raw-`Int` handle/index/tag conflation across every compiler pha
 | Target | Data Model | Calling Convention | Object Format | CI Status |
 |---|---|---|---|---|
 | **macOS ARM64** (`darwin-arm64`) | LP64 | AAPCS64 | Mach-O (`kova exe --dynamic`, zero `cc`/`ld`) | `macos-15` |
-| **Linux x86_64** (`linux-x86_64`) | LP64 | System V AMD64 | ELF64 (+ 588 Direct-Production Lean 4 proofs) | `ubuntu-24.04` |
+| **Linux x86_64** (`linux-x86_64`) | LP64 | System V AMD64 | ELF64 (+ 823 Direct-Production Lean 4 proofs) | `ubuntu-24.04` |
 | **Linux AArch64** (`linux-arm64`) | LP64 | AAPCS64 | ELF64 | `ubuntu-24.04-arm` |
 | **Windows x86_64** (`windows-x86_64`) | LLP64 (`sizeof(long) == 4`) | Win64 | PE-COFF | `windows-2025` |
 | Cross-compile targets (`-c --target=...`) | LP64 / LLP64 / ILP32 | AAPCS64 / SysV / Win64 / RV64 / Wasm32 | `darwin-arm64`, `darwin-amd64`, `linux-amd64`, `linux-arm64`, `windows-amd64`, `windows-arm64`, `linux-riscv64`, `wasm32`, `arm32` | Verified |

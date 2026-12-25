@@ -36,8 +36,8 @@ pub record CoroRaiiEntry {
 
 pub record CoroLowerState {
     active         Bool
-    frame_ptr      Int
-    promise_ptr    Int
+    frame_ptr      IrAddrId
+    promise_ptr    IrAddrId
     promise_ty     Int
     promise_rec_id Int
     resume_sym     Text
@@ -45,10 +45,10 @@ pub record CoroLowerState {
     body_start_bb  IrBlockId
     suspend_bbs    List[IrBlockId]
     var_offs       collections.Map[Text, CoroFrameOff]
-    var_addr_vals  collections.Map[Text, Int]
+    var_addr_vals  collections.Map[Text, IrAddrId]
     flag_offs      collections.Map[Text, CoroFrameOff]
     awaiter_offs   collections.Map[Int, Int]
-    awaiter_addrs  collections.Map[Int, Int]
+    awaiter_addrs  collections.Map[Int, IrAddrId]
     raii_entries   List[CoroRaiiEntry]
 }
 
@@ -56,8 +56,8 @@ impl CoroLowerState {
     pub pure fn empty() CoroLowerState {
         CoroLowerState {
             active = false,
-            frame_ptr = -1,
-            promise_ptr = -1,
+            frame_ptr = NO_IR_ADDR,
+            promise_ptr = NO_IR_ADDR,
             promise_ty = -1,
             promise_rec_id = -1,
             resume_sym = "",
@@ -65,10 +65,10 @@ impl CoroLowerState {
             body_start_bb = NO_IR_BLOCK,
             suspend_bbs = [],
             var_offs = collections.Map[Text, CoroFrameOff].new(),
-            var_addr_vals = collections.Map[Text, Int].new(),
+            var_addr_vals = collections.Map[Text, IrAddrId].new(),
             flag_offs = collections.Map[Text, CoroFrameOff].new(),
             awaiter_offs = collections.Map[Int, Int].new(),
-            awaiter_addrs = collections.Map[Int, Int].new(),
+            awaiter_addrs = collections.Map[Int, IrAddrId].new(),
             raii_entries = [],
         }
     }
@@ -207,7 +207,13 @@ pure fn coro_scan_stmt_slots(
 impl LowerCtx {
     /// Calls a coroutine helper method `fid` on `this_ptr` with optional pre-lowered argument list `(arg_vals, arg_tys)`.
     /// Returns `(ret_val, ret_ty)` (for aggregate returns, allocates & fills a local slot and returns its pointer!).
-    pure fn coro_call_method(inout self, fid Int, this_ptr Int, extra_vals List[Int], extra_tys List[IrTy]) (Int, Int) {
+    pure fn coro_call_method(
+        inout self,
+        fid Int,
+        this_ptr IrAddrId,
+        extra_vals List[Int],
+        extra_tys List[IrTy]
+    ) (Int, Int) {
         if fid < 0 || fid >= len(self.cu.syms.funcs) {
             return (self.const_i64(0), self.cu.tys.ty_void)
         }
@@ -222,7 +228,7 @@ impl LowerCtx {
             cargs.push(sret_slot)
             catys.push(IrTy.Ptr)
         }
-        cargs.push(this_ptr)
+        cargs.push(this_ptr.raw())
         catys.push(IrTy.Ptr)
         var i = 0
         while i < len(extra_vals) && i < len(extra_tys) {
@@ -243,25 +249,27 @@ impl LowerCtx {
     }
 
     /// Emits an indirect resume call on a coroutine frame handle: `(*(void(**)(void*))h)(h)`.
-    pure fn emit_coro_resume_indirect(inout self, frame_ptr Int) {
+    pure fn emit_coro_resume_indirect(inout self, frame_ptr IrAddrId) {
+        let fp = frame_ptr.raw()
         var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
-        ld.a0 = frame_ptr; ld.aux = 8
+        ld.a0 = fp; ld.aux = 8
         let fn_ptr = self.emit(ld)
         var call = IrInst.new(0, IrOp.CallIndirect, IrTy.Void)
         call.a0 = fn_ptr
-        call.args = [frame_ptr]
+        call.args = [fp]
         call.arg_tys = [IrTy.Ptr]
         discard self.emit(call)
     }
 
     /// Emits an indirect destroy call on a coroutine frame handle: `(*(void(**)(void*))(h + 8))(h)`.
-    pure fn emit_coro_destroy_indirect(inout self, frame_ptr Int) {
+    pure fn emit_coro_destroy_indirect(inout self, frame_ptr IrAddrId) {
+        let fp = frame_ptr.raw()
         var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
-        ld.a0 = self.ptr_add_imm(frame_ptr, 8); ld.aux = 8
+        ld.a0 = self.ptr_add_imm(fp, 8); ld.aux = 8
         let fn_ptr = self.emit(ld)
         var call = IrInst.new(0, IrOp.CallIndirect, IrTy.Void)
         call.a0 = fn_ptr
-        call.args = [frame_ptr]
+        call.args = [fp]
         call.arg_tys = [IrTy.Ptr]
         discard self.emit(call)
     }
@@ -270,31 +278,32 @@ impl LowerCtx {
     pure fn coro_push_handle_arg(
         inout self,
         target_fid Int,
-        frame_ptr Int,
+        frame_ptr IrAddrId,
         inout evals List[Int],
         inout etys List[IrTy]
     ) {
+        let fp = frame_ptr.raw()
         if target_fid >= 0 && target_fid < len(self.fn_abis) && len(self.fn_abis[target_fid].param_trs) >= 2 {
             let htr = self.fn_abis[target_fid].param_trs[1]
             if htr.kind.match(AbiPassKind.CabiDecl | AbiPassKind.IndirectPtr | AbiPassKind.ByValStack) {
                 let hslot = self.alloca(8, 8)
                 var st = IrInst.new(0, IrOp.Store, IrTy.Void)
-                st.a0 = hslot; st.a1 = frame_ptr; st.aux = 8
+                st.a0 = hslot; st.a1 = fp; st.aux = 8
                 discard self.emit(st)
                 evals.push(hslot)
                 etys.push(IrTy.Ptr)
                 return
             }
-            evals.push(frame_ptr)
+            evals.push(fp)
             etys.push(if htr.scalar_ty == IrTy.Ptr { IrTy.Ptr } else { IrTy.I64 })
             return
         }
-        evals.push(frame_ptr)
+        evals.push(fp)
         etys.push(IrTy.I64)
     }
 
     /// Lowers `await_suspend(coroutine_handle)` result handling (void, bool, or symmetric-transfer handle).
-    pure fn emit_coro_await_suspend_call(inout self, suspend_fid Int, aw_slot Int, frame_ptr Int, resume_bb Int) {
+    pure fn emit_coro_await_suspend_call(inout self, suspend_fid Int, aw_slot Int, frame_ptr IrAddrId, resume_bb Int) {
         if suspend_fid < 0 || suspend_fid >= len(self.cu.syms.funcs) {
             discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
             return
@@ -309,7 +318,7 @@ impl LowerCtx {
             evals.push(self.const_i64(0))
             etys.push(IrTy.Ptr)
         }
-        let (s_res, s_rty) = self.coro_call_method(suspend_fid, aw_slot, evals, etys)
+        let (s_res, s_rty) = self.coro_call_method(suspend_fid, IrAddrId.from(aw_slot), evals, etys)
         let srt = self.cu.type_of(s_rty)
         if srt.kind == sema.SemaTypeKind.Bool || self.cu.is_integer(s_rty) {
             // `bool await_suspend(h)`: return `true` => stay suspended (`ret`), `false` => resume immediately!
@@ -332,7 +341,7 @@ impl LowerCtx {
             let ne0_v = self.emit(ne0)
             self.br(ne0_v, call_bb, ret_bb)
             self.cur_bb = call_bb
-            self.emit_coro_resume_indirect(next_h)
+            self.emit_coro_resume_indirect(IrAddrId.from(next_h))
             self.jmp(ret_bb)
             self.cur_bb = ret_bb
             discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
@@ -352,11 +361,11 @@ impl LowerCtx {
         let aw_t = self.cu.type_of(info.awaiter_ty)
         let aw_slot = match self.coro.awaiter_addrs.get(expr_id) {
             Some(a) => a
-            None => if aw_off >= 0 {
-                self.ptr_add_imm(self.coro.frame_ptr, aw_off)
-            } else {
-                self.alloca(if aw_t.size > 0 { aw_t.size } else { 8 }, if aw_t.align > 0 { aw_t.align } else { 8 })
-            }
+            None => IrAddrId.from(if aw_off >= 0 {
+                    self.ptr_add_imm(self.coro.frame_ptr.raw(), aw_off)
+                } else {
+                    self.alloca(if aw_t.size > 0 { aw_t.size } else { 8 }, if aw_t.align > 0 { aw_t.align } else { 8 })
+            })
         }
 
         // 1. Produce awaitable: for `co_yield x`, call `promise.yield_value(x)`; for `co_await x`, evaluate `x`.
@@ -375,7 +384,7 @@ impl LowerCtx {
 
         // 2. If awaitable has `operator co_await()`, call it to obtain the awaiter; copy into persistent `aw_slot`.
         let (aw_val, aw_val_ty) = if info.op_co_await_id >= 0 {
-            self.coro_call_method(info.op_co_await_id, awaitable_val, [], [])
+            self.coro_call_method(info.op_co_await_id, IrAddrId.from(awaitable_val), [], [])
         } else {
             (awaitable_val, awaitable_ty)
         }
@@ -398,27 +407,28 @@ impl LowerCtx {
         // 5. Suspend path: store `state_idx = state_id` at `frame + 16`, invoke `await_suspend(handle)`, return!
         self.cur_bb = suspend_bb
         var st_state = IrInst.new(0, IrOp.Store, IrTy.Void)
-        st_state.a0 = self.ptr_add_imm(self.coro.frame_ptr, 16)
+        st_state.a0 = self.ptr_add_imm(self.coro.frame_ptr.raw(), 16)
         st_state.a1 = self.const_i64(state_id.raw())
         st_state.aux = 8
         discard self.emit(st_state)
-        self.emit_coro_await_suspend_call(info.suspend_fid, aw_slot, self.coro.frame_ptr, resume_bb)
+        self.emit_coro_await_suspend_call(info.suspend_fid, aw_slot.raw(), self.coro.frame_ptr, resume_bb)
 
         // 6. Resume path: recompute persistent awaiter slot from bb0-dominant `frame_ptr` and invoke `await_resume()`!
         self.cur_bb = resume_bb
         let res_aw_slot = match self.coro.awaiter_addrs.get(expr_id) {
             Some(a) => a
-            None => if aw_off >= 0 { self.ptr_add_imm(self.coro.frame_ptr, aw_off) } else { aw_slot }
+            None => if aw_off >= 0 { IrAddrId.from(self.ptr_add_imm(self.coro.frame_ptr.raw(), aw_off)) } else { aw_slot }
         }
         self.coro_call_method(info.resume_fid, res_aw_slot, [], [])
     }
 
     /// Emits LIFO conditional destruction of all currently-constructed coroutine frame RAII locals.
-    pure fn emit_coro_destroy_all_locals(inout self, frame_ptr Int, entries List[CoroRaiiEntry]) {
+    pure fn emit_coro_destroy_all_locals(inout self, frame_ptr IrAddrId, entries List[CoroRaiiEntry]) {
+        let fp = frame_ptr.raw()
         var ri = len(entries) - 1
         while ri >= 0 {
             let ent = entries[ri]
-            let f_addr = self.ptr_add_imm(frame_ptr, ent.flag_off.raw())
+            let f_addr = self.ptr_add_imm(fp, ent.flag_off.raw())
             var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
             ld.a0 = f_addr; ld.aux = 1; ld.int_val = 0
             let fl = self.emit(ld)
@@ -433,10 +443,10 @@ impl LowerCtx {
             clr.a0 = f_addr; clr.a1 = self.const_i64(0); clr.aux = 1
             discard self.emit(clr)
             let df = self.cu.syms.funcs[ent.dtor_fid]
-            let obj_addr = self.ptr_add_imm(frame_ptr, ent.var_off.raw())
+            let obj_addr = self.ptr_add_imm(fp, ent.var_off.raw())
             if ent.is_array && ent.elem_count > 0 {
                 let cnt_v = self.const_i64(ent.elem_count)
-                self.emit_cxx_array_dtor_loop(obj_addr, df.mangled_name, ent.elem_size, cnt_v)
+                self.emit_cxx_array_dtor_loop(IrAddrId.from(obj_addr), df.mangled_name, ent.elem_size, cnt_v)
             } else {
                 discard self.emit_call_or_invoke(df.mangled_name, [obj_addr], [IrTy.Ptr], [], false, df.is_noexcept)
             }
@@ -478,7 +488,7 @@ impl LowerCtx {
 
         // Mark coroutine done via verified `spec.coro_next_state_id(0, 1) == -1`: `*(i64*)(frame + 16) = -1`
         var st_done = IrInst.new(0, IrOp.Store, IrTy.Void)
-        st_done.a0 = self.ptr_add_imm(self.coro.frame_ptr, 16)
+        st_done.a0 = self.ptr_add_imm(self.coro.frame_ptr.raw(), 16)
         st_done.a1 = self.const_i64(spec.coro_next_state_id(0, 1))
         st_done.aux = 8
         discard self.emit(st_done)
@@ -490,7 +500,7 @@ impl LowerCtx {
             let fs_rec = self.cu.type_of(fs_ty).rec_id
             let r_fid = self.cu.find_coro_method(fs_rec, "await_ready", -1)
             let s_fid = self.cu.find_coro_method(fs_rec, "await_suspend", self.cu.tys.ty_void_ptr)
-            let (rdy, rdy_ty) = self.coro_call_method(r_fid, fs_aw, [], [])
+            let (rdy, rdy_ty) = self.coro_call_method(r_fid, IrAddrId.from(fs_aw), [], [])
             let is_rdy = self.lower_to_bool_i64(rdy, rdy_ty)
             let destroy_bb = self.cur_f.add_block()
             let stay_bb = self.cur_f.add_block()
@@ -498,7 +508,7 @@ impl LowerCtx {
 
             self.cur_bb = destroy_bb
             let dsym = self.coro.destroy_sym
-            let dfp = self.coro.frame_ptr
+            let dfp = self.coro.frame_ptr.raw()
             discard self.emit_call_or_invoke(dsym, [dfp], [IrTy.Ptr], [], false, true)
             discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
 
@@ -558,7 +568,7 @@ impl LowerCtx {
         var dp = IrInst.new(0, IrOp.Param, IrTy.Ptr)
         dp.int_val = 0
         let d_frame = self.emit(dp)
-        self.emit_coro_destroy_all_locals(d_frame, raii_entries)
+        self.emit_coro_destroy_all_locals(IrAddrId.from(d_frame), raii_entries)
         if self.cu.record_needs_dtor_call(p_rec) {
             let pdf = self.cu.syms.funcs[self.cu.syms.records[p_rec].dtor_fn_id]
             let p_addr = self.ptr_add_imm(d_frame, hdr_sz)
@@ -613,7 +623,7 @@ impl LowerCtx {
             let p_addr = self.ptr_add_imm(r_frame, param_offs[pi])
             if !sf.param_names[pi].is_empty() {
                 self.define_local(sf.param_names[pi], LocalSlot {
-                        addr_val = p_addr,
+                        addr_val = IrAddrId.from(p_addr),
                         type_id = sf.param_types[pi],
                         is_static = false,
                         is_vla = false,
@@ -625,30 +635,30 @@ impl LowerCtx {
         }
         // Pre-emit ALL persistent frame local & awaiter address computations in entry `bb0`
         // so every SSA pointer strictly dominates every suspension/resume block!
-        var var_addr_vals = collections.Map[Text, Int].new()
+        var var_addr_vals = collections.Map[Text, IrAddrId].new()
         let v_keys = var_offs.keys()
         var vki = 0
         while vki < len(v_keys) {
             let vk = v_keys[vki]
             let voff = var_offs.get(vk).unwrap_or(CoroFrameOff.from(0)).raw()
-            var_addr_vals.set(vk, self.ptr_add_imm(r_frame, voff))
+            var_addr_vals.set(vk, IrAddrId.from(self.ptr_add_imm(r_frame, voff)))
             vki += 1
         }
-        var awaiter_addrs = collections.Map[Int, Int].new()
+        var awaiter_addrs = collections.Map[Int, IrAddrId].new()
         let a_keys = awaiter_offs.keys()
         var aki = 0
         while aki < len(a_keys) {
             let ak = a_keys[aki]
             let aoff = awaiter_offs.get(ak).unwrap_or(0)
-            awaiter_addrs.set(ak, self.ptr_add_imm(r_frame, aoff))
+            awaiter_addrs.set(ak, IrAddrId.from(self.ptr_add_imm(r_frame, aoff)))
             aki += 1
         }
         self.jmp(dispatch_bb)
 
         self.coro = CoroLowerState {
             active = true,
-            frame_ptr = r_frame,
-            promise_ptr = r_prom,
+            frame_ptr = IrAddrId.from(r_frame),
+            promise_ptr = IrAddrId.from(r_prom),
             promise_ty,
             promise_rec_id = p_rec,
             resume_sym,
@@ -794,22 +804,22 @@ impl LowerCtx {
         if p_rec >= 0 && p_rec < len(self.cu.syms.records) {
             let p_ctor = self.cu.find_coro_method(p_rec, self.cu.syms.records[p_rec].name, -1)
             if p_ctor >= 0 && len(self.cu.syms.funcs[p_ctor].param_types) == 1 {
-                self.lower_call_ctor(e_prom, p_ctor, [])
+                self.lower_call_ctor(IrAddrId.from(e_prom), p_ctor, [])
             }
         }
 
         // Call `ret_obj = promise.get_return_object()`
         let gro_fid = self.cu.find_coro_method(p_rec, "get_return_object", -1)
-        let (ret_val, _) = self.coro_call_method(gro_fid, e_prom, [], [])
+        let (ret_val, _) = self.coro_call_method(gro_fid, IrAddrId.from(e_prom), [], [])
 
         // Initial suspend: `co_await promise.initial_suspend()`
         let is_fid = self.cu.find_coro_method(p_rec, "initial_suspend", -1)
         if is_fid >= 0 {
-            let (is_aw, is_ty) = self.coro_call_method(is_fid, e_prom, [], [])
+            let (is_aw, is_ty) = self.coro_call_method(is_fid, IrAddrId.from(e_prom), [], [])
             let is_rec = self.cu.type_of(is_ty).rec_id
             let ir_fid = self.cu.find_coro_method(is_rec, "await_ready", -1)
             let isusp_fid = self.cu.find_coro_method(is_rec, "await_suspend", self.cu.tys.ty_void_ptr)
-            let (irdy, irdy_ty) = self.coro_call_method(ir_fid, is_aw, [], [])
+            let (irdy, irdy_ty) = self.coro_call_method(ir_fid, IrAddrId.from(is_aw), [], [])
             let is_eager = self.lower_to_bool_i64(irdy, irdy_ty)
             let eager_bb = self.cur_f.add_block()
             let lazy_bb = self.cur_f.add_block()
@@ -826,13 +836,13 @@ impl LowerCtx {
                 var ev List[Int] = []
                 var et List[IrTy] = []
                 if len(sf_is.param_types) >= 2 {
-                    self.coro_push_handle_arg(isusp_fid, e_frame, ev, et)
+                    self.coro_push_handle_arg(isusp_fid, IrAddrId.from(e_frame), ev, et)
                 }
                 if sf_is.is_variadic {
                     ev.push(self.const_i64(0))
                     et.push(IrTy.Ptr)
                 }
-                discard self.coro_call_method(isusp_fid, is_aw, ev, et)
+                discard self.coro_call_method(isusp_fid, IrAddrId.from(is_aw), ev, et)
             }
             self.jmp(ret_entry_bb)
 
@@ -869,12 +879,12 @@ impl LowerCtx {
         if self.coro.active {
             let key = f"{stmt_id}:{di}"
             match self.coro.var_addr_vals.get(key) {
-                Some(addr) => { return addr }
+                Some(addr) => { return addr.raw() }
                 None => {}
             }
             let off = self.coro.var_offs.get(key).unwrap_or(NO_CORO_OFF).raw()
             if off >= 0 {
-                return self.ptr_add_imm(self.coro.frame_ptr, off)
+                return self.ptr_add_imm(self.coro.frame_ptr.raw(), off)
             }
         }
         self.alloca(sz, al)
@@ -890,7 +900,7 @@ impl LowerCtx {
         let foff = self.coro.flag_offs.get(key).unwrap_or(NO_CORO_OFF)
         if foff.raw() >= 0 {
             var st = IrInst.new(0, IrOp.Store, IrTy.Void)
-            st.a0 = self.ptr_add_imm(self.coro.frame_ptr, foff.raw())
+            st.a0 = self.ptr_add_imm(self.coro.frame_ptr.raw(), foff.raw())
             st.a1 = self.const_i64(1)
             st.aux = 1
             discard self.emit(st)
@@ -940,12 +950,12 @@ impl LowerCtx {
         }
         if name == "__carve_coro_resume" && len(args) >= 1 {
             let (hv, _) = self.lower_expr(args[0])
-            self.emit_coro_resume_indirect(hv)
+            self.emit_coro_resume_indirect(IrAddrId.from(hv))
             return Some((self.const_i64(0), self.cu.tys.ty_void))
         }
         if name == "__carve_coro_destroy" && len(args) >= 1 {
             let (hv, _) = self.lower_expr(args[0])
-            self.emit_coro_destroy_indirect(hv)
+            self.emit_coro_destroy_indirect(IrAddrId.from(hv))
             return Some((self.const_i64(0), self.cu.tys.ty_void))
         }
         None
