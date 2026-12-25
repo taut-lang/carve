@@ -63,3 +63,15 @@ int slice_oob_ptr_arith_bad(const int *p, int n)
     const int *q = p + n;
     return *q;
 }
+
+// Negative 4 (A-08): Branch-join pointer provenance mismatch (`r` conditionally reassigned to distinct base `q`)
+// -> MUST fail closed (`UNSUPPORTED`), NEVER silently keep `p`'s old base/length (`n >= 4`) to mask OOB on `q` (`m >= 1`)!
+int slice_branch_base_mismatch_fail_closed(const int *p, int n, const int *q, int m, int cond)
+    pre(p != nullptr && n >= 4 && q != nullptr && m >= 1)
+{
+    const int *r = p;
+    if (cond) {
+        r = q;
+    }
+    return r[3];
+}

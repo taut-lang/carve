@@ -287,7 +287,21 @@ impl CheckedUnit {
                 let tid_raw = self.resolve_ast_type(e.type_id)
                 let tid = self.strip_ref(tid_raw)
                 if self.is_vla_type(tid) { return None }
-                Some(self.type_of(tid).size)
+                let st = self.type_of(tid)
+                if st.kind.match(SemaTypeKind.Struct | SemaTypeKind.Union)
+                    && st.rec_id >= 0 && st.rec_id < len(self.syms.records)
+                {
+                    if self.tpl.deferred_class_rids.contains(st.rec_id) {
+                        self.complete_deferred_class_inst(st.rec_id)
+                    }
+                    let rc = self.syms.records[st.rec_id]
+                    if spec.sizeof_incomplete_record_sfinae_fails(1, if rc.is_complete { 1 } else { 0 }) == 1 {
+                        if self.tpl.in_sfinae_probe { self.tpl.sfinae_failed = true }
+                        return None
+                    }
+                    return Some(rc.size)
+                }
+                Some(st.size)
             }
             front.ExprKind.SizeofExpr => {
                 match self.meta.expr_meta_int.get(expr_id) {
@@ -353,6 +367,15 @@ impl CheckedUnit {
                 }
             }
             front.ExprKind.CompoundLit if e.op == "ctor" => {
+                let dctx = CheckCtx.new(
+                    self.tys.ty_int,
+                    self.state.cur_owner_rec_id.raw(),
+                    self.state.cur_eval_scopes,
+                    self.syms.using_namespaces
+                )
+                if self.try_disambig_compound_lit_as_call(dctx, expr_id) {
+                    return self.eval_const_int(expr_id, local_consts)
+                }
                 let tid = self.resolve_ast_type(e.type_id)
                 let tt = self.type_of(tid)
                 if self.is_integer(tid) && e.a >= 0 && e.a < len(self.unit.exprs) {
@@ -576,14 +599,18 @@ impl CheckedUnit {
         }
         let f2 = self.syms.fn_by_name.get(name).unwrap_or(-1)
         if f2 >= 0 { return f2 }
-        // Fallback: match unique constexpr/consteval fn inside active namespaces (e.g. during global static_assert)
-        var fi = 0
-        while fi < len(self.syms.funcs) {
-            let cf = self.syms.funcs[fi]
-            if cf.name == name && (cf.is_constexpr || self.tpl.consteval_fns.contains(FuncId.from(fi))) && cf.has_body {
-                return fi
+        // Fallback: match unique constexpr/consteval free fn inside active namespaces (never unrelated class methods!)
+        if len(scopes) == 0 {
+            var fi = 0
+            while fi < len(self.syms.funcs) {
+                let cf = self.syms.funcs[fi]
+                if cf.owner_rec_id < 0 && cf.name == name
+                    && (cf.is_constexpr || self.tpl.consteval_fns.contains(FuncId.from(fi))) && cf.has_body
+                {
+                    return fi
+                }
+                fi += 1
             }
-            fi += 1
         }
         -1
     }
@@ -840,6 +867,7 @@ impl CheckedUnit {
                 if fid < 0 { fid = self.find_constexpr_fn(ce.text_val, [], cur_scopes) }
             } else if ce.kind == front.ExprKind.ScopedIdent {
                 var eff_scopes = ce.scopes
+                var ce_rec_id = -1
                 if len(ce.template_args) > 0 && len(ce.scopes) >= 1 {
                     let tpl_name = ce.scopes[len(ce.scopes) - 1]
                     var pfx_sc List[Text] = []
@@ -855,58 +883,50 @@ impl CheckedUnit {
                     self.state.cur_eval_scopes = prev_sc
                     let trid = self.type_of(ts_ty).rec_id
                     if trid >= 0 && trid < len(self.syms.records) {
+                        ce_rec_id = trid
                         let r = self.syms.records[trid]
                         eff_scopes = append_text(r.scopes, r.name)
-                        match self.syms.method_overloads.get(f"{trid}:{ce.text_val}") {
-                            Some(mlst) => {
-                                var mi = 0
-                                while mi < len(mlst) {
-                                    let mfid = mlst[mi]
-                                    if mfid >= 0 && mfid < len(self.syms.funcs) {
-                                        let mf = self.syms.funcs[mfid]
-                                        if len(mf.param_names) == len(e.args)
-                                            && (mf.is_constexpr || self.tpl.consteval_fns.contains(FuncId.from(mfid)))
-                                            && mf.has_body
-                                        {
-                                            fid = mfid
-                                            break
-                                        }
-                                    }
-                                    mi += 1
-                                }
-                            }
-                            None => {}
-                        }
+                        fid = self.ce_find_member_constexpr_fn(trid, ce.text_val, len(e.args), 0)
                     }
                 } else if len(eff_scopes) >= 1 {
                     eff_scopes = self.expand_scoped_typedef_prefix(eff_scopes)
                     if len(eff_scopes) >= 1 {
                         let rlast = eff_scopes[len(eff_scopes) - 1]
-                        match self.syms.rec_by_name.get(rlast) {
+                        let crid_opt = match self.syms.rec_by_name.get(rlast) {
+                            Some(r0) => Some(r0)
+                            None => self.resolve_record_from_scope_path(eff_scopes)
+                        }
+                        match crid_opt {
                             Some(crid) => {
-                                match self.syms.method_overloads.get(f"{crid}:{ce.text_val}") {
-                                    Some(mlst) => {
-                                        var mi = 0
-                                        while mi < len(mlst) {
-                                            let mfid = mlst[mi]
-                                            if mfid >= 0 && mfid < len(self.syms.funcs) {
-                                                let mf = self.syms.funcs[mfid]
-                                                if len(mf.param_names) == len(e.args)
-                                                    && (mf.is_constexpr || self.tpl.consteval_fns.contains(FuncId.from(mfid)))
-                                                    && mf.has_body
-                                                {
-                                                    fid = mfid
-                                                    break
-                                                }
-                                            }
-                                            mi += 1
-                                        }
-                                    }
-                                    None => {}
-                                }
+                                ce_rec_id = crid
+                                fid = self.ce_find_member_constexpr_fn(crid, ce.text_val, len(e.args), 0)
                             }
                             None => {}
                         }
+                    }
+                }
+                if fid < 0 && ce_rec_id >= 0 && len(e.template_args) > 0 {
+                    let tm_key = f"{ce_rec_id}:{ce.text_val}"
+                    if self.tpl.template_methods.contains_key(tm_key) {
+                        var arg_tys List[Int] = []
+                        var arg_lvs List[Bool] = []
+                        var arg_xvs List[Bool] = []
+                        var ai = 0
+                        while ai < len(e.args) {
+                            arg_tys.push(self.tys.ty_int); arg_lvs.push(false); arg_xvs.push(false)
+                            ai += 1
+                        }
+                        fid = self.instantiate_func_template(
+                            self.tpl.template_methods.get(tm_key).unwrap_or([]),
+                            ce_rec_id,
+                            e.template_args,
+                            arg_tys,
+                            arg_lvs,
+                            arg_xvs,
+                            e.file,
+                            e.line,
+                            e.col
+                        )
                     }
                 }
                 let dummy_ce_ctx = CheckCtx.new(

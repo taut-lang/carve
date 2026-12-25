@@ -4,6 +4,7 @@ import std.collections
 import abi
 import front
 import sema
+import spec
 
 pure fn make_zero_bytes(n Int) Bytes {
     let sz = if n > 0 { n } else { 8 }
@@ -18,17 +19,25 @@ pure fn make_zero_bytes(n Int) Bytes {
 
 impl LowerCtx {
     /// Itanium C++ ABI §5.2.3 Key Function Rule: if any non-pure primary virtual function
-    /// is declared without a definition in this TU (e.g. `std::exception` / `std::bad_alloc`
-    /// whose bodies live in `libc++`/`libc++abi`), its vtable & RTTI are emitted externally.
+    /// declared directly on `r` itself (never inherited from a base such as `std::exception` or
+    /// `std::bad_expected_access<void>`) has no definition in this TU, `r`'s vtable & RTTI are external.
     pure fn has_external_key_virtual_fn(self, r sema.SemaRecord) Bool {
         if !r.is_polymorphic { return false }
         var si = 0
         while si < len(r.vtable_plan.primary_slots) {
             let sl = r.vtable_plan.primary_slots[si]
-            if !sl.is_pure && !sl.mangled_name.is_empty() && sl.mangled_name != "__cxa_pure_virtual"
-                && !self.is_defined_local_sym(sl.mangled_name)
-            {
-                return true
+            if !sl.mangled_name.is_empty() && sl.mangled_name != "__cxa_pure_virtual" {
+                let is_own = if sl.fn_id < 0 || sl.fn_id >= len(self.cu.syms.funcs)
+                    || self.cu.syms.funcs[sl.fn_id].owner_rec_id == r.vtable_plan.rec_id
+                {
+                    1
+                } else {
+                    0
+                }
+                let is_def = if self.is_defined_local_sym(sl.mangled_name) { 1 } else { 0 }
+                if spec.itanium_vtable_slot_is_own_key_fn(if sl.is_pure { 1 } else { 0 }, is_own, is_def) == 1 {
+                    return true
+                }
             }
             si += 1
         }
@@ -277,9 +286,17 @@ impl LowerCtx {
                     let brid = r.bases[0].base_rec_id
                     if brid >= 0 && brid < len(self.cu.syms.records)
                         && !self.cu.syms.records[brid].rtti_sym.is_empty() {
-                        var bsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                        bsa.sym_name = self.cu.syms.records[brid].rtti_sym
-                        let b_ti = f.emit_in(0, bsa)
+                        let b_sym = self.cu.syms.records[brid].rtti_sym
+                        let b_ti = if self.is_defined_local_sym(b_sym) {
+                            var bsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+                            bsa.sym_name = b_sym
+                            f.emit_in(0, bsa)
+                        } else {
+                            self.ensure_ext_data_sym(b_sym)
+                            var ble = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
+                            ble.sym_name = b_sym
+                            f.emit_in(0, ble)
+                        }
                         f.init_fn_store_word(ti_addr, 2, b_ti, psz)
                     }
                 } else if len(r.bases) >= 2 {
@@ -293,9 +310,17 @@ impl LowerCtx {
                         let brid = b.base_rec_id
                         if brid >= 0 && brid < len(self.cu.syms.records)
                             && !self.cu.syms.records[brid].rtti_sym.is_empty() {
-                            var bsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                            bsa.sym_name = self.cu.syms.records[brid].rtti_sym
-                            let b_ti = f.emit_in(0, bsa)
+                            let b_sym = self.cu.syms.records[brid].rtti_sym
+                            let b_ti = if self.is_defined_local_sym(b_sym) {
+                                var bsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+                                bsa.sym_name = b_sym
+                                f.emit_in(0, bsa)
+                            } else {
+                                self.ensure_ext_data_sym(b_sym)
+                                var ble = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
+                                ble.sym_name = b_sym
+                                f.emit_in(0, ble)
+                            }
                             f.init_fn_store_word(ti_addr, 3 + bi * 2, b_ti, psz)
                         }
                         let boff_clamped = if b.byte_offset >= 0

@@ -38,6 +38,8 @@ impl CheckedUnit {
             }
             mai += 1
         }
+        let mtd_defer_mark = len(self.tpl.deferred_class_insts)
+        self.tpl.in_member_typedef_phase += 1
         var pre_mti = 0
         while pre_mti < len(d.member_typedefs) {
             let mtd = d.member_typedefs[pre_mti]
@@ -45,6 +47,8 @@ impl CheckedUnit {
             self.syms.member_typedefs.set(f"{rid}:{mtd.name}", rty)
             pre_mti += 1
         }
+        self.tpl.in_member_typedef_phase -= 1
+        self.drain_deferred_class_insts_to(mtd_defer_mark)
         self.preregister_static_constexpr_methods(rid, d)
         // Pre-register `static constexpr` in-class fields so subsequent `using` aliases (`_Cache = _If<_UseCache, ...>`)
         // can evaluate them during layout (ISO C++ `[class.mem]`)!
@@ -166,7 +170,8 @@ impl CheckedUnit {
                 let dty = self.infer_expr_type_quick(bs.template_args[0].expr_id)
                 brid = self.type_of(self.strip_ref(dty)).rec_id
             } else if len(bs.template_args) > 0 {
-                let bty = self.instantiate_template_spec_type(bs.name, bs.template_args, d.file, d.line, d.col)
+                let btname = self.resolve_nested_tpl_name(bs.scopes, bs.name)
+                let bty = self.instantiate_template_spec_type(btname, bs.template_args, d.file, d.line, d.col)
                 brid = self.type_of(bty).rec_id
             } else {
                 brid = self.resolve_scoped_record(bs.scopes, bs.name).unwrap_or(-1)
@@ -178,6 +183,9 @@ impl CheckedUnit {
                 }
             }
             if brid >= 0 && brid < len(self.syms.records) {
+                if self.tpl.deferred_class_rids.contains(brid) {
+                    self.complete_deferred_class_inst(brid)
+                }
                 if self.syms.records[brid].is_final {
                     self.diags.error(
                         "E_CXX_FINAL_CLASS",
@@ -931,37 +939,68 @@ impl CheckedUnit {
                         }
                         None => {
                             let orec = self.syms.records[f.owner_rec_id]
-                            var alias_rid = -1
-                            match self.lookup_member_typedef_in_chain(f.owner_rec_id, minit.name) {
-                                Some(mtid) => {
-                                    alias_rid = self.type_of(self.strip_ref(mtid)).rec_id
+                            let is_del = spec.cxx_ctor_init_is_delegating(
+                                if minit.name == orec.name { 1 } else { 0 },
+                                if !orec.orig_tpl_name.is_empty() && minit.name == orec.orig_tpl_name { 1 } else { 0 }
+                            )
+                            if is_del == 1 {
+                                if minit.name != orec.name {
+                                    minit.name = orec.name
+                                    updated_inits[mi] = minit
+                                    changed_names = true
                                 }
-                                None => {
-                                    match self.syms.typedef_map.get(minit.name) {
-                                        Some(ttid) => {
-                                            alias_rid = self.type_of(self.strip_ref(ttid)).rec_id
+                                discard self.resolve_ctor_overload(
+                                    f.owner_rec_id,
+                                    catys,
+                                    calvs,
+                                    caxvs,
+                                    false,
+                                    fnm,
+                                    1,
+                                    1
+                                )
+                            } else {
+                                var alias_rid = -1
+                                match self.lookup_member_typedef_in_chain(f.owner_rec_id, minit.name) {
+                                    Some(mtid) => {
+                                        alias_rid = self.type_of(self.strip_ref(mtid)).rec_id
+                                    }
+                                    None => {
+                                        match self.syms.typedef_map.get(minit.name) {
+                                            Some(ttid) => {
+                                                alias_rid = self.type_of(self.strip_ref(ttid)).rec_id
+                                            }
+                                            None => {}
                                         }
-                                        None => {}
                                     }
                                 }
-                            }
-                            var bi = 0
-                            while bi < len(orec.bases) {
-                                let brid = orec.bases[bi].base_rec_id
-                                if brid >= 0 && brid < len(self.syms.records) {
-                                    let dir_m = if self.syms.records[brid].name == minit.name { 1 } else { 0 }
-                                    let ali_m = if alias_rid >= 0 && brid == alias_rid { 1 } else { 0 }
-                                    if spec.ctor_base_init_resolves_alias(dir_m, ali_m) == 1 {
-                                        if ali_m == 1 && dir_m == 0 {
-                                            minit.name = self.syms.records[brid].name
-                                            updated_inits[mi] = minit
-                                            changed_names = true
+                                var bi = 0
+                                while bi < len(orec.bases) {
+                                    let brid = orec.bases[bi].base_rec_id
+                                    if brid >= 0 && brid < len(self.syms.records) {
+                                        let dir_m = if self.syms.records[brid].name == minit.name { 1 } else { 0 }
+                                        let ali_m = if alias_rid >= 0 && brid == alias_rid { 1 } else { 0 }
+                                        if spec.ctor_base_init_resolves_alias(dir_m, ali_m) == 1 {
+                                            if ali_m == 1 && dir_m == 0 {
+                                                minit.name = self.syms.records[brid].name
+                                                updated_inits[mi] = minit
+                                                changed_names = true
+                                            }
+                                            discard self.resolve_ctor_overload(
+                                                brid,
+                                                catys,
+                                                calvs,
+                                                caxvs,
+                                                false,
+                                                fnm,
+                                                1,
+                                                1
+                                            )
+                                            break
                                         }
-                                        discard self.resolve_ctor_overload(brid, catys, calvs, caxvs, false, fnm, 1, 1)
-                                        break
                                     }
+                                    bi += 1
                                 }
-                                bi += 1
                             }
                         }
                     }
@@ -1051,5 +1090,132 @@ impl CheckedUnit {
         }
         self.state.cur_owner_rec_id = prev_own
         self.state.cur_eval_scopes = prev_sc
+    }
+
+    /// Rebuilds the pre-expanded `inline_ns_cache` for all prefixes of registered `inline namespace`
+    /// paths and namespace aliases so hot lookups (`std`, `std::__1`, `std::__1::ranges`) hit in O(1).
+    pub pure fn rebuild_inline_ns_cache(inout self) {
+        self.syms.inline_ns_cache = collections.Map[Text, List[List[Text]]].new()
+        var paths List[List[Text]] = []
+        var i = 0
+        while i < len(self.syms.inline_ns_paths) {
+            paths.push(self.syms.inline_ns_paths[i])
+            i += 1
+        }
+        i = 0
+        while i < len(self.syms.ns_alias_paths) {
+            paths.push(self.syms.ns_alias_paths[i])
+            i += 1
+        }
+        i = 0
+        while i < len(paths) {
+            let p = paths[i]
+            var pref List[Text] = []
+            var k = 0
+            while k < len(p) {
+                pref.push(p[k])
+                let pk = join_scopes(pref, "")
+                if !self.syms.inline_ns_cache.contains_key(pk) {
+                    let exp = self.expand_inline_ns_candidates_uncached(pref)
+                    self.syms.inline_ns_cache.set(pk, exp)
+                }
+                k += 1
+            }
+            i += 1
+        }
+    }
+
+    /// Uncached fixed-point BFS expansion over `inline namespace` splices (without permuting
+    /// sibling inline namespaces onto each other) and scoped C++ namespace aliases.
+    pub pure fn expand_inline_ns_candidates_uncached(self, base_scopes List[Text]) List[List[Text]] {
+        var out List[List[Text]] = [base_scopes]
+        if len(base_scopes) == 0 { return out }
+        var seen = collections.Set[Text].new()
+        seen.insert(join_scopes(base_scopes, ""))
+        let has_aliases = !self.syms.ns_alias_map.is_empty()
+        var qi = 0
+        while qi < len(out) && len(out) < 32 {
+            let cur = out[qi]
+            let clen = len(cur)
+            if has_aliases {
+                var k = 1
+                while k <= clen && len(out) < 32 {
+                    var pref List[Text] = []
+                    var pi = 0
+                    while pi + 1 < k {
+                        pref.push(cur[pi])
+                        pi += 1
+                    }
+                    let qk = join_scopes(pref, cur[k - 1])
+                    match self.syms.ns_alias_map.get(qk) {
+                        Some(tgt) => {
+                            var cand List[Text] = []
+                            var ti = 0
+                            while ti < len(tgt) {
+                                cand.push(tgt[ti])
+                                ti += 1
+                            }
+                            var ri = k
+                            while ri < clen {
+                                cand.push(cur[ri])
+                                ri += 1
+                            }
+                            let ck = join_scopes(cand, "")
+                            if !seen.contains(ck) {
+                                seen.insert(ck)
+                                out.push(cand)
+                            }
+                        }
+                        None => {}
+                    }
+                    k += 1
+                }
+            }
+            var ui = 0
+            while ui < len(self.syms.inline_ns_paths) && len(out) < 32 {
+                let u = self.syms.inline_ns_paths[ui]
+                let ulen = len(u)
+                if ulen >= 2 && ulen <= 64 && clen >= 1 && clen <= 64 {
+                    let parent_len = ulen - 1
+                    var matched = 0
+                    while matched < parent_len && matched < clen && u[matched] == cur[matched] {
+                        matched += 1
+                    }
+                    var already = clen >= ulen && cur[parent_len] == u[parent_len]
+                    if !already && clen >= ulen && matched == parent_len {
+                        var sib List[Text] = []
+                        var si = 0
+                        while si < ulen {
+                            sib.push(cur[si])
+                            si += 1
+                        }
+                        if self.syms.inline_ns_seen.contains(join_scopes(sib, "")) {
+                            already = true
+                        }
+                    }
+                    if !already && spec.inline_ns_splice_ok(ulen, clen, matched) == 1 {
+                        var cand List[Text] = []
+                        var ci = 0
+                        while ci < ulen {
+                            cand.push(u[ci])
+                            ci += 1
+                        }
+                        ci = parent_len
+                        while ci < clen {
+                            cand.push(cur[ci])
+                            ci += 1
+                        }
+                        let ck = join_scopes(cand, "")
+                        if !seen.contains(ck) {
+                            seen.insert(ck)
+                            out.push(cand)
+                        }
+                    }
+                }
+                ui += 1
+            }
+            qi += 1
+        }
+        out
     }
 }

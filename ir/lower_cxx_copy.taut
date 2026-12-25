@@ -11,6 +11,7 @@
 //     an exception mid-copy destroys all previously constructed destination subobjects in LIFO
 //     order, then disarms on full completion without double destruction.
 
+import std.collections
 import spec
 import front
 import sema
@@ -275,6 +276,155 @@ impl LowerCtx {
             return
         }
         self.emit_cxx_memberwise_copy_record_inner(dst, src, t.rec_id, is_complete_obj, depth, dst, t.rec_id, 0)
+    }
+
+    /// Lowers a constructor member-initializer (`: mem{a, b}` / `: mem(x)`) for a scalar, bitfield,
+    /// or non-ctor aggregate record (including single-array wrappers like `__possibly_empty_array<T, N>`
+    /// and `std::array<T, N>`).
+    pub pure fn lower_nonctor_member_init(
+        inout self,
+        this_ptr Int,
+        f_addr Int,
+        fl sema.SemaField,
+        m_args List[Int]
+    ) {
+        let ft = self.cu.type_of(fl.type_id)
+        if ft.rec_id >= 0 && ft.rec_id < len(self.cu.syms.records) {
+            if len(m_args) == 1 && m_args[0] >= 0 && m_args[0] < len(self.cu.unit.exprs) {
+                let a0 = m_args[0]
+                if self.cu.unit.exprs[a0].kind == front.ExprKind.InitList {
+                    self.lower_local_init(f_addr, fl.type_id, a0)
+                    return
+                }
+                let src_rid = self.cu.type_of(self.cu.strip_ref(self.cu.cxx.expr_types[a0])).rec_id
+                if src_rid == ft.rec_id || (src_rid >= 0 && self.cu.is_derived_from(src_rid, ft.rec_id).0) {
+                    let (v, vt) = self.lower_expr(a0)
+                    self.store_ty(f_addr, v, vt, fl.type_id)
+                    return
+                }
+            }
+            if ft.size > 0 && !self.cu.is_empty_cxx_record(ft.rec_id) {
+                var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
+                ms.a0 = f_addr; ms.a1 = self.const_i64(0); ms.int_val = ft.size
+                discard self.emit(ms)
+            }
+            let arec = self.cu.syms.records[ft.rec_id]
+            var own_f List[sema.SemaField] = []
+            var afi = 0
+            while afi < len(arec.fields) {
+                let af = arec.fields[afi]
+                if af.name != "__vptr" { own_f.push(af) }
+                afi += 1
+            }
+            if len(own_f) == 1 && self.cu.type_of(own_f[0].type_id).kind == sema.SemaTypeKind.Array {
+                let arr_t = self.cu.type_of(own_f[0].type_id)
+                let arr_base = self.ptr_add_imm(f_addr, own_f[0].byte_offset)
+                let esz = self.cu.type_of(arr_t.inner).size
+                var ai = 0
+                while ai < len(m_args) && ai < arr_t.array_len {
+                    let el_p = self.ptr_add_imm(arr_base, ai * esz)
+                    self.lower_local_init(el_p, arr_t.inner, m_args[ai])
+                    ai += 1
+                }
+                return
+            }
+            var ki = 0
+            while ki < len(m_args) && ki < len(own_f) {
+                let fp = self.ptr_add_imm(f_addr, own_f[ki].byte_offset)
+                self.lower_local_init(fp, own_f[ki].type_id, m_args[ki])
+                ki += 1
+            }
+            return
+        }
+        let (v, vt) = self.lower_expr(m_args[0])
+        if spec.ctor_bitfield_init_uses_rmw(if fl.is_bitfield { 1 } else { 0 }) == 1 {
+            discard self.write_bitfield(this_ptr, fl, v, self.cu.type_of(fl.type_id).is_volatile)
+        } else {
+            self.store_ty(f_addr, v, vt, fl.type_id)
+        }
+    }
+
+    /// Returns true if `expr_id` contains a function call that requires runtime global initialization
+    /// inside `@__carve_init_globals()` (e.g. `static constexpr array<size_t, N> __result{__impl()};`).
+    pure fn global_init_has_call(self, expr_id Int, depth Int) Bool {
+        if depth > 16 || expr_id < 0 || expr_id >= len(self.cu.unit.exprs) { return false }
+        let e = self.cu.unit.exprs[expr_id]
+        if e.kind == front.ExprKind.Call { return true }
+        if e.kind == front.ExprKind.InitList {
+            var i = 0
+            while i < len(e.init_elems) {
+                if self.global_init_has_call(e.init_elems[i].value, depth + 1) { return true }
+                i += 1
+            }
+            return false
+        }
+        if e.a >= 0 && self.global_init_has_call(e.a, depth + 1) { return true }
+        if e.b >= 0 && self.global_init_has_call(e.b, depth + 1) { return true }
+        false
+    }
+
+    /// Collects ODR-used C++ class-template static member globals whose initializers contain runtime calls.
+    pub pure fn collect_cxx_dyn_init_globals(self) List[Int] {
+        var out List[Int] = []
+        if !self.cu.opts.is_cxx || self.cu.syms.checked_dyn_globals.is_empty() { return out }
+        var ref_syms = collections.Set[Text].new()
+        var fi = 0
+        while fi < len(self.mod.funcs) {
+            let f = self.mod.funcs[fi]
+            var ii = 0
+            while ii < len(f.insts) {
+                let ins = f.insts[ii]
+                if ins.op == IrOp.SymAddr && !ins.sym_name.is_empty() {
+                    ref_syms.insert(ins.sym_name)
+                }
+                ii += 1
+            }
+            fi += 1
+        }
+        var gi = 0
+        while gi < len(self.cu.syms.globals) {
+            if self.cu.syms.checked_dyn_globals.contains(gi) {
+                let g = self.cu.syms.globals[gi]
+                if !g.is_extern && g.init_expr >= 0 && !g.has_const_val
+                    && ref_syms.contains(g.mangled_name)
+                    && self.global_init_has_call(g.init_expr, 0)
+                {
+                    out.push(gi)
+                }
+            }
+            gi += 1
+        }
+        out
+    }
+
+    /// Lowers dynamic initializers for ODR-used C++ static member globals directly into `init_f`.
+    pub pure fn emit_cxx_dyn_global_inits_into(inout self, inout init_f IrFunc, dyn_gids List[Int]) {
+        if len(dyn_gids) == 0 { return }
+        let saved_f = self.cur_f
+        let saved_bb = self.cur_bb
+        let saved_ret = self.cur_ret_ty
+        let saved_rec = self.cur_rec_id
+        let saved_sc = self.cur_fn_scopes
+        self.cur_f = init_f
+        self.cur_bb = 0
+        self.cur_ret_ty = self.cu.tys.ty_void
+        var di = 0
+        while di < len(dyn_gids) {
+            let g = self.cu.syms.globals[dyn_gids[di]]
+            self.cur_rec_id = g.owner_rec_id
+            self.cur_fn_scopes = g.scopes
+            var sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+            sa.sym_name = g.mangled_name
+            let g_addr = self.emit(sa)
+            self.lower_local_init(g_addr, g.type_id, g.init_expr)
+            di += 1
+        }
+        init_f = self.cur_f
+        self.cur_f = saved_f
+        self.cur_bb = saved_bb
+        self.cur_ret_ty = saved_ret
+        self.cur_rec_id = saved_rec
+        self.cur_fn_scopes = saved_sc
     }
 
     /// Top-level entry point for recursive C++ implicit memberwise copy-construction (`dst <- src`).

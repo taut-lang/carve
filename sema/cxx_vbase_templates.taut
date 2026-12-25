@@ -695,13 +695,7 @@ impl CheckedUnit {
                         }
                     }
                 } else {
-                    match self.eval_const_int(st.expr_id, empty_c) {
-                        Some(cv) if cv == arg_vals[k] => { total_score += 20 }
-                        _ => {
-                            self.state.cur_eval_scopes = prev_ps_sc
-                            return (false, 0, 0, sm)
-                        }
-                    }
+                    deferred_ks.push(k)
                 }
             }
             k += 1
@@ -767,31 +761,11 @@ impl CheckedUnit {
             }
             ti += 1
         }
-        // Pass B: Verify deferred SFINAE alias patterns (`__void_t<_Op<_Args...>>`, `enable_if_t<...>`)
+        // Pass B: Verify deferred SFINAE alias patterns (`__void_t<...>`) & dependent NTTPs (`sizeof(_Tp) * 0`)
         if len(deferred_ks) > 0 {
-            let prev_db_sc = self.state.cur_eval_scopes
-            let prev_db_pr = self.tpl.in_sfinae_probe
-            let prev_db_fl = self.tpl.sfinae_failed
-            if len(cand.scopes) > 0 { self.state.cur_eval_scopes = cand.scopes }
-            self.tpl.in_sfinae_probe = true
-            self.tpl.sfinae_failed = false
-            var di2 = 0
-            while di2 < len(deferred_ks) {
-                let dk = deferred_ks[di2]
-                let sub_pat = self.subst_ast_type(cand.spec_targs[dk].type_id, sm)
-                let conc_pat = self.resolve_ast_type(sub_pat)
-                if self.tpl.sfinae_failed || !self.types_equal_unqual(conc_pat, arg_sema_tys[dk]) {
-                    self.tpl.in_sfinae_probe = prev_db_pr
-                    self.tpl.sfinae_failed = prev_db_fl
-                    self.state.cur_eval_scopes = prev_db_sc
-                    return (false, 0, 0, sm)
-                }
-                total_score += 20
-                di2 += 1
-            }
-            self.tpl.in_sfinae_probe = prev_db_pr
-            self.tpl.sfinae_failed = prev_db_fl
-            self.state.cur_eval_scopes = prev_db_sc
+            let (dok, dbonus) = self.verify_partial_spec_deferred_args(cand, deferred_ks, arg_sema_tys, arg_vals, sm)
+            if !dok { return (false, 0, 0, sm) }
+            total_score += dbonus
         }
         // Check C++20 concept / requires constraints on class partial specialization under SFINAE + cand.scopes!
         let prev_cp_sc = self.state.cur_eval_scopes
@@ -1176,19 +1150,31 @@ impl CheckedUnit {
             pi += 1
         }
         let n_args = len(arg_tys)
-        if (!has_pack && (n_args < min_req_params || n_args > fixed_params)) || (has_pack && n_args < min_req_params) {
+        let n_args_c = if n_args < 0 { 0 } else if n_args > 4096 { 4096 } else { n_args }
+        let min_req_c = if min_req_params < 0 { 0 } else if min_req_params > 4096 { 4096 } else { min_req_params }
+        let fixed_c = if fixed_params < 0 { 0 } else if fixed_params > 4096 { 4096 } else { fixed_params }
+        if spec.cxx_variadic_tpl_arity_ok(
+            if has_pack { 1 } else { 0 },
+            if prim.is_variadic { 1 } else { 0 },
+            n_args_c,
+            min_req_c,
+            fixed_c
+        ) == 0 {
             return (false, 999999, sm, key_codes)
         }
         self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() + 1)
 
         var tp_names = collections.Set[Text].new()
         var val_tp_names = collections.Set[Text].new()
-        var pack_tp_name = ""
+        var ty_pack_names = collections.Set[Text].new()
+        var val_pack_names = collections.Set[Text].new()
         var tpi = 0
         while tpi < len(prim.template_params) {
             let tp = prim.template_params[tpi]
             if tp.is_type && tp.is_pack && !tp.name.is_empty() {
-                pack_tp_name = tp.name
+                ty_pack_names.insert(tp.name)
+            } else if !tp.is_type && tp.is_pack && !tp.name.is_empty() {
+                val_pack_names.insert(tp.name)
             } else if tp.is_type && !tp.is_pack && !tp.name.is_empty() {
                 tp_names.insert(tp.name)
             } else if !tp.is_type && !tp.is_pack && !tp.name.is_empty() {
@@ -1210,6 +1196,8 @@ impl CheckedUnit {
         // 1. Bind explicit template arguments first (including explicit variadic type packs & unnamed params!)
         var deduced_tys = collections.Map[Text, Int].new()
         var deduced_vals = collections.Map[Text, Int].new()
+        var deduced_ty_packs = collections.Map[Text, List[Int]].new()
+        var deduced_val_packs = collections.Map[Text, List[Int]].new()
         var nttp_codes = collections.Map[Text, Text].new()
         var explicit_ty_pos = collections.Map[Int, Int].new()
         var explicit_nttp_pos = collections.Map[Int, Text].new()
@@ -1297,7 +1285,14 @@ impl CheckedUnit {
                     deduced_tys,
                     deduced_vals
                 )
-                self.deduce_tpl_spec_type_pack(pr.type_id, arg_tys[pi], pack_tp_name, pack_sema_tys)
+                self.deduce_tpl_spec_packs_multi(
+                    pr.type_id,
+                    arg_tys[pi],
+                    ty_pack_names,
+                    val_pack_names,
+                    deduced_ty_packs,
+                    deduced_val_packs
+                )
             }
             pi += 1
         }
@@ -1306,16 +1301,24 @@ impl CheckedUnit {
         tpi = 0
         while tpi < len(prim.template_params) {
             let tp = prim.template_params[tpi]
-            if tp.is_pack {
-                sm.pack_ty_name = tp.name
+            if tp.is_pack && !tp.is_type {
+                let vlist = deduced_val_packs.get(tp.name).unwrap_or([])
+                sm.set_val_pack(tp.name, vlist)
+                var vk = 0
+                while vk < len(vlist) {
+                    key_codes.push(abi.mangle_nontype_int_arg(vlist[vk]))
+                    vk += 1
+                }
+            } else if tp.is_pack {
+                let tlist = deduced_ty_packs.get(tp.name) ?? pack_sema_tys
                 var pk_asts List[Int] = []
                 var k = 0
-                while k < len(pack_sema_tys) {
-                    pk_asts.push(self.sema_type_to_ast_type(pack_sema_tys[k]))
-                    key_codes.push(self.mangle_tpl_type_arg(pack_sema_tys[k]))
+                while k < len(tlist) {
+                    pk_asts.push(self.sema_type_to_ast_type(tlist[k]))
+                    key_codes.push(self.mangle_tpl_type_arg(tlist[k]))
                     k += 1
                 }
-                sm.pack_ast_tys = pk_asts
+                sm.set_ty_pack(tp.name, pk_asts)
             } else if tp.is_type {
                 var st = self.tys.ty_int
                 if explicit_ty_pos.contains_key(tpi) {
@@ -1400,6 +1403,9 @@ impl CheckedUnit {
                 score += r * 10
                 pi += 1
             }
+        }
+        if !self.tpl.sfinae_failed && prim.is_variadic && n_args > fixed_params {
+            score += 500
         }
         if !self.tpl.sfinae_failed {
             self.probe_tpl_ret_ty_with_params(prim.type_id, sm, p_names, p_tys, prim.scopes)

@@ -17,16 +17,19 @@ import front
 pub const MAX_TEMPLATE_DEPTH Int = 64
 
 pub record SubstMap {
-    type_map       collections.Map[Text, Int] // param name -> AstType ID
-    val_map        collections.Map[Text, Int] // non-type param name -> constant Int value
-    ttp_map        collections.Map[Text, Int] // template-template param name -> AstType ID (never collides with injected-class-names!)
-    pack_ty_name   Text                       // variadic type pack name (e.g. "Args")
-    pack_ast_tys   List[Int]                  // concrete AstType IDs for the pack
-    pack_var_name  Text                       // variadic parameter name (e.g. "args")
-    pack_var_names List[Text]                 // expanded parameter names (`__pk_0`, `__pk_1`, ...)
-    pack_val_name  Text                       // variadic non-type value pack name (e.g. "_Idx")
-    pack_vals      List[Int]                  // concrete Int values for the non-type pack
-    var_rename     collections.Map[Text, Text]
+    type_map        collections.Map[Text, Int]       // param name -> AstType ID
+    val_map         collections.Map[Text, Int]       // non-type param name -> constant Int value
+    ttp_map         collections.Map[Text, Int]       // template-template param name -> AstType ID
+    pack_ty_name    Text                             // primary variadic type pack name (e.g. "Args")
+    pack_ast_tys    List[Int]                        // concrete AstType IDs for primary type pack
+    pack_var_name   Text                             // variadic parameter name (e.g. "args")
+    pack_var_names  List[Text]                       // expanded parameter names (`__pk_0`, `__pk_1`, ...)
+    pack_val_name   Text                             // primary variadic non-type value pack name (e.g. "_Idx")
+    pack_vals       List[Int]                        // concrete Int values for primary non-type pack
+    extra_ty_packs    collections.Map[Text, List[Int]] // multi-pack type packs (`_Args1`, `_Args2`, ...)
+    extra_val_packs   collections.Map[Text, List[Int]] // multi-pack value packs (`_I1`, `_I2`, ...)
+    defer_inner_packs collections.Set[Text]            // unbound inner template pack names (defer joint expansion)
+    var_rename        collections.Map[Text, Text]
 }
 
 impl SubstMap {
@@ -41,8 +44,49 @@ impl SubstMap {
             pack_var_names = [],
             pack_val_name = "",
             pack_vals = [],
+            extra_ty_packs = collections.Map[Text, List[Int]].new(),
+            extra_val_packs = collections.Map[Text, List[Int]].new(),
+            defer_inner_packs = collections.Set[Text].new(),
             var_rename = collections.Map[Text, Text].new(),
         }
+    }
+
+    pub pure fn has_ty_pack(self, name Text) Bool {
+        if name.is_empty() { return false }
+        (!self.pack_ty_name.is_empty() && self.pack_ty_name == name) || self.extra_ty_packs.contains_key(name)
+    }
+
+    pub pure fn has_val_pack(self, name Text) Bool {
+        if name.is_empty() { return false }
+        (!self.pack_val_name.is_empty() && self.pack_val_name == name) || self.extra_val_packs.contains_key(name)
+    }
+
+    pub pure fn get_ty_pack(self, name Text) List[Int] {
+        match self.extra_ty_packs.get(name) {
+            Some(lst) => lst
+            None => if !self.pack_ty_name.is_empty() && self.pack_ty_name == name { self.pack_ast_tys } else { [] }
+        }
+    }
+
+    pub pure fn get_val_pack(self, name Text) List[Int] {
+        match self.extra_val_packs.get(name) {
+            Some(lst) => lst
+            None => if !self.pack_val_name.is_empty() && self.pack_val_name == name { self.pack_vals } else { [] }
+        }
+    }
+
+    pub pure fn set_ty_pack(inout self, name Text, lst List[Int]) {
+        if name.is_empty() { return }
+        self.pack_ty_name = name
+        self.pack_ast_tys = lst
+        self.extra_ty_packs.set(name, lst)
+    }
+
+    pub pure fn set_val_pack(inout self, name Text, lst List[Int]) {
+        if name.is_empty() { return }
+        self.pack_val_name = name
+        self.pack_vals = lst
+        self.extra_val_packs.set(name, lst)
     }
 }
 
@@ -128,28 +172,7 @@ impl CheckedUnit {
         while ti < len(t.template_args) {
             let ta = t.template_args[ti]
             if ta.is_type {
-                if ta.type_id >= 0 && ta.type_id < len(self.unit.types)
-                    && self.unit.types[ta.type_id].kind == front.AstTypeKind.PackExpansion
-                    && spec.pack_expansion_matches_active_pack(
-                    if !sm.pack_ty_name.is_empty() { 1 } else { 0 },
-                    if self.ast_type_uses_active_pack(self.unit.types[ta.type_id].inner, sm, 0) { 1 } else { 0 }
-                ) == 1
-                {
-                    let pk_pat = self.unit.types[ta.type_id].inner
-                    var pki = 0
-                    while pki < len(sm.pack_ast_tys) {
-                        var sub_sm = sm
-                        sub_sm.type_map.set(sm.pack_ty_name, sm.pack_ast_tys[pki])
-                        ntargs.push(front.TemplateArg {
-                                is_type = true,
-                                type_id = self.subst_ast_type(pk_pat, sub_sm),
-                                expr_id = -1,
-                        })
-                        pki += 1
-                    }
-                } else {
-                    ntargs.push(front.TemplateArg { is_type = true, type_id = self.subst_ast_type(ta.type_id, sm), expr_id = -1 })
-                }
+                self.subst_type_template_arg_into(ta.type_id, sm, ntargs)
             } else {
                 self.subst_nontype_template_arg_into(ta.expr_id, sm, ntargs)
             }
@@ -176,15 +199,6 @@ impl CheckedUnit {
                 self.sync_expr_arrays()
                 return id
             }
-        }
-
-        // `sizeof...(Args)` / `sizeof...(args)` -> exact integer constant!
-        if e.kind == front.ExprKind.SizeofPack {
-            var ne = front.ExprNode.empty(front.ExprKind.IntLit, e.file, e.line, e.col)
-            ne.int_val = len(sm.pack_ast_tys)
-            let id = self.unit.add_expr(ne)
-            self.sync_expr_arrays()
-            return id
         }
 
         // C++17 Fold expression expansion -> concrete binary expression tree!
@@ -285,10 +299,19 @@ impl CheckedUnit {
             }
         }
 
-        // `sizeof...(Ts)` type-pack expansion -> exact compile-time pack count!
-        if e.kind == front.ExprKind.SizeofPack && !sm.pack_ty_name.is_empty() && e.text_val == sm.pack_ty_name {
+        // `sizeof...(Ts)` type-pack, value-pack, or param-pack expansion -> exact compile-time pack count!
+        if e.kind == front.ExprKind.SizeofPack
+            && (sm.has_ty_pack(e.text_val) || sm.has_val_pack(e.text_val)
+            || (!sm.pack_var_name.is_empty() && e.text_val == sm.pack_var_name))
+        {
             var ne = front.ExprNode.empty(front.ExprKind.IntLit, e.file, e.line, e.col)
-            ne.int_val = len(sm.pack_ast_tys)
+            ne.int_val = if sm.has_ty_pack(e.text_val) {
+                len(sm.get_ty_pack(e.text_val))
+            } else if sm.has_val_pack(e.text_val) {
+                len(sm.get_val_pack(e.text_val))
+            } else {
+                len(sm.pack_var_names)
+            }
             let id = self.unit.add_expr(ne)
             self.sync_expr_arrays()
             return id
@@ -325,8 +348,19 @@ impl CheckedUnit {
         ne.c = self.subst_ast_expr(e.c, sm)
         if e.type_id >= 0 { ne.type_id = self.subst_ast_type(e.type_id, sm) }
         var body_sm = sm
+        if e.kind == front.ExprKind.LambdaExpr && len(e.lambda_tpl_params) > 0 {
+            var dpacks = body_sm.defer_inner_packs
+            var lti = 0
+            while lti < len(e.lambda_tpl_params) {
+                if e.lambda_tpl_params[lti].is_pack && !e.lambda_tpl_params[lti].name.is_empty() {
+                    dpacks.insert(e.lambda_tpl_params[lti].name)
+                }
+                lti += 1
+            }
+            body_sm.defer_inner_packs = dpacks
+        }
         if len(e.lambda_params) > 0 {
-            let (nlps, lsm) = self.subst_lambda_params_and_sm(e.lambda_params, sm)
+            let (nlps, lsm) = self.subst_lambda_params_and_sm(e.lambda_params, body_sm)
             ne.lambda_params = nlps
             body_sm = lsm
         }
@@ -385,30 +419,7 @@ impl CheckedUnit {
         while ti < len(e.template_args) {
             let ta = e.template_args[ti]
             if ta.is_type {
-                if ta.type_id >= 0 && ta.type_id < len(self.unit.types)
-                    && self.unit.types[ta.type_id].kind == front.AstTypeKind.PackExpansion
-                    && spec.pack_expansion_matches_active_pack(
-                    if !sm.pack_ty_name.is_empty() { 1 } else { 0 },
-                    if self.ast_type_uses_active_pack(self.unit.types[ta.type_id].inner, sm, 0) { 1 } else { 0 }
-                ) == 1
-                {
-                    let base_pt = self.unit.types[ta.type_id].inner
-                    var pk_i = 0
-                    while pk_i < len(sm.pack_ast_tys) {
-                        var sm_k = sm
-                        var tm = sm.type_map
-                        tm.set(sm.pack_ty_name, sm.pack_ast_tys[pk_i])
-                        sm_k.type_map = tm
-                        ntargs.push(front.TemplateArg {
-                                is_type = true,
-                                type_id = self.subst_ast_type(base_pt, sm_k),
-                                expr_id = -1,
-                        })
-                        pk_i += 1
-                    }
-                } else {
-                    ntargs.push(front.TemplateArg { is_type = true, type_id = self.subst_ast_type(ta.type_id, sm), expr_id = -1 })
-                }
+                self.subst_type_template_arg_into(ta.type_id, sm, ntargs)
             } else {
                 self.subst_nontype_template_arg_into(ta.expr_id, sm, ntargs)
             }
@@ -418,21 +429,38 @@ impl CheckedUnit {
 
         let id = self.unit.add_expr(ne)
         self.sync_expr_arrays()
+        if e.kind == front.ExprKind.LambdaExpr && len(e.lambda_tpl_params) > 0 && has_any_active_pack(sm) {
+            self.tpl.nested_lambda_outer_sm.set(id, sm)
+        }
         id
     }
 
-    /// Expands a C++17 `FoldExpr` into nested `ExprKind.Binary` nodes over `sm.pack_var_names`.
+    /// Expands a C++17 `FoldExpr` into nested `ExprKind.Binary` nodes over active type/value/var packs.
     pure fn expand_fold_expr(inout self, e front.ExprNode, sm SubstMap) Int {
         let is_left = e.is_array_op
         let has_b = e.b >= 0
-        let n = len(sm.pack_var_names)
+        let a_uses = self.expr_uses_active_pack(e.a, sm)
+        let b_uses = has_b && self.expr_uses_active_pack(e.b, sm)
+        let defers_inner = !sm.defer_inner_packs.is_empty()
+            && (self.expr_uses_any_name(e.a, sm.defer_inner_packs, 0)
+            || (has_b && self.expr_uses_any_name(e.b, sm.defer_inner_packs, 0)))
+        if (!a_uses && !b_uses) || defers_inner {
+            // Unbound inner-template pack (or joint outer+inner fold): preserve `FoldExpr` with non-pack subst only!
+            let fold_sm = if defers_inner { strip_active_packs(sm) } else { sm }
+            var ne = e
+            ne.a = self.subst_ast_expr(e.a, fold_sm)
+            ne.b = self.subst_ast_expr(e.b, fold_sm)
+            let id = self.unit.add_expr(ne)
+            self.sync_expr_arrays()
+            return id
+        }
 
         // Determine which side contains the pack vs init expression
         var pack_pat = e.a
         var init_e = -1
         var init_on_left = false
         if has_b {
-            if expr_mentions_ident(self.unit, e.b, sm.pack_var_name) {
+            if b_uses && !a_uses {
                 // `(init op ... op pack)` -> left fold starting with init
                 init_e = self.subst_ast_expr(e.a, sm)
                 pack_pat = e.b
@@ -445,17 +473,9 @@ impl CheckedUnit {
             }
         }
 
-        // Build concrete element expressions
+        // Build concrete element expressions across ALL active type/value/var packs referenced by `pack_pat`
         var items List[Int] = []
-        var i = 0
-        while i < n {
-            var sm_elem = sm
-            var ren = sm.var_rename
-            ren.set(sm.pack_var_name, sm.pack_var_names[i])
-            sm_elem.var_rename = ren
-            items.push(self.subst_ast_expr(pack_pat, sm_elem))
-            i += 1
-        }
+        self.expand_pack_expr_into(pack_pat, sm, items)
 
         // Empty pack handling
         if len(items) == 0 {
@@ -497,24 +517,7 @@ impl CheckedUnit {
         }
         acc
     }
-}
 
-pure fn expr_mentions_ident(u front.AstUnit, eid Int, name Text) Bool {
-    if eid < 0 || eid >= len(u.exprs) || name.is_empty() { return false }
-    let e = u.exprs[eid]
-    if e.kind == front.ExprKind.Ident && e.text_val == name { return true }
-    if expr_mentions_ident(u, e.a, name) { return true }
-    if expr_mentions_ident(u, e.b, name) { return true }
-    if expr_mentions_ident(u, e.c, name) { return true }
-    var i = 0
-    while i < len(e.args) {
-        if expr_mentions_ident(u, e.args[i], name) { return true }
-        i += 1
-    }
-    false
-}
-
-impl CheckedUnit {
     pure fn subst_ast_stmt(inout self, sid Int, sm SubstMap) Int {
         if sid < 0 || sid >= len(self.unit.stmts) { return sid }
         let s = self.unit.stmts[sid]
@@ -785,6 +788,7 @@ impl CheckedUnit {
                 use_sm = ps_sm
             }
         }
+        self.merge_nested_outer_packs(name, use_sm)
 
         let chosen = self.unit.decls[chosen_id]
         // Enforce C++20 concepts & `requires`-clauses on instantiated class templates!
@@ -953,58 +957,26 @@ impl CheckedUnit {
         nr.method_decls = conc_mdecl_ids
         let nr_id = self.unit.add_decl(nr)
 
-        let nr_copy = self.unit.decls[nr_id]
-        let prev_inst_sc = self.state.cur_eval_scopes
-        let prev_cls_sf_fail = self.tpl.sfinae_failed
-        self.state.cur_eval_scopes = chosen.scopes
-        self.attach_nested_tpl_classes_pre(chosen, rid, conc_name, use_sm)
-        self.finalize_record_decl(nr_copy, nr_id)
-        self.attach_out_of_line_nested_tpl_classes(chosen, rid, conc_name, use_sm)
-
-        // Register concrete methods of instantiated class (ISO C++ [temp.inst]/2: lazy method checking/lowering)
-        let m_guard = f"m:{canon_tpl_key}"
-        self.tpl.active_tpl_records.insert(m_guard)
-        mi = 0
-        while mi < len(conc_mdecl_ids) {
-            let md_id = conc_mdecl_ids[mi]
-            let md_copy = self.unit.decls[md_id]
-            if self.method_decl_already_registered(rid, md_copy, md_id)
-                || !self.is_instantiated_member_constraint_ok(rid, md_copy.requires_expr)
-            {
-                mi += 1
-                continue
-            }
-            let prev_fn_n = len(self.syms.funcs)
-            self.register_func_decl(md_copy, md_id)
-            if len(self.syms.funcs) > prev_fn_n {
-                let new_fid = len(self.syms.funcs) - 1
-                let nf = self.syms.funcs[new_fid]
-                let r_cm = self.syms.records[rid]
-                let is_cm_ctor = nf.is_ctor && (new_fid == r_cm.copy_ctor_id || new_fid == r_cm.move_ctor_id)
-                let lazy_ctor = spec.class_tpl_ctor_lazy_ok(
-                    if nf.is_ctor { 1 } else { 0 },
-                    if is_cm_ctor { 1 } else { 0 },
-                    if nf.is_virtual { 1 } else { 0 },
-                    if nf.is_dtor { 1 } else { 0 }
-                ) == 1
-                if lazy_ctor
-                    || (!nf.is_virtual && !nf.is_ctor && !nf.is_dtor
-                    && !nf.name.starts_with("operator ")
-                    && nf.name != "operator==" && nf.name != "operator<=>")
-                {
-                    self.tpl.lazy_class_tpl_methods.insert(new_fid)
-                }
-            }
-            mi += 1
+        if spec.cxx_member_typedef_defers_ptr_tpl(
+            if self.tpl.in_member_typedef_phase > 0 { 1 } else { 0 },
+            if self.tpl.in_alias_arg_bind > 0 { 1 } else { 0 },
+            if self.tpl.in_sfinae_probe { 1 } else { 0 }
+        ) == 1 {
+            self.tpl.deferred_class_insts.push(DeferredClassInst {
+                    rid,
+                    nr_id,
+                    chosen_id,
+                    conc_name,
+                    canon_tpl_key,
+                    use_sm,
+                    conc_mdecl_ids,
+            })
+            self.tpl.deferred_class_rids.insert(rid)
+            self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() - 1)
+            return self.make_record_sema_type(rid)
         }
-        discard self.tpl.active_tpl_records.remove(m_guard)
-        self.build_class_vtable_and_specials(rid)
-        let restored_sf = spec.class_tpl_body_isolates_sfinae(
-            if prev_cls_sf_fail { 1 } else { 0 },
-            if self.tpl.sfinae_failed { 1 } else { 0 }
-        )
-        self.tpl.sfinae_failed = restored_sf == 1
-        self.state.cur_eval_scopes = prev_inst_sc
+
+        self.complete_class_tpl_body(rid, nr_id, chosen_id, conc_name, canon_tpl_key, use_sm, conc_mdecl_ids)
         self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() - 1)
         if self.tpl.template_depth.raw() == 0 { self.drain_pending_vtables() }
 
@@ -1266,6 +1238,7 @@ impl CheckedUnit {
 
         self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() + 1)
         let chosen = self.unit.decls[chosen_id]
+        self.merge_nested_fn_outer_packs(chosen_id, use_sm)
         var conc_d = self.subst_func_decl(chosen, use_sm)
         let conc_did = self.unit.add_decl(conc_d)
 

@@ -1878,6 +1878,130 @@ theorem constexpr_obj_handle_disjoint_from_scalars (handle objBase objCount : In
   simp only [decide_eq_false_iff_not]
   omega
 
+-- ============================================================================
+-- 23. Upstream LLVM `libc++` C++20/23 ABI, Template, Multi-Pack & CTAD Soundness
+-- ============================================================================
+
+/-- Itanium C++ ABI §5.2.3 own-member key-function ownership rule. -/
+def itaniumKeyFnOwnMemberOnly (isPure isOwnMember isDefinedInTu : Bool) : Bool :=
+  (!isPure) && isOwnMember && (!isDefinedInTu)
+
+theorem itanium_key_fn_own_member_only_iff (isPure isOwnMember isDefinedInTu : Bool) :
+    itaniumKeyFnOwnMemberOnly isPure isOwnMember isDefinedInTu = true ↔
+      (isPure = false ∧ isOwnMember = true ∧ isDefinedInTu = false) := by
+  cases isPure <;> cases isOwnMember <;> cases isDefinedInTu <;> simp [itaniumKeyFnOwnMemberOnly]
+
+/-- ISO C++ `[temp.param]/14` & `[class.static.mfct]/1`: out-of-line member function template
+    inherits metadata from matching bodyless in-class declaration. -/
+def oolMemberTplMerge (oolHasBody inclassHasBody sameArity : Bool) : Bool :=
+  oolHasBody && (!inclassHasBody) && sameArity
+
+theorem ool_member_tpl_merge_iff (oolHasBody inclassHasBody sameArity : Bool) :
+    oolMemberTplMerge oolHasBody inclassHasBody sameArity = true ↔
+      (oolHasBody = true ∧ inclassHasBody = false ∧ sameArity = true) := by
+  cases oolHasBody <;> cases inclassHasBody <;> cases sameArity <;> simp [oolMemberTplMerge]
+
+/-- ISO C++ `[temp.variadic]/5`: simultaneous multi-pack expansion length selector. -/
+def multiPackExpandLen (usesVal : Bool) (nVal : Nat) (usesVar : Bool) (nVar : Nat)
+    (usesTy : Bool) (nTy : Nat) : Nat :=
+  if usesVal then nVal
+  else if usesVar then nVar
+  else if usesTy then nTy
+  else 0
+
+theorem multi_pack_expand_len_bounds (usesVal : Bool) (nVal : Nat) (usesVar : Bool) (nVar : Nat)
+    (usesTy : Bool) (nTy : Nat) (hv : nVal ≤ 64) (hr : nVar ≤ 64) (ht : nTy ≤ 64) :
+    multiPackExpandLen usesVal nVal usesVar nVar usesTy nTy ≤ 64 ∧
+    (usesVal = true → multiPackExpandLen usesVal nVal usesVar nVar usesTy nTy = nVal) ∧
+    (usesVal = false ∧ usesVar = true → multiPackExpandLen usesVal nVal usesVar nVar usesTy nTy = nVar) ∧
+    (usesVal = false ∧ usesVar = false ∧ usesTy = true →
+      multiPackExpandLen usesVal nVal usesVar nVar usesTy nTy = nTy) ∧
+    (usesVal = false ∧ usesVar = false ∧ usesTy = false →
+      multiPackExpandLen usesVal nVal usesVar nVar usesTy nTy = 0) := by
+  cases usesVal <;> cases usesVar <;> cases usesTy <;> simp [multiPackExpandLen] <;> omega
+
+/-- ISO C++ `[basic.scope.block]`: block-local tag scopedness identity. -/
+def cxxBlockLocalTagScoped (inBlockScope : Bool) : Bool :=
+  inBlockScope
+
+theorem cxx_block_local_tag_scoped_iff (inBlockScope : Bool) :
+    cxxBlockLocalTagScoped inBlockScope = true ↔ inBlockScope = true := by
+  cases inBlockScope <;> simp [cxxBlockLocalTagScoped]
+
+/-- ISO C++ `[temp.inst]/2`: deferred class-template body completion during member typedef alias
+arg binding, strictly forbidden during SFINAE probes to prevent incomplete-base cache poisoning. -/
+def cxxMemberTypedefDefersTpl (inMtdPhase inAliasArg inSfinaeProbe : Bool) : Bool :=
+  inMtdPhase && inAliasArg && (!inSfinaeProbe)
+
+theorem cxx_member_typedef_defers_tpl_iff (inMtdPhase inAliasArg inSfinaeProbe : Bool) :
+    cxxMemberTypedefDefersTpl inMtdPhase inAliasArg inSfinaeProbe = true ↔
+      (inMtdPhase = true ∧ inAliasArg = true ∧ inSfinaeProbe = false) := by
+  cases inMtdPhase <;> cases inAliasArg <;> cases inSfinaeProbe <;> simp [cxxMemberTypedefDefersTpl]
+
+/-- A-08 (`--verify-c` QF_ABV pointer-slice merge): merging pointer provenance across a conditional
+assignment or branch join is sound iff both sides share the same base buffer and element type. -/
+def verifyCPtrMergeOk (sameBase sameElemTy : Bool) : Bool :=
+  sameBase && sameElemTy
+
+theorem verify_c_ptr_merge_ok_iff (sameBase sameElemTy : Bool) :
+    verifyCPtrMergeOk sameBase sameElemTy = true ↔ (sameBase = true ∧ sameElemTy = true) := by
+  cases sameBase <;> cases sameElemTy <;> simp [verifyCPtrMergeOk]
+
+/-- Itanium C++ ABI §5.1.5 template-id source-name split predicate (`<base>__I<targs>E`). -/
+def itaniumTplSourceNameSplit (sepIdx : Int) (endsWithE hasNestedAfterE : Bool) : Bool :=
+  decide (sepIdx > 0) && endsWithE && (!hasNestedAfterE)
+
+theorem itanium_tpl_source_name_split_iff (sepIdx : Int) (endsWithE hasNestedAfterE : Bool) :
+    itaniumTplSourceNameSplit sepIdx endsWithE hasNestedAfterE = true ↔
+      (sepIdx > 0 ∧ endsWithE = true ∧ hasNestedAfterE = false) := by
+  cases endsWithE <;> cases hasNestedAfterE <;> simp [itaniumTplSourceNameSplit]
+
+/-- ISO C++11 `[class.base.init]/6`: delegating constructor initializer predicate for class templates. -/
+def cxxCtorIsDelegating (matchesConcName matchesOrigTplName : Bool) : Bool :=
+  matchesConcName || matchesOrigTplName
+
+theorem cxx_ctor_is_delegating_iff (matchesConcName matchesOrigTplName : Bool) :
+    cxxCtorIsDelegating matchesConcName matchesOrigTplName = true ↔
+      (matchesConcName = true ∨ matchesOrigTplName = true) := by
+  cases matchesConcName <;> cases matchesOrigTplName <;> simp [cxxCtorIsDelegating]
+
+/-- ISO C++17 `[dcl.type.class.deduct]/1`: member/local typedef shadows namespace-scope CTAD. -/
+def cxxLocalVarCtadShadowed (isCtad hasScopedTypedef : Bool) : Bool :=
+  isCtad && hasScopedTypedef
+
+theorem cxx_local_var_ctad_shadowed_iff (isCtad hasScopedTypedef : Bool) :
+    cxxLocalVarCtadShadowed isCtad hasScopedTypedef = true ↔
+      (isCtad = true ∧ hasScopedTypedef = true) := by
+  cases isCtad <;> cases hasScopedTypedef <;> simp [cxxLocalVarCtadShadowed]
+
+/-- ISO C++ `[expr.sizeof]/1`: `sizeof` on an incomplete record triggers SFINAE failure. -/
+def sizeofIncompleteRecordSfinaeFails (isRecord isComplete : Bool) : Bool :=
+  isRecord && (!isComplete)
+
+theorem sizeof_incomplete_record_sfinae_fails_iff (isRecord isComplete : Bool) :
+    sizeofIncompleteRecordSfinaeFails isRecord isComplete = true ↔
+      (isRecord = true ∧ isComplete = false) := by
+  cases isRecord <;> cases isComplete <;> simp [sizeofIncompleteRecordSfinaeFails]
+
+/-- ISO C++ `[temp.deduct.call]/1`: variadic / C-ellipsis function template arity viability. -/
+def cxxVariadicTplArityOk (hasPack isCVariadic : Bool) (nArgs minReq fixedParams : Nat) : Bool :=
+  if hasPack || isCVariadic then decide (nArgs ≥ minReq)
+  else decide (nArgs ≥ minReq ∧ nArgs ≤ fixedParams)
+
+theorem cxx_variadic_tpl_arity_ok_iff (hasPack isCVariadic : Bool) (nArgs minReq fixedParams : Nat) :
+    cxxVariadicTplArityOk hasPack isCVariadic nArgs minReq fixedParams = true ↔
+      ((hasPack = true ∨ isCVariadic = true) ∧ nArgs ≥ minReq) ∨
+      (hasPack = false ∧ isCVariadic = false ∧ nArgs ≥ minReq ∧ nArgs ≤ fixedParams) := by
+  cases hasPack <;> cases isCVariadic <;> simp [cxxVariadicTplArityOk]
+
+/-- ISO C++ `[over.best.ics]/4`: copy/move ctor forbids self-UDC on parameter 0. -/
+def copyMoveCtorForbidsSelfUdc (isCopyOrMove : Bool) (argIdx : Nat) : Bool :=
+  isCopyOrMove && decide (argIdx = 0)
+
+theorem copy_move_ctor_forbids_self_udc_iff (isCopyOrMove : Bool) (argIdx : Nat) :
+    copyMoveCtorForbidsSelfUdc isCopyOrMove argIdx = true ↔ (isCopyOrMove = true ∧ argIdx = 0) := by
+  cases isCopyOrMove <;> simp [copyMoveCtorForbidsSelfUdc]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -2042,5 +2166,17 @@ theorem constexpr_obj_handle_disjoint_from_scalars (handle objBase objCount : In
 #print axioms cxx_overload_non_tpl_tiebreak
 #print axioms constexpr_obj_handle_valid_iff
 #print axioms constexpr_obj_handle_disjoint_from_scalars
+#print axioms itanium_key_fn_own_member_only_iff
+#print axioms ool_member_tpl_merge_iff
+#print axioms multi_pack_expand_len_bounds
+#print axioms cxx_block_local_tag_scoped_iff
+#print axioms cxx_member_typedef_defers_tpl_iff
+#print axioms verify_c_ptr_merge_ok_iff
+#print axioms itanium_tpl_source_name_split_iff
+#print axioms cxx_ctor_is_delegating_iff
+#print axioms cxx_local_var_ctad_shadowed_iff
+#print axioms sizeof_incomplete_record_sfinae_fails_iff
+#print axioms cxx_variadic_tpl_arity_ok_iff
+#print axioms copy_move_ctor_forbids_self_udc_iff
 
 end CarveMetatheory
