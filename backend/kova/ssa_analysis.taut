@@ -1,408 +1,103 @@
-// backend/kova/kir_helpers.taut — Freestanding Atomic & Memory Builtin KIR Helpers
+// backend/kova/ssa_analysis.taut — Pure Carve-IR SSA Dominance, Direct-Pointer & Escape Analyses
 //
-// Emits pure-SSA freestanding KIR helpers for C11 atomic RMW/CAS and `__builtin_{memcpy,memmove,memset,memcmp}`.
+// Shared pre-codegen analyses consumed directly by `backend/kova/kbc_emit.taut`:
+//   - `compute_rpo_blocks`: iterative O(V + E) Reverse Post-Order traversal from `bb0` across all
+//     CFG terminators (`Jump`, `Branch`, `Switch`, `Invoke`, `InvokeIndirect`) so every dominator
+//     precedes all dominated blocks.
+//   - `compute_needs_i64`: identifies comparisons consumed as materialized `i64` values so
+//     same-block `icmp`/`fcmp` feeding only `Branch`/`Assume` skip dead `zext.i64` instructions.
+//   - `find_direct_ptr_allocas`: promotes pointer-native allocas/params/globals/loads/GEPs to
+//     zero-bitcast `ptr<as0>` + `ptr_add.ptr<as0>` chains for Kova SROA.
+//   - `find_non_escaping_allocas`: proves which `Alloca` stack slots never escape so `.kbc` v1
+//     emits `stack_slot.noescape.ptr<as0>` (`K_FLAG_NOESCAPE`) soundly across all architectures.
 
 import std.collections
-import std.text
 import ir
 
-/// Centralized KIR load emitter taking `ir.MemQual` so `volatile`, `align`, and alias/immutability
-/// metadata (`noalias`/`readonly`/`invariant`) can NEVER be silently dropped.
-pure fn emit_kir_load(
-    tb text.TextBuilder,
-    dst_ref Text,
-    ty_s Text,
-    ptr_ref Text,
-    mq ir.MemQual,
-    width Int
-) {
-    let qflag = mq.kir_load_qual_suffix()
-    let al = mq.effective_align(width)
-    tb.push(f"    {dst_ref} = load{qflag}.{ty_s} {ptr_ref}, align {al}\n")
-}
-
-/// Centralized KIR store emitter taking `ir.MemQual` so `volatile`, `align`, and `noalias`
-/// can NEVER be silently dropped.
-pure fn emit_kir_store(
-    tb text.TextBuilder,
-    ptr_ref Text,
-    val_ref Text,
-    mq ir.MemQual,
-    width Int
-) {
-    let qflag = mq.kir_store_qual_suffix()
-    let al = mq.effective_align(width)
-    tb.push(f"    store{qflag} {ptr_ref}, {val_ref}, align {al}\n")
-}
-
-/// Exhaustive KIR opcode sub-family classification (0 wildcards; compiler-enforced `@deny(wildcard_match)`).
-enum KirOpGroup {
-    Icmp(Text)
-    FCmpOrd(Text)
-    BitIntrin(Text)
-    AtomicRmw(Text, Text, Int) // (helper_suffix, kir_mnemonic, tag)
-    AtomicCas
-    Other
-}
-
-@deny(wildcard_match)
-pure fn classify_kir_op(op ir.IrOp) KirOpGroup {
-    match op {
-        ir.IrOp.CmpEq => KirOpGroup.Icmp("eq")
-        ir.IrOp.CmpNe => KirOpGroup.Icmp("ne")
-        ir.IrOp.CmpSlt => KirOpGroup.Icmp("slt")
-        ir.IrOp.CmpSle => KirOpGroup.Icmp("sle")
-        ir.IrOp.CmpSgt => KirOpGroup.Icmp("sgt")
-        ir.IrOp.CmpSge => KirOpGroup.Icmp("sge")
-        ir.IrOp.CmpUlt => KirOpGroup.Icmp("ult")
-        ir.IrOp.CmpUle => KirOpGroup.Icmp("ule")
-        ir.IrOp.CmpUgt => KirOpGroup.Icmp("ugt")
-        ir.IrOp.CmpUge => KirOpGroup.Icmp("uge")
-        ir.IrOp.FCmpEq => KirOpGroup.FCmpOrd("oeq")
-        ir.IrOp.FCmpLt => KirOpGroup.FCmpOrd("olt")
-        ir.IrOp.FCmpLe => KirOpGroup.FCmpOrd("ole")
-        ir.IrOp.FCmpGt => KirOpGroup.FCmpOrd("ogt")
-        ir.IrOp.FCmpGe => KirOpGroup.FCmpOrd("oge")
-        ir.IrOp.IntrinClz => KirOpGroup.BitIntrin("clz")
-        ir.IrOp.IntrinCtz => KirOpGroup.BitIntrin("ctz")
-        ir.IrOp.IntrinPopcnt => KirOpGroup.BitIntrin("popcnt")
-        ir.IrOp.IntrinBswap => KirOpGroup.BitIntrin("bswap")
-        ir.IrOp.AtomicAdd => KirOpGroup.AtomicRmw("add", "atomic_add", 0)
-        ir.IrOp.AtomicXchg => KirOpGroup.AtomicRmw("xchg", "atomic_xchg", 1)
-        ir.IrOp.AtomicAnd => KirOpGroup.AtomicRmw("and", "atomic_and", 2)
-        ir.IrOp.AtomicOr => KirOpGroup.AtomicRmw("or", "atomic_or", 3)
-        ir.IrOp.AtomicCas => KirOpGroup.AtomicCas
-        ir.IrOp.Nop | ir.IrOp.ConstInt | ir.IrOp.ConstFloat | ir.IrOp.SymAddr | ir.IrOp.Param
-            | ir.IrOp.Alloca | ir.IrOp.PtrAdd | ir.IrOp.PtrAddImm | ir.IrOp.Load | ir.IrOp.Store
-            | ir.IrOp.Memcpy | ir.IrOp.Memset | ir.IrOp.Add | ir.IrOp.Sub | ir.IrOp.Mul
-            | ir.IrOp.SDiv | ir.IrOp.UDiv | ir.IrOp.SRem | ir.IrOp.URem | ir.IrOp.Neg
-            | ir.IrOp.BitAnd | ir.IrOp.BitOr | ir.IrOp.BitXor | ir.IrOp.Shl | ir.IrOp.AShr
-            | ir.IrOp.LShr | ir.IrOp.BitNot | ir.IrOp.LogicNot | ir.IrOp.FAdd | ir.IrOp.FSub
-            | ir.IrOp.FMul | ir.IrOp.FDiv | ir.IrOp.FNeg | ir.IrOp.FCmpNe | ir.IrOp.Sitofp
-            | ir.IrOp.Uitofp | ir.IrOp.Fptosi | ir.IrOp.Fptoui | ir.IrOp.Fext | ir.IrOp.Ftrunc
-            | ir.IrOp.Call | ir.IrOp.CallIndirect | ir.IrOp.RetVal | ir.IrOp.Jump | ir.IrOp.Branch
-            | ir.IrOp.Switch | ir.IrOp.Ret | ir.IrOp.Trap | ir.IrOp.Unreachable | ir.IrOp.AtomicLoad
-            | ir.IrOp.AtomicStore | ir.IrOp.AtomicFence | ir.IrOp.IntrinMemcpyDyn
-            | ir.IrOp.IntrinMemmoveDyn | ir.IrOp.IntrinMemsetDyn | ir.IrOp.IntrinMemcmpDyn
-            | ir.IrOp.Invoke | ir.IrOp.LandingPad | ir.IrOp.LandingPadSel | ir.IrOp.Resume
-            | ir.IrOp.LoadExternSym | ir.IrOp.Assume | ir.IrOp.InvokeIndirect | ir.IrOp.V128Load
-            | ir.IrOp.V128Store | ir.IrOp.V128SplatF64 | ir.IrOp.V128FmaF64 | ir.IrOp.BlockParam => {
-            KirOpGroup.Other
-        }
-    }
-}
-
-/// Fail-closed KIR integer comparison predicate lookup (never defaults silently to `"uge"`).
-@deny(wildcard_match)
-pub pure fn kir_icmp_pred(op ir.IrOp) Result[Text, Text] {
-    match classify_kir_op(op) {
-        KirOpGroup.Icmp(pred) => Ok(pred)
-        KirOpGroup.FCmpOrd(_) | KirOpGroup.BitIntrin(_) | KirOpGroup.AtomicRmw(_, _, _)
-            | KirOpGroup.AtomicCas | KirOpGroup.Other => {
-            Err(f"kir_emit: invalid integer comparison op `{op.name()}`")
-        }
-    }
-}
-
-/// Fail-closed KIR ordered float comparison predicate lookup (never defaults silently to `"oge"`).
-@deny(wildcard_match)
-pub pure fn kir_fcmp_pred(op ir.IrOp) Result[Text, Text] {
-    match classify_kir_op(op) {
-        KirOpGroup.FCmpOrd(pred) => Ok(pred)
-        KirOpGroup.Icmp(_) | KirOpGroup.BitIntrin(_) | KirOpGroup.AtomicRmw(_, _, _)
-            | KirOpGroup.AtomicCas | KirOpGroup.Other => {
-            Err(f"kir_emit: invalid ordered float comparison op `{op.name()}`")
-        }
-    }
-}
-
-/// Fail-closed KIR bit-intrinsic mnemonic lookup (never defaults silently to `"bswap"`).
-@deny(wildcard_match)
-pub pure fn kir_bit_intrin_name(op ir.IrOp) Result[Text, Text] {
-    match classify_kir_op(op) {
-        KirOpGroup.BitIntrin(nm) => Ok(nm)
-        KirOpGroup.Icmp(_) | KirOpGroup.FCmpOrd(_) | KirOpGroup.AtomicRmw(_, _, _)
-            | KirOpGroup.AtomicCas | KirOpGroup.Other => {
-            Err(f"kir_emit: invalid bit-intrinsic op `{op.name()}`")
-        }
-    }
-}
-
-/// Fail-closed KIR atomic helper suffix lookup (never defaults silently to `"add"`).
-@deny(wildcard_match)
-pub pure fn kir_atomic_helper_op_name(op ir.IrOp) Result[Text, Text] {
-    match classify_kir_op(op) {
-        KirOpGroup.AtomicRmw(suf, _, _) => Ok(suf)
-        KirOpGroup.AtomicCas => Ok("cas")
-        KirOpGroup.Icmp(_) | KirOpGroup.FCmpOrd(_) | KirOpGroup.BitIntrin(_) | KirOpGroup.Other => {
-            Err(f"kir_emit: invalid atomic helper op `{op.name()}`")
-        }
-    }
-}
-
-/// Fail-closed KIR atomic RMW instruction mnemonic lookup (never defaults silently to `"atomic_add"`).
-@deny(wildcard_match)
-pub pure fn kir_atomic_rmw_mnemonic(op ir.IrOp) Result[Text, Text] {
-    match classify_kir_op(op) {
-        KirOpGroup.AtomicRmw(_, mnem, _) => Ok(mnem)
-        KirOpGroup.AtomicCas | KirOpGroup.Icmp(_) | KirOpGroup.FCmpOrd(_)
-            | KirOpGroup.BitIntrin(_) | KirOpGroup.Other => {
-            Err(f"kir_emit: invalid atomic RMW op `{op.name()}`")
-        }
-    }
-}
-
-/// Fail-closed KIR atomic helper deduplication tag.
-@deny(wildcard_match)
-pure fn kir_atomic_helper_op_tag(op ir.IrOp) Result[Int, Text] {
-    match classify_kir_op(op) {
-        KirOpGroup.AtomicRmw(_, _, tag) => Ok(tag)
-        KirOpGroup.AtomicCas => Ok(4)
-        KirOpGroup.Icmp(_) | KirOpGroup.FCmpOrd(_) | KirOpGroup.BitIntrin(_) | KirOpGroup.Other => {
-            Err(f"kir_emit: invalid atomic helper op `{op.name()}`")
-        }
-    }
-}
-
-/// Fail-closed atomic byte-width to KIR integer scalar type (`1`/`2`/`4`/`8` only).
-pub pure fn kir_atomic_width_ty(w Int, op ir.IrOp) Result[Text, Text] {
-    if w == 1 {
-        Ok("i8")
-    } else if w == 2 {
-        Ok("i16")
-    } else if w == 4 {
-        Ok("i32")
-    } else if w == 8 {
-        Ok("i64")
-    } else {
-        Err(f"kir_emit: unsupported atomic width {w} for `{op.name()}`")
-    }
-}
-
-pure fn push_atomic_helper_name(tb text.TextBuilder, op ir.IrOp, ord ir.MemOrder, w Int) Result[Bool, Text] {
-    let op_s = kir_atomic_helper_op_name(op)?
-    let it = kir_atomic_width_ty(w, op)?
-    let ord_s = ord.kir_name()
-    tb.push("__carve_atom_")
-    tb.push(op_s)
-    tb.push("_")
-    tb.push(ord_s)
-    tb.push("_")
-    tb.push(it)
-    Ok(true)
-}
-
-pure fn atomic_helper_key(op ir.IrOp, ord ir.MemOrder, w Int) Result[Int, Text] {
-    let tag = kir_atomic_helper_op_tag(op)?
-    let ord_k = if ord.to_kova_ord() >= 0 { ord.to_kova_ord() } else { 4 }
-    Ok(tag * 256 + ord_k * 16 + w)
-}
-
-@deny(wildcard_match)
-pure fn emit_atomic_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) Result[Bool, Text] {
-    var emitted = collections.Set[Int].new()
-    for _, f in m.funcs {
-        for _, ins in f.insts {
-            match classify_kir_op(ins.op) {
-                KirOpGroup.AtomicRmw(_, op_s, _) => {
-                    let ord = ins.mem.order
-                    let hkey = atomic_helper_key(ins.op, ord, ins.aux)?
-                    if !emitted.contains(hkey) {
-                        emitted.insert(hkey)
-                        let ord_s = ord.kir_name()
-                        let w = ins.aux
-                        let it = kir_atomic_width_ty(w, ins.op)?
-                        tb.push("\nlocal fn @")
-                        discard push_atomic_helper_name(tb, ins.op, ord, w)?
-                        tb.push(f"(ptr<as0>, {it}) -> ({it}, {it}) cc({cc_name}) {{\n")
-                        tb.push(f"bb0(ptr<as0> %p0, {it} %p1):\n")
-                        tb.push(f"    %r0 = {op_s}.{ord_s}.{it} %p0, %p1\n")
-                        tb.push("    ret %r0, %r0\n}\n")
-                    }
+/// Collects valid outgoing CFG block targets for basic block `bidx` in `f`.
+pure fn collect_block_succs(f ir.IrFunc, bidx Int, nb Int) List[Int] {
+    var succs List[Int] = []
+    if bidx < 0 || bidx >= nb { return succs }
+    let blk = f.blocks[bidx]
+    var k = 0
+    while k < len(blk.insts) {
+        let iid = blk.insts[k]
+        if iid >= 0 && iid < len(f.insts) {
+            let ins = f.insts[iid]
+            if ins.op == ir.IrOp.Jump {
+                if ins.a0 >= 0 && ins.a0 < nb { succs.push(ins.a0) }
+                break
+            } else if ins.op == ir.IrOp.Branch {
+                if ins.a1 >= 0 && ins.a1 < nb { succs.push(ins.a1) }
+                if ins.aux >= 0 && ins.aux < nb { succs.push(ins.aux) }
+                break
+            } else if ins.op == ir.IrOp.Switch {
+                if ins.a1 >= 0 && ins.a1 < nb { succs.push(ins.a1) }
+                var si = 0
+                while si < len(ins.sw_bbs) {
+                    let tbb = ins.sw_bbs[si]
+                    if tbb >= 0 && tbb < nb { succs.push(tbb) }
+                    si += 1
                 }
-                KirOpGroup.AtomicCas => {
-                    let ord = ins.mem.order
-                    let hkey = atomic_helper_key(ins.op, ord, ins.aux)?
-                    if !emitted.contains(hkey) {
-                        emitted.insert(hkey)
-                        let ord_s = ord.kir_name()
-                        let w = ins.aux
-                        let it = kir_atomic_width_ty(w, ins.op)?
-                        // Dual return `-> (it, it)` preserves clean `%p0/%p1/%p2` ABI registers!
-                        tb.push("\nlocal fn @")
-                        discard push_atomic_helper_name(tb, ins.op, ord, w)?
-                        tb.push(f"(ptr<as0>, {it}, {it}) -> ({it}, {it}) cc({cc_name}) {{\n")
-                        tb.push(f"bb0(ptr<as0> %p0, {it} %p1, {it} %p2):\n")
-                        tb.push(f"    %r0 = atomic_cas.{ord_s}.{it} %p0, %p1, %p2\n")
-                        tb.push("    ret %r0, %r0\n}\n")
-                    }
-                }
-                KirOpGroup.Icmp(_) | KirOpGroup.FCmpOrd(_) | KirOpGroup.BitIntrin(_) | KirOpGroup.Other => {}
+                break
+            } else if ins.op == ir.IrOp.Invoke || ins.op == ir.IrOp.InvokeIndirect {
+                if ins.a0 >= 0 && ins.a0 < nb { succs.push(ins.a0) }
+                if ins.a1 >= 0 && ins.a1 < nb { succs.push(ins.a1) }
+                break
+            } else if ins.op.is_terminator() {
+                break
             }
         }
+        k += 1
     }
-    Ok(true)
+    succs
 }
 
-/// Emits pure-SSA freestanding KIR helpers for `__builtin_{memcpy,memmove,memset,memcmp}`.
-pure fn emit_mem_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
-    var need_cpy = false
-    var need_mov = false
-    var need_set = false
-    var need_cmp = false
-    var need_vcpy = false
-    var need_vset = false
-    for _, f in m.funcs {
-        for _, ins in f.insts {
-            if ins.op == ir.IrOp.IntrinMemcpyDyn {
-                need_cpy = true
-            } else if ins.op == ir.IrOp.IntrinMemmoveDyn {
-                need_mov = true
-            } else if ins.op == ir.IrOp.IntrinMemsetDyn {
-                need_set = true
-            } else if ins.op == ir.IrOp.IntrinMemcmpDyn {
-                need_cmp = true
-            } else if ins.op == ir.IrOp.Memcpy {
-                if ins.mem.is_volatile && ins.int_val > 1024 { need_vcpy = true }
-            } else if ins.op == ir.IrOp.Memset {
-                if ins.mem.is_volatile && ins.int_val > 1024 { need_vset = true }
+/// Computes `(reachable, rpo_order)` from `bb0` via iterative DFS so every dominator precedes all
+/// dominated blocks with zero recursion stack risk on large functions.
+pure fn compute_rpo_blocks(f ir.IrFunc) (List[Bool], List[Int]) {
+    let nb = len(f.blocks)
+    var reachable = List.filled(nb, false)
+    var rpo List[Int] = []
+    if nb == 0 { return (reachable, rpo) }
+
+    var all_succs List[List[Int]] = []
+    var bi = 0
+    while bi < nb {
+        all_succs.push(collect_block_succs(f, bi, nb))
+        bi += 1
+    }
+
+    reachable[0] = true
+    var stk_bb List[Int] = [0]
+    var stk_si List[Int] = [0]
+    var post List[Int] = []
+    while len(stk_bb) > 0 {
+        let top = len(stk_bb) - 1
+        let cur = stk_bb[top]
+        let si = stk_si[top]
+        let sc = all_succs[cur]
+        if si < len(sc) {
+            stk_si[top] = si + 1
+            let nxt = sc[si]
+            if nxt >= 0 && nxt < nb && !reachable[nxt] {
+                reachable[nxt] = true
+                stk_bb.push(nxt)
+                stk_si.push(0)
             }
+        } else {
+            discard stk_bb.pop()
+            discard stk_si.pop()
+            post.push(cur)
         }
     }
-    if need_cpy {
-        tb.push(f"\nlocal fn @__carve_builtin_memcpy(ptr<as0>, ptr<as0>, i64) -> () cc({cc_name}) {{\n")
-        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
-        tb.push("    %z0 = const.i64 0\n")
-        tb.push("    jmp bb1(%z0)\n")
-        tb.push("bb1(i64 %i):\n")
-        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
-        tb.push("    br %c, bb2(), bb3()\n")
-        tb.push("bb2():\n")
-        tb.push("    %sp = ptr_add.ptr<as0> %p1, %i\n")
-        tb.push("    %b = load.i8 %sp, align 1\n")
-        tb.push("    %dp = ptr_add.ptr<as0> %p0, %i\n")
-        tb.push("    store %dp, %b, align 1\n")
-        tb.push("    %one = const.i64 1\n")
-        tb.push("    %ni = add.wrap.i64 %i, %one\n")
-        tb.push("    jmp bb1(%ni)\n")
-        tb.push("bb3():\n")
-        tb.push("    ret\n}\n")
+
+    var pi = len(post) - 1
+    while pi >= 0 {
+        rpo.push(post[pi])
+        pi -= 1
     }
-    if need_mov {
-        tb.push(f"\nlocal fn @__carve_builtin_memmove(ptr<as0>, ptr<as0>, i64) -> () cc({cc_name}) {{\n")
-        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
-        tb.push("    %d0 = bitcast.i64 %p0\n")
-        tb.push("    %s0 = bitcast.i64 %p1\n")
-        tb.push("    %gt = icmp.ugt.i1 %d0, %s0\n")
-        tb.push("    %z0 = const.i64 0\n")
-        tb.push("    br %gt, bb4(%p2), bb1(%z0)\n")
-        tb.push("bb1(i64 %i):\n")
-        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
-        tb.push("    br %c, bb2(), bb3()\n")
-        tb.push("bb2():\n")
-        tb.push("    %sp = ptr_add.ptr<as0> %p1, %i\n")
-        tb.push("    %b = load.i8 %sp, align 1\n")
-        tb.push("    %dp = ptr_add.ptr<as0> %p0, %i\n")
-        tb.push("    store %dp, %b, align 1\n")
-        tb.push("    %one = const.i64 1\n")
-        tb.push("    %ni = add.wrap.i64 %i, %one\n")
-        tb.push("    jmp bb1(%ni)\n")
-        tb.push("bb4(i64 %k):\n")
-        tb.push("    %cb = icmp.ugt.i1 %k, %z0\n")
-        tb.push("    br %cb, bb5(), bb3()\n")
-        tb.push("bb5():\n")
-        tb.push("    %one2 = const.i64 1\n")
-        tb.push("    %nk = sub.wrap.i64 %k, %one2\n")
-        tb.push("    %sp2 = ptr_add.ptr<as0> %p1, %nk\n")
-        tb.push("    %b2 = load.i8 %sp2, align 1\n")
-        tb.push("    %dp2 = ptr_add.ptr<as0> %p0, %nk\n")
-        tb.push("    store %dp2, %b2, align 1\n")
-        tb.push("    jmp bb4(%nk)\n")
-        tb.push("bb3():\n")
-        tb.push("    ret\n}\n")
-    }
-    if need_set {
-        tb.push(f"\nlocal fn @__carve_builtin_memset(ptr<as0>, i64, i64) -> () cc({cc_name}) {{\n")
-        tb.push("bb0(ptr<as0> %p0, i64 %p1, i64 %p2):\n")
-        tb.push("    %bv = trunc.i8 %p1\n")
-        tb.push("    %z0 = const.i64 0\n")
-        tb.push("    jmp bb1(%z0)\n")
-        tb.push("bb1(i64 %i):\n")
-        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
-        tb.push("    br %c, bb2(), bb3()\n")
-        tb.push("bb2():\n")
-        tb.push("    %dp = ptr_add.ptr<as0> %p0, %i\n")
-        tb.push("    store %dp, %bv, align 1\n")
-        tb.push("    %one = const.i64 1\n")
-        tb.push("    %ni = add.wrap.i64 %i, %one\n")
-        tb.push("    jmp bb1(%ni)\n")
-        tb.push("bb3():\n")
-        tb.push("    ret\n}\n")
-    }
-    if need_cmp {
-        tb.push(f"\nlocal fn @__carve_builtin_memcmp(ptr<as0>, ptr<as0>, i64) -> (i64) cc({cc_name}) {{\n")
-        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
-        tb.push("    %z0 = const.i64 0\n")
-        tb.push("    jmp bb1(%z0)\n")
-        tb.push("bb1(i64 %i):\n")
-        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
-        tb.push("    br %c, bb2(), bb4()\n")
-        tb.push("bb2():\n")
-        tb.push("    %ap = ptr_add.ptr<as0> %p0, %i\n")
-        tb.push("    %ab = load.i8 %ap, align 1\n")
-        tb.push("    %ax = zext.i64 %ab\n")
-        tb.push("    %bp = ptr_add.ptr<as0> %p1, %i\n")
-        tb.push("    %bb = load.i8 %bp, align 1\n")
-        tb.push("    %bx = zext.i64 %bb\n")
-        tb.push("    %df = sub.wrap.i64 %ax, %bx\n")
-        tb.push("    %ne = icmp.ne.i1 %df, %z0\n")
-        tb.push("    br %ne, bb3(), bb5()\n")
-        tb.push("bb3():\n")
-        tb.push("    ret %df\n")
-        tb.push("bb5():\n")
-        tb.push("    %one = const.i64 1\n")
-        tb.push("    %ni = add.wrap.i64 %i, %one\n")
-        tb.push("    jmp bb1(%ni)\n")
-        tb.push("bb4():\n")
-        tb.push("    ret %z0\n}\n")
-    }
-    if need_vcpy {
-        tb.push(f"\nlocal fn @__carve_volatile_memcpy(ptr<as0>, ptr<as0>, i64) -> () cc({cc_name}) {{\n")
-        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
-        tb.push("    %z0 = const.i64 0\n")
-        tb.push("    jmp bb1(%z0)\n")
-        tb.push("bb1(i64 %i):\n")
-        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
-        tb.push("    br %c, bb2(), bb3()\n")
-        tb.push("bb2():\n")
-        tb.push("    %sp = ptr_add.ptr<as0> %p1, %i\n")
-        tb.push("    %b = load.volatile.i8 %sp, align 1\n")
-        tb.push("    %dp = ptr_add.ptr<as0> %p0, %i\n")
-        tb.push("    store.volatile %dp, %b, align 1\n")
-        tb.push("    %one = const.i64 1\n")
-        tb.push("    %ni = add.wrap.i64 %i, %one\n")
-        tb.push("    jmp bb1(%ni)\n")
-        tb.push("bb3():\n")
-        tb.push("    ret\n}\n")
-    }
-    if need_vset {
-        tb.push(f"\nlocal fn @__carve_volatile_memset(ptr<as0>, i64, i64) -> () cc({cc_name}) {{\n")
-        tb.push("bb0(ptr<as0> %p0, i64 %p1, i64 %p2):\n")
-        tb.push("    %bv = trunc.i8 %p1\n")
-        tb.push("    %z0 = const.i64 0\n")
-        tb.push("    jmp bb1(%z0)\n")
-        tb.push("bb1(i64 %i):\n")
-        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
-        tb.push("    br %c, bb2(), bb3()\n")
-        tb.push("bb2():\n")
-        tb.push("    %dp = ptr_add.ptr<as0> %p0, %i\n")
-        tb.push("    store.volatile %dp, %bv, align 1\n")
-        tb.push("    %one = const.i64 1\n")
-        tb.push("    %ni = add.wrap.i64 %i, %one\n")
-        tb.push("    jmp bb1(%ni)\n")
-        tb.push("bb3():\n")
-        tb.push("    ret\n}\n")
-    }
+    (reachable, rpo)
 }
 
 /// Computes which SSA values are consumed as materialized `i64` values (so same-block
@@ -410,14 +105,8 @@ pure fn emit_mem_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
 pure fn compute_needs_i64(f ir.IrFunc, reachable List[Bool]) List[Bool] {
     let nb = len(f.blocks)
     let n_insts = len(f.insts)
-    var def_bb List[Int] = []
-    var needs_i64 List[Bool] = []
-    var di = 0
-    while di < n_insts {
-        def_bb.push(-1)
-        needs_i64.push(false)
-        di += 1
-    }
+    var def_bb = List.filled(n_insts, -1)
+    var needs_i64 = List.filled(n_insts, false)
     var bi = 0
     while bi < nb {
         if reachable[bi] {
@@ -428,8 +117,7 @@ pure fn compute_needs_i64(f ir.IrFunc, reachable List[Bool]) List[Bool] {
                 let id = blk.insts[k]
                 if id >= 0 && id < n_insts {
                     def_bb[id] = bi
-                    let op_k = f.insts[id].op
-                    if op_k.is_terminator() { done = true }
+                    if f.insts[id].op.is_terminator() { done = true }
                 }
                 k += 1
             }
@@ -448,10 +136,29 @@ pure fn compute_needs_i64(f ir.IrFunc, reachable List[Bool]) List[Bool] {
                     if ins.a0 >= 0 && ins.a0 < n_insts && def_bb[ins.a0] != bi {
                         needs_i64[ins.a0] = true
                     }
-                } else if ins.op != ir.IrOp.Jump && ins.op != ir.IrOp.Nop && ins.op != ir.IrOp.Alloca
-                    && ins.op != ir.IrOp.Param && ins.op != ir.IrOp.ConstInt && ins.op != ir.IrOp.ConstFloat
-                    && ins.op != ir.IrOp.SymAddr && ins.op != ir.IrOp.Trap && ins.op != ir.IrOp.Unreachable
-                {
+                    // Branch block args on true/false edges also require materialized values
+                    if ins.op == ir.IrOp.Branch {
+                        var ti = 0
+                        while ti < len(ins.args) {
+                            if ins.args[ti] >= 0 && ins.args[ti] < n_insts { needs_i64[ins.args[ti]] = true }
+                            ti += 1
+                        }
+                        var fi = 0
+                        while fi < len(ins.sw_vals) {
+                            if ins.sw_vals[fi] >= 0 && ins.sw_vals[fi] < n_insts { needs_i64[ins.sw_vals[fi]] = true }
+                            fi += 1
+                        }
+                    }
+                } else if ins.op == ir.IrOp.Jump {
+                    var ji = 0
+                    while ji < len(ins.args) {
+                        if ins.args[ji] >= 0 && ins.args[ji] < n_insts { needs_i64[ins.args[ji]] = true }
+                        ji += 1
+                    }
+                } else if !ins.op.match(
+                    ir.IrOp.Nop | ir.IrOp.Alloca | ir.IrOp.Param | ir.IrOp.ConstInt | ir.IrOp.ConstFloat
+                    | ir.IrOp.SymAddr | ir.IrOp.Trap | ir.IrOp.Unreachable | ir.IrOp.BlockParam
+                ) {
                     if ins.a0 >= 0 && ins.a0 < n_insts && ins.op != ir.IrOp.Invoke && ins.op != ir.IrOp.InvokeIndirect {
                         needs_i64[ins.a0] = true
                     }
@@ -629,14 +336,40 @@ pure fn find_direct_ptr_allocas(f ir.IrFunc, ptr_size Int) collections.Set[Int] 
                 changed = true
             }
             match ins.op {
-                ir.IrOp.Nop | ir.IrOp.Jump | ir.IrOp.BlockParam | ir.IrOp.V128Load => {}
+                ir.IrOp.Nop | ir.IrOp.BlockParam | ir.IrOp.V128Load => {}
+                ir.IrOp.Jump => {
+                    for _, av in ins.args {
+                        if av >= 0 && direct.contains(av) {
+                            direct.remove(av)
+                            changed = true
+                        }
+                    }
+                }
                 ir.IrOp.V128Store => {
                     if ins.a1 >= 0 && direct.contains(ins.a1) {
                         direct.remove(ins.a1)
                         changed = true
                     }
                 }
-                ir.IrOp.Branch | ir.IrOp.Switch => {
+                ir.IrOp.Branch => {
+                    if ins.a0 >= 0 && direct.contains(ins.a0) {
+                        direct.remove(ins.a0)
+                        changed = true
+                    }
+                    for _, av in ins.args {
+                        if av >= 0 && direct.contains(av) {
+                            direct.remove(av)
+                            changed = true
+                        }
+                    }
+                    for _, fv in ins.sw_vals {
+                        if fv >= 0 && direct.contains(fv) {
+                            direct.remove(fv)
+                            changed = true
+                        }
+                    }
+                }
+                ir.IrOp.Switch => {
                     if ins.a0 >= 0 && direct.contains(ins.a0) {
                         direct.remove(ins.a0)
                         changed = true
@@ -761,7 +494,7 @@ pure fn find_direct_ptr_allocas(f ir.IrFunc, ptr_size Int) collections.Set[Int] 
 
 /// Finds `IrOp.Alloca` stack slots that provably NEVER escape `f` (used strictly as `direct_ptr` base
 /// addresses of `Load`/`Store`/`PtrAdd`/`PtrAddImm`/unrolled `Memcpy`/`Memset`/`V128Load`/`V128Store`,
-/// never stored as values, passed to calls, returned, or cast to integer) so KIR/KBC can emit
+/// never stored as values, passed to calls, returned, or cast to integer) so `.kbc` v1 can emit
 /// `stack_slot.noescape` (`K_FLAG_NOESCAPE`) soundly across all architectures.
 @deny(wildcard_match)
 pure fn find_non_escaping_allocas(f ir.IrFunc, direct_ptr collections.Set[Int]) collections.Set[Int] {
@@ -817,9 +550,14 @@ pure fn find_non_escaping_allocas(f ir.IrFunc, direct_ptr collections.Set[Int]) 
                 if ins.a1 >= 0 && ins.a1 < n && root_alloca[ins.a1] >= 0 { escaped.insert(root_alloca[ins.a1]) }
             }
             ir.IrOp.Nop | ir.IrOp.Alloca | ir.IrOp.Param | ir.IrOp.ConstInt | ir.IrOp.ConstFloat
-                | ir.IrOp.SymAddr | ir.IrOp.Jump | ir.IrOp.Trap | ir.IrOp.Unreachable
+                | ir.IrOp.SymAddr | ir.IrOp.Trap | ir.IrOp.Unreachable
                 | ir.IrOp.LandingPad | ir.IrOp.LandingPadSel | ir.IrOp.AtomicFence
                 | ir.IrOp.BlockParam => {}
+            ir.IrOp.Jump => {
+                for _, av in ins.args {
+                    if av >= 0 && av < n && root_alloca[av] >= 0 { escaped.insert(root_alloca[av]) }
+                }
+            }
             ir.IrOp.Add | ir.IrOp.Sub | ir.IrOp.Mul | ir.IrOp.SDiv | ir.IrOp.UDiv | ir.IrOp.SRem
                 | ir.IrOp.URem | ir.IrOp.Neg | ir.IrOp.BitAnd | ir.IrOp.BitOr | ir.IrOp.BitXor
                 | ir.IrOp.Shl | ir.IrOp.AShr | ir.IrOp.LShr | ir.IrOp.BitNot | ir.IrOp.LogicNot
@@ -855,6 +593,13 @@ pure fn find_non_escaping_allocas(f ir.IrFunc, direct_ptr collections.Set[Int]) 
                 for _, av in ins.args {
                     if av >= 0 && av < n && root_alloca[av] >= 0 {
                         escaped.insert(root_alloca[av])
+                    }
+                }
+                if ins.op == ir.IrOp.Branch {
+                    for _, fv in ins.sw_vals {
+                        if fv >= 0 && fv < n && root_alloca[fv] >= 0 {
+                            escaped.insert(root_alloca[fv])
+                        }
                     }
                 }
             }

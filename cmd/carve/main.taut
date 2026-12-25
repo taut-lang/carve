@@ -57,6 +57,10 @@ fn print_help() {
     io.println("  --target <triple>     darwin-arm64|linux-amd64|linux-arm64|windows-amd64|linux-riscv64|wasm32|arm32")
     io.println("  --verify              Run strict Kova KIR UB/Hoare verification")
     io.println("  --verify-c            Pre-optimization pure-C QF_BV UB & contract verifier (--fn, --contract, --json)")
+    io.println("  --verify-timeout <ms> Soft total verification budget in ms for --verify-c (0 = unlimited)")
+    io.println("  --verify-slow-ms <ms> Per-fn slow-verify watchdog threshold in ms (default 1500)")
+    io.println("  --verify-rlimit <N>   Pass deterministic `(set-option :rlimit N)` to Z3 (0 = disabled)")
+    io.println("  --no-verify-watchdog  Disable --verify-c slow-verify advisory & progress heartbeat output")
     io.println("  -I -isystem -iquote -D -U -include -nostdinc -nostdinc++ -M -MM -MD -MMD -MF -MT")
 }
 
@@ -405,30 +409,17 @@ fn compile_single_unit(
     let needs_obj_link = ir_mod.has_tls || ir_mod.has_weak || ir_mod.has_custom_section
         || ir_mod.uses_cxx_eh || ir_mod.uses_rtti_abi || len(ir_mod.ext_data_syms) > 0
         || ir_mod_needs_cxx_runtime_link(ir_mod)
-    let want_strict_kbc = opts.stop_stage == options.PipelineStop.EmitKbc || !opts.emit_kbc_path.is_empty()
     let want_kir_text = opts.stop_stage == options.PipelineStop.EmitKir || !opts.emit_kir_path.is_empty()
-        || opts.debug_info || opts.pic || opts.verify_mode
-    var kbc_bytes = Bytes.new(0)
-    var has_kbc = false
-    if want_strict_kbc {
-        kbc_bytes = match kova.try_emit_kbc_module(ir_mod) {
-            Ok(kb) => kb
-            Err(msg) => { return Err(f"carve: binary KBC emission failed: {msg}\n") }
-        }
-        has_kbc = true
-    } else if allow_kbc_direct && !want_kir_text && (!is_multi_tu || kova.kbc_can_emit_multi_tu(ir_mod)) {
-        match kova.try_emit_kbc_module(ir_mod) {
-            Ok(kb) => {
-                kbc_bytes = kb
-                has_kbc = true
-            }
-            Err(_) => {}
-        }
+        || !allow_kbc_direct
+    let kbc_bytes = match kova.try_emit_kbc_module(ir_mod) {
+        Ok(kb) => kb
+        Err(msg) => { return Err(f"carve: binary KBC emission failed: {msg}\n") }
     }
-    let kir_text = if want_kir_text || !has_kbc {
-        match kova.try_emit_kir_module(ir_mod) {
+    let has_kbc = true
+    let kir_text = if want_kir_text {
+        match kova.disassemble_kbc_to_kir(kbc_bytes) {
             Ok(k) => k
-            Err(msg) => { return Err(f"carve: internal KIR emission failed: {msg}\n") }
+            Err(msg) => { return Err(f"carve: internal KBC -> KIR disassembly failed: {msg}\n") }
         }
     } else {
         ""
@@ -1092,14 +1083,24 @@ pub fn main() Int {
         while mi < len(compiled) {
             var c = compiled[mi]
             c.ir_mod = mods[mi]
-            c.has_kbc = false
-            c.kbc_bytes = Bytes.new(0)
-            c.kir_text = match kova.try_emit_kir_module(mods[mi]) {
-                Ok(k) => k
+            c.kbc_bytes = match kova.try_emit_kbc_module(mods[mi]) {
+                Ok(kb) => kb
                 Err(msg) => {
-                    io.eprintln(f"carve: internal KIR emission failed: {msg}")
+                    io.eprintln(f"carve: binary KBC emission failed: {msg}")
                     return 1
                 }
+            }
+            c.has_kbc = true
+            c.kir_text = if !allow_kbc_direct {
+                match kova.disassemble_kbc_to_kir(c.kbc_bytes) {
+                    Ok(k) => k
+                    Err(msg) => {
+                        io.eprintln(f"carve: internal KBC -> KIR disassembly failed: {msg}")
+                        return 1
+                    }
+                }
+            } else {
+                ""
             }
             compiled[mi] = c
             mi += 1

@@ -1,0 +1,1032 @@
+// backend/kova/kbc_wire.taut — Full-Feature `.kbc` v1 Binary Function & Module Wire Serializer
+//
+// Encodes Carve's lowered SSA functions, static data blobs, and optional `.kbc` v1 trailers
+// (`EXT_META`, `DATA_SYM_FLAGS`, `EH_PERSONALITY`, `WAVE7_META`, `EH_CLAUSES`, `CABI`)
+// directly onto `taut_kit.kova_sdk.KbcStreamBuf`, validated fail-closed via `KbcHeaderInfo.validate`.
+
+import std.ffi
+import taut_kit.kova_sdk as ksdk
+import ir
+
+/// Operand-remapping encoding mode for `KbcFnBuf.encode_bytes` (zero wildcards).
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+enum KbcOpMode {
+    Raw       = 0
+    A0Vid     = 1
+    A0A1Vid   = 2
+    PoolA0A1  = 3
+    Jmp       = 4
+    Br        = 5
+    CallInd   = 6
+    Switch    = 7
+    AtomicCas = 8
+    Invoke    = 9
+    InvokeInd = 10
+}
+
+record KbcRawInst {
+    vid   Int
+    op    Int
+    flags Int
+    ty    Int
+    extra Int
+    a0    Int
+    a1    Int
+    mode  KbcOpMode
+}
+
+record KbcBrDesc {
+    tbb    Int
+    tstart Int
+    tcnt   Int
+    fbb    Int
+    fstart Int
+    fcnt   Int
+}
+
+record KbcSwDesc {
+    def_bb Int
+    start  Int
+    cnt    Int
+}
+
+record KbcInvDesc {
+    arg_start Int
+    arg_cnt   Int
+    norm_bb   Int
+    unw_bb    Int
+}
+
+record KbcBlobEntry {
+    name         Text
+    kind         ksdk.KbcDataKind
+    align        Int
+    bytes        Bytes
+    bss_size     Int
+    sym_flags    Int
+    section_name Text
+    relocs       List[ksdk.KbcDataReloc]
+}
+
+/// Full-feature `.kbc` v1 binary SSA function buffer backed by `taut_kit.kova_sdk.KbcStreamBuf`.
+record KbcFnBuf {
+    fn_name           Text
+    cc                Int
+    is_extern         Bool
+    sym_flags         Int
+    fixed_param_count Int
+    param_tys         List[Int]
+    param_attrs       List[Int]
+    ret_tys           List[Int]
+    personality_sym   Text
+    section_name      Text
+    eh_type_syms      List[Text]
+    eh_clause_pool    List[Int]
+    consts            List[UInt64]
+    pool_vids         List[Int]
+    br_descs          List[KbcBrDesc]
+    sw_descs          List[KbcSwDesc]
+    sw_vals           List[Int]
+    sw_bbs            List[Int]
+    inv_descs         List[KbcInvDesc]
+    blk_param_tys     List[List[Int]]
+    blk_param_flags   List[List[Int]]
+    blk_param_vids    List[List[Int]]
+    blk_insts         List[List[KbcRawInst]]
+    cur_bb            Int
+    next_vid          Int
+}
+
+pure fn kbc_pack_u16_checked(lo Int, hi Int, ctx Text) Result[Int, Text] {
+    if lo < 0 || lo > 65535 || hi < 0 || hi > 65535 {
+        return Err(f"kbc_emit: u16 operand overflow in {ctx} (lo={lo}, hi={hi})")
+    }
+    Ok(ksdk.kbc_pack_u16_pair(lo, hi))
+}
+
+pure fn kbc_remap_vid(vid_to_flat List[Int], v Int, self_vid Int, ctx Text) Result[Int, Text] {
+    if v == self_vid {
+        return Err(f"kbc_emit: self-referential SSA vreg v{v} in {ctx}")
+    }
+    if v < 0 || v >= len(vid_to_flat) || vid_to_flat[v] < 0 {
+        return Err(f"kbc_emit: undefined or void SSA vreg v{v} in {ctx}")
+    }
+    Ok(vid_to_flat[v])
+}
+
+impl KbcFnBuf {
+    pure fn new(name Text, param_tys List[Int], param_noalias List[Bool], ret_tys List[Int]) KbcFnBuf {
+        var b = KbcFnBuf {
+            fn_name = name,
+            cc = ksdk.K_CC_C,
+            is_extern = false,
+            sym_flags = ksdk.K_SYM_NONE,
+            fixed_param_count = -1,
+            param_tys,
+            param_attrs = [],
+            ret_tys,
+            personality_sym = "",
+            section_name = "",
+            eh_type_syms = [],
+            eh_clause_pool = [],
+            consts = [],
+            pool_vids = [],
+            br_descs = [],
+            sw_descs = [],
+            sw_vals = [],
+            sw_bbs = [],
+            inv_descs = [],
+            blk_param_tys = [[]],
+            blk_param_flags = [[]],
+            blk_param_vids = [[]],
+            blk_insts = [[]],
+            cur_bb = 0,
+            next_vid = 0,
+        }
+        var pi = 0
+        while pi < len(param_tys) {
+            let vid = b.next_vid
+            b.next_vid += 1
+            let pty = param_tys[pi]
+            let pfl = if pi < len(param_noalias) && param_noalias[pi] && pty == ksdk.K_TY_PTR {
+                ksdk.K_FLAG_NOALIAS
+            } else {
+                ksdk.K_FLAG_NONE
+            }
+            b.blk_param_tys[0].push(pty)
+            b.blk_param_flags[0].push(pfl)
+            b.blk_param_vids[0].push(vid)
+            pi += 1
+        }
+        b
+    }
+
+    pure fn new_extern(
+        name Text,
+        param_tys List[Int],
+        ret_tys List[Int],
+        cc Int,
+        sym_flags Int,
+        fixed_param_count Int,
+        param_attrs List[Int],
+    ) KbcFnBuf {
+        KbcFnBuf {
+            fn_name = name,
+            cc,
+            is_extern = true,
+            sym_flags,
+            fixed_param_count,
+            param_tys,
+            param_attrs,
+            ret_tys,
+            personality_sym = "",
+            section_name = "",
+            eh_type_syms = [],
+            eh_clause_pool = [],
+            consts = [],
+            pool_vids = [],
+            br_descs = [],
+            sw_descs = [],
+            sw_vals = [],
+            sw_bbs = [],
+            inv_descs = [],
+            blk_param_tys = [],
+            blk_param_flags = [],
+            blk_param_vids = [],
+            blk_insts = [],
+            cur_bb = 0,
+            next_vid = 0,
+        }
+    }
+
+    pure fn alloc_vreg(inout self) Int {
+        let vid = self.next_vid
+        self.next_vid += 1
+        vid
+    }
+
+    pure fn param_vid(self, idx Int) Int {
+        if len(self.blk_param_vids) > 0 && idx >= 0 && idx < len(self.blk_param_vids[0]) {
+            self.blk_param_vids[0][idx]
+        } else {
+            -1
+        }
+    }
+
+    pure fn new_block(inout self) Int {
+        let bid = len(self.blk_insts)
+        self.blk_param_tys.push([])
+        self.blk_param_flags.push([])
+        self.blk_param_vids.push([])
+        self.blk_insts.push([])
+        bid
+    }
+
+    pure fn add_block_param(inout self, bid Int, ty Int) Int {
+        let vid = self.alloc_vreg()
+        if bid >= 0 && bid < len(self.blk_param_vids) {
+            self.blk_param_tys[bid].push(ty)
+            self.blk_param_flags[bid].push(ksdk.K_FLAG_NONE)
+            self.blk_param_vids[bid].push(vid)
+        }
+        vid
+    }
+
+    pure fn switch_to(inout self, bid Int) {
+        self.cur_bb = bid
+    }
+
+    pure fn add_const(inout self, v UInt64) Int {
+        let idx = len(self.consts)
+        self.consts.push(v)
+        idx
+    }
+
+    pure fn push_pool(inout self, vids List[Int]) Int {
+        let st = len(self.pool_vids)
+        for _, v in vids {
+            self.pool_vids.push(v)
+        }
+        st
+    }
+
+    pure fn add_eh_type_sym(inout self, sym Text) Int {
+        var i = 0
+        while i < len(self.eh_type_syms) {
+            if self.eh_type_syms[i] == sym {
+                return i + 1
+            }
+            i += 1
+        }
+        self.eh_type_syms.push(sym)
+        len(self.eh_type_syms)
+    }
+
+    pure fn emit_with_vid(
+        inout self,
+        vid Int,
+        op Int,
+        flags Int,
+        ty Int,
+        extra Int,
+        a0 Int,
+        a1 Int,
+        mode KbcOpMode,
+    ) {
+        if self.cur_bb >= 0 && self.cur_bb < len(self.blk_insts) {
+            self.blk_insts[self.cur_bb].push(KbcRawInst { vid, op, flags, ty, extra, a0, a1, mode })
+        }
+    }
+
+    pure fn emit(
+        inout self,
+        op Int,
+        flags Int,
+        ty Int,
+        extra Int,
+        a0 Int,
+        a1 Int,
+        mode KbcOpMode,
+    ) Int {
+        let vid = self.alloc_vreg()
+        self.emit_with_vid(vid, op, flags, ty, extra, a0, a1, mode)
+        vid
+    }
+
+    pure fn const_int(inout self, ty Int, bits UInt64) Int {
+        let ci = self.add_const(bits)
+        self.emit(ksdk.K_OP_CONST_INT, ksdk.K_FLAG_NONE, ty, 0, ci, 0, KbcOpMode.Raw)
+    }
+
+    pure fn const_float(inout self, ty Int, bits UInt64) Int {
+        let ci = self.add_const(bits)
+        self.emit(ksdk.K_OP_CONST_FLT, ksdk.K_FLAG_NONE, ty, 0, ci, 0, KbcOpMode.Raw)
+    }
+
+    pure fn const_i64(inout self, v Int) Int {
+        self.const_int(ksdk.K_TY_I64, v.wrapping_as(UInt64))
+    }
+
+    pure fn emit_unop(inout self, op Int, ty Int, val_vid Int) Int {
+        self.emit(op, ksdk.K_FLAG_NONE, ty, 0, val_vid, 0, KbcOpMode.A0Vid)
+    }
+
+    pure fn emit_unop_with_vid(inout self, vid Int, op Int, ty Int, val_vid Int) {
+        self.emit_with_vid(vid, op, ksdk.K_FLAG_NONE, ty, 0, val_vid, 0, KbcOpMode.A0Vid)
+    }
+
+    pure fn emit_binop(inout self, op Int, ty Int, lhs_vid Int, rhs_vid Int) Int {
+        self.emit(op, ksdk.K_FLAG_NONE, ty, 0, lhs_vid, rhs_vid, KbcOpMode.A0A1Vid)
+    }
+
+    pure fn emit_binop_flags(inout self, op Int, flags Int, ty Int, lhs_vid Int, rhs_vid Int) Int {
+        self.emit(op, flags, ty, 0, lhs_vid, rhs_vid, KbcOpMode.A0A1Vid)
+    }
+
+    pure fn emit_icmp(inout self, pred Int, lhs_vid Int, rhs_vid Int) Int {
+        self.emit(ksdk.K_OP_ICMP, ksdk.K_FLAG_NONE, ksdk.K_TY_I1, pred, lhs_vid, rhs_vid, KbcOpMode.A0A1Vid)
+    }
+
+    pure fn emit_fcmp(inout self, pred Int, lhs_vid Int, rhs_vid Int) Int {
+        self.emit(ksdk.K_OP_FCMP, ksdk.K_FLAG_NONE, ksdk.K_TY_I1, pred, lhs_vid, rhs_vid, KbcOpMode.A0A1Vid)
+    }
+
+    pure fn load_ty(inout self, ptr_vid Int, ty Int, align Int) Int {
+        self.emit(ksdk.K_OP_LOAD, ksdk.K_FLAG_NONE, ty, align, ptr_vid, 0, KbcOpMode.A0Vid)
+    }
+
+    pure fn load_ty_flags(inout self, ptr_vid Int, ty Int, align Int, flags Int) Int {
+        self.emit(ksdk.K_OP_LOAD, flags, ty, align, ptr_vid, 0, KbcOpMode.A0Vid)
+    }
+
+    pure fn store_ty_flags(inout self, ptr_vid Int, val_vid Int, align Int, flags Int) {
+        discard self.emit(ksdk.K_OP_STORE, flags, ksdk.K_TY_VOID, align, ptr_vid, val_vid, KbcOpMode.A0A1Vid)
+    }
+
+    pure fn ptr_add_off(inout self, base_vid Int, off_bytes Int) Int {
+        if off_bytes == 0 { return base_vid }
+        let ov = self.const_i64(off_bytes)
+        self.emit(ksdk.K_OP_PTR_ADD, ksdk.K_FLAG_NONE, ksdk.K_TY_PTR, 0, base_vid, ov, KbcOpMode.A0A1Vid)
+    }
+
+    pure fn emit_sym_addr_data(inout self, blob_idx Int) Int {
+        self.emit(ksdk.K_OP_SYM_ADDR, ksdk.K_FLAG_NONE, ksdk.K_TY_PTR, blob_idx, 0, 0, KbcOpMode.Raw)
+    }
+
+    pure fn emit_sym_addr_fn(inout self, fn_idx Int) Int {
+        self.emit(ksdk.K_OP_SYM_ADDR, ksdk.K_FLAG_NONE, ksdk.K_TY_PTR, fn_idx, 1, 0, KbcOpMode.Raw)
+    }
+
+    pure fn emit_intrin(inout self, intrin_id Int, ret_ty Int, args List[Int]) Int {
+        let st = self.push_pool(args)
+        self.emit(ksdk.K_OP_INTRIN, ksdk.K_FLAG_NONE, ret_ty, intrin_id, st, len(args), KbcOpMode.PoolA0A1)
+    }
+
+    pure fn emit_call(inout self, callee_idx Int, ret_ty Int, args List[Int]) Int {
+        let st = self.push_pool(args)
+        self.emit(ksdk.K_OP_CALL, ksdk.K_FLAG_NONE, ret_ty, callee_idx, st, len(args), KbcOpMode.PoolA0A1)
+    }
+
+    pure fn emit_call_ind_flags(inout self, fn_ptr_vid Int, flags Int, ret_ty Int, args List[Int]) Int {
+        let st = self.push_pool(args)
+        self.emit(ksdk.K_OP_CALL_INDIRECT, flags, ret_ty, len(args), fn_ptr_vid, st, KbcOpMode.CallInd)
+    }
+
+    pure fn emit_call_ind_cabi(inout self, fn_ptr_vid Int, sig_id Int, ret_ty Int, args List[Int]) Int {
+        let st = self.push_pool(args)
+        self.pool_vids.push(sig_id)
+        self.emit(
+            ksdk.K_OP_CALL_INDIRECT,
+            ksdk.K_FLAG_CALL_CABI,
+            ret_ty,
+            len(args),
+            fn_ptr_vid,
+            st,
+            KbcOpMode.CallInd,
+        )
+    }
+
+    pure fn emit_invoke_with_vid(
+        inout self,
+        vid Int,
+        callee_idx Int,
+        ret_ty Int,
+        args List[Int],
+        norm_bb Int,
+        unw_bb Int,
+    ) {
+        let st = self.push_pool(args)
+        let di = len(self.inv_descs)
+        self.inv_descs.push(KbcInvDesc { arg_start = st, arg_cnt = len(args), norm_bb, unw_bb })
+        self.emit_with_vid(vid, ksdk.K_OP_INVOKE, ksdk.K_FLAG_NONE, ret_ty, callee_idx, di, len(args), KbcOpMode.Invoke)
+    }
+
+    pure fn emit_invoke_ind_with_vid(
+        inout self,
+        vid Int,
+        fn_ptr_vid Int,
+        ret_ty Int,
+        args List[Int],
+        norm_bb Int,
+        unw_bb Int,
+    ) {
+        let st = self.push_pool(args)
+        let di = len(self.inv_descs)
+        self.inv_descs.push(KbcInvDesc { arg_start = st, arg_cnt = len(args), norm_bb, unw_bb })
+        self.emit_with_vid(
+            vid,
+            ksdk.K_OP_INVOKE_INDIRECT,
+            ksdk.K_FLAG_NONE,
+            ret_ty,
+            len(args),
+            fn_ptr_vid,
+            di,
+            KbcOpMode.InvokeInd,
+        )
+    }
+
+    pure fn emit_landingpad(inout self, is_cleanup Bool, catch_syms List[Text]) Int {
+        let lflags = if is_cleanup { ksdk.K_LPAD_CLEANUP } else { ksdk.K_LPAD_CATCH_ALL }
+        let c_start = len(self.eh_clause_pool)
+        var c_cnt = 0
+        for _, cs in catch_syms {
+            if cs == "null" {
+                self.eh_clause_pool.push(0)
+            } else {
+                let tid = self.add_eh_type_sym(cs)
+                self.eh_clause_pool.push(tid)
+            }
+            c_cnt += 1
+        }
+        let a0_c = if c_cnt > 0 { c_start } else { 0 }
+        self.emit(ksdk.K_OP_LANDINGPAD, lflags, ksdk.K_TY_PTR, 0, a0_c, c_cnt, KbcOpMode.Raw)
+    }
+
+    pure fn emit_landingpad_sel(inout self) Int {
+        self.emit(ksdk.K_OP_LANDINGPAD, ksdk.K_FLAG_NONE, ksdk.K_TY_I64, 1, 0, 0, KbcOpMode.Raw)
+    }
+
+    pure fn emit_resume(inout self, exc_ptr_vid Int) {
+        discard self.emit(ksdk.K_OP_RESUME, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, 0, exc_ptr_vid, 0, KbcOpMode.A0Vid)
+    }
+
+    pure fn emit_jmp(inout self, target_bb Int) {
+        discard self.emit(ksdk.K_OP_JMP, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, target_bb, 0, 0, KbcOpMode.Jmp)
+    }
+
+    pure fn emit_jmp_args(inout self, target_bb Int, args List[Int]) {
+        let st = self.push_pool(args)
+        discard self.emit(ksdk.K_OP_JMP, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, target_bb, st, len(args), KbcOpMode.Jmp)
+    }
+
+    pure fn emit_br_args(inout self, cond_vid Int, tbb Int, targs List[Int], fbb Int, fargs List[Int]) {
+        let ts = self.push_pool(targs)
+        let fs = self.push_pool(fargs)
+        let di = len(self.br_descs)
+        self.br_descs.push(KbcBrDesc {
+                tbb,
+                tstart = ts,
+                tcnt = len(targs),
+                fbb,
+                fstart = fs,
+                fcnt = len(fargs),
+        })
+        discard self.emit(ksdk.K_OP_BR, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, 0, cond_vid, di, KbcOpMode.Br)
+    }
+
+    pure fn emit_br(inout self, cond_vid Int, tbb Int, fbb Int) {
+        self.emit_br_args(cond_vid, tbb, [], fbb, [])
+    }
+
+    pure fn emit_switch(inout self, scrut_vid Int, def_bb Int, case_vals List[Int], case_bbs List[Int]) {
+        let st = len(self.sw_vals)
+        var i = 0
+        while i < len(case_vals) && i < len(case_bbs) {
+            self.sw_vals.push(case_vals[i])
+            self.sw_bbs.push(case_bbs[i])
+            i += 1
+        }
+        let nc = len(self.sw_vals) - st
+        let di = len(self.sw_descs)
+        self.sw_descs.push(KbcSwDesc { def_bb, start = st, cnt = nc })
+        discard self.emit(ksdk.K_OP_SWITCH, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, nc, scrut_vid, di, KbcOpMode.Switch)
+    }
+
+    pure fn emit_ret_vals(inout self, vals List[Int]) {
+        let st = self.push_pool(vals)
+        discard self.emit(ksdk.K_OP_RET, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, 0, st, len(vals), KbcOpMode.PoolA0A1)
+    }
+
+    pure fn emit_ret1(inout self, val_vid Int) {
+        self.emit_ret_vals([val_vid])
+    }
+
+    pure fn emit_ret_void(inout self) {
+        discard self.emit(ksdk.K_OP_RET, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, 0, 0, 0, KbcOpMode.PoolA0A1)
+    }
+
+    pure fn emit_atomic_cas(inout self, kord Int, kty Int, ptr_vid Int, exp_vid Int, des_vid Int) Int {
+        let st = self.push_pool([exp_vid, des_vid])
+        self.emit(ksdk.K_OP_ATOMIC_CAS, ksdk.K_FLAG_NONE, kty, kord, ptr_vid, st, KbcOpMode.AtomicCas)
+    }
+
+    pure fn emit_int_to_ptr(inout self, iv Int) Int {
+        self.emit(ksdk.K_OP_BITCAST, ksdk.K_FLAG_NONE, ksdk.K_TY_PTR, 0, iv, 0, KbcOpMode.A0Vid)
+    }
+
+    pure fn emit_ptr_to_int(inout self, pv Int) Int {
+        self.emit(ksdk.K_OP_BITCAST, ksdk.K_FLAG_NONE, ksdk.K_TY_I64, 0, pv, 0, KbcOpMode.A0Vid)
+    }
+
+    /// Serializes this function cleanly into canonical `.kbc` v1 binary bytes via `ksdk.KbcStreamBuf`.
+    @deny(wildcard_match)
+    pure fn encode_bytes(inout self) Result[Bytes, Text] {
+        if self.cc < 0 || self.cc > 65535 {
+            return Err(f"kbc_emit: calling convention {self.cc} out of range in `@{self.fn_name}`")
+        }
+        let cc_word = (self.cc & 65535) | (if self.is_extern { 65536 } else { 0 })
+        if self.is_extern {
+            var ext_s = ksdk.KbcStreamBuf.new(64)
+            ext_s.push_text_lp(self.fn_name)
+            ext_s.push_u32_le(cc_word)
+            ext_s.push_u32_le(len(self.param_tys))
+            for _, pt in self.param_tys { ext_s.push_u16_le(pt) }
+            ext_s.push_u32_le(len(self.ret_tys))
+            for _, rt in self.ret_tys { ext_s.push_u16_le(rt) }
+            ext_s.push_u32_le(0)
+            ext_s.push_u32_le(0)
+            ext_s.push_u32_le(0)
+            ext_s.push_u32_le(0)
+            return Ok(ext_s.finish())
+        }
+
+        let nb = len(self.blk_insts)
+        if nb <= 0 || nb > 65535 {
+            return Err(f"kbc_emit: function `@{self.fn_name}` block count {nb} out of range 1..=65535")
+        }
+        var vid_to_flat = List.filled(self.next_vid + 1, -1)
+        var blk_starts List[Int] = []
+        var blk_counts List[Int] = []
+        var blk_pcounts List[Int] = []
+        var flat_total = 0
+        var b = 0
+        while b < nb {
+            blk_starts.push(flat_total)
+            let pvs = self.blk_param_vids[b]
+            let ptys = self.blk_param_tys[b]
+            let pc = len(pvs)
+            var pi = 0
+            while pi < pc {
+                let pv = pvs[pi]
+                if pv >= 0 && pv < len(vid_to_flat) && ptys[pi] != ksdk.K_TY_VOID {
+                    vid_to_flat[pv] = flat_total
+                }
+                flat_total += 1
+                pi += 1
+            }
+            blk_pcounts.push(pc)
+            let binsts = self.blk_insts[b]
+            let ic = len(binsts)
+            if ic == 0 {
+                return Err(f"kbc_emit: function `@{self.fn_name}` block bb{b} is empty")
+            }
+            var ii = 0
+            while ii < ic {
+                let ins = binsts[ii]
+                if ins.ty != ksdk.K_TY_VOID && ins.vid >= 0 && ins.vid < len(vid_to_flat) {
+                    vid_to_flat[ins.vid] = flat_total
+                }
+                flat_total += 1
+                ii += 1
+            }
+            blk_counts.push(pc + ic)
+            b += 1
+        }
+
+        var flat_pool List[Int] = []
+        let inst_cap = if flat_total > 0 && flat_total <= 67108864 { flat_total * 16 + 16 } else { 16 }
+        var inst_s = ksdk.KbcStreamBuf.new(inst_cap)
+        b = 0
+        while b < nb {
+            let ptys = self.blk_param_tys[b]
+            let pflags = self.blk_param_flags[b]
+            var pi = 0
+            while pi < len(ptys) {
+                let ctx_p = f"`@{self.fn_name}`:bb{b}:param{pi}"
+                let w0 = kbc_pack_u16_checked(ksdk.K_OP_PARAM, pflags[pi], ctx_p)?
+                let w1 = kbc_pack_u16_checked(ptys[pi], 0, ctx_p)?
+                inst_s.push_inst_words(w0, w1, pi, b)
+                pi += 1
+            }
+            let binsts = self.blk_insts[b]
+            var ii = 0
+            while ii < len(binsts) {
+                let ins = binsts[ii]
+                let sv = ins.vid
+                var fl = ins.flags
+                var ex = ins.extra
+                var a0 = ins.a0
+                var a1 = ins.a1
+                let ctx = f"`@{self.fn_name}`:bb{b}:op{ins.op}"
+                match ins.mode {
+                    KbcOpMode.Raw => {}
+                    KbcOpMode.A0Vid => {
+                        a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
+                    }
+                    KbcOpMode.A0A1Vid => {
+                        a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
+                        a1 = kbc_remap_vid(vid_to_flat, a1, sv, ctx)?
+                    }
+                    KbcOpMode.PoolA0A1 => {
+                        if a1 > 0 {
+                            if a0 < 0 || a0 + a1 > len(self.pool_vids) {
+                                return Err(f"kbc_emit: pool slice [{a0}..+{a1}] out of bounds in {ctx}")
+                            }
+                            let ps = len(flat_pool)
+                            var k = 0
+                            while k < a1 {
+                                flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[a0 + k], sv, ctx)?)
+                                k += 1
+                            }
+                            a0 = ps
+                        } else {
+                            a0 = 0
+                        }
+                    }
+                    KbcOpMode.Jmp => {
+                        if ex < 0 || ex >= nb {
+                            return Err(f"kbc_emit: jmp target bb{ex} out of bounds in {ctx}")
+                        }
+                        if a1 > 0 {
+                            if a0 < 0 || a0 + a1 > len(self.pool_vids) {
+                                return Err(f"kbc_emit: jmp arg slice [{a0}..+{a1}] out of bounds in {ctx}")
+                            }
+                            let ps = len(flat_pool)
+                            var k = 0
+                            while k < a1 {
+                                flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[a0 + k], sv, ctx)?)
+                                k += 1
+                            }
+                            a0 = ps
+                        } else {
+                            a0 = 0
+                        }
+                    }
+                    KbcOpMode.Br => {
+                        a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
+                        if a1 < 0 || a1 >= len(self.br_descs) {
+                            return Err(f"kbc_emit: invalid br desc {a1} in {ctx}")
+                        }
+                        let bd = self.br_descs[a1]
+                        if bd.tbb < 0 || bd.tbb >= nb || bd.fbb < 0 || bd.fbb >= nb {
+                            return Err(f"kbc_emit: br targets ({bd.tbb}, {bd.fbb}) out of bounds in {ctx}")
+                        }
+                        let ts_out = if bd.tcnt > 0 { len(flat_pool) } else { 0 }
+                        var tk = 0
+                        while tk < bd.tcnt {
+                            flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[bd.tstart + tk], sv, ctx)?)
+                            tk += 1
+                        }
+                        let fs_out = if bd.fcnt > 0 { len(flat_pool) } else { 0 }
+                        var fk = 0
+                        while fk < bd.fcnt {
+                            flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[bd.fstart + fk], sv, ctx)?)
+                            fk += 1
+                        }
+                        let dp = len(flat_pool)
+                        flat_pool.push(bd.tbb)
+                        flat_pool.push(ts_out)
+                        flat_pool.push(bd.tcnt)
+                        flat_pool.push(bd.fbb)
+                        flat_pool.push(fs_out)
+                        flat_pool.push(bd.fcnt)
+                        a1 = dp
+                    }
+                    KbcOpMode.CallInd => {
+                        a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
+                        let has_cabi = (fl & ksdk.K_FLAG_CALL_CABI) != 0
+                        let need_cnt = ex + (if has_cabi { 1 } else { 0 })
+                        if need_cnt > 0 {
+                            if a1 < 0 || a1 + need_cnt > len(self.pool_vids) {
+                                return Err(f"kbc_emit: call_indirect arg slice out of bounds in {ctx}")
+                            }
+                            let ps = len(flat_pool)
+                            var k = 0
+                            while k < ex {
+                                flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[a1 + k], sv, ctx)?)
+                                k += 1
+                            }
+                            if has_cabi {
+                                flat_pool.push(self.pool_vids[a1 + ex])
+                            }
+                            a1 = ps
+                        } else {
+                            a1 = 0
+                        }
+                    }
+                    KbcOpMode.Switch => {
+                        a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
+                        if a1 < 0 || a1 >= len(self.sw_descs) {
+                            return Err(f"kbc_emit: invalid switch desc {a1} in {ctx}")
+                        }
+                        let sd = self.sw_descs[a1]
+                        if sd.def_bb < 0 || sd.def_bb >= nb {
+                            return Err(f"kbc_emit: switch default bb{sd.def_bb} out of bounds in {ctx}")
+                        }
+                        var use_const = false
+                        var si = 0
+                        while si < sd.cnt {
+                            let kv = self.sw_vals[sd.start + si]
+                            if kv < -2147483648 || kv > 2147483647 {
+                                use_const = true
+                                break
+                            }
+                            si += 1
+                        }
+                        if use_const {
+                            fl = fl | ksdk.K_FLAG_SW_CONST_KEYS
+                        }
+                        let dp = len(flat_pool)
+                        flat_pool.push(sd.def_bb)
+                        si = 0
+                        while si < sd.cnt {
+                            let kv = self.sw_vals[sd.start + si]
+                            let cb = self.sw_bbs[sd.start + si]
+                            if cb < 0 || cb >= nb {
+                                return Err(f"kbc_emit: switch case bb{cb} out of bounds in {ctx}")
+                            }
+                            if use_const {
+                                flat_pool.push(self.add_const(kv.wrapping_as(UInt64)))
+                            } else {
+                                flat_pool.push(kv)
+                            }
+                            flat_pool.push(cb)
+                            si += 1
+                        }
+                        a1 = dp
+                    }
+                    KbcOpMode.AtomicCas => {
+                        a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
+                        if a1 < 0 || a1 + 2 > len(self.pool_vids) {
+                            return Err(f"kbc_emit: atomic_cas arg slice out of bounds in {ctx}")
+                        }
+                        let ps = len(flat_pool)
+                        flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[a1], sv, ctx)?)
+                        flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[a1 + 1], sv, ctx)?)
+                        a1 = ps
+                    }
+                    KbcOpMode.Invoke => {
+                        if a0 < 0 || a0 >= len(self.inv_descs) {
+                            return Err(f"kbc_emit: invalid invoke desc {a0} in {ctx}")
+                        }
+                        let inv = self.inv_descs[a0]
+                        if inv.norm_bb < 0 || inv.norm_bb >= nb || inv.unw_bb < 0 || inv.unw_bb >= nb {
+                            return Err(f"kbc_emit: invoke targets ({inv.norm_bb}, {inv.unw_bb}) out of bounds in {ctx}")
+                        }
+                        let ps = len(flat_pool)
+                        var k = 0
+                        while k < inv.arg_cnt {
+                            flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[inv.arg_start + k], sv, ctx)?)
+                            k += 1
+                        }
+                        flat_pool.push(inv.norm_bb)
+                        flat_pool.push(0)
+                        flat_pool.push(0)
+                        flat_pool.push(inv.unw_bb)
+                        flat_pool.push(0)
+                        flat_pool.push(0)
+                        a0 = ps
+                        a1 = inv.arg_cnt
+                    }
+                    KbcOpMode.InvokeInd => {
+                        a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
+                        if a1 < 0 || a1 >= len(self.inv_descs) {
+                            return Err(f"kbc_emit: invalid invoke_indirect desc {a1} in {ctx}")
+                        }
+                        let inv = self.inv_descs[a1]
+                        if inv.norm_bb < 0 || inv.norm_bb >= nb || inv.unw_bb < 0 || inv.unw_bb >= nb {
+                            return Err(
+                                f"kbc_emit: invoke_indirect targets ({inv.norm_bb}, {inv.unw_bb}) out of bounds in {ctx}"
+                            )
+                        }
+                        let ps = len(flat_pool)
+                        var k = 0
+                        while k < inv.arg_cnt {
+                            flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[inv.arg_start + k], sv, ctx)?)
+                            k += 1
+                        }
+                        flat_pool.push(inv.norm_bb)
+                        flat_pool.push(0)
+                        flat_pool.push(0)
+                        flat_pool.push(inv.unw_bb)
+                        flat_pool.push(0)
+                        flat_pool.push(0)
+                        a1 = ps
+                        ex = inv.arg_cnt
+                    }
+                }
+                let w0 = kbc_pack_u16_checked(ins.op, fl, ctx)?
+                let w1 = kbc_pack_u16_checked(ins.ty, ex, ctx)?
+                inst_s.push_inst_words(w0, w1, a0, a1)
+                ii += 1
+            }
+            b += 1
+        }
+
+        let inst_bytes = inst_s.finish()
+        var fn_s = ksdk.KbcStreamBuf.new(256)
+        fn_s.push_text_lp(self.fn_name)
+        fn_s.push_u32_le(cc_word)
+        fn_s.push_u32_le(len(self.param_tys))
+        for _, pt in self.param_tys { fn_s.push_u16_le(pt) }
+        fn_s.push_u32_le(len(self.ret_tys))
+        for _, rt in self.ret_tys { fn_s.push_u16_le(rt) }
+        fn_s.push_u32_le(len(self.consts))
+        for _, cv in self.consts { fn_s.push_u64_le(cv) }
+        fn_s.push_u32_le(len(flat_pool))
+        for _, pv in flat_pool { fn_s.push_u32_le(pv) }
+        fn_s.push_u32_le(nb)
+        var bi = 0
+        while bi < nb {
+            fn_s.push_block_header(blk_starts[bi], blk_counts[bi], blk_pcounts[bi], 0)
+            bi += 1
+        }
+        fn_s.push_u32_le(flat_total)
+        fn_s.append_bytes(inst_bytes)
+        Ok(fn_s.finish())
+    }
+}
+
+/// Serializes all functions, data blobs, and optional `.kbc` v1 trailers into a validated byte buffer.
+pure fn serialize_kbc_module(
+    m ir.IrModule,
+    inout funcs List[KbcFnBuf],
+    blobs List[KbcBlobEntry],
+    cc_default Int,
+) Result[Bytes, Text] {
+    let nf = len(funcs)
+    let nd = len(blobs)
+    if nf > 65535 {
+        return Err(f"kbc_emit: module `{m.name}` function count {nf} exceeds u16 limit 65535")
+    }
+    if nd > 65535 {
+        return Err(f"kbc_emit: module `{m.name}` data blob count {nd} exceeds u16 limit 65535")
+    }
+
+    var has_dsf = false
+    var has_ehp = false
+    var has_w7 = false
+    var has_ehc = false
+    let has_cabi = len(m.cabi_structs) > 0 || len(m.cabi_sigs) > 0
+
+    for _, db in blobs {
+        if db.sym_flags != ksdk.K_SYM_NONE { has_dsf = true }
+        if !db.section_name.is_empty() { has_w7 = true }
+    }
+    for _, fn_b in funcs {
+        if !fn_b.personality_sym.is_empty() { has_ehp = true }
+        if !fn_b.section_name.is_empty() { has_w7 = true }
+        if len(fn_b.eh_type_syms) > 0 || len(fn_b.eh_clause_pool) > 0 { has_ehc = true }
+    }
+
+    var kbc_flags = ksdk.KBC_FLAG_EXT_META
+    if has_dsf { kbc_flags = kbc_flags | ksdk.KBC_FLAG_DATA_SYM_FLAGS }
+    if has_ehp { kbc_flags = kbc_flags | ksdk.KBC_FLAG_EH_PERSONALITY }
+    if has_w7 { kbc_flags = kbc_flags | ksdk.KBC_FLAG_WAVE7_META }
+    if has_ehc { kbc_flags = kbc_flags | ksdk.KBC_FLAG_EH_CLAUSES }
+    if has_cabi { kbc_flags = kbc_flags | ksdk.KBC_FLAG_CABI }
+
+    let mod_cap = if nf >= 0 && nf <= 65535 && nd >= 0 && nd <= 65535 {
+        64 + nf * 256 + nd * 64
+    } else {
+        64
+    }
+    var kbc = ksdk.KbcStreamBuf.new(mod_cap)
+    kbc.push_header(kbc_flags, nf, m.name)
+
+    // Functions section
+    var fi = 0
+    while fi < nf {
+        var fb = funcs[fi]
+        let fbytes = fb.encode_bytes()?
+        funcs[fi] = fb
+        kbc.append_bytes(fbytes)
+        fi += 1
+    }
+
+    // DataBlob section
+    kbc.push_u32_le(nd)
+    var di = 0
+    while di < nd {
+        let db = blobs[di]
+        kbc.push_text_lp(db.name)
+        let kind_align = (((db.kind.tag().as(Int)) & 255) << 16) | (db.align & 65535)
+        kbc.push_u32_le(kind_align)
+        match db.kind {
+            ksdk.KbcDataKind.Bss => { kbc.push_u32_le(db.bss_size) }
+            ksdk.KbcDataKind.Rodata | ksdk.KbcDataKind.Data | ksdk.KbcDataKind.Tls => {
+                kbc.push_u32_le(len(db.bytes))
+                kbc.append_bytes(db.bytes)
+            }
+        }
+        di += 1
+    }
+
+    // Extended metadata trailer (`KBC_FLAG_EXT_META`)
+    kbc.push_u32_le(0) // pinned_reg_count
+    fi = 0
+    while fi < nf {
+        let fb = funcs[fi]
+        kbc.push_u32_le(fb.sym_flags)
+        kbc.push_u32_le(fb.fixed_param_count)
+        kbc.push_u32_le(len(fb.param_attrs))
+        for _, pa in fb.param_attrs { kbc.push_u32_le(pa) }
+        kbc.push_u32_le(0) // ret_attrs len
+        fi += 1
+    }
+    di = 0
+    while di < nd {
+        let rels = blobs[di].relocs
+        kbc.push_u32_le(len(rels))
+        for _, dr in rels {
+            kbc.push_u32_le(dr.offset)
+            kbc.push_text_lp(dr.target_sym)
+            kbc.push_u64_le(dr.addend.wrapping_as(UInt64))
+        }
+        di += 1
+    }
+    kbc.push_u32_le(0) // target_op_names len
+
+    // Optional `KBC_FLAG_DATA_SYM_FLAGS` trailer
+    if has_dsf {
+        di = 0
+        while di < nd {
+            kbc.push_u32_le(blobs[di].sym_flags)
+            di += 1
+        }
+    }
+
+    // Optional `KBC_FLAG_EH_PERSONALITY` trailer
+    if has_ehp {
+        fi = 0
+        while fi < nf {
+            kbc.push_text_lp(funcs[fi].personality_sym)
+            fi += 1
+        }
+    }
+
+    // Optional `KBC_FLAG_WAVE7_META` trailer (sections + dbg_vars)
+    if has_w7 {
+        fi = 0
+        while fi < nf {
+            kbc.push_text_lp(funcs[fi].section_name)
+            kbc.push_u32_le(0) // dbg_vars len
+            fi += 1
+        }
+        di = 0
+        while di < nd {
+            kbc.push_text_lp(blobs[di].section_name)
+            di += 1
+        }
+    }
+
+    // Optional `KBC_FLAG_EH_CLAUSES` trailer
+    if has_ehc {
+        fi = 0
+        while fi < nf {
+            let fb = funcs[fi]
+            kbc.push_u32_le(len(fb.eh_type_syms))
+            for _, tsym in fb.eh_type_syms { kbc.push_text_lp(tsym) }
+            kbc.push_u32_le(len(fb.eh_clause_pool))
+            for _, cp in fb.eh_clause_pool { kbc.push_u32_le(cp) }
+            fi += 1
+        }
+    }
+
+    // Optional `KBC_FLAG_CABI` trailer (`cabi_structs` + `cabi_sigs`)
+    if has_cabi {
+        let ncs = len(m.cabi_structs)
+        kbc.push_u32_le(ncs)
+        var csi = 0
+        while csi < ncs {
+            let cs = m.cabi_structs[csi]
+            kbc.push_text_lp(cs.name)
+            kbc.push_u32_le(len(cs.fields))
+            for _, fl in cs.fields {
+                kbc.push_u8(fl.kind.tag())
+                kbc.push_u32_le(fl.struct_id.raw())
+            }
+            csi += 1
+        }
+        let nsg = len(m.cabi_sigs)
+        kbc.push_u32_le(nsg)
+        var csg = 0
+        while csg < nsg {
+            let sig = m.cabi_sigs[csg]
+            let scc = if sig.is_stdcall && m.target.is_windows { ksdk.K_CC_STDCALL } else { cc_default }
+            let spattrs = encode_ir_param_attrs(
+                sig.param_tys,
+                sig.param_attrs,
+                [],
+                ncs,
+                f"cabi_sig `@{sig.name}`",
+            )?
+            kbc.push_text_lp(sig.name)
+            kbc.push_u32_le(scc)
+            kbc.push_u32_le(sig.fixed_param_count)
+            kbc.push_u32_le(len(sig.param_tys))
+            for _, pt in sig.param_tys { kbc.push_u16_le(ir_ty_to_kbc(pt)) }
+            kbc.push_u32_le(len(spattrs))
+            for _, pa in spattrs { kbc.push_u32_le(pa) }
+            kbc.push_u32_le(len(sig.ret_tys))
+            for _, rt in sig.ret_tys { kbc.push_u16_le(ir_ty_to_kbc(rt)) }
+            kbc.push_u32_le(0) // ret_attrs len
+            csg += 1
+        }
+    }
+
+    let final_kbc = kbc.finish()
+    discard ksdk.KbcHeaderInfo.validate(final_kbc)?
+    Ok(final_kbc)
+}

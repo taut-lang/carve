@@ -1,0 +1,872 @@
+// verify_c/watchdog.taut — Default-ON Slow-Verify Watchdog & Diagnostic Advisor for `carve --verify-c`
+//
+// Zero-external-dependency Pure-Taut diagnostics & soft-budget controller:
+//   1. Lazy `z3 --version` detection (ZERO subprocess overhead on fast clean functions!) flagging Z3 < 4.12
+//   2. Exact SMT outcome classification (`SmtUnsat`, `SmtSat`, `SmtTimeout`, `SmtRlimit`, `SmtUnknown`, `SmtError`)
+//   3. Structural single-pass O(N) SMT2 & C-function root-cause heuristics (6 causes):
+//        - Legacy Z3 (< 4.12)
+//        - Bounded loop unroll / path explosion
+//        - Nonlinear / wide bitvector arithmetic (`bvmul`/`bvudiv`/`bvurem`, >= 64-bit BV)
+//        - Oversized / unbatched SMT queries (> 64 KiB, >= 64 asserts, or >= 16 queries)
+//        - Wall-clock `-T` timeout without deterministic `--verify-rlimit`
+//        - Soft total verification budget (`--verify-timeout`) exhausted
+//   4. Flushed stderr progress heartbeats (5000ms cadence) & Top-N slow function ranking
+//   5. Zero noise & zero `z3 --version` spawns on fast decisive functions (`elapsed < slow_ms`)
+
+import std.ffi
+import std.os.io
+import std.os.process
+import std.text
+import std.time
+import options
+
+/// Nominal SMT query payload size in bytes (`D-54`).
+@derive(Eq, Ord, Hash, Display)
+pub type QueryBytes = Int where self >= 0
+
+/// Nominal SMT `(assert ...)` count (`D-54`).
+@derive(Eq, Ord, Hash, Display)
+pub type AssertCount = Int where self >= 0
+
+/// Nominal Z3 major version number (`D-54`).
+@derive(Eq, Ord, Hash, Display)
+pub type Z3MajorVer = Int where self >= 0
+
+/// Nominal Z3 minor version number (`D-54`).
+@derive(Eq, Ord, Hash, Display)
+pub type Z3MinorVer = Int where self >= 0
+
+pub const OVERSIZED_QUERY_BYTES   Int = 65536
+pub const HIGH_ASSERT_COUNT       Int = 64
+pub const HIGH_QUERY_COUNT        Int = 16
+pub const HEARTBEAT_CADENCE_MS    Int = 5000
+pub const DEFAULT_Z3_TIMEOUT_SECS Int = 5
+pub const LEGACY_Z3_MIN_MAJOR     Int = 4
+pub const LEGACY_Z3_MIN_MINOR     Int = 12
+
+impl QueryBytes {
+    pub pure fn clamped(v Int) QueryBytes { QueryBytes.from(if v < 0 { 0 } else { v }) }
+}
+
+impl AssertCount {
+    pub pure fn clamped(v Int) AssertCount { AssertCount.from(if v < 0 { 0 } else { v }) }
+}
+
+impl Z3MajorVer {
+    pub pure fn clamped(v Int) Z3MajorVer { Z3MajorVer.from(if v < 0 { 0 } else { v }) }
+}
+
+impl Z3MinorVer {
+    pub pure fn clamped(v Int) Z3MinorVer { Z3MinorVer.from(if v < 0 { 0 } else { v }) }
+}
+
+/// Exact classification of a Z3 SMT2 invocation (`D-60`).
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum SmtOutcome {
+    SmtUnsat = 0
+    SmtSat = 1
+    SmtTimeout = 2
+    SmtRlimit = 3
+    SmtUnknown = 4
+    SmtError = 5
+}
+
+/// Root-cause categories emitted by the slow-verify diagnostic advisor (`D-60`).
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum RootCauseKind {
+    LegacyZ3 = 0
+    LoopPathExplosion = 1
+    NonlinearWideBv = 2
+    OversizedUnbatchedQuery = 3
+    WallTimeoutNoRlimit = 4
+    SoftBudgetExhausted = 5
+}
+
+pure fn ascii_lower_byte(b Int) Int {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+pure fn matches_at(s Text, pos Int, pat Text) Bool {
+    let pn = pat.len()
+    if pos < 0 || pos + pn > s.len() { return false }
+    var i = 0
+    while i < pn {
+        if s.byte_at(pos + i) != pat.byte_at(i) { return false }
+        i += 1
+    }
+    true
+}
+
+pure fn contains_ascii_ci(haystack Text, needle_lower Text) Bool {
+    if needle_lower.is_empty() { return true }
+    find_ascii_ci(haystack, needle_lower, 0) >= 0
+}
+
+pure fn find_ascii_ci(haystack Text, needle_lower Text, start Int) Int {
+    let hn = haystack.len()
+    let nn = needle_lower.len()
+    if nn == 0 || start < 0 || start + nn > hn { return -1 }
+    let limit = hn - nn
+    var i = start
+    while i <= limit {
+        var j = 0
+        var matched = true
+        while j < nn {
+            if ascii_lower_byte(haystack.byte_at(i + j)) != needle_lower.byte_at(j) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched { return i }
+        i += 1
+    }
+    -1
+}
+
+pure fn parse_uint_prefix(s Text, start Int) (Bool, Int, Int) {
+    let n = s.len()
+    var i = start
+    var acc = 0
+    var has_dig = false
+    while i < n {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { break }
+        if acc > 1000000 { return (false, 0, i) }
+        acc = acc * 10 + (b - 48)
+        has_dig = true
+        i += 1
+    }
+    (has_dig, acc, i)
+}
+
+pure fn is_version_delim(b Int) Bool {
+    b.match(32 | 9 | 10 | 13 | 45 | 40 | 44)
+}
+
+impl SmtOutcome {
+    @deny(wildcard_match)
+    pub pure fn is_decisive(self) Bool {
+        match self {
+            SmtOutcome.SmtUnsat | SmtOutcome.SmtSat => true
+            SmtOutcome.SmtTimeout | SmtOutcome.SmtRlimit | SmtOutcome.SmtUnknown | SmtOutcome.SmtError => false
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn is_timeout_or_limit(self) Bool {
+        match self {
+            SmtOutcome.SmtTimeout | SmtOutcome.SmtRlimit => true
+            SmtOutcome.SmtUnsat | SmtOutcome.SmtSat | SmtOutcome.SmtUnknown | SmtOutcome.SmtError => false
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn label(self) Text {
+        match self {
+            SmtOutcome.SmtUnsat => "unsat"
+            SmtOutcome.SmtSat => "sat"
+            SmtOutcome.SmtTimeout => "timeout"
+            SmtOutcome.SmtRlimit => "rlimit"
+            SmtOutcome.SmtUnknown => "unknown"
+            SmtOutcome.SmtError => "error"
+        }
+    }
+
+    /// Classifies raw Z3 stdout/stderr + first status token into an exact `SmtOutcome`.
+    pub pure fn classify(status Text, raw_out Text, raw_err Text, has_rlimit Bool) SmtOutcome {
+        let st = status.trim()
+        if st == "unsat" { return SmtOutcome.SmtUnsat }
+        if st == "sat" { return SmtOutcome.SmtSat }
+        if st == "timeout" { return SmtOutcome.SmtTimeout }
+        if st == "unknown" {
+            if contains_ascii_ci(raw_out, "resource limit") || contains_ascii_ci(raw_out, "rlimit")
+                || contains_ascii_ci(raw_err, "resource limit") || contains_ascii_ci(raw_err, "rlimit")
+                || (has_rlimit && contains_ascii_ci(raw_out, "max. resource"))
+            {
+                return SmtOutcome.SmtRlimit
+            }
+            if contains_ascii_ci(raw_out, "timeout") || contains_ascii_ci(raw_out, "canceled")
+                || contains_ascii_ci(raw_err, "timeout") || contains_ascii_ci(raw_err, "canceled")
+            {
+                return SmtOutcome.SmtTimeout
+            }
+            return SmtOutcome.SmtUnknown
+        }
+        if contains_ascii_ci(st, "timeout") || contains_ascii_ci(raw_err, "timeout") {
+            return SmtOutcome.SmtTimeout
+        }
+        SmtOutcome.SmtError
+    }
+}
+
+impl RootCauseKind {
+    @deny(wildcard_match)
+    pub pure fn code(self) Text {
+        match self {
+            RootCauseKind.LegacyZ3 => "legacy_z3"
+            RootCauseKind.LoopPathExplosion => "loop_path_explosion"
+            RootCauseKind.NonlinearWideBv => "nonlinear_wide_bv"
+            RootCauseKind.OversizedUnbatchedQuery => "oversized_smt_query"
+            RootCauseKind.WallTimeoutNoRlimit => "wall_timeout_only"
+            RootCauseKind.SoftBudgetExhausted => "soft_budget_exhausted"
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn title(self) Text {
+        match self {
+            RootCauseKind.LegacyZ3 => "Legacy Z3 (< 4.12)"
+            RootCauseKind.LoopPathExplosion => "Bounded loop unroll / path explosion"
+            RootCauseKind.NonlinearWideBv => "Nonlinear / wide bitvector arithmetic"
+            RootCauseKind.OversizedUnbatchedQuery => "Oversized / unbatched SMT query"
+            RootCauseKind.WallTimeoutNoRlimit => "Wall-clock timeout without deterministic rlimit"
+            RootCauseKind.SoftBudgetExhausted => "Soft verification budget exhausted"
+        }
+    }
+}
+
+/// Parsed Z3 solver version from `z3 --version` banner.
+pub record Z3Version {
+    pub valid Bool
+    pub major Z3MajorVer
+    pub minor Z3MinorVer
+    pub patch Int
+    pub raw   Text
+}
+
+impl Z3Version {
+    pub pure fn unknown() Z3Version {
+        Z3Version {
+            valid = false,
+            major = Z3MajorVer.from(0),
+            minor = Z3MinorVer.from(0),
+            patch = 0,
+            raw = "",
+        }
+    }
+
+    /// Parses banners such as `"Z3 version 4.8.12 - 64 bit"` or `"Z3 version 4.13.4 - 64 bit"`.
+    /// Fails closed to `valid = false` on malformed/unrecognized banners.
+    pub pure fn parse(banner Text) Z3Version {
+        let trimmed = banner.trim()
+        if trimmed.is_empty() { return Z3Version.unknown() }
+        let z3_pos = find_ascii_ci(trimmed, "z3", 0)
+        if z3_pos < 0 { return Z3Version.unknown() }
+        let ver_pos = find_ascii_ci(trimmed, "version", z3_pos + 2)
+        if ver_pos < 0 { return Z3Version.unknown() }
+        let n = trimmed.len()
+        var i = ver_pos + 7
+        while i < n && (trimmed.byte_at(i) == 32 || trimmed.byte_at(i) == 9) {
+            i += 1
+        }
+        let (ok_maj, maj, after_maj) = parse_uint_prefix(trimmed, i)
+        if !ok_maj || after_maj >= n || trimmed.byte_at(after_maj) != 46 {
+            return Z3Version.unknown()
+        }
+        let (ok_min, min, after_min) = parse_uint_prefix(trimmed, after_maj + 1)
+        if !ok_min {
+            return Z3Version.unknown()
+        }
+        var pat = 0
+        var end_idx = after_min
+        if after_min < n && trimmed.byte_at(after_min) == 46 {
+            let (ok_pat, pv, after_pat) = parse_uint_prefix(trimmed, after_min + 1)
+            if !ok_pat {
+                return Z3Version.unknown()
+            }
+            pat = pv
+            end_idx = after_pat
+        }
+        if end_idx < n && !is_version_delim(trimmed.byte_at(end_idx)) {
+            return Z3Version.unknown()
+        }
+        Z3Version {
+            valid = true,
+            major = Z3MajorVer.clamped(maj),
+            minor = Z3MinorVer.clamped(min),
+            patch = pat,
+            raw = trimmed,
+        }
+    }
+
+    /// Returns `true` iff Z3 is validly parsed and strictly older than 4.12 (e.g. Ubuntu 22.04 Z3 4.8.12).
+    pub pure fn is_legacy(self) Bool {
+        self.valid && (self.major.raw() < LEGACY_Z3_MIN_MAJOR
+            || (self.major.raw() == LEGACY_Z3_MIN_MAJOR && self.minor.raw() < LEGACY_Z3_MIN_MINOR))
+    }
+
+    pub pure fn display(self) Text {
+        if self.valid {
+            f"{self.major.raw()}.{self.minor.raw()}.{self.patch}"
+        } else {
+            "unknown"
+        }
+    }
+}
+
+/// Structural SMT2 + C-function metadata inspected by the diagnostic advisor.
+pub record SmtQueryProfile {
+    pub bytes                  QueryBytes
+    pub assert_count           AssertCount
+    pub query_count            Int
+    pub has_bvmul_or_div       Bool
+    pub has_wide_bv            Bool
+    pub unrolled_loops         Int
+    pub used_wall_timeout_only Bool
+}
+
+impl SmtQueryProfile {
+    pub pure fn empty(unrolled_loops Int, used_wall_timeout_only Bool) SmtQueryProfile {
+        SmtQueryProfile {
+            bytes = QueryBytes.from(0),
+            assert_count = AssertCount.from(0),
+            query_count = 0,
+            has_bvmul_or_div = false,
+            has_wide_bv = false,
+            unrolled_loops = if unrolled_loops < 0 { 0 } else { unrolled_loops },
+            used_wall_timeout_only,
+        }
+    }
+
+    /// Single-pass O(N) structural scan of an SMT-LIB2 query script.
+    pub pure fn analyze_smt(
+        smt Text,
+        unrolled_loops Int,
+        query_count Int,
+        used_wall_timeout_only Bool
+    ) SmtQueryProfile {
+        let n = smt.len()
+        var asserts = 0
+        var has_nl = false
+        var has_wide = false
+        var i = 0
+        while i < n {
+            if smt.byte_at(i) == 40 { // '('
+                if matches_at(smt, i, "(assert ") {
+                    asserts += 1
+                } else if !has_nl && (matches_at(smt, i, "(bvmul ") || matches_at(smt, i, "(bvudiv ")
+                    || matches_at(smt, i, "(bvsdiv ") || matches_at(smt, i, "(bvurem ")
+                    || matches_at(smt, i, "(bvsrem ") || matches_at(smt, i, "(bvsmod "))
+                {
+                    has_nl = true
+                } else if !has_wide && matches_at(smt, i, "(_ BitVec ") {
+                    let (ok_w, w, _) = parse_uint_prefix(smt, i + 10)
+                    if ok_w && w >= 64 { has_wide = true }
+                } else if !has_wide
+                    && (matches_at(smt, i, "(_ sign_extend ") || matches_at(smt, i, "(_ zero_extend "))
+                {
+                    let (ok_e, e, _) = parse_uint_prefix(smt, i + 15)
+                    if ok_e && e >= 32 { has_wide = true }
+                }
+            }
+            i += 1
+        }
+        SmtQueryProfile {
+            bytes = QueryBytes.clamped(n),
+            assert_count = AssertCount.clamped(asserts),
+            query_count = if query_count < 0 { 0 } else { query_count },
+            has_bvmul_or_div = has_nl,
+            has_wide_bv = has_wide,
+            unrolled_loops = if unrolled_loops < 0 { 0 } else { unrolled_loops },
+            used_wall_timeout_only,
+        }
+    }
+
+    /// Merges one additional executed SMT2 query into the per-function profile.
+    pub pure fn record_query(self, smt Text) SmtQueryProfile {
+        let q = SmtQueryProfile.analyze_smt(smt, self.unrolled_loops, 1, self.used_wall_timeout_only)
+        let max_b = if q.bytes.raw() > self.bytes.raw() { q.bytes } else { self.bytes }
+        SmtQueryProfile {
+            bytes = max_b,
+            assert_count = AssertCount.clamped(self.assert_count.raw() + q.assert_count.raw()),
+            query_count = self.query_count + 1,
+            has_bvmul_or_div = self.has_bvmul_or_div || q.has_bvmul_or_div,
+            has_wide_bv = self.has_wide_bv || q.has_wide_bv,
+            unrolled_loops = self.unrolled_loops,
+            used_wall_timeout_only = self.used_wall_timeout_only,
+        }
+    }
+
+    pub pure fn is_oversized(self) Bool {
+        self.bytes.raw() > OVERSIZED_QUERY_BYTES
+            || self.assert_count.raw() >= HIGH_ASSERT_COUNT
+            || self.query_count >= HIGH_QUERY_COUNT
+    }
+
+    pub pure fn is_nonlinear_or_wide(self) Bool {
+        self.has_bvmul_or_div || self.has_wide_bv
+    }
+}
+
+/// Actionable root-cause finding emitted by the advisor.
+pub record RootCauseAdvice {
+    pub kind   RootCauseKind
+    pub detail Text
+    pub fix    Text
+}
+
+impl RootCauseAdvice {
+    pub pure fn new(kind RootCauseKind, detail Text, fix Text) RootCauseAdvice {
+        RootCauseAdvice { kind, detail, fix }
+    }
+
+    pub pure fn format_block(self) Text {
+        f"  - cause [{self.kind.code()}]: {self.detail}\n    advice: {self.fix}\n"
+    }
+}
+
+/// Complete per-function input to the deterministic root-cause advisor.
+pub record FnWatchdogInput {
+    pub fn_name          Text
+    pub elapsed_ms       options.VerifyMs
+    pub slow_ms          options.VerifyMs
+    pub outcome          SmtOutcome
+    pub budget_exhausted Bool
+    pub z3_ver           Z3Version
+    pub profile          SmtQueryProfile
+}
+
+impl FnWatchdogInput {
+    pub pure fn is_slow(self) Bool {
+        self.elapsed_ms.raw() >= self.slow_ms.raw()
+    }
+
+    /// Returns `false` for fast decisive functions (guaranteeing zero advisory noise & zero `z3 --version` spawns).
+    pub pure fn should_trigger(self) Bool {
+        self.is_slow() || !self.outcome.is_decisive() || self.budget_exhausted
+    }
+
+    /// Evaluates all 6 root-cause heuristics deterministically.
+    /// Fast clean functions (`elapsed < slow_ms`, `SmtUnsat`/`SmtSat`, budget not exhausted) ALWAYS return `[]`.
+    pub pure fn diagnose(self) List[RootCauseAdvice] {
+        if !self.should_trigger() {
+            return []
+        }
+        var out List[RootCauseAdvice] = []
+
+        if self.z3_ver.is_legacy() {
+            out.push(RootCauseAdvice.new(
+                    RootCauseKind.LegacyZ3,
+                    f"legacy Z3 {self.z3_ver.display()} (< 4.12) detected (known 64-bit / N-D BV solver stalls)",
+                    "upgrade Z3 to >= 4.12, or pass --verify-rlimit <N> (e.g. --verify-rlimit 500000) for bounded solving"
+            ))
+        }
+        if self.profile.unrolled_loops > 0 {
+            out.push(RootCauseAdvice.new(
+                    RootCauseKind.LoopPathExplosion,
+                    f"bounded loop unrolling ({self.profile.unrolled_loops} unrolled loop(s)) expands symbolic path conditions",
+                    "use a smaller loop bound, add preconditions via carve_assume(...) / pre(...), or extract loop bodies into helpers"
+            ))
+        }
+        if self.profile.is_nonlinear_or_wide() {
+            let nl_desc = if self.profile.has_bvmul_or_div && self.profile.has_wide_bv {
+                "nonlinear bitvector ops (bvmul/bvudiv/bvurem) combined with wide (>=64-bit) bitvectors"
+            } else if self.profile.has_bvmul_or_div {
+                "nonlinear bitvector arithmetic (bvmul/bvudiv/bvurem/bvsdiv/bvsrem)"
+            } else {
+                "wide (>=64-bit) bitvector reasoning"
+            }
+            out.push(RootCauseAdvice.new(
+                    RootCauseKind.NonlinearWideBv,
+                    nl_desc,
+                    "prefer power-of-2 shifts/masks where applicable, narrow bit-widths, or constrain ranges with carve_assume(...)"
+            ))
+        }
+        if self.profile.is_oversized() {
+            out.push(RootCauseAdvice.new(
+                    RootCauseKind.OversizedUnbatchedQuery,
+                    f"oversized or unbatched SMT workload ({self.profile.bytes.raw()}B, {self.profile.assert_count.raw()} assert(s), {self.profile.query_count} query/queries)",
+                    "split large functions into smaller verifiable helpers or target one function with --fn <name>"
+            ))
+        }
+        if self.profile.used_wall_timeout_only && (self.outcome == SmtOutcome.SmtTimeout || self.is_slow()) {
+            let wt_desc = if self.outcome == SmtOutcome.SmtTimeout {
+                "query hit wall-clock timeout (-T) without deterministic --verify-rlimit"
+            } else {
+                "wall-clock timeout (-T) only without --verify-rlimit (latency varies across hosts/CI)"
+            }
+            out.push(RootCauseAdvice.new(
+                    RootCauseKind.WallTimeoutNoRlimit,
+                    wt_desc,
+                    "pass --verify-rlimit <N> (e.g. --verify-rlimit 500000) for deterministic CI/local reproducibility"
+            ))
+        }
+        if self.budget_exhausted {
+            out.push(RootCauseAdvice.new(
+                    RootCauseKind.SoftBudgetExhausted,
+                    "total soft verification budget (--verify-timeout) exhausted",
+                    "raise --verify-timeout <ms>, verify targeted functions with --fn <name>, or bound work with --verify-rlimit <N>"
+            ))
+        }
+
+        out
+    }
+
+    pub pure fn format_advisory(self, advices List[RootCauseAdvice]) Text {
+        let tb = text.TextBuilder.new()
+        let z3_tag = if self.z3_ver.valid { f", z3={self.z3_ver.display()}" } else { "" }
+        tb.push(
+            f"[verify-c] watchdog: fn `{self.fn_name}` took {self.elapsed_ms.raw()}ms (threshold={self.slow_ms.raw()}ms, outcome={self.outcome.label()}, queries={self.profile.query_count}, smt={self.profile.bytes.raw()}B{z3_tag})\n"
+        )
+        var i = 0
+        while i < len(advices) {
+            tb.push(advices[i].format_block())
+            i += 1
+        }
+        tb.finish()
+    }
+}
+
+/// Immutable watchdog configuration derived from `LangOptions`.
+pub record WatchdogConfig {
+    pub enabled              Bool
+    pub timeout_ms           options.VerifyMs
+    pub slow_ms              options.VerifyMs
+    pub rlimit               options.VerifyRlimit
+    pub heartbeat_cadence_ms Int
+}
+
+impl WatchdogConfig {
+    pub pure fn from_opts(opts options.LangOptions) WatchdogConfig {
+        WatchdogConfig {
+            enabled = opts.verify_c_watchdog,
+            timeout_ms = opts.verify_c_timeout_ms,
+            slow_ms = opts.verify_c_slow_ms,
+            rlimit = opts.verify_c_rlimit,
+            heartbeat_cadence_ms = HEARTBEAT_CADENCE_MS,
+        }
+    }
+
+    pub pure fn used_wall_timeout_only(self) Bool {
+        self.rlimit.raw() == 0
+    }
+
+    /// Formats the optional deterministic `(set-option :rlimit N)\n` SMT2 directive.
+    pub pure fn format_rlimit_option(rlimit options.VerifyRlimit) Text {
+        if rlimit.raw() > 0 {
+            f"(set-option :rlimit {rlimit.raw()})\n"
+        } else {
+            ""
+        }
+    }
+
+    /// Builds exact Z3 CLI arguments, omitting wall-clock `-T` when pure deterministic `--verify-rlimit` is active.
+    pub pure fn z3_cli_args(rlimit options.VerifyRlimit, rem_budget_ms Int, tmp_path Text) List[Text] {
+        var args List[Text] = ["-smt2"]
+        if rlimit.raw() > 0 {
+            if rem_budget_ms > 0 {
+                let b_secs = (rem_budget_ms + 999) / 1000
+                let secs = if b_secs < 1 { 1 } else { b_secs }
+                args.push(f"-T:{secs}")
+            }
+        } else {
+            var secs = DEFAULT_Z3_TIMEOUT_SECS
+            if rem_budget_ms > 0 {
+                let b_secs = (rem_budget_ms + 999) / 1000
+                let clamped = if b_secs < 1 { 1 } else { b_secs }
+                if clamped < secs {
+                    secs = clamped
+                }
+            }
+            args.push(f"-T:{secs}")
+        }
+        args.push(tmp_path)
+        args
+    }
+}
+
+/// Structured result of a single Z3 subprocess execution.
+pub record Z3QueryResult {
+    pub outcome    SmtOutcome
+    pub status     Text
+    pub raw_out    Text
+    pub err_msg    Text
+    pub elapsed_ms options.VerifyMs
+}
+
+impl Z3QueryResult {
+    pub pure fn from_process(
+        stdout Text,
+        stderr Text,
+        has_rlimit Bool,
+        elapsed_ms options.VerifyMs
+    ) Z3QueryResult {
+        let out = stdout.trim()
+        let err = stderr.trim()
+        let n = out.len()
+        var nl = 0
+        while nl < n {
+            let c = out.byte_at(nl)
+            if c == 10 || c == 13 { break }
+            nl += 1
+        }
+        let status = if nl < n { out[0..nl].trim() } else { out }
+        let outcome = SmtOutcome.classify(status, out, err, has_rlimit)
+        let emsg = if outcome == SmtOutcome.SmtError {
+            if !err.is_empty() {
+                f"z3 error: {err}"
+            } else if !status.is_empty() {
+                f"z3 unexpected response: {status}"
+            } else {
+                "z3 returned empty response"
+            }
+        } else {
+            ""
+        }
+        Z3QueryResult {
+            outcome,
+            status,
+            raw_out = out,
+            err_msg = emsg,
+            elapsed_ms,
+        }
+    }
+
+    pub pure fn error(msg Text, elapsed_ms options.VerifyMs) Z3QueryResult {
+        Z3QueryResult {
+            outcome = SmtOutcome.SmtError,
+            status = "error",
+            raw_out = "",
+            err_msg = msg,
+            elapsed_ms,
+        }
+    }
+}
+
+/// Per-function timing record used for Top-N slow function ranking.
+pub record FnTiming {
+    pub fn_name    Text
+    pub elapsed_ms options.VerifyMs
+    pub outcome    SmtOutcome
+    pub queries    Int
+    pub smt_bytes  QueryBytes
+}
+
+impl FnTiming {
+    pub pure fn format_row(self, rank Int) Text {
+        f"  #{rank} {self.fn_name}: {self.elapsed_ms.raw()}ms (outcome={self.outcome.label()}, queries={self.queries}, smt={self.smt_bytes.raw()}B)\n"
+    }
+}
+
+/// Stateful per-invocation watchdog session coordinating heartbeats, soft budget, lazy Z3 probing, and ranking.
+pub record WatchdogSession {
+    pub config            WatchdogConfig
+    start_ns              Int
+    last_heartbeat_ms     Int
+    pub z3_version_probed Bool
+    pub z3_version        Z3Version
+    pub budget_exhausted  Bool
+    pub skipped_fns       Int
+    pub advisory_count    Int
+    pub timings           List[FnTiming]
+}
+
+impl WatchdogSession {
+    pub fn new(config WatchdogConfig) WatchdogSession {
+        WatchdogSession.new_with_start_ns(config, time.monotonic_ns())
+    }
+
+    pub pure fn new_with_start_ns(config WatchdogConfig, start_ns Int) WatchdogSession {
+        WatchdogSession {
+            config,
+            start_ns,
+            last_heartbeat_ms = 0,
+            z3_version_probed = false,
+            z3_version = Z3Version.unknown(),
+            budget_exhausted = false,
+            skipped_fns = 0,
+            advisory_count = 0,
+            timings = [],
+        }
+    }
+
+    pub fn elapsed_ms(self) Int {
+        let dt = (time.monotonic_ns() - self.start_ns) / 1000000
+        if dt < 0 { 0 } else { dt }
+    }
+
+    pub pure fn is_budget_exhausted_at(self, elapsed_ms Int) Bool {
+        self.config.timeout_ms.raw() > 0 && elapsed_ms >= self.config.timeout_ms.raw()
+    }
+
+    pub fn is_budget_exhausted(self) Bool {
+        self.is_budget_exhausted_at(self.elapsed_ms())
+    }
+
+    pub pure fn remaining_budget_ms_at(self, elapsed_ms Int) Int {
+        let budget = self.config.timeout_ms.raw()
+        if budget <= 0 { return 0 }
+        let rem = budget - elapsed_ms
+        if rem > 0 { rem } else { 0 }
+    }
+
+    pub fn remaining_budget_ms(self) Int {
+        self.remaining_budget_ms_at(self.elapsed_ms())
+    }
+
+    pub pure fn should_emit_heartbeat_at(self, elapsed_ms Int) Bool {
+        self.config.enabled
+            && self.config.heartbeat_cadence_ms > 0
+            && elapsed_ms - self.last_heartbeat_ms >= self.config.heartbeat_cadence_ms
+    }
+
+    pub pure fn format_heartbeat(verified Int, total Int, elapsed_ms Int, current_fn Text) Text {
+        f"[verify-c] progress: verified {verified}/{total} fn(s) (elapsed {elapsed_ms}ms, current={current_fn})"
+    }
+
+    pub fn maybe_emit_heartbeat(inout self, verified Int, total Int, current_fn Text) {
+        let ems = self.elapsed_ms()
+        if self.should_emit_heartbeat_at(ems) {
+            self.last_heartbeat_ms = ems
+            io.eprintln(WatchdogSession.format_heartbeat(verified, total, ems, current_fn))
+        }
+    }
+
+    /// Lazily probes `z3 --version` at most once per session (NEVER invoked for fast clean functions).
+    pub fn probe_z3_version_lazy(inout self) Z3Version {
+        if !self.z3_version_probed {
+            self.z3_version_probed = true
+            let res = process.Process.spawn_capture("z3", ["--version"])
+            let banner = if !res.stdout.trim().is_empty() { res.stdout } else { res.stderr }
+            self.z3_version = Z3Version.parse(banner)
+        }
+        self.z3_version
+    }
+
+    pub pure fn record_timing(
+        inout self,
+        fn_name Text,
+        elapsed_ms options.VerifyMs,
+        outcome SmtOutcome,
+        profile SmtQueryProfile
+    ) {
+        self.timings.push(FnTiming {
+                fn_name,
+                elapsed_ms,
+                outcome,
+                queries = profile.query_count,
+                smt_bytes = profile.bytes,
+        })
+    }
+
+    /// Observes a completed function verification, emitting root-cause advisories ONLY when slow/non-decisive.
+    pub fn observe_fn(
+        inout self,
+        fn_name Text,
+        elapsed_ms options.VerifyMs,
+        outcome SmtOutcome,
+        profile SmtQueryProfile
+    ) {
+        self.record_timing(fn_name, elapsed_ms, outcome, profile)
+        let fast_clean = elapsed_ms.raw() < self.config.slow_ms.raw()
+            && outcome.is_decisive()
+            && !self.budget_exhausted
+        if fast_clean {
+            return
+        }
+        self.advisory_count += 1
+        if !self.config.enabled {
+            return
+        }
+        let z3_ver = self.probe_z3_version_lazy()
+        let inp = FnWatchdogInput {
+            fn_name,
+            elapsed_ms,
+            slow_ms = self.config.slow_ms,
+            outcome,
+            budget_exhausted = self.budget_exhausted,
+            z3_ver,
+            profile,
+        }
+        let advices = inp.diagnose()
+        io.eprint(inp.format_advisory(advices))
+    }
+
+    pub pure fn mark_budget_exhausted(inout self, skipped Int) {
+        self.budget_exhausted = true
+        if skipped > 0 {
+            self.skipped_fns = skipped
+        }
+    }
+
+    /// Returns the Top-N slowest verified functions sorted descending by `elapsed_ms` (tie-break by `fn_name`).
+    pub pure fn top_slow_fns(self, limit Int) List[FnTiming] {
+        let n = len(self.timings)
+        if n == 0 || limit <= 0 {
+            return []
+        }
+        let k = if limit < n { limit } else { n }
+        var used List[Bool] = []
+        var ui = 0
+        while ui < n {
+            used.push(false)
+            ui += 1
+        }
+        var out List[FnTiming] = []
+        var pick = 0
+        while pick < k {
+            var best = -1
+            var i = 0
+            while i < n {
+                if !used[i] {
+                    if best < 0 {
+                        best = i
+                    } else {
+                        let cur = self.timings[i]
+                        let prev = self.timings[best]
+                        if cur.elapsed_ms.raw() > prev.elapsed_ms.raw()
+                            || (cur.elapsed_ms.raw() == prev.elapsed_ms.raw() && cur.fn_name < prev.fn_name)
+                        {
+                            best = i
+                        }
+                    }
+                }
+                i += 1
+            }
+            if best < 0 { break }
+            used[best] = true
+            out.push(self.timings[best])
+            pick += 1
+        }
+        out
+    }
+
+    pub pure fn format_slow_ranking(self, limit Int) Text {
+        let top = self.top_slow_fns(limit)
+        if len(top) == 0 {
+            return ""
+        }
+        let tb = text.TextBuilder.new()
+        tb.push(f"[verify-c] top {len(top)} slowest function(s):\n")
+        var i = 0
+        while i < len(top) {
+            tb.push(top[i].format_row(i + 1))
+            i += 1
+        }
+        tb.finish()
+    }
+
+    pub pure fn format_budget_report(
+        self,
+        total_fns Int,
+        verified_fns Int,
+        elapsed_ms Int,
+        top_n Int
+    ) Text {
+        let tb = text.TextBuilder.new()
+        tb.push(
+            f"[verify-c] soft budget exhausted: {elapsed_ms}ms >= --verify-timeout {self.config.timeout_ms.raw()}ms (verified {verified_fns}/{total_fns} fn(s), skipped {self.skipped_fns})\n"
+        )
+        tb.push(
+            "  - cause [soft_budget_exhausted]: total soft verification budget (--verify-timeout) exhausted\n"
+        )
+        tb.push(
+            "    advice: raise --verify-timeout <ms>, verify one function via --fn <name>, or bound work with --verify-rlimit <N>\n"
+        )
+        tb.push(self.format_slow_ranking(top_n))
+        tb.finish()
+    }
+}

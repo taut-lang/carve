@@ -1,31 +1,27 @@
-// backend/kova/kbc_helpers.taut — Binary `.kbc` v1 Target/Opcode Mapping, Freestanding Helpers & Variadic Trailer Patcher
+// backend/kova/kbc_helpers.taut — Binary `.kbc` v1 Wire Maps, ABI Attributes & Freestanding Helpers
 //
-// Consumes `taut_kit.kova_sdk` (`KbcBuilder`, `KbcHeaderInfo`, `TargetTriple`) strictly fail-closed:
+// Consumes `taut_kit.kova_sdk` strictly fail-closed:
 //   - Zero closed-enum `_ =>` wildcards (`@deny(wildcard_match)` on every Carve IR enum dispatch).
-//   - Freestanding atomic RMW (`add`/`xchg`/`and`/`or`) and memory builtin helpers constructed directly
-//     as SSA `KbcBuilder` functions (zero KIR text generation).
-//   - Deterministic fail-closed `KBC_FLAG_EXT_META` variadic `fixed_param_count` encoder used ONLY when
-//     a module declares C variadic externs (`fixed_param_count >= 0`).
+//   - Single unified `IrOp` classifier powering fail-closed icmp/fcmp/bit-intrin/atomic-RMW/CAS lookups.
+//   - Freestanding atomic RMW/CAS and memory builtin helpers constructed directly as `KbcFnBuf` SSA functions.
 
-import std.collections
-import std.text
 import taut_kit.kova_sdk as ksdk
 import layout
 import ir
 
-/// Maps Carve's `layout.TargetId` onto `taut_kit.kova_sdk.TargetTriple`, failing closed on unsupported targets.
+/// Maps Carve's `layout.TargetId` onto `taut_kit.kova_sdk.TargetTriple` across all 9 supported targets.
 @deny(wildcard_match)
 pub pure fn ir_target_to_ksdk_triple(id layout.TargetId) Result[ksdk.TargetTriple, Text] {
     match id {
         layout.TargetId.DarwinArm64 => Ok(ksdk.TargetTriple.macos_arm64())
-        layout.TargetId.DarwinAmd64 => Ok(ksdk.TargetTriple { os = ksdk.TargetOs.MacOs, arch = ksdk.TargetArch.X86_64 })
+        layout.TargetId.DarwinAmd64 => Ok(ksdk.TargetTriple.macos_x86_64())
         layout.TargetId.LinuxArm64 => Ok(ksdk.TargetTriple.linux_arm64())
         layout.TargetId.LinuxAmd64 => Ok(ksdk.TargetTriple.linux_x86_64())
         layout.TargetId.LinuxRiscv64 => Ok(ksdk.TargetTriple.linux_riscv64())
         layout.TargetId.WindowsAmd64 => Ok(ksdk.TargetTriple.windows_x86_64())
         layout.TargetId.WindowsArm64 => Ok(ksdk.TargetTriple.windows_arm64())
         layout.TargetId.Wasm32 => Ok(ksdk.TargetTriple.wasm32())
-        layout.TargetId.Arm32 => Err("kbc_emit: target `arm32` is not supported by taut_kit.kova_sdk TargetTriple")
+        layout.TargetId.Arm32 => Ok(ksdk.TargetTriple.arm32())
     }
 }
 
@@ -70,38 +66,70 @@ pub pure fn kbc_cc_from_name(cc_name Text) Result[Int, Text] {
     }
 }
 
-/// Fail-closed `.kbc` v1 integer comparison predicate lookup.
+/// Exhaustive `.kbc` v1 wire opcode classification for comparison, bit-intrinsic, and atomic RMW/CAS ops.
+enum KbcOpClass {
+    Icmp(Int)
+    Fcmp(Int)
+    BitIntrin(Int)
+    AtomicRmw(Int, Text, Int)
+    AtomicCasOp
+    Other
+}
+
 @deny(wildcard_match)
-pub pure fn kbc_icmp_pred(op ir.IrOp) Result[Int, Text] {
+pure fn classify_kbc_op(op ir.IrOp) KbcOpClass {
     match op {
-        ir.IrOp.CmpEq => Ok(ksdk.K_ICMP_EQ)
-        ir.IrOp.CmpNe => Ok(ksdk.K_ICMP_NE)
-        ir.IrOp.CmpSlt => Ok(ksdk.K_ICMP_SLT)
-        ir.IrOp.CmpSle => Ok(ksdk.K_ICMP_SLE)
-        ir.IrOp.CmpSgt => Ok(ksdk.K_ICMP_SGT)
-        ir.IrOp.CmpSge => Ok(ksdk.K_ICMP_SGE)
-        ir.IrOp.CmpUlt => Ok(ksdk.K_ICMP_ULT)
-        ir.IrOp.CmpUle => Ok(ksdk.K_ICMP_ULE)
-        ir.IrOp.CmpUgt => Ok(ksdk.K_ICMP_UGT)
-        ir.IrOp.CmpUge => Ok(ksdk.K_ICMP_UGE)
-        ir.IrOp.Nop | ir.IrOp.ConstInt | ir.IrOp.ConstFloat | ir.IrOp.SymAddr | ir.IrOp.Param
-            | ir.IrOp.Alloca | ir.IrOp.PtrAdd | ir.IrOp.PtrAddImm | ir.IrOp.Load | ir.IrOp.Store
-            | ir.IrOp.Memcpy | ir.IrOp.Memset | ir.IrOp.Add | ir.IrOp.Sub | ir.IrOp.Mul
-            | ir.IrOp.SDiv | ir.IrOp.UDiv | ir.IrOp.SRem | ir.IrOp.URem | ir.IrOp.Neg
+        ir.IrOp.CmpEq => KbcOpClass.Icmp(ksdk.K_ICMP_EQ)
+        ir.IrOp.CmpNe => KbcOpClass.Icmp(ksdk.K_ICMP_NE)
+        ir.IrOp.CmpSlt => KbcOpClass.Icmp(ksdk.K_ICMP_SLT)
+        ir.IrOp.CmpSle => KbcOpClass.Icmp(ksdk.K_ICMP_SLE)
+        ir.IrOp.CmpSgt => KbcOpClass.Icmp(ksdk.K_ICMP_SGT)
+        ir.IrOp.CmpSge => KbcOpClass.Icmp(ksdk.K_ICMP_SGE)
+        ir.IrOp.CmpUlt => KbcOpClass.Icmp(ksdk.K_ICMP_ULT)
+        ir.IrOp.CmpUle => KbcOpClass.Icmp(ksdk.K_ICMP_ULE)
+        ir.IrOp.CmpUgt => KbcOpClass.Icmp(ksdk.K_ICMP_UGT)
+        ir.IrOp.CmpUge => KbcOpClass.Icmp(ksdk.K_ICMP_UGE)
+        ir.IrOp.FCmpEq => KbcOpClass.Fcmp(ksdk.K_FCMP_OEQ)
+        ir.IrOp.FCmpLt => KbcOpClass.Fcmp(ksdk.K_FCMP_OLT)
+        ir.IrOp.FCmpLe => KbcOpClass.Fcmp(ksdk.K_FCMP_OLE)
+        ir.IrOp.FCmpGt => KbcOpClass.Fcmp(ksdk.K_FCMP_OGT)
+        ir.IrOp.FCmpGe => KbcOpClass.Fcmp(ksdk.K_FCMP_OGE)
+        ir.IrOp.IntrinClz => KbcOpClass.BitIntrin(ksdk.K_INTRIN_CLZ)
+        ir.IrOp.IntrinCtz => KbcOpClass.BitIntrin(ksdk.K_INTRIN_CTZ)
+        ir.IrOp.IntrinPopcnt => KbcOpClass.BitIntrin(ksdk.K_INTRIN_POPCNT)
+        ir.IrOp.IntrinBswap => KbcOpClass.BitIntrin(ksdk.K_INTRIN_BSWAP)
+        ir.IrOp.AtomicAdd => KbcOpClass.AtomicRmw(ksdk.K_OP_ATOMIC_ADD, "add", 0)
+        ir.IrOp.AtomicXchg => KbcOpClass.AtomicRmw(ksdk.K_OP_ATOMIC_XCHG, "xchg", 1)
+        ir.IrOp.AtomicAnd => KbcOpClass.AtomicRmw(ksdk.K_OP_ATOMIC_AND, "and", 2)
+        ir.IrOp.AtomicOr => KbcOpClass.AtomicRmw(ksdk.K_OP_ATOMIC_OR, "or", 3)
+        ir.IrOp.AtomicCas => KbcOpClass.AtomicCasOp
+        ir.IrOp.FCmpNe | ir.IrOp.Nop | ir.IrOp.ConstInt | ir.IrOp.ConstFloat | ir.IrOp.SymAddr
+            | ir.IrOp.Param | ir.IrOp.Alloca | ir.IrOp.PtrAdd | ir.IrOp.PtrAddImm | ir.IrOp.Load
+            | ir.IrOp.Store | ir.IrOp.Memcpy | ir.IrOp.Memset | ir.IrOp.Add | ir.IrOp.Sub
+            | ir.IrOp.Mul | ir.IrOp.SDiv | ir.IrOp.UDiv | ir.IrOp.SRem | ir.IrOp.URem | ir.IrOp.Neg
             | ir.IrOp.BitAnd | ir.IrOp.BitOr | ir.IrOp.BitXor | ir.IrOp.Shl | ir.IrOp.AShr
             | ir.IrOp.LShr | ir.IrOp.BitNot | ir.IrOp.LogicNot | ir.IrOp.FAdd | ir.IrOp.FSub
-            | ir.IrOp.FMul | ir.IrOp.FDiv | ir.IrOp.FNeg | ir.IrOp.FCmpEq | ir.IrOp.FCmpNe
-            | ir.IrOp.FCmpLt | ir.IrOp.FCmpLe | ir.IrOp.FCmpGt | ir.IrOp.FCmpGe | ir.IrOp.Sitofp
-            | ir.IrOp.Uitofp | ir.IrOp.Fptosi | ir.IrOp.Fptoui | ir.IrOp.Fext | ir.IrOp.Ftrunc
-            | ir.IrOp.Call | ir.IrOp.CallIndirect | ir.IrOp.RetVal | ir.IrOp.Jump | ir.IrOp.Branch
-            | ir.IrOp.Switch | ir.IrOp.Ret | ir.IrOp.Trap | ir.IrOp.Unreachable | ir.IrOp.AtomicLoad
-            | ir.IrOp.AtomicStore | ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd
-            | ir.IrOp.AtomicOr | ir.IrOp.AtomicCas | ir.IrOp.AtomicFence | ir.IrOp.IntrinClz
-            | ir.IrOp.IntrinCtz | ir.IrOp.IntrinPopcnt | ir.IrOp.IntrinBswap | ir.IrOp.IntrinMemcpyDyn
+            | ir.IrOp.FMul | ir.IrOp.FDiv | ir.IrOp.FNeg | ir.IrOp.Sitofp | ir.IrOp.Uitofp
+            | ir.IrOp.Fptosi | ir.IrOp.Fptoui | ir.IrOp.Fext | ir.IrOp.Ftrunc | ir.IrOp.Call
+            | ir.IrOp.CallIndirect | ir.IrOp.RetVal | ir.IrOp.Jump | ir.IrOp.Branch | ir.IrOp.Switch
+            | ir.IrOp.Ret | ir.IrOp.Trap | ir.IrOp.Unreachable | ir.IrOp.AtomicLoad
+            | ir.IrOp.AtomicStore | ir.IrOp.AtomicFence | ir.IrOp.IntrinMemcpyDyn
             | ir.IrOp.IntrinMemmoveDyn | ir.IrOp.IntrinMemsetDyn | ir.IrOp.IntrinMemcmpDyn
             | ir.IrOp.Invoke | ir.IrOp.LandingPad | ir.IrOp.LandingPadSel | ir.IrOp.Resume
             | ir.IrOp.LoadExternSym | ir.IrOp.Assume | ir.IrOp.InvokeIndirect | ir.IrOp.V128Load
             | ir.IrOp.V128Store | ir.IrOp.V128SplatF64 | ir.IrOp.V128FmaF64 | ir.IrOp.BlockParam => {
+            KbcOpClass.Other
+        }
+    }
+}
+
+/// Fail-closed `.kbc` v1 integer comparison predicate lookup.
+@deny(wildcard_match)
+pub pure fn kbc_icmp_pred(op ir.IrOp) Result[Int, Text] {
+    match classify_kbc_op(op) {
+        KbcOpClass.Icmp(p) => Ok(p)
+        KbcOpClass.Fcmp(_) | KbcOpClass.BitIntrin(_) | KbcOpClass.AtomicRmw(_, _, _)
+            | KbcOpClass.AtomicCasOp | KbcOpClass.Other => {
             Err(f"kbc_emit: invalid integer comparison op `{op.name()}`")
         }
     }
@@ -110,31 +138,10 @@ pub pure fn kbc_icmp_pred(op ir.IrOp) Result[Int, Text] {
 /// Fail-closed `.kbc` v1 ordered floating-point comparison predicate lookup.
 @deny(wildcard_match)
 pub pure fn kbc_fcmp_pred(op ir.IrOp) Result[Int, Text] {
-    match op {
-        ir.IrOp.FCmpEq => Ok(ksdk.K_FCMP_OEQ)
-        ir.IrOp.FCmpLt => Ok(ksdk.K_FCMP_OLT)
-        ir.IrOp.FCmpLe => Ok(ksdk.K_FCMP_OLE)
-        ir.IrOp.FCmpGt => Ok(ksdk.K_FCMP_OGT)
-        ir.IrOp.FCmpGe => Ok(ksdk.K_FCMP_OGE)
-        ir.IrOp.FCmpNe | ir.IrOp.Nop | ir.IrOp.ConstInt | ir.IrOp.ConstFloat | ir.IrOp.SymAddr
-            | ir.IrOp.Param | ir.IrOp.Alloca | ir.IrOp.PtrAdd | ir.IrOp.PtrAddImm | ir.IrOp.Load
-            | ir.IrOp.Store | ir.IrOp.Memcpy | ir.IrOp.Memset | ir.IrOp.Add | ir.IrOp.Sub
-            | ir.IrOp.Mul | ir.IrOp.SDiv | ir.IrOp.UDiv | ir.IrOp.SRem | ir.IrOp.URem | ir.IrOp.Neg
-            | ir.IrOp.BitAnd | ir.IrOp.BitOr | ir.IrOp.BitXor | ir.IrOp.Shl | ir.IrOp.AShr
-            | ir.IrOp.LShr | ir.IrOp.BitNot | ir.IrOp.LogicNot | ir.IrOp.CmpEq | ir.IrOp.CmpNe
-            | ir.IrOp.CmpSlt | ir.IrOp.CmpSle | ir.IrOp.CmpSgt | ir.IrOp.CmpSge | ir.IrOp.CmpUlt
-            | ir.IrOp.CmpUle | ir.IrOp.CmpUgt | ir.IrOp.CmpUge | ir.IrOp.FAdd | ir.IrOp.FSub
-            | ir.IrOp.FMul | ir.IrOp.FDiv | ir.IrOp.FNeg | ir.IrOp.Sitofp | ir.IrOp.Uitofp
-            | ir.IrOp.Fptosi | ir.IrOp.Fptoui | ir.IrOp.Fext | ir.IrOp.Ftrunc | ir.IrOp.Call
-            | ir.IrOp.CallIndirect | ir.IrOp.RetVal | ir.IrOp.Jump | ir.IrOp.Branch | ir.IrOp.Switch
-            | ir.IrOp.Ret | ir.IrOp.Trap | ir.IrOp.Unreachable | ir.IrOp.AtomicLoad
-            | ir.IrOp.AtomicStore | ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd
-            | ir.IrOp.AtomicOr | ir.IrOp.AtomicCas | ir.IrOp.AtomicFence | ir.IrOp.IntrinClz
-            | ir.IrOp.IntrinCtz | ir.IrOp.IntrinPopcnt | ir.IrOp.IntrinBswap | ir.IrOp.IntrinMemcpyDyn
-            | ir.IrOp.IntrinMemmoveDyn | ir.IrOp.IntrinMemsetDyn | ir.IrOp.IntrinMemcmpDyn
-            | ir.IrOp.Invoke | ir.IrOp.LandingPad | ir.IrOp.LandingPadSel | ir.IrOp.Resume
-            | ir.IrOp.LoadExternSym | ir.IrOp.Assume | ir.IrOp.InvokeIndirect | ir.IrOp.V128Load
-            | ir.IrOp.V128Store | ir.IrOp.V128SplatF64 | ir.IrOp.V128FmaF64 | ir.IrOp.BlockParam => {
+    match classify_kbc_op(op) {
+        KbcOpClass.Fcmp(p) => Ok(p)
+        KbcOpClass.Icmp(_) | KbcOpClass.BitIntrin(_) | KbcOpClass.AtomicRmw(_, _, _)
+            | KbcOpClass.AtomicCasOp | KbcOpClass.Other => {
             Err(f"kbc_emit: invalid ordered float comparison op `{op.name()}`")
         }
     }
@@ -143,64 +150,35 @@ pub pure fn kbc_fcmp_pred(op ir.IrOp) Result[Int, Text] {
 /// Fail-closed `.kbc` v1 bit-intrinsic ID lookup.
 @deny(wildcard_match)
 pub pure fn kbc_bit_intrin_id(op ir.IrOp) Result[Int, Text] {
-    match op {
-        ir.IrOp.IntrinClz => Ok(ksdk.K_INTRIN_CLZ)
-        ir.IrOp.IntrinCtz => Ok(ksdk.K_INTRIN_CTZ)
-        ir.IrOp.IntrinPopcnt => Ok(ksdk.K_INTRIN_POPCNT)
-        ir.IrOp.IntrinBswap => Ok(ksdk.K_INTRIN_BSWAP)
-        ir.IrOp.Nop | ir.IrOp.ConstInt | ir.IrOp.ConstFloat | ir.IrOp.SymAddr | ir.IrOp.Param
-            | ir.IrOp.Alloca | ir.IrOp.PtrAdd | ir.IrOp.PtrAddImm | ir.IrOp.Load | ir.IrOp.Store
-            | ir.IrOp.Memcpy | ir.IrOp.Memset | ir.IrOp.Add | ir.IrOp.Sub | ir.IrOp.Mul
-            | ir.IrOp.SDiv | ir.IrOp.UDiv | ir.IrOp.SRem | ir.IrOp.URem | ir.IrOp.Neg
-            | ir.IrOp.BitAnd | ir.IrOp.BitOr | ir.IrOp.BitXor | ir.IrOp.Shl | ir.IrOp.AShr
-            | ir.IrOp.LShr | ir.IrOp.BitNot | ir.IrOp.LogicNot | ir.IrOp.CmpEq | ir.IrOp.CmpNe
-            | ir.IrOp.CmpSlt | ir.IrOp.CmpSle | ir.IrOp.CmpSgt | ir.IrOp.CmpSge | ir.IrOp.CmpUlt
-            | ir.IrOp.CmpUle | ir.IrOp.CmpUgt | ir.IrOp.CmpUge | ir.IrOp.FAdd | ir.IrOp.FSub
-            | ir.IrOp.FMul | ir.IrOp.FDiv | ir.IrOp.FNeg | ir.IrOp.FCmpEq | ir.IrOp.FCmpNe
-            | ir.IrOp.FCmpLt | ir.IrOp.FCmpLe | ir.IrOp.FCmpGt | ir.IrOp.FCmpGe | ir.IrOp.Sitofp
-            | ir.IrOp.Uitofp | ir.IrOp.Fptosi | ir.IrOp.Fptoui | ir.IrOp.Fext | ir.IrOp.Ftrunc
-            | ir.IrOp.Call | ir.IrOp.CallIndirect | ir.IrOp.RetVal | ir.IrOp.Jump | ir.IrOp.Branch
-            | ir.IrOp.Switch | ir.IrOp.Ret | ir.IrOp.Trap | ir.IrOp.Unreachable | ir.IrOp.AtomicLoad
-            | ir.IrOp.AtomicStore | ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd
-            | ir.IrOp.AtomicOr | ir.IrOp.AtomicCas | ir.IrOp.AtomicFence | ir.IrOp.IntrinMemcpyDyn
-            | ir.IrOp.IntrinMemmoveDyn | ir.IrOp.IntrinMemsetDyn | ir.IrOp.IntrinMemcmpDyn
-            | ir.IrOp.Invoke | ir.IrOp.LandingPad | ir.IrOp.LandingPadSel | ir.IrOp.Resume
-            | ir.IrOp.LoadExternSym | ir.IrOp.Assume | ir.IrOp.InvokeIndirect | ir.IrOp.V128Load
-            | ir.IrOp.V128Store | ir.IrOp.V128SplatF64 | ir.IrOp.V128FmaF64 | ir.IrOp.BlockParam => {
+    match classify_kbc_op(op) {
+        KbcOpClass.BitIntrin(id) => Ok(id)
+        KbcOpClass.Icmp(_) | KbcOpClass.Fcmp(_) | KbcOpClass.AtomicRmw(_, _, _)
+            | KbcOpClass.AtomicCasOp | KbcOpClass.Other => {
             Err(f"kbc_emit: invalid bit-intrinsic op `{op.name()}`")
         }
     }
 }
 
-/// Fail-closed `.kbc` v1 atomic RMW opcode lookup (`AtomicCas` is NOT supported by `taut_kit.kova_sdk@891b6a8f`).
+/// Fail-closed `.kbc` v1 atomic RMW opcode lookup (`AtomicAdd`/`Xchg`/`And`/`Or`).
 @deny(wildcard_match)
 pub pure fn kbc_atomic_rmw_op(op ir.IrOp) Result[Int, Text] {
-    match op {
-        ir.IrOp.AtomicAdd => Ok(ksdk.K_OP_ATOMIC_ADD)
-        ir.IrOp.AtomicXchg => Ok(ksdk.K_OP_ATOMIC_XCHG)
-        ir.IrOp.AtomicAnd => Ok(ksdk.K_OP_ATOMIC_AND)
-        ir.IrOp.AtomicOr => Ok(ksdk.K_OP_ATOMIC_OR)
-        ir.IrOp.AtomicCas => Err("kbc_emit: `AtomicCas` (opcode 93) is not yet supported by taut_kit.kova_sdk@891b6a8f")
-        ir.IrOp.Nop | ir.IrOp.ConstInt | ir.IrOp.ConstFloat | ir.IrOp.SymAddr | ir.IrOp.Param
-            | ir.IrOp.Alloca | ir.IrOp.PtrAdd | ir.IrOp.PtrAddImm | ir.IrOp.Load | ir.IrOp.Store
-            | ir.IrOp.Memcpy | ir.IrOp.Memset | ir.IrOp.Add | ir.IrOp.Sub | ir.IrOp.Mul
-            | ir.IrOp.SDiv | ir.IrOp.UDiv | ir.IrOp.SRem | ir.IrOp.URem | ir.IrOp.Neg
-            | ir.IrOp.BitAnd | ir.IrOp.BitOr | ir.IrOp.BitXor | ir.IrOp.Shl | ir.IrOp.AShr
-            | ir.IrOp.LShr | ir.IrOp.BitNot | ir.IrOp.LogicNot | ir.IrOp.CmpEq | ir.IrOp.CmpNe
-            | ir.IrOp.CmpSlt | ir.IrOp.CmpSle | ir.IrOp.CmpSgt | ir.IrOp.CmpSge | ir.IrOp.CmpUlt
-            | ir.IrOp.CmpUle | ir.IrOp.CmpUgt | ir.IrOp.CmpUge | ir.IrOp.FAdd | ir.IrOp.FSub
-            | ir.IrOp.FMul | ir.IrOp.FDiv | ir.IrOp.FNeg | ir.IrOp.FCmpEq | ir.IrOp.FCmpNe
-            | ir.IrOp.FCmpLt | ir.IrOp.FCmpLe | ir.IrOp.FCmpGt | ir.IrOp.FCmpGe | ir.IrOp.Sitofp
-            | ir.IrOp.Uitofp | ir.IrOp.Fptosi | ir.IrOp.Fptoui | ir.IrOp.Fext | ir.IrOp.Ftrunc
-            | ir.IrOp.Call | ir.IrOp.CallIndirect | ir.IrOp.RetVal | ir.IrOp.Jump | ir.IrOp.Branch
-            | ir.IrOp.Switch | ir.IrOp.Ret | ir.IrOp.Trap | ir.IrOp.Unreachable | ir.IrOp.AtomicLoad
-            | ir.IrOp.AtomicStore | ir.IrOp.AtomicFence | ir.IrOp.IntrinClz | ir.IrOp.IntrinCtz
-            | ir.IrOp.IntrinPopcnt | ir.IrOp.IntrinBswap | ir.IrOp.IntrinMemcpyDyn
-            | ir.IrOp.IntrinMemmoveDyn | ir.IrOp.IntrinMemsetDyn | ir.IrOp.IntrinMemcmpDyn
-            | ir.IrOp.Invoke | ir.IrOp.LandingPad | ir.IrOp.LandingPadSel | ir.IrOp.Resume
-            | ir.IrOp.LoadExternSym | ir.IrOp.Assume | ir.IrOp.InvokeIndirect | ir.IrOp.V128Load
-            | ir.IrOp.V128Store | ir.IrOp.V128SplatF64 | ir.IrOp.V128FmaF64 | ir.IrOp.BlockParam => {
+    match classify_kbc_op(op) {
+        KbcOpClass.AtomicRmw(k_op, _, _) => Ok(k_op)
+        KbcOpClass.Icmp(_) | KbcOpClass.Fcmp(_) | KbcOpClass.BitIntrin(_)
+            | KbcOpClass.AtomicCasOp | KbcOpClass.Other => {
             Err(f"kbc_emit: invalid atomic RMW op `{op.name()}`")
+        }
+    }
+}
+
+/// Fail-closed atomic helper suffix & deduplication tag lookup (`add`/`xchg`/`and`/`or`/`cas`).
+@deny(wildcard_match)
+pub pure fn kbc_atomic_helper_meta(op ir.IrOp) Result[(Text, Int), Text] {
+    match classify_kbc_op(op) {
+        KbcOpClass.AtomicRmw(_, nm, tag) => Ok((nm, tag))
+        KbcOpClass.AtomicCasOp => Ok(("cas", 4))
+        KbcOpClass.Icmp(_) | KbcOpClass.Fcmp(_) | KbcOpClass.BitIntrin(_) | KbcOpClass.Other => {
+            Err(f"kbc_emit: invalid atomic helper op `{op.name()}`")
         }
     }
 }
@@ -220,6 +198,21 @@ pub pure fn kbc_atomic_width_ty(w Int, op ir.IrOp) Result[Int, Text] {
     }
 }
 
+/// Fail-closed atomic byte-width (`1`/`2`/`4`/`8`) to KIR scalar suffix (`i8`/`i16`/`i32`/`i64`).
+pub pure fn kbc_atomic_width_name(w Int, op ir.IrOp) Result[Text, Text] {
+    if w == 1 {
+        Ok("i8")
+    } else if w == 2 {
+        Ok("i16")
+    } else if w == 4 {
+        Ok("i32")
+    } else if w == 8 {
+        Ok("i64")
+    } else {
+        Err(f"kbc_emit: unsupported atomic width {w} for `{op.name()}`")
+    }
+}
+
 /// Fail-closed `ir.MemOrder` -> `.kbc` v1 ordering code (`0..=4`).
 @deny(wildcard_match)
 pub pure fn kbc_mem_order(ord ir.MemOrder, op ir.IrOp) Result[Int, Text] {
@@ -233,30 +226,126 @@ pub pure fn kbc_mem_order(ord ir.MemOrder, op ir.IrOp) Result[Int, Text] {
     }
 }
 
-/// Builds the canonical symbol name for an atomic RMW helper (`__carve_atom_<op>_<ord>_<it>`).
+/// Builds the canonical symbol name for an atomic RMW/CAS helper (`__carve_atom_<op>_<ord>_<it>`).
 pure fn atomic_helper_sym(op ir.IrOp, ord ir.MemOrder, w Int) Result[Text, Text] {
-    let op_s = kir_atomic_helper_op_name(op)?
-    let it = kir_atomic_width_ty(w, op)?
+    let (op_s, _) = kbc_atomic_helper_meta(op)?
+    let it = kbc_atomic_width_name(w, op)?
     Ok(f"__carve_atom_{op_s}_{ord.kir_name()}_{it}")
 }
 
-/// Constructs a freestanding local `KbcBuilder` atomic RMW helper matching `kir_helpers.taut`.
-pure fn build_atomic_rmw_helper_kbc(sym Text, aop Int, kord Int, kty Int, cc Int) ksdk.KbcBuilder {
-    var fb = ksdk.KbcBuilder.new(sym, [ksdk.K_TY_PTR, kty], [kty, kty])
-    .with_calling_conv(cc)
-    .with_sym_flags(ksdk.K_SYM_LINK_LOCAL)
+/// Builds a unique deduplication key for an atomic RMW/CAS helper `(op, ord, width)`.
+pure fn atomic_helper_key(op ir.IrOp, ord ir.MemOrder, w Int) Result[Int, Text] {
+    let (_, tag) = kbc_atomic_helper_meta(op)?
+    let kord = kbc_mem_order(ord, op)?
+    discard kbc_atomic_width_ty(w, op)?
+    Ok(tag * 256 + kord * 16 + w)
+}
+
+/// Maps `ir.MemQual` to KBC v1 `K_OP_LOAD` instruction flags (`volatile` or `noalias`/`readonly`/`invariant`).
+pure fn kbc_load_flags(mq ir.MemQual) Int {
+    if mq.is_volatile {
+        return ksdk.K_FLAG_VOLATILE
+    }
+    var fl = ksdk.K_FLAG_NONE
+    if !mq.is_atomic() {
+        if mq.is_noalias { fl = fl | ksdk.K_FLAG_NOALIAS }
+        if mq.is_readonly { fl = fl | ksdk.K_FLAG_READONLY }
+        if mq.is_invariant { fl = fl | ksdk.K_FLAG_INVARIANT }
+    }
+    fl
+}
+
+/// Maps `ir.MemQual` to KBC v1 `K_OP_STORE` instruction flags (`volatile` or `noalias`).
+pure fn kbc_store_flags(mq ir.MemQual) Int {
+    if mq.is_volatile {
+        return ksdk.K_FLAG_VOLATILE
+    }
+    if !mq.is_atomic() && mq.is_noalias { ksdk.K_FLAG_NOALIAS } else { ksdk.K_FLAG_NONE }
+}
+
+/// Encodes per-parameter ABI & alias attributes (`byval`, `sret`, `cabi`, `cabi_ret`, `noalias`)
+/// into canonical `.kbc` v1 `K_PATTR_*` bitmasks, returning `[]` when every parameter has `0`.
+@deny(wildcard_match)
+pure fn encode_ir_param_attrs(
+    param_tys List[ir.IrTy],
+    param_attrs List[ir.IrParamAttr],
+    param_noalias List[Bool],
+    n_cabi_structs Int,
+    ctx Text,
+) Result[List[Int], Text] {
+    let np = len(param_tys)
+    var out List[Int] = []
+    var any_nonzero = false
+    var i = 0
+    while i < np {
+        var bits = ksdk.K_PATTR_NONE
+        if i < len(param_attrs) {
+            let pa = param_attrs[i]
+            match pa.kind {
+                ir.IrParamAttrKind.None => {}
+                ir.IrParamAttrKind.ByVal => {
+                    if pa.val < 1 || pa.val > 65535 {
+                        return Err(f"kbc_emit: invalid byval({pa.val}) size in {ctx}")
+                    }
+                    bits = bits | ksdk.K_PATTR_BYVAL | ((pa.val & 65535) << ksdk.K_PATTR_BYVAL_SHIFT)
+                }
+                ir.IrParamAttrKind.SRet => {
+                    bits = bits | ksdk.K_PATTR_SRET
+                }
+                ir.IrParamAttrKind.CabiVal => {
+                    if pa.val < 0 || pa.val >= n_cabi_structs || pa.val > 65535 {
+                        return Err(f"kbc_emit: cabi struct index {pa.val} out of bounds in {ctx}")
+                    }
+                    bits = bits | ksdk.K_PATTR_CABI_VAL | ((pa.val & 65535) << ksdk.K_PATTR_CABI_SHIFT)
+                }
+                ir.IrParamAttrKind.CabiRet => {
+                    if pa.val < 0 || pa.val >= n_cabi_structs || pa.val > 65535 {
+                        return Err(f"kbc_emit: cabi_ret struct index {pa.val} out of bounds in {ctx}")
+                    }
+                    bits = bits | ksdk.K_PATTR_CABI_RET | ((pa.val & 65535) << ksdk.K_PATTR_CABI_SHIFT)
+                }
+            }
+        }
+        if i < len(param_noalias) && param_noalias[i] && param_tys[i] == ir.IrTy.Ptr {
+            bits = bits | ksdk.K_PATTR_NOALIAS
+        }
+        if bits != ksdk.K_PATTR_NONE { any_nonzero = true }
+        out.push(bits)
+        i += 1
+    }
+    if any_nonzero { Ok(out) } else { Ok([]) }
+}
+
+/// Constructs a freestanding local `KbcFnBuf` atomic RMW helper (`add`/`xchg`/`and`/`or`).
+pure fn build_atomic_rmw_helper_kbc(sym Text, aop Int, kord Int, kty Int, cc Int) KbcFnBuf {
+    var fb = KbcFnBuf.new(sym, [ksdk.K_TY_PTR, kty], [], [kty, kty])
+    fb.cc = cc
+    fb.sym_flags = ksdk.K_SYM_LINK_LOCAL
     let p0 = fb.param_vid(0)
     let p1 = fb.param_vid(1)
-    let r0 = fb.emit(aop, ksdk.K_FLAG_NONE, kty, kord, p0, p1, ksdk.MK_A0_A1_VID)
+    let r0 = fb.emit(aop, ksdk.K_FLAG_NONE, kty, kord, p0, p1, KbcOpMode.A0A1Vid)
     fb.emit_ret_vals([r0, r0])
     fb
 }
 
-/// Constructs freestanding `__carve_builtin_memcpy` or `__carve_volatile_memcpy` directly via `KbcBuilder`.
-pure fn build_memcpy_helper_kbc(sym Text, cc Int, is_volatile Bool) ksdk.KbcBuilder {
-    var fb = ksdk.KbcBuilder.new(sym, [ksdk.K_TY_PTR, ksdk.K_TY_PTR, ksdk.K_TY_I64], [])
-    .with_calling_conv(cc)
-    .with_sym_flags(ksdk.K_SYM_LINK_LOCAL)
+/// Constructs a freestanding local `KbcFnBuf` atomic CAS helper (`K_OP_ATOMIC_CAS`, opcode 93).
+pure fn build_atomic_cas_helper_kbc(sym Text, kord Int, kty Int, cc Int) KbcFnBuf {
+    var fb = KbcFnBuf.new(sym, [ksdk.K_TY_PTR, kty, kty], [], [kty, kty])
+    fb.cc = cc
+    fb.sym_flags = ksdk.K_SYM_LINK_LOCAL
+    let p0 = fb.param_vid(0)
+    let p1 = fb.param_vid(1)
+    let p2 = fb.param_vid(2)
+    let r0 = fb.emit_atomic_cas(kord, kty, p0, p1, p2)
+    fb.emit_ret_vals([r0, r0])
+    fb
+}
+
+/// Constructs freestanding `__carve_builtin_memcpy` or `__carve_volatile_memcpy` directly via `KbcFnBuf`.
+pure fn build_memcpy_helper_kbc(sym Text, cc Int, is_volatile Bool) KbcFnBuf {
+    var fb = KbcFnBuf.new(sym, [ksdk.K_TY_PTR, ksdk.K_TY_PTR, ksdk.K_TY_I64], [], [])
+    fb.cc = cc
+    fb.sym_flags = ksdk.K_SYM_LINK_LOCAL
     let p0 = fb.param_vid(0)
     let p1 = fb.param_vid(1)
     let p2 = fb.param_vid(2)
@@ -278,7 +367,7 @@ pure fn build_memcpy_helper_kbc(sym Text, cc Int, is_volatile Bool) ksdk.KbcBuil
     let sp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, p1, iv)
     let b = fb.load_ty_flags(sp, ksdk.K_TY_I8, 1, vfl)
     let dp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, p0, iv)
-    discard fb.emit(ksdk.K_OP_STORE, vfl, ksdk.K_TY_VOID, 1, dp, b, ksdk.MK_A0_A1_VID)
+    fb.store_ty_flags(dp, b, 1, vfl)
     let one = fb.const_i64(1)
     let ni = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, iv, one)
     fb.emit_jmp_args(bb1, [ni])
@@ -288,11 +377,11 @@ pure fn build_memcpy_helper_kbc(sym Text, cc Int, is_volatile Bool) ksdk.KbcBuil
     fb
 }
 
-/// Constructs freestanding `__carve_builtin_memmove` directly via `KbcBuilder`.
-pure fn build_memmove_helper_kbc(cc Int) ksdk.KbcBuilder {
-    var fb = ksdk.KbcBuilder.new("__carve_builtin_memmove", [ksdk.K_TY_PTR, ksdk.K_TY_PTR, ksdk.K_TY_I64], [])
-    .with_calling_conv(cc)
-    .with_sym_flags(ksdk.K_SYM_LINK_LOCAL)
+/// Constructs freestanding `__carve_builtin_memmove` directly via `KbcFnBuf`.
+pure fn build_memmove_helper_kbc(cc Int) KbcFnBuf {
+    var fb = KbcFnBuf.new("__carve_builtin_memmove", [ksdk.K_TY_PTR, ksdk.K_TY_PTR, ksdk.K_TY_I64], [], [])
+    fb.cc = cc
+    fb.sym_flags = ksdk.K_SYM_LINK_LOCAL
     let p0 = fb.param_vid(0)
     let p1 = fb.param_vid(1)
     let p2 = fb.param_vid(2)
@@ -309,7 +398,7 @@ pure fn build_memmove_helper_kbc(cc Int) ksdk.KbcBuilder {
     let s0 = fb.emit_ptr_to_int(p1)
     let gt = fb.emit_icmp(ksdk.K_ICMP_UGT, d0, s0)
     let z0 = fb.const_i64(0)
-    fb.emit_br_args(gt, ksdk.K_FLAG_NONE, bb4, [p2], bb1, [z0])
+    fb.emit_br_args(gt, bb4, [p2], bb1, [z0])
 
     fb.switch_to(bb1)
     let c = fb.emit_icmp(ksdk.K_ICMP_ULT, iv, p2)
@@ -319,7 +408,7 @@ pure fn build_memmove_helper_kbc(cc Int) ksdk.KbcBuilder {
     let sp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, p1, iv)
     let b = fb.load_ty(sp, ksdk.K_TY_I8, 1)
     let dp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, p0, iv)
-    fb.store_ty(dp, b, 1)
+    fb.store_ty_flags(dp, b, 1, ksdk.K_FLAG_NONE)
     let one = fb.const_i64(1)
     let ni = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, iv, one)
     fb.emit_jmp_args(bb1, [ni])
@@ -334,7 +423,7 @@ pure fn build_memmove_helper_kbc(cc Int) ksdk.KbcBuilder {
     let sp2 = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, p1, nk)
     let b2 = fb.load_ty(sp2, ksdk.K_TY_I8, 1)
     let dp2 = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, p0, nk)
-    fb.store_ty(dp2, b2, 1)
+    fb.store_ty_flags(dp2, b2, 1, ksdk.K_FLAG_NONE)
     fb.emit_jmp_args(bb4, [nk])
 
     fb.switch_to(bb3)
@@ -342,11 +431,11 @@ pure fn build_memmove_helper_kbc(cc Int) ksdk.KbcBuilder {
     fb
 }
 
-/// Constructs freestanding `__carve_builtin_memset` or `__carve_volatile_memset` directly via `KbcBuilder`.
-pure fn build_memset_helper_kbc(sym Text, cc Int, is_volatile Bool) ksdk.KbcBuilder {
-    var fb = ksdk.KbcBuilder.new(sym, [ksdk.K_TY_PTR, ksdk.K_TY_I64, ksdk.K_TY_I64], [])
-    .with_calling_conv(cc)
-    .with_sym_flags(ksdk.K_SYM_LINK_LOCAL)
+/// Constructs freestanding `__carve_builtin_memset` or `__carve_volatile_memset` directly via `KbcFnBuf`.
+pure fn build_memset_helper_kbc(sym Text, cc Int, is_volatile Bool) KbcFnBuf {
+    var fb = KbcFnBuf.new(sym, [ksdk.K_TY_PTR, ksdk.K_TY_I64, ksdk.K_TY_I64], [], [])
+    fb.cc = cc
+    fb.sym_flags = ksdk.K_SYM_LINK_LOCAL
     let p0 = fb.param_vid(0)
     let p1 = fb.param_vid(1)
     let p2 = fb.param_vid(2)
@@ -367,7 +456,7 @@ pure fn build_memset_helper_kbc(sym Text, cc Int, is_volatile Bool) ksdk.KbcBuil
     fb.switch_to(bb2)
     let vfl = if is_volatile { ksdk.K_FLAG_VOLATILE } else { ksdk.K_FLAG_NONE }
     let dp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, p0, iv)
-    discard fb.emit(ksdk.K_OP_STORE, vfl, ksdk.K_TY_VOID, 1, dp, bv, ksdk.MK_A0_A1_VID)
+    fb.store_ty_flags(dp, bv, 1, vfl)
     let one = fb.const_i64(1)
     let ni = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, iv, one)
     fb.emit_jmp_args(bb1, [ni])
@@ -377,15 +466,16 @@ pure fn build_memset_helper_kbc(sym Text, cc Int, is_volatile Bool) ksdk.KbcBuil
     fb
 }
 
-/// Constructs freestanding `__carve_builtin_memcmp` directly via `KbcBuilder`.
-pure fn build_memcmp_helper_kbc(cc Int) ksdk.KbcBuilder {
-    var fb = ksdk.KbcBuilder.new(
+/// Constructs freestanding `__carve_builtin_memcmp` directly via `KbcFnBuf`.
+pure fn build_memcmp_helper_kbc(cc Int) KbcFnBuf {
+    var fb = KbcFnBuf.new(
         "__carve_builtin_memcmp",
         [ksdk.K_TY_PTR, ksdk.K_TY_PTR, ksdk.K_TY_I64],
-        [ksdk.K_TY_I64]
+        [],
+        [ksdk.K_TY_I64],
     )
-    .with_calling_conv(cc)
-    .with_sym_flags(ksdk.K_SYM_LINK_LOCAL)
+    fb.cc = cc
+    fb.sym_flags = ksdk.K_SYM_LINK_LOCAL
     let p0 = fb.param_vid(0)
     let p1 = fb.param_vid(1)
     let p2 = fb.param_vid(2)
@@ -426,247 +516,4 @@ pure fn build_memcmp_helper_kbc(cc Int) ksdk.KbcBuilder {
     fb.switch_to(bb4)
     fb.emit_ret1(z0)
     fb
-}
-
-pure fn kbc_read_u32_checked(buf Bytes, inout pos Int) Result[Int, Text] {
-    if pos < 0 || pos + 4 > buf.len() {
-        return Err("kbc_emit: truncated KBC v1 stream while locating EXT_META trailer")
-    }
-    let v = buf.read_u32_le(pos).as(Int)
-    pos += 4
-    Ok(v)
-}
-
-pure fn kbc_skip_text_lp(buf Bytes, inout pos Int) Result[Bool, Text] {
-    let n = kbc_read_u32_checked(buf, pos)?
-    if n < 0 || pos + n > buf.len() {
-        return Err("kbc_emit: invalid length-prefixed text while walking KBC v1 stream")
-    }
-    pos += n
-    Ok(true)
-}
-
-pure fn kbc_write_u32_at(inout buf Bytes, off Int, val Int) Result[Bool, Text] {
-    if off < 0 || off + 4 > buf.len() {
-        return Err("kbc_emit: out-of-bounds u32 patch offset in KBC v1 stream")
-    }
-    buf[off] = (val & 255).as(UInt8)
-    buf[off + 1] = ((val >> 8) & 255).as(UInt8)
-    buf[off + 2] = ((val >> 16) & 255).as(UInt8)
-    buf[off + 3] = ((val >> 24) & 255).as(UInt8)
-    Ok(true)
-}
-
-/// Maps `ir.MemQual` to KBC v1 `K_OP_LOAD` instruction flags (`volatile` or `noalias`/`readonly`/`invariant`).
-pure fn kbc_load_flags(mq ir.MemQual) Int {
-    if mq.is_volatile {
-        return ksdk.K_FLAG_VOLATILE
-    }
-    var fl = ksdk.K_FLAG_NONE
-    if !mq.is_atomic() {
-        if mq.is_noalias { fl = fl | ksdk.K_FLAG_NOALIAS }
-        if mq.is_readonly { fl = fl | ksdk.K_FLAG_READONLY }
-        if mq.is_invariant { fl = fl | ksdk.K_FLAG_INVARIANT }
-    }
-    fl
-}
-
-/// Maps `ir.MemQual` to KBC v1 `K_OP_STORE` instruction flags (`volatile` or `noalias`).
-pure fn kbc_store_flags(mq ir.MemQual) Int {
-    if mq.is_volatile {
-        return ksdk.K_FLAG_VOLATILE
-    }
-    if !mq.is_atomic() && mq.is_noalias { ksdk.K_FLAG_NOALIAS } else { ksdk.K_FLAG_NONE }
-}
-
-pure fn kbc_has_any_noalias(pna List[Bool]) Bool {
-    for _, b in pna {
-        if b { return true }
-    }
-    false
-}
-
-/// Deterministically stamps C variadic `fixed_param_count >= 0` and C99 `restrict` (`noalias`)
-/// parameter attributes into `K_OP_PARAM` instruction flags and the `KBC_FLAG_EXT_META` trailer,
-/// validating every section boundary fail-closed.
-pure fn patch_kbc_ext_meta(
-    raw Bytes,
-    fixed_counts List[Int],
-    param_noalias_list List[List[Bool]]
-) Result[Bytes, Text] {
-    var has_var = false
-    for _, fc in fixed_counts {
-        if fc >= 0 {
-            has_var = true
-            break
-        }
-    }
-    var has_na = false
-    for _, pna in param_noalias_list {
-        if kbc_has_any_noalias(pna) {
-            has_na = true
-            break
-        }
-    }
-    if !has_var && !has_na {
-        return Ok(raw)
-    }
-    let hdr = ksdk.KbcHeaderInfo.validate(raw)?
-    if (hdr.flags & ksdk.KBC_FLAG_EXT_META) == 0 {
-        return Err("kbc_emit: missing KBC_FLAG_EXT_META while encoding extended function metadata")
-    }
-    if hdr.fn_count != len(fixed_counts) || hdr.fn_count != len(param_noalias_list) {
-        return Err(f"kbc_emit: function count mismatch ({hdr.fn_count} != {len(fixed_counts)})")
-    }
-    var out = raw
-    var pos = 16
-    discard kbc_skip_text_lp(out, pos)?
-    var fi = 0
-    while fi < hdr.fn_count {
-        discard kbc_skip_text_lp(out, pos)?
-        discard kbc_read_u32_checked(out, pos)? // cc_word
-        let np = kbc_read_u32_checked(out, pos)?
-        if np < 0 || pos + np * 2 > out.len() {
-            return Err("kbc_emit: invalid param_tys count in KBC v1 stream")
-        }
-        pos += np * 2
-        let nr = kbc_read_u32_checked(out, pos)?
-        if nr < 0 || pos + nr * 2 > out.len() {
-            return Err("kbc_emit: invalid ret_tys count in KBC v1 stream")
-        }
-        pos += nr * 2
-        let nc = kbc_read_u32_checked(out, pos)?
-        if nc < 0 || pos + nc * 8 > out.len() {
-            return Err("kbc_emit: invalid consts count in KBC v1 stream")
-        }
-        pos += nc * 8
-        let npl = kbc_read_u32_checked(out, pos)?
-        if npl < 0 || pos + npl * 4 > out.len() {
-            return Err("kbc_emit: invalid arg_pool count in KBC v1 stream")
-        }
-        pos += npl * 4
-        let nb = kbc_read_u32_checked(out, pos)?
-        if nb < 0 || pos + nb * 16 > out.len() {
-            return Err("kbc_emit: invalid block count in KBC v1 stream")
-        }
-        pos += nb * 16
-        let ni = kbc_read_u32_checked(out, pos)?
-        if ni < 0 || pos + ni * 16 > out.len() {
-            return Err("kbc_emit: invalid inst count in KBC v1 stream")
-        }
-        // Stamp `K_FLAG_NOALIAS` onto bb0's `K_OP_PARAM` instructions when `param_noalias_list[fi]` has entries!
-        let pna = param_noalias_list[fi]
-        if kbc_has_any_noalias(pna) && ni > 0 {
-            var pk = 0
-            while pk < len(pna) && pk < ni {
-                if pna[pk] {
-                    let ioff = pos + pk * 16
-                    let w0 = out.read_u32_le(ioff).as(Int)
-                    let op = w0 & 65535
-                    if op == ksdk.K_OP_PARAM {
-                        let new_w0 = w0 | (ksdk.K_FLAG_NOALIAS << 16)
-                        discard kbc_write_u32_at(out, ioff, new_w0)?
-                    }
-                }
-                pk += 1
-            }
-        }
-        pos += ni * 16
-        fi += 1
-    }
-    let nd = kbc_read_u32_checked(out, pos)?
-    var di = 0
-    while di < nd {
-        discard kbc_skip_text_lp(out, pos)?
-        let kind_align = kbc_read_u32_checked(out, pos)?
-        let dkind = (kind_align >> 16) & 255
-        let dlen = kbc_read_u32_checked(out, pos)?
-        if dkind != 2 {
-            if dlen < 0 || pos + dlen > out.len() {
-                return Err("kbc_emit: invalid data blob payload length in KBC v1 stream")
-            }
-            pos += dlen
-        }
-        di += 1
-    }
-    // `KBC_FLAG_EXT_META`: pinned_reg_count + per-fn (sym_flags, fixed_param_count, param_attrs, ret_attrs)
-    discard kbc_read_u32_checked(out, pos)?
-    if !has_na {
-        // Fast in-place patch when only variadic `fixed_param_count` is needed (zero byte insertion!)
-        fi = 0
-        while fi < hdr.fn_count {
-            discard kbc_read_u32_checked(out, pos)?
-            let fpc_off = pos
-            let cur_fpc = kbc_read_u32_checked(out, pos)?
-            if cur_fpc != 4294967295 {
-                return Err(f"kbc_emit: unexpected non-sentinel fixed_param_count {cur_fpc} at fn[{fi}]")
-            }
-            let want = fixed_counts[fi]
-            if want >= 0 {
-                discard kbc_write_u32_at(out, fpc_off, want)?
-            }
-            let npa = kbc_read_u32_checked(out, pos)?
-            if npa < 0 || pos + npa * 4 > out.len() {
-                return Err("kbc_emit: invalid param_attrs length in KBC v1 stream")
-            }
-            pos += npa * 4
-            let nra = kbc_read_u32_checked(out, pos)?
-            if nra < 0 || pos + nra * 4 > out.len() {
-                return Err("kbc_emit: invalid ret_attrs length in KBC v1 stream")
-            }
-            pos += nra * 4
-            fi += 1
-        }
-        discard ksdk.KbcHeaderInfo.validate(out)?
-        return Ok(out)
-    }
-
-    // Rebuild extended metadata section cleanly when inserting `param_attrs` entries (`P_NOALIAS = 1`)
-    var rebuilt = Bytes.with_capacity(out.len() + 64)
-    var bi = 0
-    while bi < pos {
-        rebuilt.push(out[bi])
-        bi += 1
-    }
-    fi = 0
-    while fi < hdr.fn_count {
-        let sflags = kbc_read_u32_checked(out, pos)?
-        let cur_fpc = kbc_read_u32_checked(out, pos)?
-        if cur_fpc != 4294967295 {
-            return Err(f"kbc_emit: unexpected non-sentinel fixed_param_count {cur_fpc} at fn[{fi}]")
-        }
-        let npa = kbc_read_u32_checked(out, pos)?
-        if npa != 0 {
-            return Err(f"kbc_emit: unexpected non-empty param_attrs ({npa}) at fn[{fi}]")
-        }
-        let nra = kbc_read_u32_checked(out, pos)?
-        if nra < 0 || pos + nra * 4 > out.len() {
-            return Err("kbc_emit: invalid ret_attrs length in KBC v1 stream")
-        }
-        rebuilt.push_u32_le(sflags)
-        rebuilt.push_u32_le(if fixed_counts[fi] >= 0 { fixed_counts[fi] } else { -1 })
-        let pna = param_noalias_list[fi]
-        if kbc_has_any_noalias(pna) {
-            rebuilt.push_u32_le(len(pna))
-            for _, is_na in pna {
-                rebuilt.push_u32_le(if is_na { 1 } else { 0 })
-            }
-        } else {
-            rebuilt.push_u32_le(0)
-        }
-        rebuilt.push_u32_le(nra)
-        var ri = 0
-        while ri < nra {
-            let rv = kbc_read_u32_checked(out, pos)?
-            rebuilt.push_u32_le(rv)
-            ri += 1
-        }
-        fi += 1
-    }
-    while pos < out.len() {
-        rebuilt.push(out[pos])
-        pos += 1
-    }
-    discard ksdk.KbcHeaderInfo.validate(rebuilt)?
-    Ok(rebuilt)
 }

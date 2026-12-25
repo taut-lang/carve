@@ -7,9 +7,11 @@
 //       scalars, structs (via pointer/stack), pointers, control flow, switches, floats (incl. `FCmpNe`),
 //       globals & `KbcDataReloc` entries, user & extern variadic calls, C11 atomics (`load`/`store`/`add`/`xchg`/`and`/`or`/`fence`),
 //       bit intrinsics (`clz`/`ctz`/`popcnt`/`bswap`), and C++ classes/methods/templates
-//   - Strict fail-closed `Err(...)` negative controls on ops/metadata not supported by `taut_kit.kova_sdk@891b6a8f`:
-//       `AtomicCas`, non-Windows `Tls`, declarative `cabi_struct`, Itanium C++ EH (`Invoke`/`LandingPad`),
-//       >32-bit switch case keys, custom sections, and `Arm32` target
+//   - Full `.kbc` v1 + `KbcDisasm` KIR v0.1 parity across ALL features (including `AtomicCas`,
+//     non-Windows `Tls`, declarative `cabi_struct`/`cabi_sig`, Itanium C++ EH `Invoke`/`LandingPad`,
+//     64-bit switch keys, custom sections, and `Arm32` target) verified against `LibKova.verify_kir`!
+//   - Strict fail-closed `Err(...)` negative controls on malformed IR widths, non-atomic orders,
+//     unknown symbols/callees/cabi_sigs, bad alignments, and corrupted `.kbc` bytes.
 //   - In-memory `libkova` binary `.kbc` compilation check (when `libkova` is available on host)
 
 import layout
@@ -46,7 +48,7 @@ fn lower_src_for_kbc(
 
 @test
 fn test_ir1b_kbc_helpers_and_cli_flags() {
-    // 1. TargetTriple mapping (8 supported + Arm32 fail-closed)
+    // 1. TargetTriple mapping (all 9 targets including Arm32 via `taut_kit@22521fc`!)
     assert kova.ir_target_to_ksdk_triple(layout.TargetId.DarwinArm64).is_ok()
     assert kova.ir_target_to_ksdk_triple(layout.TargetId.DarwinAmd64).is_ok()
     assert kova.ir_target_to_ksdk_triple(layout.TargetId.LinuxArm64).is_ok()
@@ -55,7 +57,10 @@ fn test_ir1b_kbc_helpers_and_cli_flags() {
     assert kova.ir_target_to_ksdk_triple(layout.TargetId.WindowsAmd64).is_ok()
     assert kova.ir_target_to_ksdk_triple(layout.TargetId.WindowsArm64).is_ok()
     assert kova.ir_target_to_ksdk_triple(layout.TargetId.Wasm32).is_ok()
-    assert kova.ir_target_to_ksdk_triple(layout.TargetId.Arm32).is_err()
+    match kova.ir_target_to_ksdk_triple(layout.TargetId.Arm32) {
+        Ok(arm_t) => { assert arm_t.name() == "thumbv7m-none-eabi" }
+        Err(_) => { assert false }
+    }
 
     // 2. Integer & float predicates, bit intrinsics, atomic RMW & ordering maps (positive + negative)
     assert kova.kbc_icmp_pred(ir.IrOp.CmpEq) == Ok(ksdk.K_ICMP_EQ)
@@ -213,49 +218,65 @@ fn test_ir1b_kbc_emit_c_and_cxx_programs() {
 }
 
 @test
-fn test_ir1b_kbc_emit_fail_closed_negative_controls() {
+fn test_ir1b_kbc_emit_full_feature_disasm_and_negative_controls() {
     let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
     let c11 = options.LangOptions.for_std(options.LangStd.C11, tgt)
     let bb0 = ir.IrBlockId.from(0)
 
-    // 1. AtomicCas (opcode 93 not supported by `taut_kit.kova_sdk@891b6a8f`) MUST fail closed
+    // 1. AtomicCas (opcode 93) now emits canonical `.kbc` v1 and disassembles via `KbcDisasm`!
     let cas_src = "#include <stdatomic.h>\nint f(void) { atomic_int a; atomic_store(&a, 1); int e = 1; return atomic_compare_exchange_strong(&a, &e, 2); }\n"
-    let cas_mod = lower_src_for_kbc("neg_cas.c", cas_src, c11, false)
-    match kova.try_emit_kbc_module(cas_mod) {
-        Ok(_) => { assert false }
-        Err(msg) => { assert msg.contains("AtomicCas") }
+    let cas_mod = lower_src_for_kbc("ok_cas.c", cas_src, c11, false)
+    let cas_kir = match kova.try_emit_kir_module(cas_mod) {
+        Ok(k) => k
+        Err(msg) => {
+            assert false, msg
+            ""
+        }
     }
+    assert cas_kir.contains("atomic_cas.seq_cst.i32")
 
-    // 2. Non-Windows TLS (`_Thread_local`) MUST fail closed
+    // 2. Non-Windows TLS (`_Thread_local`) emits `KbcDataKind.Tls` and disassembles to `tls @tl`!
     let tls_src = "_Thread_local int tl = 5;\nint f(void) { return tl; }\n"
-    let tls_mod = lower_src_for_kbc("neg_tls.c", tls_src, c11, false)
-    match kova.try_emit_kbc_module(tls_mod) {
-        Ok(_) => { assert false }
-        Err(msg) => { assert msg.contains("TLS") }
+    let tls_mod = lower_src_for_kbc("ok_tls.c", tls_src, c11, false)
+    let tls_kir = match kova.try_emit_kir_module(tls_mod) {
+        Ok(k) => k
+        Err(msg) => {
+            assert false, msg
+            ""
+        }
     }
+    assert tls_kir.contains("tls @tl =")
 
-    // 3. Declarative `cabi_struct` (by-value C struct param) MUST fail closed
+    // 3. Declarative `cabi_struct` (by-value C struct param) emits `KBC_FLAG_CABI` and round-trips!
     let cabi_src = "struct S { int x; int y; int z; };\nint sum_s(struct S s) { return s.x + s.y + s.z; }\n"
-    let cabi_mod = lower_src_for_kbc("neg_cabi.c", cabi_src, c11, false)
+    let cabi_mod = lower_src_for_kbc("ok_cabi.c", cabi_src, c11, false)
     assert len(cabi_mod.cabi_structs) > 0
-    match kova.try_emit_kbc_module(cabi_mod) {
-        Ok(_) => { assert false }
-        Err(msg) => { assert msg.contains("cabi_struct") }
+    let cabi_kir = match kova.try_emit_kir_module(cabi_mod) {
+        Ok(k) => k
+        Err(msg) => {
+            assert false, msg
+            ""
+        }
     }
+    assert cabi_kir.contains("cabi_struct @") && cabi_kir.contains("cabi(@")
 
-    // 4. Itanium C++ EH (`Invoke` / `personality_sym`) MUST fail closed
-    var eh_mod = make_test_ir_mod("neg_eh", tgt)
+    // 4. Itanium C++ EH (`personality_sym`) emits `KBC_FLAG_EH_PERSONALITY` cleanly!
+    var eh_mod = make_test_ir_mod("ok_eh", tgt)
     var eh_fn = ir.IrFunc.new_def("eh_f", [], [])
     eh_fn.personality_sym = "__gxx_personality_v0"
     discard eh_fn.emit_in_id(bb0, ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void))
     eh_mod.funcs.push(eh_fn)
-    match kova.try_emit_kbc_module(eh_mod) {
-        Ok(_) => { assert false }
-        Err(msg) => { assert msg.contains("personality") }
+    let eh_kir = match kova.try_emit_kir_module(eh_mod) {
+        Ok(k) => k
+        Err(msg) => {
+            assert false, msg
+            ""
+        }
     }
+    assert eh_kir.contains("personality @__gxx_personality_v0")
 
-    // 5. >32-bit switch case value MUST fail closed
-    var sw_mod = make_test_ir_mod("neg_sw64", tgt)
+    // 5. >32-bit switch case value emits `K_FLAG_SW_CONST_KEYS` and round-trips exact 64-bit constant!
+    var sw_mod = make_test_ir_mod("ok_sw64", tgt)
     var sw_fn = ir.IrFunc.new_def("sw64", [ir.IrTy.I64], [ir.IrTy.I64])
     let bb1 = sw_fn.add_block_id()
     let bb2 = sw_fn.add_block_id()
@@ -281,26 +302,88 @@ fn test_ir1b_kbc_emit_fail_closed_negative_controls() {
     r2.args = [c2_id]
     discard sw_fn.emit_in_id(bb2, r2)
     sw_mod.funcs.push(sw_fn)
-    match kova.try_emit_kbc_module(sw_mod) {
-        Ok(_) => { assert false }
-        Err(msg) => { assert msg.contains("Int32") }
+    let sw_kir = match kova.try_emit_kir_module(sw_mod) {
+        Ok(k) => k
+        Err(msg) => {
+            assert false, msg
+            ""
+        }
     }
+    assert sw_kir.contains("5000000000 =>")
 
-    // 6. Custom section on function MUST fail closed
-    var sec_mod = make_test_ir_mod("neg_sec", tgt)
+    // 6. Custom section on function emits `KBC_FLAG_WAVE7_META` cleanly!
+    var sec_mod = make_test_ir_mod("ok_sec", tgt)
     var sec_fn = ir.IrFunc.new_def("sec_f", [], [])
     sec_fn.section_name = ".text.hot"
     discard sec_fn.emit_in_id(bb0, ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void))
     sec_mod.funcs.push(sec_fn)
-    match kova.try_emit_kbc_module(sec_mod) {
-        Ok(_) => { assert false }
-        Err(msg) => { assert msg.contains("custom section") }
+    let sec_kir = match kova.try_emit_kir_module(sec_mod) {
+        Ok(k) => k
+        Err(msg) => {
+            assert false, msg
+            ""
+        }
+    }
+    assert sec_kir.contains("section \".text.hot\"")
+
+    // 7. `Arm32` target now emits canonical `.kbc` v1 & disassembles cleanly!
+    var arm32_mod = make_test_ir_mod("ok_arm32", layout.TargetSpec.for_target(layout.TargetId.Arm32))
+    var arm_fn = ir.IrFunc.new_def("arm_id", [ir.IrTy.I32], [ir.IrTy.I32])
+    var ap0 = ir.IrInst.new(0, ir.IrOp.Param, ir.IrTy.I32)
+    ap0.int_val = 0
+    let ap0_id = arm_fn.emit_in_id(bb0, ap0).raw()
+    var aret = ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void)
+    aret.args = [ap0_id]
+    discard arm_fn.emit_in_id(bb0, aret)
+    arm32_mod.funcs.push(arm_fn)
+    let arm_kir = match kova.try_emit_kir_module(arm32_mod) {
+        Ok(k) => k
+        Err(msg) => {
+            assert false, msg
+            ""
+        }
+    }
+    assert arm_kir.contains("fn @arm_id(i32) -> (i32)")
+
+    // 8. Verify disassembled KIR passes live in-process `LibKova.verify_kir` when installed!
+    let lk_opts = ksdk.LibKovaLoadOptions.for_project("CARVE", "ANVIL")
+    match ksdk.LibKova.try_load_with(lk_opts) {
+        Ok(lk) => {
+            assert lk.verify_kir(cas_kir).is_ok()
+            assert lk.verify_kir(tls_kir).is_ok()
+            assert lk.verify_kir(cabi_kir).is_ok()
+            assert lk.verify_kir(sw_kir).is_ok()
+            assert lk.verify_kir(sec_kir).is_ok()
+            assert lk.verify_kir(arm_kir).is_ok()
+        }
+        Err(_) => {}
     }
 
-    // 7. Unsupported `Arm32` target MUST fail closed
-    let arm32_mod = make_test_ir_mod("neg_arm32", layout.TargetSpec.for_target(layout.TargetId.Arm32))
-    match kova.try_emit_kbc_module(arm32_mod) {
-        Ok(_) => { assert false }
-        Err(msg) => { assert msg.contains("arm32") }
-    }
+    // 9. Strict fail-closed negative controls (invalid global align, unknown callee, unknown cabi_sig, bad KBC bytes)
+    var bad_al_mod = make_test_ir_mod("neg_align", tgt)
+    bad_al_mod.globals.push(ir.IrGlobal {
+            name = "bad_g",
+            kind = ir.IrGlobalKind.Bss,
+            size = 8,
+            align = 70000,
+            data = Bytes.new(0),
+            is_local = false,
+            is_weak = false,
+            is_hidden = false,
+            is_common = false,
+            section_name = "",
+            relocs = [],
+    })
+    assert kova.try_emit_kbc_module(bad_al_mod).is_err()
+
+    var bad_call_mod = make_test_ir_mod("neg_callee", tgt)
+    var bad_call_fn = ir.IrFunc.new_def("bad_c", [], [])
+    var bc = ir.IrInst.new(0, ir.IrOp.Call, ir.IrTy.Void)
+    bc.sym_name = "does_not_exist"
+    discard bad_call_fn.emit_in_id(bb0, bc)
+    discard bad_call_fn.emit_in_id(bb0, ir.IrInst.new(0, ir.IrOp.Ret, ir.IrTy.Void))
+    bad_call_mod.funcs.push(bad_call_fn)
+    assert kova.try_emit_kbc_module(bad_call_mod).is_err()
+
+    assert kova.disassemble_kbc_to_kir(Bytes.zeroed(8)).is_err()
 }
