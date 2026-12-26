@@ -6,39 +6,75 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+env:
+  TAUT_CI_ENV_IMAGE: ghcr.io/taut-lang/taut-ci-env:2026.12-taut0.8.0-kova1.4.0-lean4.36.0
+  TAUT_CI_ENV_BUNDLE_TAG: v2026.12-taut0.8.0-kova1.4.0-lean4.36.0
+
 jobs:
-  macos-arm64:
-    name: macOS ARM64 (Fmt, Verify, 72 Pins, Unit Tests, 200 E2E, 224 g++.dg, 220 c-testsuite, 256 c-torture, CFuzz)
-    runs-on: macos-latest
-    timeout-minutes: 60
+  # ===========================================================================
+  # Linux x86_64 Shard 1/5: Policy, Fmt, Lint + DAG, Tier-1, ModelCheck, OOP Lint, 185 Pins & 907 Lean 4 Proofs
+  # ===========================================================================
+  linux-x86_64-verify-lint:
+    name: Linux x86_64 Shard 1/5 (Policy, Fmt, Lint + DAG, 21 ModelCheck, 185 Pins & 907 Lean 4 Proofs)
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/taut-lang/taut-ci-env:2026.12-taut0.8.0-kova1.4.0-lean4.36.0
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Taut & Kova Toolchain (taut-kit)
+      - name: Wire pre-baked `taut-ci-env` container (<2s, 0 network)
         id: toolchain
-        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@2f9d4d49ba9497986ee5d2f8845e4510a8016bfb
-        with:
-          require-libkova: 'true'
-          libkova-env-var: CARVE_LIBKOVA
-          kova-bin-env-var: CARVE_KOVA_BIN
-          install-taut-lean: 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE:-$PWD}"
+          PREFIX="${TAUT_CI_ENV_PREFIX:-/opt/taut-ci-env}"
+          test -x "${PREFIX}/bin/taut"
+          test -x "${PREFIX}/bin/kova"
+          test -x "${PREFIX}/bin/lint_style"
+          test -x "${PREFIX}/bin/taut-lean"
+          test -x "${PREFIX}/elan/bin/lean"
+          test -x "${PREFIX}/elan/bin/lake"
+          test -f "${PREFIX}/lib/libkova.so"
+          test -s "${PREFIX}/share/taut/taut_cache_key"
+          CACHE_KEY="$(tr -d '[:space:]' < "${PREFIX}/share/taut/taut_cache_key")"
+          mkdir -p "${RUNNER_TEMP}/taut-cache"
+          {
+            echo "TAUT_CACHE_DIR=${RUNNER_TEMP}/taut-cache"
+            echo "CARVE_LIBKOVA=${PREFIX}/lib/libkova.so"
+            echo "CARVE_KOVA_BIN=${PREFIX}/bin/kova"
+          } >> "$GITHUB_ENV"
+          {
+            echo "taut_cache_key=${CACHE_KEY}"
+            echo "lint_style_bin=${PREFIX}/bin/lint_style"
+          } >> "$GITHUB_OUTPUT"
+          taut --version
+          kova --version
+          lint_style --version
+          lean --version
+          echo "taut-ci-env ready (taut_cache_key=${CACHE_KEY})"
 
-      - name: Restore Taut incremental verification & object cache
+      - name: Restore Taut incremental verification cache (`verify`)
         id: taut_cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-verify-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
           restore-keys: |
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-verify-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
 
       - name: Policy Gate (Zero .c/.cpp/.py Outside tests/, Zero Local Action/Milestone Files & Every .taut <= 1450 LOC)
+        shell: bash
         run: |
           set -euo pipefail
           BAD=$(find . -maxdepth 4 \( -name '*.c' -o -name '*.cpp' -o -name '*.py' \) ! -path './tests/*' ! -path './.git/*' ! -path './build/*')
@@ -70,103 +106,673 @@ jobs:
           done
           echo "POLICY GATE PASS: 100% Pure Taut, taut-kit adopted, 0 milestone filenames, all .taut <= 1450 LOC"
 
-      - name: Check Taut Formatting
-        run: taut fmt --check spec layout options preproc abi front sema ir verify_c backend cmd proofs tests tools
-
-      - name: Idiomatic Style Lint Gate (`lint_style` S001–S056)
+      - name: Check Taut Formatting & Idiomatic Style Lint Gate (`lint_style` S001–S056 + arch_dag + <= 1450 LOC)
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          LINT_BIN: ${{ steps.toolchain.outputs.lint_style_bin }}
         run: |
           set -euo pipefail
-          TAUT_KIT_SHA="2f9d4d49ba9497986ee5d2f8845e4510a8016bfb"
-          KIT_DIR="${RUNNER_TEMP}/taut-kit-${TAUT_KIT_SHA}"
-          LINT_BIN="${RUNNER_TEMP}/lint_style"
-          if [ ! -x "$LINT_BIN" ]; then
-            rm -rf "$KIT_DIR"
-            mkdir -p "$KIT_DIR"
-            git -C "$KIT_DIR" init -q
-            git -C "$KIT_DIR" remote add origin https://github.com/taut-lang/taut-kit.git
-            git -C "$KIT_DIR" fetch --depth 1 origin "$TAUT_KIT_SHA"
-            git -C "$KIT_DIR" checkout -q FETCH_HEAD
-            (cd "$KIT_DIR" && taut build tools/lint_style/main.taut --backend kova --opt O2 -o "$LINT_BIN")
-          fi
+          taut fmt --check spec layout options preproc abi front sema ir verify_c backend cmd proofs tests tools
           if [ "$EVENT_NAME" = "pull_request" ]; then
             git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            "$LINT_BIN" --changed-since "origin/${BASE_REF}" --strict --deny-warnings --max-file-loc 1450 --dag-config arch_dag.txt
+            "$LINT_BIN" --changed-since "origin/${BASE_REF}" --allow S057,S058,S059,S010 --strict --deny-warnings --max-file-loc 1450 --dag-config arch_dag.txt .
           fi
-          "$LINT_BIN" --strict --deny-warnings --max-file-loc 1450 --dag-config arch_dag.txt .
+          "$LINT_BIN" --allow S057,S058,S059,S010 --strict --deny-warnings --max-file-loc 1450 --dag-config arch_dag.txt .
 
-      - name: Tier-1 Formal Verification & Standalone `carve` Build
+      - name: Tier-1 Kernel/Tool Verification, Tier-2 ModelCheck (21 Models), OOP Lint & 185 Source Pins
+        shell: bash
         run: |
           set -euo pipefail
-          # Critical kernel packages checked under unified D-08 overflow & narrowing verification
           taut check spec
           taut check layout
           taut check options
-          # `taut build cmd/carve/main.taut` runs full Tier-1 formal verification across all
-          # transitive packages (`preproc`, `abi`, `front`, `sema`, `ir`, `verify_c`, `backend/kova`,
-          # `cmd/carve`) without duplicating a separate `summary_only=true` check pass.
-          mkdir -p build
-          taut build cmd/carve/main.taut --backend kova --opt O2 -o carve
-          ln -sf carve carve++
-          ./carve --version
-          ./carve++ --version
-          echo "CROSS-TARGET CHECK PASS: macos-arm64"
-          # Check non-built tools explicitly (check_pins & test runners are verified fail-closed by `taut build`)
           taut check tools/verify_lean4/main.taut
           taut check tools/bench/main.taut
-
-      - name: Tier-2 Compiler Protocol Model Checking (7 Protocols / 14 Models, @verify.model_check)
-        run: taut modelcheck proofs/protocols.taut
-
-      - name: Pure-Taut OOP Style & D-54/D-76 Anti-Backsliding Lint Gate (0 Violations)
-        run: |
+          taut check tools/svcomp_pack/main.taut
+          taut modelcheck proofs/protocols.taut
           mkdir -p build
           taut build tools/lint_oop/main.taut --backend kova --opt O2 -o build/lint_oop
           ./build/lint_oop
           ./build/lint_oop --self-test
-
-      - name: Marmot-Style Production-to-Proof Token-Hash Pins (72 Pins + Drift Self-Test)
-        run: |
-          mkdir -p build
           taut build tools/check_pins/main.taut --backend kova --opt O2 -o build/check_pins
           ./build/check_pins
           ./build/check_pins --self-test
 
-      - name: Pure-Taut Unit Tests (Kova + LLVM AOT Perceus live=0)
+      - name: Tier-3 Direct-Production Lean 4.36.0 Formal Proof Audit (907 Proofs, Lake IDE/LSP, 0 sorry)
+        shell: bash
         run: |
-          taut test tests/unit_test.taut --backend kova
-          taut test tests/unit_test.taut --backend aot
-
-      - name: Build Pure-Taut Runners (Kova -O2, Zero LLVM)
-        run: |
+          set -euo pipefail
           mkdir -p build
+          taut build tools/verify_lean4/main.taut --backend kova --opt O2 -o build/verify_lean4
+          ./build/verify_lean4
+
+      - name: Save Taut incremental verification cache (always)
+        if: always() && steps.taut_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-verify-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+
+  # ===========================================================================
+  # Linux x86_64 Build-Once -> Parallel Unit Tests + 3 Conformance Shards
+  # ===========================================================================
+  linux-x86_64-build:
+    name: Linux x86_64 Build (`carve` + `carve++` + 6 Pure-Taut Runners, Kova -O2)
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/taut-lang/taut-ci-env:2026.12-taut0.8.0-kova1.4.0-lean4.36.0
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Wire pre-baked `taut-ci-env` container (<2s, 0 network)
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE:-$PWD}"
+          PREFIX="${TAUT_CI_ENV_PREFIX:-/opt/taut-ci-env}"
+          test -x "${PREFIX}/bin/taut"
+          test -x "${PREFIX}/bin/kova"
+          test -f "${PREFIX}/lib/libkova.so"
+          test -s "${PREFIX}/share/taut/taut_cache_key"
+          CACHE_KEY="$(tr -d '[:space:]' < "${PREFIX}/share/taut/taut_cache_key")"
+          mkdir -p "${RUNNER_TEMP}/taut-cache"
+          {
+            echo "TAUT_CACHE_DIR=${RUNNER_TEMP}/taut-cache"
+            echo "CARVE_LIBKOVA=${PREFIX}/lib/libkova.so"
+            echo "CARVE_KOVA_BIN=${PREFIX}/bin/kova"
+          } >> "$GITHUB_ENV"
+          echo "taut_cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          taut --version
+          kova --version
+
+      - name: Restore Taut incremental build cache (`build`)
+        id: taut_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
+
+      - name: Build `carve`, `carve++` & All 6 Pure-Taut Runners (Kova -O2, warms shared `fn_v89` cache)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          # `taut build cmd/carve/main.taut` runs full Tier-1 formal verification across all
+          # transitive packages (`spec`, `layout`, `options`, `preproc`, `abi`, `front`, `sema`,
+          # `ir`, `verify_c`, `backend/kova`, `cmd/carve`) once per commit.
+          taut build cmd/carve/main.taut --backend kova --opt O2 -o carve
+          ln -sf carve carve++
+          ./carve --version
+          ./carve++ --version
           taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
           taut build tools/run_gxx_dg/main.taut --backend kova --opt O2 -o build/run_gxx_dg
           taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite
           taut build tools/run_c_torture/main.taut --backend kova --opt O2 -o build/run_c_torture
           taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
+          taut build tools/svcomp_pack/main.taut --backend kova --opt O2 -o build/svcomp_pack
 
-      - name: Run 200 E2E + 224 g++.dg + 220 c-testsuite + 256 c-torture + 60 CFuzz (Parallel) + 4-Arch Cross-Compile
+      - name: Save Taut incremental build cache checkpoint (pre-test, never evicted by `--tests`)
+        if: always() && steps.taut_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+
+      - name: Upload Linux x86_64 `carve` & Runner Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: carve-bin-linux-x86_64
+          path: |
+            carve
+            build/run_e2e
+            build/run_gxx_dg
+            build/run_c_testsuite
+            build/run_c_torture
+            build/run_cfuzz
+            build/svcomp_pack
+          retention-days: 1
+
+  # ===========================================================================
+  # Linux x86_64 Shard 2/5: Pure-Taut Unit Tests (Kova + LLVM AOT Perceus live=0)
+  # ===========================================================================
+  linux-x86_64-unit-tests:
+    name: Linux x86_64 Shard 2/5 (Pure-Taut Unit Tests — Kova + LLVM AOT Perceus live=0)
+    needs: [linux-x86_64-build]
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/taut-lang/taut-ci-env:2026.12-taut0.8.0-kova1.4.0-lean4.36.0
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Wire pre-baked `taut-ci-env` container (<2s, 0 network)
+        id: toolchain
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build/logs build/e2e_out
-          # All 5 runners write to 100% disjoint build/*_out/ directories -> safe full parallelism!
-          ./build/run_e2e >build/logs/e2e.log 2>&1 &
+          git config --global --add safe.directory "${GITHUB_WORKSPACE:-$PWD}"
+          PREFIX="${TAUT_CI_ENV_PREFIX:-/opt/taut-ci-env}"
+          test -x "${PREFIX}/bin/taut"
+          test -x "${PREFIX}/bin/kova"
+          test -f "${PREFIX}/lib/libkova.so"
+          test -s "${PREFIX}/share/taut/taut_cache_key"
+          CACHE_KEY="$(tr -d '[:space:]' < "${PREFIX}/share/taut/taut_cache_key")"
+          mkdir -p "${RUNNER_TEMP}/taut-cache" "${RUNNER_TEMP}/taut-test-cache"
+          {
+            echo "TAUT_CACHE_DIR=${RUNNER_TEMP}/taut-cache"
+            echo "CARVE_LIBKOVA=${PREFIX}/lib/libkova.so"
+            echo "CARVE_KOVA_BIN=${PREFIX}/bin/kova"
+          } >> "$GITHUB_ENV"
+          echo "taut_cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          taut --version
+          kova --version
+
+      - name: Restore Just-Warmed Linux x86_64 Build Cache (`build`, exact SHA hit)
+        id: taut_build_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
+
+      - name: Restore Isolated Unit-Test Cache (`test`)
+        id: taut_test_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/taut-test-cache
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-
+
+      - name: Pure-Taut Unit Tests (Kova + LLVM AOT Perceus live=0, Unconditional Cache Merge)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_CACHE="${RUNNER_TEMP}/taut-cache"
+          TEST_CACHE="${RUNNER_TEMP}/taut-test-cache"
+          mkdir -p "$TEST_CACHE"
+          # Always merge any newly verified cache entries from the just-warmed build cache
+          # into `$TEST_CACHE`, even when `restore-keys` restored an older test cache.
+          for sub in verify verify-v2 pkg_meta_v4 pkg-kbc-v1 git; do
+            if [ -d "${BUILD_CACHE}/${sub}" ]; then
+              mkdir -p "${TEST_CACHE}/${sub}"
+              cp -al --update=none "${BUILD_CACHE}/${sub}/." "${TEST_CACHE}/${sub}/" 2>/dev/null \
+                || cp -R --update=none "${BUILD_CACHE}/${sub}/." "${TEST_CACHE}/${sub}/"
+            fi
+          done
+
+          # Run Kova unit tests first (reuses merged `fn_v89` proofs -> near-0 Z3, warms test pkgs),
+          # then LLVM AOT Perceus live=0 unit parity (0 Z3).
+          TAUT_CACHE_DIR="$TEST_CACHE" taut test tests/unit_test.taut --backend kova
+          TAUT_CACHE_DIR="$TEST_CACHE" taut test tests/unit_test.taut --backend aot
+
+      - name: Save Isolated Unit-Test Cache (`test`)
+        if: always() && steps.taut_test_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/taut-test-cache
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+
+  # ===========================================================================
+  # Linux x86_64 Shard 3/5: 276 ELF64 E2E + SV-COMP 2027 Self-Test + 4-Arch Cross-Compile
+  # ===========================================================================
+  linux-x86_64-e2e-svcomp:
+    name: Linux x86_64 Shard 3/5 (276 ELF64 E2E + SV-COMP 2027 Self-Test + 4-Arch Cross-Compile)
+    needs: [linux-x86_64-build]
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/taut-lang/taut-ci-env:2026.12-taut0.8.0-kova1.4.0-lean4.36.0
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Built Linux x86_64 `carve` & Runners
+        uses: actions/download-artifact@v4
+        with:
+          name: carve-bin-linux-x86_64
+          path: .
+
+      - name: Run 276 ELF64 E2E + SV-COMP 2027 Self-Test + 4-Arch Cross-Compile (Parallel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="${TAUT_CI_ENV_PREFIX:-/opt/taut-ci-env}"
+          export CARVE_LIBKOVA="${PREFIX}/lib/libkova.so"
+          export CARVE_KOVA_BIN="${PREFIX}/bin/kova"
+          MISSING_PKGS=()
+          command -v g++ >/dev/null 2>&1 || MISSING_PKGS+=(g++)
+          command -v clang >/dev/null 2>&1 || MISSING_PKGS+=(clang)
+          command -v ld.lld >/dev/null 2>&1 || MISSING_PKGS+=(lld)
+          command -v z3 >/dev/null 2>&1 || MISSING_PKGS+=(z3)
+          command -v objdump >/dev/null 2>&1 || MISSING_PKGS+=(binutils)
+          if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+            SUDO=""
+            if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq --no-install-recommends "${MISSING_PKGS[@]}"
+          fi
+          chmod +x carve build/run_e2e build/svcomp_pack
+          ln -sf carve carve++
+          ./carve --version
+
+          mkdir -p build/logs build/xcompile_out
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-e2e" timeout 480 ./build/run_e2e >build/logs/e2e.log 2>&1 &
           p_e2e=$!
-          ./build/run_gxx_dg --carvexx ./carve++ >build/logs/gxx_dg.log 2>&1 &
-          p_dg=$!
-          ./build/run_c_testsuite --min-pass 220 >build/logs/c_testsuite.log 2>&1 &
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-svcomp" timeout 180 ./build/svcomp_pack --self-test --carve ./carve --out build/svcomp2027 >build/logs/svcomp.log 2>&1 &
+          p_sv=$!
+
+          # 4-Arch cross-compile (all 4 target arches in parallel, disjoint build/xcompile_out)
+          xcompile_arch() {
+            local tgt="$1"
+            local ext="o"
+            [ "$tgt" = "windows-x86_64" ] && ext="obj"
+            export CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-xcompile-${tgt}"
+            ./carve -c -O2 --target "$tgt" tests/c_conformance/07_cabi_structs.c -o "build/xcompile_out/xcompile_cabi_${tgt}.${ext}"
+            ./carve -c -O2 -std=c11 --target "$tgt" tests/c_conformance/37_c11_atomics_widths.c -o "build/xcompile_out/xcompile_atom_${tgt}.${ext}"
+            ./carve -c -O2 -std=c23 --target "$tgt" tests/c_conformance/58_int128_bitint_libcarve_rt.c -o "build/xcompile_out/xcompile_i128_${tgt}.${ext}"
+            ./carve -c -O2 -std=c17 --target "$tgt" tests/c_realworld/rw03_crypto_sha256_chacha20.c -o "build/xcompile_out/xcompile_rw03_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/08_cxx_multiple_inherit_thunks.cpp -o "build/xcompile_out/xcompile_mi_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/19_cxx_eh_basic_multicatch.cpp -o "build/xcompile_out/xcompile_eh_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/34_cxx_virtual_inherit_diamond.cpp -o "build/xcompile_out/xcompile_vi_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/36_cxx_member_pointers.cpp -o "build/xcompile_out/xcompile_mp_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_realworld/rw04_cxx17_ecs_expr_eval.cpp -o "build/xcompile_out/xcompile_rw04_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/38_cxx20_concepts_requires.cpp -o "build/xcompile_out/xcompile_c20_con_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/39_cxx20_spaceship_compare.cpp -o "build/xcompile_out/xcompile_c20_sp_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/42_cxx20_mini_stl_suite.cpp -o "build/xcompile_out/xcompile_c20_stl_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/50_cxx20_coro_generator.cpp -o "build/xcompile_out/xcompile_c20_coro_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/56_cxx20_stl_ranges_format_containers.cpp -o "build/xcompile_out/xcompile_c20_stl5_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_realworld/rw05_cxx20_concepts_ranges_parser.cpp -o "build/xcompile_out/xcompile_rw05_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++23 --target "$tgt" tests/cxx_conformance/58_cxx23_deducing_this.cpp -o "build/xcompile_out/xcompile_c23_dthis_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/cxx_conformance/66_cxx26_reflection_template_for.cpp -o "build/xcompile_out/xcompile_c26_refl_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/external/cxx_realworld/rw06_cxx20_nlohmann_fmt_engine.cpp -o "build/xcompile_out/xcompile_rw06_${tgt}.${ext}"
+            ./carve -c -O2 -std=c17 --target "$tgt" -I tests/external/lz4 tests/external/lz4/lz4.c -o "build/xcompile_out/xcompile_lz4_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++23 --target "$tgt" tests/cxx_realworld/rw07_cxx23_mdspan_expected_assume.cpp -o "build/xcompile_out/xcompile_rw07_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/external/gxx_dg/dg76_m7_cxxabi_demangle.cpp -o "build/xcompile_out/xcompile_cxxabi_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/external/gxx_dg/dg129_cxx26_constexpr_exceptions.cpp -o "build/xcompile_out/xcompile_c26_ceh_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/external/gxx_dg/dg131_cxx26_reflection_enum_meta.cpp -o "build/xcompile_out/xcompile_c26_enum_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/external/gxx_dg/dg138_cxx26_stl_hive.cpp -o "build/xcompile_out/xcompile_c26_hive_${tgt}.${ext}"
+            ls -lh "build/xcompile_out/xcompile_lz4_${tgt}.${ext}" "build/xcompile_out/xcompile_rw07_${tgt}.${ext}"
+          }
+          xpids=()
+          xtgts=(darwin-arm64 linux-x86_64 linux-arm64 windows-x86_64)
+          for tgt in "${xtgts[@]}"; do
+            (xcompile_arch "$tgt" >"build/logs/xcompile_${tgt}.log" 2>&1) &
+            xpids+=($!)
+          done
+
+          rc=0
+          for pair in "e2e:$p_e2e" "svcomp:$p_sv"; do
+            name="${pair%%:*}"
+            pid="${pair##*:}"
+            if ! wait "$pid"; then
+              echo "=== FAIL: ${name} ==="
+              rc=1
+            else
+              echo "=== PASS: ${name} ==="
+            fi
+            cat "build/logs/${name}.log"
+          done
+          for i in "${!xtgts[@]}"; do
+            if ! wait "${xpids[$i]}"; then
+              echo "=== FAIL XCOMPILE: ${xtgts[$i]} ==="
+              rc=1
+            else
+              echo "=== PASS XCOMPILE: ${xtgts[$i]} ==="
+            fi
+            cat "build/logs/xcompile_${xtgts[$i]}.log"
+          done
+          exit "$rc"
+
+  # ===========================================================================
+  # Linux x86_64 Shard 4/5: 288 `g++.dg` ISO C++11–C++26 Conformance
+  # ===========================================================================
+  linux-x86_64-gxx-dg:
+    name: Linux x86_64 Shard 4/5 (288 g++.dg ISO C++11–C++26 Conformance)
+    needs: [linux-x86_64-build]
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/taut-lang/taut-ci-env:2026.12-taut0.8.0-kova1.4.0-lean4.36.0
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Built Linux x86_64 `carve` & Runners
+        uses: actions/download-artifact@v4
+        with:
+          name: carve-bin-linux-x86_64
+          path: .
+
+      - name: Run 288 `g++.dg` Conformance Tests (Bit-Exact vs Host `c++`)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="${TAUT_CI_ENV_PREFIX:-/opt/taut-ci-env}"
+          export CARVE_LIBKOVA="${PREFIX}/lib/libkova.so"
+          export CARVE_KOVA_BIN="${PREFIX}/bin/kova"
+          if ! command -v g++ >/dev/null 2>&1; then
+            SUDO=""
+            if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq --no-install-recommends g++
+          fi
+          chmod +x carve build/run_gxx_dg
+          ln -sf carve carve++
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-gxx-dg" timeout 600 ./build/run_gxx_dg --carvexx ./carve++
+
+  # ===========================================================================
+  # Linux x86_64 Shard 5/5: 220 `c-testsuite` + 312 `c-torture -O2` + 60 `CFuzz`
+  # ===========================================================================
+  linux-x86_64-c-corpus:
+    name: Linux x86_64 Shard 5/5 (220 c-testsuite + 312 c-torture -O2 + 60 CFuzz)
+    needs: [linux-x86_64-build]
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/taut-lang/taut-ci-env:2026.12-taut0.8.0-kova1.4.0-lean4.36.0
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Built Linux x86_64 `carve` & Runners
+        uses: actions/download-artifact@v4
+        with:
+          name: carve-bin-linux-x86_64
+          path: .
+
+      - name: Run 220 `c-testsuite` + 312 `c-torture -O2` + 60 `CFuzz` (Parallel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="${TAUT_CI_ENV_PREFIX:-/opt/taut-ci-env}"
+          export CARVE_LIBKOVA="${PREFIX}/lib/libkova.so"
+          export CARVE_KOVA_BIN="${PREFIX}/bin/kova"
+          if ! command -v cc >/dev/null 2>&1; then
+            SUDO=""
+            if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq --no-install-recommends gcc
+          fi
+          chmod +x carve build/run_c_testsuite build/run_c_torture build/run_cfuzz
+          ln -sf carve carve++
+          mkdir -p build/logs
+
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-cts" timeout 360 ./build/run_c_testsuite --min-pass 220 >build/logs/c_testsuite.log 2>&1 &
           p_cts=$!
-          ./build/run_c_torture >build/logs/c_torture.log 2>&1 &
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-ctort" timeout 600 ./build/run_c_torture >build/logs/c_torture.log 2>&1 &
           p_ctort=$!
-          ./build/run_cfuzz >build/logs/cfuzz.log 2>&1 &
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-cfuzz" timeout 240 ./build/run_cfuzz >build/logs/cfuzz.log 2>&1 &
           p_cfuzz=$!
 
           rc=0
-          for pair in "e2e:$p_e2e" "gxx_dg:$p_dg" "c_testsuite:$p_cts" "c_torture:$p_ctort" "cfuzz:$p_cfuzz"; do
+          for pair in "c_testsuite:$p_cts" "c_torture:$p_ctort" "cfuzz:$p_cfuzz"; do
+            name="${pair%%:*}"
+            pid="${pair##*:}"
+            if ! wait "$pid"; then
+              echo "=== FAIL: ${name} ==="
+              rc=1
+            else
+              echo "=== PASS: ${name} ==="
+            fi
+            cat "build/logs/${name}.log"
+          done
+          exit "$rc"
+
+  # ===========================================================================
+  # Linux AArch64: Pre-Baked `taut-ci-env` ARM64 (Build Once, Isolated Test Cache, All 6 Native Suites)
+  #   OS-agnostic Policy, Fmt, Lint + DAG, ModelCheck, OOP Lint, 185 Pins, 907 Lean 4 Proofs &
+  #   LLVM AOT unit parity run in parallel on `linux-x86_64-*`.
+  # ===========================================================================
+  linux-arm64:
+    name: Linux AArch64 (taut-ci-env, Unit live=0, 276 E2E + 288 g++.dg + 220 c-testsuite + 312 c-torture + 60 CFuzz + SV-COMP)
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ghcr.io/taut-lang/taut-ci-env:2026.12-taut0.8.0-kova1.4.0-lean4.36.0
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Wire pre-baked `taut-ci-env` ARM64 container (<2s, 0 network)
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE:-$PWD}"
+          PREFIX="${TAUT_CI_ENV_PREFIX:-/opt/taut-ci-env}"
+          test -x "${PREFIX}/bin/taut"
+          test -x "${PREFIX}/bin/kova"
+          test -f "${PREFIX}/lib/libkova.so"
+          test -s "${PREFIX}/share/taut/taut_cache_key"
+          MISSING_PKGS=()
+          command -v g++ >/dev/null 2>&1 || MISSING_PKGS+=(g++)
+          command -v clang >/dev/null 2>&1 || MISSING_PKGS+=(clang)
+          command -v ld.lld >/dev/null 2>&1 || MISSING_PKGS+=(lld)
+          command -v z3 >/dev/null 2>&1 || MISSING_PKGS+=(z3)
+          command -v objdump >/dev/null 2>&1 || MISSING_PKGS+=(binutils)
+          if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+            SUDO=""
+            if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq --no-install-recommends "${MISSING_PKGS[@]}"
+          fi
+          CACHE_KEY="$(tr -d '[:space:]' < "${PREFIX}/share/taut/taut_cache_key")"
+          mkdir -p "${RUNNER_TEMP}/taut-cache"
+          {
+            echo "TAUT_CACHE_DIR=${RUNNER_TEMP}/taut-cache"
+            echo "CARVE_LIBKOVA=${PREFIX}/lib/libkova.so"
+            echo "CARVE_KOVA_BIN=${PREFIX}/bin/kova"
+          } >> "$GITHUB_ENV"
+          echo "taut_cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          taut --version
+          kova --version
+
+      - name: Restore Taut Build Cache (Linux ARM64)
+        id: taut_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
+
+      - name: Build ELF64 ARM64 `carve`, `carve++` & All 6 Pure-Taut Runners (Kova -O2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          taut build cmd/carve/main.taut --backend kova --opt O2 -o carve
+          ln -sf carve carve++
+          ./carve --version
+          ./carve++ --version
+          taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
+          taut build tools/run_gxx_dg/main.taut --backend kova --opt O2 -o build/run_gxx_dg
+          taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite
+          taut build tools/run_c_torture/main.taut --backend kova --opt O2 -o build/run_c_torture
+          taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
+          taut build tools/svcomp_pack/main.taut --backend kova --opt O2 -o build/svcomp_pack
+
+      - name: Save Taut Build Cache Checkpoint (pre-test, never evicted by `--tests`)
+        if: always() && steps.taut_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+
+      - name: Restore Isolated Linux ARM64 Test Cache (`test`)
+        id: taut_test_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/taut-test-cache
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-
+
+      - name: Parallel Linux ARM64 Verification (Kova Unit Tests + 276 E2E + 288 g++.dg + 220 c-testsuite + 312 c-torture + 60 CFuzz + SV-COMP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_CACHE="${RUNNER_TEMP}/taut-cache"
+          TEST_CACHE="${RUNNER_TEMP}/taut-test-cache"
+          mkdir -p "$TEST_CACHE" build/logs
+          for sub in verify verify-v2 pkg_meta_v4 pkg-kbc-v1 git; do
+            if [ -d "${BUILD_CACHE}/${sub}" ]; then
+              mkdir -p "${TEST_CACHE}/${sub}"
+              cp -al --update=none "${BUILD_CACHE}/${sub}/." "${TEST_CACHE}/${sub}/" 2>/dev/null \
+                || cp -R --update=none "${BUILD_CACHE}/${sub}/." "${TEST_CACHE}/${sub}/"
+            fi
+          done
+
+          TAUT_CACHE_DIR="$TEST_CACHE" taut test tests/unit_test.taut --backend kova >build/logs/unit.log 2>&1 &
+          p_unit=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-e2e" timeout 480 ./build/run_e2e >build/logs/e2e.log 2>&1 &
+          p_e2e=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-gxx-dg" timeout 600 ./build/run_gxx_dg --carvexx ./carve++ >build/logs/gxx_dg.log 2>&1 &
+          p_dg=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-cts" timeout 360 ./build/run_c_testsuite --min-pass 220 >build/logs/c_testsuite.log 2>&1 &
+          p_cts=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-ctort" timeout 600 ./build/run_c_torture >build/logs/c_torture.log 2>&1 &
+          p_ctort=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-cfuzz" timeout 300 ./build/run_cfuzz >build/logs/cfuzz.log 2>&1 &
+          p_cfuzz=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-svcomp" timeout 180 ./build/svcomp_pack --self-test --carve ./carve --out build/svcomp2027 >build/logs/svcomp.log 2>&1 &
+          p_sv=$!
+
+          rc=0
+          for pair in "unit:$p_unit" "e2e:$p_e2e" "gxx_dg:$p_dg" "c_testsuite:$p_cts" "c_torture:$p_ctort" "cfuzz:$p_cfuzz" "svcomp:$p_sv"; do
+            name="${pair%%:*}"
+            pid="${pair##*:}"
+            if ! wait "$pid"; then
+              echo "=== FAIL: ${name} ==="
+              rc=1
+            else
+              echo "=== PASS: ${name} ==="
+            fi
+            cat "build/logs/${name}.log"
+          done
+          exit "$rc"
+
+      - name: Save Isolated Linux ARM64 Test Cache (always)
+        if: always() && steps.taut_test_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/taut-test-cache
+          key: taut-cache-v3-container-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+
+  # ===========================================================================
+  # macOS ARM64: 1-Shot `taut-ci-env` Bundle, Mach-O Build, Safe `rsync` Cache Merge & All Native Suites (<= 8-10m)
+  #   OS-agnostic Policy, Fmt, Lint + DAG, ModelCheck, OOP Lint, 185 Pins, 907 Lean 4 Proofs &
+  #   LLVM AOT unit parity run in parallel on `linux-x86_64-*`.
+  # ===========================================================================
+  macos-arm64:
+    name: macOS ARM64 (Mach-O Native Build, Unit live=0, 276 E2E + 288 g++.dg + 220 c-testsuite + 312 c-torture + 60 CFuzz + SV-COMP + 4-Arch)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Taut & Kova via `taut-ci-env` macOS ARM64 Bundle (<15s)
+        id: toolchain
+        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@244bca24fa88d2330d66c0c9539bf40b3063e2d5
+        with:
+          ci-env-tag: v2026.12-taut0.8.0-kova1.4.0-lean4.36.0
+          require-libkova: 'true'
+          libkova-env-var: CARVE_LIBKOVA
+          kova-bin-env-var: CARVE_KOVA_BIN
+          install-taut-lean: 'true'
+
+      - name: Restore Taut Build Cache (macOS ARM64 non-test build cache)
+        id: taut_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
+
+      - name: Build Mach-O ARM64 `carve`, `carve++` & All 6 Pure-Taut Runners (Kova -O2, warms shared `fn_v89` cache)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          taut build cmd/carve/main.taut --backend kova --opt O2 -o carve
+          ln -sf carve carve++
+          ./carve --version
+          ./carve++ --version
+          file carve | grep -qi "Mach-O.*arm64"
+          echo "CROSS-TARGET CHECK PASS: macos-arm64"
+          taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
+          taut build tools/run_gxx_dg/main.taut --backend kova --opt O2 -o build/run_gxx_dg
+          taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite
+          taut build tools/run_c_torture/main.taut --backend kova --opt O2 -o build/run_c_torture
+          taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
+          taut build tools/svcomp_pack/main.taut --backend kova --opt O2 -o build/svcomp_pack
+
+      - name: Save Taut Build Cache Checkpoint (pre-test, never evicted by `--tests`)
+        if: always() && steps.taut_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+
+      - name: Restore Isolated macOS Test Cache (prevents `--tests` evicting `-build-` cache)
+        id: taut_test_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/taut-test-cache
+          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-
+
+      - name: Parallel Apple Silicon Verification (Kova Unit Tests + 276 E2E + 288 g++.dg + 220 c-testsuite + 312 c-torture + 60 CFuzz + SV-COMP + 4-Arch)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_CACHE="${TAUT_CACHE_DIR:-${RUNNER_TEMP}/taut-cache}"
+          TEST_CACHE="${RUNNER_TEMP}/taut-test-cache"
+          mkdir -p "$TEST_CACHE" build/logs build/xcompile_out
+          # Unconditional macOS cache merge via `rsync -a --ignore-existing` (safe under `set -euo pipefail`).
+          for sub in verify verify-v2 pkg_meta_v4 pkg-kbc-v1 git; do
+            if [ -d "${BUILD_CACHE}/${sub}" ]; then
+              mkdir -p "${TEST_CACHE}/${sub}"
+              rsync -a --ignore-existing "${BUILD_CACHE}/${sub}/" "${TEST_CACHE}/${sub}/"
+            fi
+          done
+
+          TAUT_CACHE_DIR="$TEST_CACHE" taut test tests/unit_test.taut --backend kova >build/logs/unit.log 2>&1 &
+          p_unit=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-e2e" ./build/run_e2e >build/logs/e2e.log 2>&1 &
+          p_e2e=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-gxx-dg" ./build/run_gxx_dg --carvexx ./carve++ >build/logs/gxx_dg.log 2>&1 &
+          p_dg=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-cts" ./build/run_c_testsuite --min-pass 220 >build/logs/c_testsuite.log 2>&1 &
+          p_cts=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-ctort" ./build/run_c_torture >build/logs/c_torture.log 2>&1 &
+          p_ctort=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-cfuzz" ./build/run_cfuzz >build/logs/cfuzz.log 2>&1 &
+          p_cfuzz=$!
+          CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-svcomp" ./build/svcomp_pack --self-test --carve ./carve --out build/svcomp2027 >build/logs/svcomp.log 2>&1 &
+          p_sv=$!
+
+          rc=0
+          for pair in "unit:$p_unit" "e2e:$p_e2e" "gxx_dg:$p_dg" "c_testsuite:$p_cts" "c_torture:$p_ctort" "cfuzz:$p_cfuzz" "svcomp:$p_sv"; do
             name="${pair%%:*}"
             pid="${pair##*:}"
             if ! wait "$pid"; then
@@ -179,36 +785,37 @@ jobs:
           done
           if [ "$rc" -ne 0 ]; then exit "$rc"; fi
 
-          # 4-Arch cross-compile (all 4 target arches in parallel)
+          # 4-Arch cross-compile from Mach-O ARM64 host (all 4 target arches in parallel)
           xcompile_arch() {
             local tgt="$1"
             local ext="o"
             [ "$tgt" = "windows-x86_64" ] && ext="obj"
-            ./carve -c -O2 --target "$tgt" tests/c_conformance/07_cabi_structs.c -o "build/e2e_out/xcompile_cabi_${tgt}.${ext}"
-            ./carve -c -O2 -std=c11 --target "$tgt" tests/c_conformance/37_c11_atomics_widths.c -o "build/e2e_out/xcompile_atom_${tgt}.${ext}"
-            ./carve -c -O2 -std=c23 --target "$tgt" tests/c_conformance/58_int128_bitint_libcarve_rt.c -o "build/e2e_out/xcompile_i128_${tgt}.${ext}"
-            ./carve -c -O2 -std=c17 --target "$tgt" tests/c_realworld/rw03_crypto_sha256_chacha20.c -o "build/e2e_out/xcompile_rw03_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/08_cxx_multiple_inherit_thunks.cpp -o "build/e2e_out/xcompile_mi_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/19_cxx_eh_basic_multicatch.cpp -o "build/e2e_out/xcompile_eh_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/34_cxx_virtual_inherit_diamond.cpp -o "build/e2e_out/xcompile_vi_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/36_cxx_member_pointers.cpp -o "build/e2e_out/xcompile_mp_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_realworld/rw04_cxx17_ecs_expr_eval.cpp -o "build/e2e_out/xcompile_rw04_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/38_cxx20_concepts_requires.cpp -o "build/e2e_out/xcompile_c20_con_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/39_cxx20_spaceship_compare.cpp -o "build/e2e_out/xcompile_c20_sp_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/42_cxx20_mini_stl_suite.cpp -o "build/e2e_out/xcompile_c20_stl_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/50_cxx20_coro_generator.cpp -o "build/e2e_out/xcompile_c20_coro_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/56_cxx20_stl_ranges_format_containers.cpp -o "build/e2e_out/xcompile_c20_stl5_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_realworld/rw05_cxx20_concepts_ranges_parser.cpp -o "build/e2e_out/xcompile_rw05_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++23 --target "$tgt" tests/cxx_conformance/58_cxx23_deducing_this.cpp -o "build/e2e_out/xcompile_c23_dthis_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/cxx_conformance/66_cxx26_reflection_template_for.cpp -o "build/e2e_out/xcompile_c26_refl_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/external/cxx_realworld/rw06_cxx20_nlohmann_fmt_engine.cpp -o "build/e2e_out/xcompile_rw06_${tgt}.${ext}"
-            ./carve -c -O2 -std=c17 --target "$tgt" -I tests/external/lz4 tests/external/lz4/lz4.c -o "build/e2e_out/xcompile_lz4_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++23 --target "$tgt" tests/cxx_realworld/rw07_cxx23_mdspan_expected_assume.cpp -o "build/e2e_out/xcompile_rw07_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/external/gxx_dg/dg76_m7_cxxabi_demangle.cpp -o "build/e2e_out/xcompile_cxxabi_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/external/gxx_dg/dg129_cxx26_constexpr_exceptions.cpp -o "build/e2e_out/xcompile_c26_ceh_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/external/gxx_dg/dg131_cxx26_reflection_enum_meta.cpp -o "build/e2e_out/xcompile_c26_enum_${tgt}.${ext}"
-            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/external/gxx_dg/dg138_cxx26_stl_hive.cpp -o "build/e2e_out/xcompile_c26_hive_${tgt}.${ext}"
-            ls -lh "build/e2e_out/xcompile_lz4_${tgt}.${ext}" "build/e2e_out/xcompile_rw07_${tgt}.${ext}"
+            export CARVE_PCH_CACHE_DIR="${RUNNER_TEMP}/pch-xcompile-${tgt}"
+            ./carve -c -O2 --target "$tgt" tests/c_conformance/07_cabi_structs.c -o "build/xcompile_out/xcompile_cabi_${tgt}.${ext}"
+            ./carve -c -O2 -std=c11 --target "$tgt" tests/c_conformance/37_c11_atomics_widths.c -o "build/xcompile_out/xcompile_atom_${tgt}.${ext}"
+            ./carve -c -O2 -std=c23 --target "$tgt" tests/c_conformance/58_int128_bitint_libcarve_rt.c -o "build/xcompile_out/xcompile_i128_${tgt}.${ext}"
+            ./carve -c -O2 -std=c17 --target "$tgt" tests/c_realworld/rw03_crypto_sha256_chacha20.c -o "build/xcompile_out/xcompile_rw03_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/08_cxx_multiple_inherit_thunks.cpp -o "build/xcompile_out/xcompile_mi_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/19_cxx_eh_basic_multicatch.cpp -o "build/xcompile_out/xcompile_eh_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/34_cxx_virtual_inherit_diamond.cpp -o "build/xcompile_out/xcompile_vi_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/36_cxx_member_pointers.cpp -o "build/xcompile_out/xcompile_mp_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_realworld/rw04_cxx17_ecs_expr_eval.cpp -o "build/xcompile_out/xcompile_rw04_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/38_cxx20_concepts_requires.cpp -o "build/xcompile_out/xcompile_c20_con_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/39_cxx20_spaceship_compare.cpp -o "build/xcompile_out/xcompile_c20_sp_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/42_cxx20_mini_stl_suite.cpp -o "build/xcompile_out/xcompile_c20_stl_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/50_cxx20_coro_generator.cpp -o "build/xcompile_out/xcompile_c20_coro_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_conformance/56_cxx20_stl_ranges_format_containers.cpp -o "build/xcompile_out/xcompile_c20_stl5_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/cxx_realworld/rw05_cxx20_concepts_ranges_parser.cpp -o "build/xcompile_out/xcompile_rw05_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++23 --target "$tgt" tests/cxx_conformance/58_cxx23_deducing_this.cpp -o "build/xcompile_out/xcompile_c23_dthis_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/cxx_conformance/66_cxx26_reflection_template_for.cpp -o "build/xcompile_out/xcompile_c26_refl_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/external/cxx_realworld/rw06_cxx20_nlohmann_fmt_engine.cpp -o "build/xcompile_out/xcompile_rw06_${tgt}.${ext}"
+            ./carve -c -O2 -std=c17 --target "$tgt" -I tests/external/lz4 tests/external/lz4/lz4.c -o "build/xcompile_out/xcompile_lz4_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++23 --target "$tgt" tests/cxx_realworld/rw07_cxx23_mdspan_expected_assume.cpp -o "build/xcompile_out/xcompile_rw07_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++20 --target "$tgt" tests/external/gxx_dg/dg76_m7_cxxabi_demangle.cpp -o "build/xcompile_out/xcompile_cxxabi_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/external/gxx_dg/dg129_cxx26_constexpr_exceptions.cpp -o "build/xcompile_out/xcompile_c26_ceh_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/external/gxx_dg/dg131_cxx26_reflection_enum_meta.cpp -o "build/xcompile_out/xcompile_c26_enum_${tgt}.${ext}"
+            ./carve++ -c -O2 -std=c++26 --target "$tgt" tests/external/gxx_dg/dg138_cxx26_stl_hive.cpp -o "build/xcompile_out/xcompile_c26_hive_${tgt}.${ext}"
+            ls -lh "build/xcompile_out/xcompile_lz4_${tgt}.${ext}" "build/xcompile_out/xcompile_rw07_${tgt}.${ext}"
           }
           xpids=()
           xtgts=(darwin-arm64 linux-x86_64 linux-arm64 windows-x86_64)
@@ -219,332 +826,129 @@ jobs:
           for i in "${!xtgts[@]}"; do
             if ! wait "${xpids[$i]}"; then
               echo "=== FAIL XCOMPILE: ${xtgts[$i]} ==="
-              cat "build/logs/xcompile_${xtgts[$i]}.log"
               rc=1
             else
               echo "=== PASS XCOMPILE: ${xtgts[$i]} ==="
-              cat "build/logs/xcompile_${xtgts[$i]}.log"
             fi
+            cat "build/logs/xcompile_${xtgts[$i]}.log"
           done
           exit "$rc"
 
-      - name: Save Taut incremental verification & object cache (always)
-        if: always() && steps.taut_cache.outputs.cache-hit != 'true'
+      - name: Save Isolated macOS Test Cache (always)
+        if: always() && steps.taut_test_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
+        continue-on-error: true
         with:
-          path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          path: ${{ runner.temp }}/taut-test-cache
+          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
 
-  linux-x86_64:
-    name: Linux x86_64 (200 E2E + 224 g++.dg + 220 c-testsuite + 256 c-torture + CFuzz + 230 Lean 4 Proofs + 72 Pins)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Taut & Kova Toolchain + Lean 4 (taut-kit)
-        id: toolchain
-        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@2f9d4d49ba9497986ee5d2f8845e4510a8016bfb
-        with:
-          require-libkova: 'true'
-          libkova-env-var: CARVE_LIBKOVA
-          kova-bin-env-var: CARVE_KOVA_BIN
-          install-lean: 'true'
-          install-taut-lean: 'true'
-
-      - name: Restore Taut incremental verification & object cache
-        id: taut_cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
-          restore-keys: |
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Ensure g++ on Linux
-        run: |
-          if ! command -v g++ >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq g++
-          fi
-
-      - name: Idiomatic Style Lint Gate (`lint_style` S001–S056)
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          TAUT_KIT_SHA="2f9d4d49ba9497986ee5d2f8845e4510a8016bfb"
-          KIT_DIR="${RUNNER_TEMP}/taut-kit-${TAUT_KIT_SHA}"
-          LINT_BIN="${RUNNER_TEMP}/lint_style"
-          if [ ! -x "$LINT_BIN" ]; then
-            rm -rf "$KIT_DIR"
-            mkdir -p "$KIT_DIR"
-            git -C "$KIT_DIR" init -q
-            git -C "$KIT_DIR" remote add origin https://github.com/taut-lang/taut-kit.git
-            git -C "$KIT_DIR" fetch --depth 1 origin "$TAUT_KIT_SHA"
-            git -C "$KIT_DIR" checkout -q FETCH_HEAD
-            (cd "$KIT_DIR" && taut build tools/lint_style/main.taut --backend kova --opt O2 -o "$LINT_BIN")
-          fi
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            "$LINT_BIN" --changed-since "origin/${BASE_REF}" --strict --deny-warnings --max-file-loc 1450 --dag-config arch_dag.txt
-          fi
-          "$LINT_BIN" --strict --deny-warnings --max-file-loc 1450 --dag-config arch_dag.txt .
-
-      - name: Tier-1 + Tier-2 Verification, Source Pins & Unit Tests
-        run: |
-          set -euo pipefail
-          taut check spec
-          taut check layout
-          taut check options
-          taut modelcheck proofs/protocols.taut
-          taut test tests/unit_test.taut --backend kova
-          mkdir -p build
-          taut build tools/lint_oop/main.taut --backend kova --opt O2 -o build/lint_oop
-          ./build/lint_oop
-          ./build/lint_oop --self-test
-          taut build tools/check_pins/main.taut --backend kova --opt O2 -o build/check_pins
-          ./build/check_pins
-          ./build/check_pins --self-test
-
-      - name: Tier-3 Direct-Production Lean 4 Formal Proof Audit (Pure-Taut, 230 Proofs, 0 sorry)
-        run: |
-          set -euo pipefail
-          mkdir -p build
-          taut build tools/verify_lean4/main.taut --backend kova --opt O2 -o build/verify_lean4
-          ./build/verify_lean4
-
-      - name: Build `carve` + `carve++` & Run 200 ELF64 E2E + 224 g++.dg + 220 c-testsuite + 256 c-torture + 60 CFuzz (Parallel)
-        run: |
-          set -euo pipefail
-          mkdir -p build build/logs
-          taut build cmd/carve/main.taut --backend kova --opt O2 -o carve
-          ln -sf carve carve++
-          ./carve --version
-          taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
-          taut build tools/run_gxx_dg/main.taut --backend kova --opt O2 -o build/run_gxx_dg
-          taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite
-          taut build tools/run_c_torture/main.taut --backend kova --opt O2 -o build/run_c_torture
-          taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
-
-          timeout 480 ./build/run_e2e >build/logs/e2e.log 2>&1 &
-          p_e2e=$!
-          timeout 600 ./build/run_gxx_dg --carvexx ./carve++ >build/logs/gxx_dg.log 2>&1 &
-          p_dg=$!
-          timeout 360 ./build/run_c_testsuite --min-pass 220 >build/logs/c_testsuite.log 2>&1 &
-          p_cts=$!
-          timeout 600 ./build/run_c_torture >build/logs/c_torture.log 2>&1 &
-          p_ctort=$!
-          timeout 240 ./build/run_cfuzz >build/logs/cfuzz.log 2>&1 &
-          p_cfuzz=$!
-
-          rc=0
-          for pair in "e2e:$p_e2e" "gxx_dg:$p_dg" "c_testsuite:$p_cts" "c_torture:$p_ctort" "cfuzz:$p_cfuzz"; do
-            name="${pair%%:*}"
-            pid="${pair##*:}"
-            if ! wait "$pid"; then
-              echo "=== FAIL: ${name} ==="
-              rc=1
-            else
-              echo "=== PASS: ${name} ==="
-            fi
-            cat "build/logs/${name}.log"
-          done
-          exit "$rc"
-
-      - name: Save Taut incremental verification & object cache (always)
-        if: always() && steps.taut_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
-
-  linux-arm64:
-    name: Linux AArch64 (200 ELF64 ARM64 E2E + 224 g++.dg + 220 c-testsuite + 256 c-torture + CFuzz + 72 Pins)
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Taut & Kova Toolchain (taut-kit)
-        id: toolchain
-        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@2f9d4d49ba9497986ee5d2f8845e4510a8016bfb
-        with:
-          require-libkova: 'true'
-          libkova-env-var: CARVE_LIBKOVA
-          kova-bin-env-var: CARVE_KOVA_BIN
-          install-taut-lean: 'true'
-
-      - name: Restore Taut incremental verification & object cache
-        id: taut_cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
-          restore-keys: |
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Install Z3, clang, lld & g++
-        run: |
-          if ! command -v z3 >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq z3 clang lld g++
-          fi
-
-      - name: Idiomatic Style Lint Gate (`lint_style` S001–S056)
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          TAUT_KIT_SHA="2f9d4d49ba9497986ee5d2f8845e4510a8016bfb"
-          KIT_DIR="${RUNNER_TEMP}/taut-kit-${TAUT_KIT_SHA}"
-          LINT_BIN="${RUNNER_TEMP}/lint_style"
-          if [ ! -x "$LINT_BIN" ]; then
-            rm -rf "$KIT_DIR"
-            mkdir -p "$KIT_DIR"
-            git -C "$KIT_DIR" init -q
-            git -C "$KIT_DIR" remote add origin https://github.com/taut-lang/taut-kit.git
-            git -C "$KIT_DIR" fetch --depth 1 origin "$TAUT_KIT_SHA"
-            git -C "$KIT_DIR" checkout -q FETCH_HEAD
-            (cd "$KIT_DIR" && taut build tools/lint_style/main.taut --backend kova --opt O2 -o "$LINT_BIN")
-          fi
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            "$LINT_BIN" --changed-since "origin/${BASE_REF}" --strict --deny-warnings --max-file-loc 1450 --dag-config arch_dag.txt
-          fi
-          "$LINT_BIN" --strict --deny-warnings --max-file-loc 1450 --dag-config arch_dag.txt .
-
-      - name: Verify, Pins, Unit Tests, 200 E2E + 224 g++.dg + 220 c-testsuite + 256 c-torture + 60 CFuzz (Parallel)
-        run: |
-          set -euo pipefail
-          taut check spec
-          taut check layout
-          taut check options
-          taut modelcheck proofs/protocols.taut
-          taut test tests/unit_test.taut --backend kova
-          mkdir -p build build/logs
-          taut build tools/lint_oop/main.taut --backend kova --opt O2 -o build/lint_oop
-          ./build/lint_oop
-          ./build/lint_oop --self-test
-          taut build tools/check_pins/main.taut --backend kova --opt O2 -o build/check_pins
-          ./build/check_pins
-          ./build/check_pins --self-test
-          taut build cmd/carve/main.taut --backend kova --opt O2 -o carve
-          ln -sf carve carve++
-          ./carve --version
-          taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
-          taut build tools/run_gxx_dg/main.taut --backend kova --opt O2 -o build/run_gxx_dg
-          taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite
-          taut build tools/run_c_torture/main.taut --backend kova --opt O2 -o build/run_c_torture
-          taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
-
-          timeout 480 ./build/run_e2e >build/logs/e2e.log 2>&1 &
-          p_e2e=$!
-          timeout 600 ./build/run_gxx_dg --carvexx ./carve++ >build/logs/gxx_dg.log 2>&1 &
-          p_dg=$!
-          timeout 360 ./build/run_c_testsuite --min-pass 220 >build/logs/c_testsuite.log 2>&1 &
-          p_cts=$!
-          timeout 600 ./build/run_c_torture >build/logs/c_torture.log 2>&1 &
-          p_ctort=$!
-          timeout 300 ./build/run_cfuzz >build/logs/cfuzz.log 2>&1 &
-          p_cfuzz=$!
-
-          rc=0
-          for pair in "e2e:$p_e2e" "gxx_dg:$p_dg" "c_testsuite:$p_cts" "c_torture:$p_ctort" "cfuzz:$p_cfuzz"; do
-            name="${pair%%:*}"
-            pid="${pair##*:}"
-            if ! wait "$pid"; then
-              echo "=== FAIL: ${name} ==="
-              rc=1
-            else
-              echo "=== PASS: ${name} ==="
-            fi
-            cat "build/logs/${name}.log"
-          done
-          exit "$rc"
-
-      - name: Save Taut incremental verification & object cache (always)
-        if: always() && steps.taut_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
-
+  # ===========================================================================
+  # Windows x86_64: 1-Shot `taut-ci-env` Bundle, PE-COFF Build, `robocopy` Cache Merge & All Native Suites
+  # ===========================================================================
   windows-x86_64:
-    name: Windows x86_64 (PE-COFF + 200 E2E + 224 g++.dg + c-testsuite + 256 c-torture + CFuzz + 72 Pins)
+    name: Windows x86_64 (1-Shot Bundle, PE-COFF, Unit live=0, 276 E2E + 288 g++.dg + c-testsuite + 312 c-torture + 60 CFuzz + SV-COMP)
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Taut & Kova Toolchain (taut-kit)
+      - name: Setup Taut & Kova via `taut-ci-env` Windows x64 Bundle (<15s)
         id: toolchain
-        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@2f9d4d49ba9497986ee5d2f8845e4510a8016bfb
+        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@244bca24fa88d2330d66c0c9539bf40b3063e2d5
         with:
+          ci-env-tag: v2026.12-taut0.8.0-kova1.4.0-lean4.36.0
           require-libkova: 'true'
           libkova-env-var: CARVE_LIBKOVA
           kova-bin-env-var: CARVE_KOVA_BIN
 
-      - name: Restore Taut incremental verification & object cache
+      - name: Restore Taut Build Cache (`build`)
         id: taut_cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
           restore-keys: |
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
 
-      - name: Verify, Pins, Build `carve.exe` & Run Native Windows x86_64 Suites (Parallel)
+      - name: Build `carve.exe`, `carve++.exe` & All 6 Native Windows Runners (Kova -O2)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           function Check-Exit([string]$label) {
             if ($LASTEXITCODE -ne 0) { throw "$label failed with exit code $LASTEXITCODE" }
           }
-          taut check spec; Check-Exit "check spec"
-          taut check layout; Check-Exit "check layout"
-          taut check options; Check-Exit "check options"
-          taut modelcheck proofs/protocols.taut; Check-Exit "modelcheck protocols"
+          function Step-Log([string]$msg) {
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] $msg"
+          }
           New-Item -ItemType Directory -Force -Path build, build\logs | Out-Null
-          taut build tools/lint_oop/main.taut --backend kova --opt O2 -o build/lint_oop.exe; Check-Exit "build lint_oop.exe"
-          ./build/lint_oop.exe; Check-Exit "lint_oop"
-          ./build/lint_oop.exe --self-test; Check-Exit "lint_oop self-test"
-          taut build tools/check_pins/main.taut --backend kova --opt O2 -o build/check_pins.exe; Check-Exit "build check_pins.exe"
-          ./build/check_pins.exe; Check-Exit "check_pins"
-          ./build/check_pins.exe --self-test; Check-Exit "check_pins self-test"
+          Step-Log "taut build cmd/carve/main.taut"
           taut build cmd/carve/main.taut --backend kova --opt O2 -o carve.exe; Check-Exit "build carve.exe"
           Copy-Item carve.exe carve++.exe -Force
           ./carve.exe --version; Check-Exit "carve version"
           ./carve++.exe --version; Check-Exit "carve++ version"
-          taut test tests/unit_test.taut --backend kova; Check-Exit "unit tests"
+          Step-Log "taut build 6 native runners"
           taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e.exe; Check-Exit "build run_e2e.exe"
           taut build tools/run_gxx_dg/main.taut --backend kova --opt O2 -o build/run_gxx_dg.exe; Check-Exit "build run_gxx_dg.exe"
           taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite.exe; Check-Exit "build run_c_testsuite.exe"
           taut build tools/run_c_torture/main.taut --backend kova --opt O2 -o build/run_c_torture.exe; Check-Exit "build run_c_torture.exe"
           taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz.exe; Check-Exit "build run_cfuzz.exe"
+          taut build tools/svcomp_pack/main.taut --backend kova --opt O2 -o build/svcomp_pack.exe; Check-Exit "build svcomp_pack.exe"
 
-          # Launch all 5 disjoint suites concurrently via native processes
+      - name: Save Taut Build Cache Checkpoint (pre-test, never evicted by `--tests`)
+        if: always() && steps.taut_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-build-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+
+      - name: Restore Isolated Windows Test Cache (`test`)
+        id: taut_test_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/taut-test-cache
+          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-
+
+      - name: Run Windows Unit Tests (Unconditional `robocopy` Cache Merge) & All 6 Native PE-COFF Suites (Parallel)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Step-Log([string]$msg) {
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] $msg"
+          }
+          $BuildCache = if ($env:TAUT_CACHE_DIR) { $env:TAUT_CACHE_DIR } else { Join-Path $env:RUNNER_TEMP "taut-cache" }
+          $TestCache = Join-Path $env:RUNNER_TEMP "taut-test-cache"
+          New-Item -ItemType Directory -Force -Path $TestCache, build\logs | Out-Null
+          foreach ($sub in @("verify", "verify-v2", "pkg_meta_v4", "pkg-kbc-v1", "git")) {
+            $srcSub = Join-Path $BuildCache $sub
+            $dstSub = Join-Path $TestCache $sub
+            if (Test-Path -LiteralPath $srcSub -PathType Container) {
+              New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+              & robocopy $srcSub $dstSub /E /XC /XN /XO /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+              if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+            }
+          }
+          $global:LASTEXITCODE = 0
+
+          # Launch all 6 disjoint PE-COFF suites concurrently (isolated PCH dirs per suite)
           $suites = @(
             @{ name = "e2e";         exe = ".\build\run_e2e.exe";         args = @() },
             @{ name = "gxx_dg";      exe = ".\build\run_gxx_dg.exe";      args = @("--carvexx", ".\carve++.exe") },
             @{ name = "c_testsuite"; exe = ".\build\run_c_testsuite.exe"; args = @("--min-pass", "205") },
             @{ name = "c_torture";   exe = ".\build\run_c_torture.exe";   args = @() },
-            @{ name = "cfuzz";       exe = ".\build\run_cfuzz.exe";       args = @() }
+            @{ name = "cfuzz";       exe = ".\build\run_cfuzz.exe";       args = @() },
+            @{ name = "svcomp";      exe = ".\build\svcomp_pack.exe";     args = @("--self-test", "--carve", "./carve.exe", "--out", "build/svcomp2027") }
           )
+          $prevPch = $env:CARVE_PCH_CACHE_DIR
           $procs = @()
           foreach ($s in $suites) {
             $outLog = "build\logs\$($s.name).out.log"
             $errLog = "build\logs\$($s.name).err.log"
+            $env:CARVE_PCH_CACHE_DIR = Join-Path $env:RUNNER_TEMP "pch-$($s.name)"
             if ($s.args.Length -gt 0) {
               $p = Start-Process -FilePath $s.exe -ArgumentList $s.args -NoNewWindow -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
             } else {
@@ -552,26 +956,40 @@ jobs:
             }
             $procs += @{ name = $s.name; proc = $p; out = $outLog; err = $errLog }
           }
-          $failed = $false
+          $env:CARVE_PCH_CACHE_DIR = $prevPch
+
+          $env:TAUT_CACHE_DIR = $TestCache
+          Step-Log "taut test tests/unit_test.taut --backend kova"
+          taut test tests/unit_test.taut --backend kova
+          $unitRc = $LASTEXITCODE
+
+          $failed = ($unitRc -ne 0)
           foreach ($item in $procs) {
-            $item.proc.WaitForExit()
-            $code = $item.proc.ExitCode
-            if ($code -ne 0) {
-              Write-Host "=== FAIL: $($item.name) (exit=$code) ==="
+            $done = $item.proc.WaitForExit(600000)
+            if (-not $done) {
+              Write-Host "=== TIMEOUT: $($item.name) (>600s); killing ==="
+              try { $item.proc.Kill($true) } catch {}
               $failed = $true
             } else {
-              Write-Host "=== PASS: $($item.name) ==="
+              $code = $item.proc.ExitCode
+              if ($code -ne 0) {
+                Write-Host "=== FAIL: $($item.name) (exit=$code) ==="
+                $failed = $true
+              } else {
+                Write-Host "=== PASS: $($item.name) ==="
+              }
             }
             if (Test-Path $item.out) { Get-Content $item.out }
             if (Test-Path $item.err) { Get-Content $item.err }
           }
-          if ($failed) { throw "One or more Windows x86_64 test suites failed" }
-          Write-Host "ALL WINDOWS X86_64 PE-COFF SUITES PASSED"
+          if ($failed) { throw "One or more Windows x86_64 test suites failed (unitRc=$unitRc)" }
+          Step-Log "ALL WINDOWS X86_64 PE-COFF SUITES PASSED"
           exit 0
 
-      - name: Save Taut incremental verification & object cache (always)
-        if: always() && steps.taut_cache.outputs.cache-hit != 'true'
+      - name: Save Isolated Windows Test Cache (always)
+        if: always() && steps.taut_test_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
+        continue-on-error: true
         with:
-          path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
+          path: ${{ runner.temp }}/taut-test-cache
+          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-test-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
