@@ -292,10 +292,13 @@ impl Runner {
         let expect_fma = "a08:bc90000000000000,87,35,55,42,335,590"
 
         // 1. Runtime parity across -O0, -O2, -O3 (strict IEEE-754) + explicit -ffp-contract=fast & -ffp-contract=off
+        //    Baseline AArch64 (NEON) lowers v128_fma_f64 to hardware single-rounding fmla.2d (`bc90000000000000`);
+        //    baseline x86_64 (SSE2 without +fma) lowers v128_fma_f64 to mulpd+addpd (`0000000000000000`).
+        let expect_fma_run = if has_baseline_hw_fma() { expect_fma } else { expect_strict }
         self.run_positive("c61_a08_a09_o0", false, ["-std=c17", "-O0"], src, expect_strict)
         self.run_positive("c61_a08_a09_o2_strict", false, ["-std=c17", "-O2"], src, expect_strict)
         self.run_positive("c61_a08_a09_o3_strict", false, ["-std=c17", "-O3"], src, expect_strict)
-        self.run_positive("c61_a08_a09_o2_fma", false, ["-std=c17", "-O2", "-ffp-contract=fast"], src, expect_fma)
+        self.run_positive("c61_a08_a09_o2_fma", false, ["-std=c17", "-O2", "-ffp-contract=fast"], src, expect_fma_run)
         self.run_positive(
             "c61_a08_a09_o2_fastmath_off",
             false,
@@ -304,22 +307,38 @@ impl Runner {
             expect_strict
         )
 
-        // 2. KIR audit at -O2 & -O3: zero v128_fma_f64, zero .fast, live noinline calls, volatile preserved, no escaping tailcall
+        // 2. KIR audit across -O2, -O3, -ffp-contract=fast, and -ffast-math -ffp-contract=off:
+        //    zero v128_fma_f64 / .fast by default, positive v128_fma_f64 under -ffp-contract=fast (all arches),
+        //    suppressed v128_fma_f64 under -ffp-contract=off, live noinline calls, volatile preserved, no escaping tailcall
         let kir_o2 = f"{self.out_dir}/a08_o2.kir"
         let kir_o3 = f"{self.out_dir}/a08_o3.kir"
+        let kir_fma = f"{self.out_dir}/a08_fma.kir"
+        let kir_off = f"{self.out_dir}/a08_off.kir"
         let r2 = process.Process.spawn_capture(self.carve_bin, ["-std=c17", "-O2", "-S", src, "-o", kir_o2])
         let r3 = process.Process.spawn_capture(self.carve_bin, ["-std=c17", "-O3", "-S", src, "-o", kir_o3])
-        if !r2.is_ok() || !r3.is_ok() {
-            io.eprintln(f"FAIL [A08-KIR-EMIT]: {r2.stderr}\n{r3.stderr}")
+        let rf = process.Process.spawn_capture(
+            self.carve_bin,
+            ["-std=c17", "-O2", "-ffp-contract=fast", "-S", src, "-o", kir_fma]
+        )
+        let ro = process.Process.spawn_capture(
+            self.carve_bin,
+            ["-std=c17", "-O2", "-ffast-math", "-ffp-contract=off", "-S", src, "-o", kir_off]
+        )
+        if !r2.is_ok() || !r3.is_ok() || !rf.is_ok() || !ro.is_ok() {
+            io.eprintln(f"FAIL [A08-KIR-EMIT]: {r2.stderr}\n{r3.stderr}\n{rf.stderr}\n{ro.stderr}")
             self.failed += 1
             return
         }
         let k2 = fs.read(kir_o2).unwrap_or("")
         let k3 = fs.read(kir_o3).unwrap_or("")
+        let kf = fs.read(kir_fma).unwrap_or("")
+        let ko = fs.read(kir_off).unwrap_or("")
         let ca_fn = slice_kir_fn(k2, "fn @const_alias_reload(")
         let esc_fn = slice_kir_fn(k2, "fn @caller_escapes(")
         let vol_fn = slice_kir_fn(k2, "fn @vol_cond_no_fold(")
         if k2.contains("v128_fma_f64") || k3.contains("v128_fma_f64")
+            || !kf.contains("intrin.v128_fma_f64")
+            || ko.contains("v128_fma_f64")
             || k2.contains(".fast") || k3.contains(".fast")
             || !k2.contains("intrin.v128_mul_f64")
             || !k2.contains("call.i32 @noinline_helper(")
