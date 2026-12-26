@@ -37,573 +37,7 @@ pub record AbiTransfer {
     pub cabi_struct  layout.CabiStructId
 }
 
-// =========================================================================
-// 1. Target Predicates & Declarative `cabi_struct` / `cabi_sig` Interning
-// =========================================================================
-
-pure fn is_sysv_x64_target(tid layout.TargetId) Bool {
-    tid == layout.TargetId.LinuxAmd64 || tid == layout.TargetId.DarwinAmd64
-}
-
-pure fn is_aapcs64_target(tid layout.TargetId) Bool {
-    tid.match(layout.TargetId.DarwinArm64 | layout.TargetId.LinuxArm64 | layout.TargetId.WindowsArm64)
-}
-
-/// Single-pass SysV AMD64 §3.2.3 inspection for `<=16B` aggregates:
-/// sets `unaligned = true` if any non-bitfield leaf violates natural alignment (forces MEMORY),
-/// and tracks per-eightbyte float/int presence (`0=none, 1=SSE, 2=INT`) for union / `_Alignas` descriptors.
-@deny(wildcard_match)
-pure fn sysv_inspect_agg_walk(
-    cu sema.CheckedUnit,
-    ty_id Int,
-    base_off Int,
-    inout eb0 Int,
-    inout eb1 Int,
-    inout unaligned Bool,
-    depth Int
-) {
-    if depth > 14 {
-        eb0 = 2
-        eb1 = 2
-        unaligned = true
-        return
-    }
-    let t = cu.type_of(ty_id)
-    match t.kind {
-        sema.SemaTypeKind.Void => {}
-        sema.SemaTypeKind.Float | sema.SemaTypeKind.ComplexFloat => {
-            if (base_off % 4) != 0 { unaligned = true }
-            if base_off < 8 && eb0 == 0 { eb0 = 1 }
-            if base_off + t.size > 8 && eb1 == 0 { eb1 = 1 }
-        }
-        sema.SemaTypeKind.Double | sema.SemaTypeKind.LDouble | sema.SemaTypeKind.ComplexDouble => {
-            if (base_off % 8) != 0 { unaligned = true }
-            if base_off < 8 && eb0 == 0 { eb0 = 1 }
-            if base_off + t.size > 8 && eb1 == 0 { eb1 = 1 }
-        }
-        sema.SemaTypeKind.Array => {
-            if t.vla_len_expr >= 0 || t.array_len <= 0 {
-                eb0 = 2
-                eb1 = 2
-                unaligned = true
-                return
-            }
-            let esz = cu.type_of(t.inner).size
-            var ai = 0
-            while ai < t.array_len {
-                sysv_inspect_agg_walk(cu, t.inner, base_off + ai * esz, eb0, eb1, unaligned, depth + 1)
-                ai += 1
-            }
-        }
-        sema.SemaTypeKind.Struct | sema.SemaTypeKind.Union => {
-            if t.rec_id < 0 || t.rec_id >= len(cu.syms.records) { return }
-            let r = cu.syms.records[t.rec_id]
-            if r.is_polymorphic || len(r.vbases) > 0 {
-                eb0 = 2
-                eb1 = 2
-                unaligned = true
-                return
-            }
-            var fi = 0
-            while fi < len(r.fields) {
-                let f = r.fields[fi]
-                let foff = base_off + f.byte_offset
-                if f.is_bitfield {
-                    if f.bit_width > 0 {
-                        if foff + (f.bit_offset / 8) < 8 { eb0 = 2 }
-                        if foff + ((f.bit_offset + f.bit_width - 1) / 8) >= 8 { eb1 = 2 }
-                    }
-                } else {
-                    sysv_inspect_agg_walk(cu, f.type_id, foff, eb0, eb1, unaligned, depth + 1)
-                }
-                fi += 1
-            }
-        }
-        sema.SemaTypeKind.Bool | sema.SemaTypeKind.Char | sema.SemaTypeKind.SChar
-            | sema.SemaTypeKind.UChar | sema.SemaTypeKind.Char8 | sema.SemaTypeKind.Short
-            | sema.SemaTypeKind.UShort | sema.SemaTypeKind.Int | sema.SemaTypeKind.UInt
-            | sema.SemaTypeKind.Long | sema.SemaTypeKind.ULong | sema.SemaTypeKind.LLong
-            | sema.SemaTypeKind.ULLong | sema.SemaTypeKind.BitInt | sema.SemaTypeKind.Ptr
-            | sema.SemaTypeKind.Func | sema.SemaTypeKind.Enum | sema.SemaTypeKind.NullPtr
-            | sema.SemaTypeKind.Ref | sema.SemaTypeKind.RValueRef | sema.SemaTypeKind.MemberPtr => {
-            let nat_al = if t.align > 1 { t.align } else { 1 }
-            if (base_off % nat_al) != 0 { unaligned = true }
-            let sz = if t.size > 0 { t.size } else { 1 }
-            if base_off < 8 { eb0 = 2 }
-            if base_off + sz > 8 { eb1 = 2 }
-        }
-    }
-}
-
-pure fn has_unaligned_field_walk(cu sema.CheckedUnit, ty_id Int) Bool {
-    var eb0 = 0
-    var eb1 = 0
-    var unal = false
-    sysv_inspect_agg_walk(cu, ty_id, 0, eb0, eb1, unal, 0)
-    unal
-}
-
-pure fn align_up_cabi(off Int, al Int) Int {
-    if al <= 1 { return off }
-    ((off + al - 1) / al) * al
-}
-
-@deny(wildcard_match)
-pure fn scalar_cabi_field_kind(cu sema.CheckedUnit, ty_id Int, ptr_bytes Int) Option[layout.CabiFieldKind] {
-    let t = cu.type_of(ty_id)
-    match t.kind {
-        sema.SemaTypeKind.Bool | sema.SemaTypeKind.Char | sema.SemaTypeKind.SChar
-            | sema.SemaTypeKind.UChar | sema.SemaTypeKind.Char8 => Some(layout.CabiFieldKind.I8)
-        sema.SemaTypeKind.Short | sema.SemaTypeKind.UShort => Some(layout.CabiFieldKind.I16)
-        sema.SemaTypeKind.Int | sema.SemaTypeKind.UInt => Some(layout.CabiFieldKind.I32)
-        sema.SemaTypeKind.Long | sema.SemaTypeKind.ULong => {
-            Some(if t.size == 4 { layout.CabiFieldKind.I32 } else { layout.CabiFieldKind.I64 })
-        }
-        sema.SemaTypeKind.LLong | sema.SemaTypeKind.ULLong => Some(layout.CabiFieldKind.I64)
-        sema.SemaTypeKind.Enum => {
-            if t.size == 1 {
-                Some(layout.CabiFieldKind.I8)
-            } else if t.size == 2 {
-                Some(layout.CabiFieldKind.I16)
-            } else if t.size == 4 {
-                Some(layout.CabiFieldKind.I32)
-            } else {
-                Some(layout.CabiFieldKind.I64)
-            }
-        }
-        sema.SemaTypeKind.Float => Some(layout.CabiFieldKind.F32)
-        sema.SemaTypeKind.Double | sema.SemaTypeKind.LDouble => Some(layout.CabiFieldKind.F64)
-        sema.SemaTypeKind.Ptr | sema.SemaTypeKind.NullPtr
-            | sema.SemaTypeKind.Ref | sema.SemaTypeKind.RValueRef => {
-            Some(if ptr_bytes == 4 { layout.CabiFieldKind.I32 } else { layout.CabiFieldKind.I64 })
-        }
-        sema.SemaTypeKind.Void | sema.SemaTypeKind.BitInt | sema.SemaTypeKind.Array
-            | sema.SemaTypeKind.Func | sema.SemaTypeKind.Struct | sema.SemaTypeKind.Union
-            | sema.SemaTypeKind.MemberPtr | sema.SemaTypeKind.ComplexFloat
-            | sema.SemaTypeKind.ComplexDouble => None
-    }
-}
-
-/// Attempts to map a natural-layout C/C++ struct into exact structural Kova `cabi_struct` fields.
-/// Returns `true` iff every scalar leaf lands at its exact sema `byte_offset` with natural alignment.
-pure fn try_collect_natural_fields(
-    cu sema.CheckedUnit,
-    ty_id Int,
-    ptr_bytes Int where self == 4 || self == 8,
-    base_off Int,
-    inout cur_off Int,
-    inout max_al Int,
-    inout out List[layout.CabiField],
-    depth Int
-) Bool {
-    if depth > 14 || len(out) > 32 { return false }
-    let t = cu.type_of(ty_id)
-    if cu.is_int128(ty_id) || cu.is_memptr_func(ty_id) {
-        let fk = if cu.is_memptr_func(ty_id)
-            && ptr_bytes == 4 { layout.CabiFieldKind.I32 } else { layout.CabiFieldKind.I64 }
-        let al = fk.byte_align(ptr_bytes)
-        let sz = fk.byte_size(ptr_bytes)
-        let aligned = align_up_cabi(cur_off, al)
-        if aligned != base_off { return false }
-        if al > max_al { max_al = al }
-        out.push(layout.CabiField.scalar(fk))
-        out.push(layout.CabiField.scalar(fk))
-        cur_off = aligned + sz * 2
-        return true
-    }
-    match t.kind {
-        sema.SemaTypeKind.ComplexFloat => {
-            let aligned = align_up_cabi(cur_off, 4)
-            if aligned != base_off { return false }
-            if 4 > max_al { max_al = 4 }
-            out.push(layout.CabiField.scalar(layout.CabiFieldKind.F32))
-            out.push(layout.CabiField.scalar(layout.CabiFieldKind.F32))
-            cur_off = aligned + 8
-            true
-        }
-        sema.SemaTypeKind.ComplexDouble => {
-            let aligned = align_up_cabi(cur_off, 8)
-            if aligned != base_off { return false }
-            if 8 > max_al { max_al = 8 }
-            out.push(layout.CabiField.scalar(layout.CabiFieldKind.F64))
-            out.push(layout.CabiField.scalar(layout.CabiFieldKind.F64))
-            cur_off = aligned + 16
-            true
-        }
-        sema.SemaTypeKind.Array => {
-            if t.vla_len_expr >= 0 || t.array_len <= 0 || t.array_len > 32 { return false }
-            let esz = cu.type_of(t.inner).size
-            var ai = 0
-            while ai < t.array_len {
-                if !try_collect_natural_fields(
-                    cu, t.inner, ptr_bytes, base_off + ai * esz, cur_off, max_al, out, depth + 1
-                ) {
-                    return false
-                }
-                ai += 1
-            }
-            true
-        }
-        sema.SemaTypeKind.Struct => {
-            if t.rec_id < 0 || t.rec_id >= len(cu.syms.records) { return false }
-            let r = cu.syms.records[t.rec_id]
-            if r.is_union || r.is_polymorphic || len(r.vbases) > 0 || len(r.fields) == 0 { return false }
-            var fi = 0
-            while fi < len(r.fields) {
-                let f = r.fields[fi]
-                if f.is_bitfield { return false }
-                if !try_collect_natural_fields(
-                    cu, f.type_id, ptr_bytes, base_off + f.byte_offset, cur_off, max_al, out, depth + 1
-                ) {
-                    return false
-                }
-                fi += 1
-            }
-            true
-        }
-        sema.SemaTypeKind.Union => false
-        sema.SemaTypeKind.Void | sema.SemaTypeKind.Bool | sema.SemaTypeKind.Char
-            | sema.SemaTypeKind.SChar | sema.SemaTypeKind.UChar | sema.SemaTypeKind.Char8
-            | sema.SemaTypeKind.Short | sema.SemaTypeKind.UShort | sema.SemaTypeKind.Int
-            | sema.SemaTypeKind.UInt | sema.SemaTypeKind.Long | sema.SemaTypeKind.ULong
-            | sema.SemaTypeKind.LLong | sema.SemaTypeKind.ULLong | sema.SemaTypeKind.Float
-            | sema.SemaTypeKind.Double | sema.SemaTypeKind.LDouble | sema.SemaTypeKind.BitInt
-            | sema.SemaTypeKind.Ptr | sema.SemaTypeKind.Func | sema.SemaTypeKind.Enum
-            | sema.SemaTypeKind.NullPtr | sema.SemaTypeKind.Ref | sema.SemaTypeKind.RValueRef
-            | sema.SemaTypeKind.MemberPtr => {
-            match scalar_cabi_field_kind(cu, ty_id, ptr_bytes) {
-                Some(fk) => {
-                    let fal = fk.byte_align(ptr_bytes)
-                    let fsz = fk.byte_size(ptr_bytes)
-                    let aligned = align_up_cabi(cur_off, fal)
-                    if aligned != base_off || fsz != t.size { return false }
-                    if fal > max_al { max_al = fal }
-                    out.push(layout.CabiField.scalar(fk))
-                    cur_off = aligned + fsz
-                    true
-                }
-                None => false
-            }
-        }
-    }
-}
-
-pure fn cabi_struct_key(structs List[layout.CabiStructDecl], fields List[layout.CabiField]) Text {
-    let tb = text.TextBuilder.new()
-    var i = 0
-    while i < len(fields) {
-        if i > 0 { tb.push(",") }
-        let fl = fields[i]
-        if fl.kind == layout.CabiFieldKind.StructRef {
-            let sid = fl.struct_id.raw()
-            tb.push("@")
-            if sid >= 0 && sid < len(structs) {
-                tb.push(structs[sid].name)
-            } else {
-                tb.push(Text.from_int(sid))
-            }
-        } else {
-            tb.push(fl.kind.kir_name())
-        }
-        i += 1
-    }
-    tb.finish()
-}
-
 impl LowerCtx {
-    /// Interns a validated `CabiStructDecl` by canonical field list, returning its `CabiStructId`.
-    pure fn intern_cabi_fields(inout self, fields List[layout.CabiField], expected_sz Int) layout.CabiStructId {
-        let key = cabi_struct_key(self.mod.cabi_structs, fields)
-        match self.cabi_struct_by_key.get(key) {
-            Some(sid) => { return sid }
-            None => {}
-        }
-        let idx = len(self.mod.cabi_structs)
-        let sid = layout.CabiStructId.from(idx)
-        let nm = f"__cabi_s{idx}"
-        self.mod.cabi_structs.push(layout.CabiStructDecl { name = nm, fields })
-        let ptr_b = if self.cu.opts.target.ptr_size == 4 { 4 } else { 8 }
-        match layout.compute_cabi_struct_size_align(self.mod.cabi_structs, idx, ptr_b, 0) {
-            Ok((comp_sz, comp_al, max_d)) => {
-                let fc_c = if len(fields) <= 65535 { len(fields) } else { 65535 }
-                let cs_c = if comp_sz >= 0 && comp_sz <= 1048576 { comp_sz } else { 1048576 }
-                let es_c = if expected_sz >= 0 && expected_sz <= 1048576 { expected_sz } else { 1048576 }
-                let al_c = if comp_al >= 0 && comp_al <= 128 { comp_al } else { 128 }
-                let dp_c = if max_d >= 0 && max_d <= 64 { max_d } else { 64 }
-                if spec.cabi_struct_desc_valid(fc_c, cs_c, es_c, al_c, dp_c) == 0 {
-                    self.mod.lower_errors.push(
-                        f"error[E_ABI_CABI_DESC_MISMATCH]: cabi_struct @{nm} layout mismatch (computed {comp_sz}B align {comp_al}, expected {expected_sz}B)"
-                    )
-                }
-            }
-            Err(msg) => {
-                self.mod.lower_errors.push(f"error[E_ABI_CABI_DESC_INVALID]: {msg}")
-            }
-        }
-        self.cabi_struct_by_key.set(key, sid)
-        sid
-    }
-
-    /// Interns a reusable exact-byte block struct (`64B` or `1024B`) with element alignment `el_al` (`1|2|4|8`).
-    pure fn intern_cabi_block(
-        inout self,
-        block_bytes Int,
-        el_al Int where self == 1 || self == 2 || self == 4 || self == 8
-    ) layout.CabiStructId {
-        let fk = match el_al {
-            8 => layout.CabiFieldKind.I64
-            4 => layout.CabiFieldKind.I32
-            2 => layout.CabiFieldKind.I16
-            _ => layout.CabiFieldKind.I8
-        }
-        if block_bytes == 64 {
-            let cnt = 64 / el_al
-            var flds List[layout.CabiField] = []
-            var i = 0
-            while i < cnt {
-                flds.push(layout.CabiField.scalar(fk))
-                i += 1
-            }
-            return self.intern_cabi_fields(flds, 64)
-        }
-        let sub64 = self.intern_cabi_block(64, el_al)
-        var flds List[layout.CabiField] = []
-        var i = 0
-        while i < 16 {
-            flds.push(layout.CabiField.nested(sub64))
-            i += 1
-        }
-        self.intern_cabi_fields(flds, 1024)
-    }
-
-    /// Builds a compact exact-size integer `CabiField` list whose Kova layout equals `sz` bytes (`1..=65535`).
-    pure fn build_exact_int_cabi_fields(inout self, sz Int) List[layout.CabiField] {
-        let el_al = if (sz % 8) == 0 { 8 } else if (sz % 4) == 0 { 4 } else if (sz % 2) == 0 { 2 } else { 1 }
-        let fk = match el_al {
-            8 => layout.CabiFieldKind.I64
-            4 => layout.CabiFieldKind.I32
-            2 => layout.CabiFieldKind.I16
-            _ => layout.CabiFieldKind.I8
-        }
-        var out List[layout.CabiField] = []
-        var rem = sz
-        if rem >= 1024 {
-            let b1024 = self.intern_cabi_block(1024, el_al)
-            while rem >= 1024 {
-                out.push(layout.CabiField.nested(b1024))
-                rem -= 1024
-            }
-        }
-        if rem >= 64 {
-            let b64 = self.intern_cabi_block(64, el_al)
-            while rem >= 64 {
-                out.push(layout.CabiField.nested(b64))
-                rem -= 64
-            }
-        }
-        while rem >= el_al {
-            out.push(layout.CabiField.scalar(fk))
-            rem -= el_al
-        }
-        out
-    }
-
-    /// Interns a Kova `cabi_struct` for non-empty trivial aggregate `ty_id` (`size` in `1..=65535`).
-    pub pure fn intern_cabi_struct(inout self, ty_id Int) layout.CabiStructId {
-        match self.cabi_struct_cache.get(ty_id) {
-            Some(sid) => { return sid }
-            None => {}
-        }
-        let t = self.cu.type_of(ty_id)
-        let sz = t.size
-        let ptr_b = if self.cu.opts.target.ptr_size == 4 { 4 } else { 8 }
-        let tid = self.cu.opts.target.id
-
-        // Path A: Structural natural-layout walk (handles standard structs, nested structs, arrays, _Complex, __int128)
-        if sz <= 32 {
-            var nat_flds List[layout.CabiField] = []
-            var cur_off = 0
-            var max_al = 1
-            if try_collect_natural_fields(self.cu, ty_id, ptr_b, 0, cur_off, max_al, nat_flds, 0)
-                && len(nat_flds) > 0 && align_up_cabi(cur_off, max_al) == sz
-            {
-                let sid = self.intern_cabi_fields(nat_flds, sz)
-                self.cabi_struct_cache.set(ty_id, sid)
-                return sid
-            }
-        }
-
-        // Path B1: AAPCS64 HFA unions / empty-base HFA classes (verified via `spec.cabi_hfa_sret_contract_ok`)
-        let raw_abi = self.cu.classify_param_abi(ty_id)
-        if is_aapcs64_target(tid) && raw_abi.class == layout.AbiClass.DirectHfa && sz >= 1 && sz <= 65535 {
-            let lanes = raw_abi.reg_slots
-            let lb = raw_abi.lane_bytes
-            if spec.cabi_hfa_sret_contract_ok(1, lanes, lb, sz) == 1 {
-                let fk = if lb == 4 { layout.CabiFieldKind.F32 } else { layout.CabiFieldKind.F64 }
-                var hflds List[layout.CabiField] = []
-                var k = 0
-                while k < lanes {
-                    hflds.push(layout.CabiField.scalar(fk))
-                    k += 1
-                }
-                let sid = self.intern_cabi_fields(hflds, sz)
-                self.cabi_struct_cache.set(ty_id, sid)
-                return sid
-            }
-        }
-
-        // Path B2: SysV AMD64 <=16B unions / `_Alignas` layouts with SSE-only eightbytes
-        if is_sysv_x64_target(tid) && sz <= 16 {
-            var eb0 = 0
-            var eb1 = 0
-            var unal_unused = false
-            sysv_inspect_agg_walk(self.cu, ty_id, 0, eb0, eb1, unal_unused, 0)
-            if eb0 == 1 || eb1 == 1 {
-                var sflds List[layout.CabiField] = []
-                if sz == 4 && eb0 == 1 {
-                    sflds = [layout.CabiField.scalar(layout.CabiFieldKind.F32)]
-                } else if sz == 8 && eb0 == 1 {
-                    sflds = [layout.CabiField.scalar(layout.CabiFieldKind.F64)]
-                } else if sz == 12 {
-                    if eb0 == 1 {
-                        sflds.push(layout.CabiField.scalar(layout.CabiFieldKind.F32))
-                        sflds.push(layout.CabiField.scalar(layout.CabiFieldKind.F32))
-                    } else {
-                        sflds.push(layout.CabiField.scalar(layout.CabiFieldKind.I32))
-                        sflds.push(layout.CabiField.scalar(layout.CabiFieldKind.I32))
-                    }
-                    sflds.push(layout.CabiField.scalar(
-                            if eb1 == 1 { layout.CabiFieldKind.F32 } else { layout.CabiFieldKind.I32 }
-                    ))
-                } else if sz == 16 {
-                    sflds.push(layout.CabiField.scalar(
-                            if eb0 == 1 { layout.CabiFieldKind.F64 } else { layout.CabiFieldKind.I64 }
-                    ))
-                    sflds.push(layout.CabiField.scalar(
-                            if eb1 == 1 { layout.CabiFieldKind.F64 } else { layout.CabiFieldKind.I64 }
-                    ))
-                }
-                if len(sflds) > 0 {
-                    let sid = self.intern_cabi_fields(sflds, sz)
-                    self.cabi_struct_cache.set(ty_id, sid)
-                    return sid
-                }
-            }
-        }
-
-        // Path B3: Exact-byte integer layout (unions, bitfields, packed structs, >32B aggregates, empty structs)
-        let iflds = self.build_exact_int_cabi_fields(sz)
-        let sid = self.intern_cabi_fields(iflds, sz)
-        self.cabi_struct_cache.set(ty_id, sid)
-        sid
-    }
-
-    /// Interns a Kova `cabi_sig` descriptor for declarative `call_indirect.cabi @Sig` calls.
-    pub pure fn intern_cabi_sig(
-        inout self,
-        param_tys List[IrTy],
-        param_attrs List[IrParamAttr],
-        ret_tys List[IrTy],
-        fixed_param_count Int,
-        is_stdcall Bool
-    ) Text {
-        let tb = text.TextBuilder.new()
-        var pi = 0
-        while pi < len(param_tys) {
-            if pi > 0 { tb.push(",") }
-            if pi < len(param_attrs) {
-                let pa = param_attrs[pi]
-                tb.push(Text.from_int(pa.kind.tag().as(Int)))
-                tb.push(":")
-                tb.push(Text.from_int(pa.val))
-                tb.push(":")
-            }
-            tb.push(Text.from_int(param_tys[pi].tag().as(Int)))
-            pi += 1
-        }
-        tb.push("|")
-        var ri = 0
-        while ri < len(ret_tys) {
-            if ri > 0 { tb.push(",") }
-            tb.push(Text.from_int(ret_tys[ri].tag().as(Int)))
-            ri += 1
-        }
-        tb.push(f"|{fixed_param_count}|{if is_stdcall { 1 } else { 0 }}")
-        let key = tb.finish()
-        match self.cabi_sig_by_key.get(key) {
-            Some(nm) => { return nm }
-            None => {}
-        }
-        let nm = f"__cabi_sig{len(self.mod.cabi_sigs)}"
-        self.mod.cabi_sigs.push(IrCabiSig {
-                name = nm,
-                param_tys,
-                param_attrs,
-                ret_tys,
-                fixed_param_count,
-                is_stdcall,
-        })
-        self.cabi_sig_by_key.set(key, nm)
-        nm
-    }
-
-    /// Computes `(gpr_slots, fpr_slots)` consumed by a `CabiDecl` parameter after Kova `cabi_lower`
-    /// (used solely for AAPCS64 / SysV register-exhaustion rollback padding!).
-    pure fn cabi_decl_reg_counts(self, sid layout.CabiStructId, sz Int) (Int, Int) {
-        let tid = self.cu.opts.target.id
-        let idx = sid.raw()
-        if idx < 0 || idx >= len(self.mod.cabi_structs) { return (1, 0) }
-        let sd = self.mod.cabi_structs[idx]
-        if is_aapcs64_target(tid) {
-            let nf = len(sd.fields)
-            if nf >= 1 && nf <= 4 && sd.fields[0].kind.is_float() {
-                let fk0 = sd.fields[0].kind
-                let lsz = if fk0 == layout.CabiFieldKind.F32 { 4 } else { 8 }
-                var all_same = sz == nf * lsz
-                var k = 1
-                while k < nf && all_same {
-                    if sd.fields[k].kind != fk0 { all_same = false }
-                    k += 1
-                }
-                if all_same { return (0, nf) }
-            }
-            if sz <= 8 { return (1, 0) }
-            if sz <= 16 { return (2, 0) }
-            return (1, 0)
-        }
-        if is_sysv_x64_target(tid) {
-            if sz > 16 { return (0, 0) }
-            let ptr_b = 8
-            var eb_int = [false, false]
-            var eb_sse = [false, false]
-            var off = 0
-            var i = 0
-            while i < len(sd.fields) {
-                let fl = sd.fields[i]
-                if fl.kind == layout.CabiFieldKind.StructRef { return (0, 0) }
-                let fal = fl.kind.byte_align(ptr_b)
-                let fsz = fl.kind.byte_size(ptr_b)
-                off = align_up_cabi(off, fal)
-                let eb = off / 8
-                if eb >= 0 && eb <= 1 {
-                    if fl.kind.is_float() { eb_sse[eb] = true } else { eb_int[eb] = true }
-                }
-                off += fsz
-                i += 1
-            }
-            let neb = if sz <= 8 { 1 } else { 2 }
-            var ng = 0
-            var nf = 0
-            var ebi = 0
-            while ebi < neb {
-                if eb_int[ebi] || !eb_sse[ebi] { ng += 1 } else { nf += 1 }
-                ebi += 1
-            }
-            return (ng, nf)
-        }
-        (1, 0)
-    }
-
     /// Formally verified ABI transfer classifier (`spec.cabi_aggregate_lowering_mode`):
     /// delegates trivial aggregates to Kova `cabi_struct` while preserving Itanium C++ §3.1.1 in Carve.
     pub pure fn classify_abi_transfer(inout self, ty_id Int, is_return Bool) AbiTransfer {
@@ -693,7 +127,7 @@ impl LowerCtx {
         var pads List[Int] = []
 
         var pi = 0
-        while pi < len(param_types) {
+        while pi < param_types.len() {
             var tr = self.classify_abi_transfer(param_types[pi], false)
             var pad_n = 0
             if is_sysv || is_a64 {
@@ -973,7 +407,7 @@ impl LowerCtx {
             }
             return (sret_slot, ret_ty)
         }
-        if tr.kind == AbiPassKind.Ignore || len(ret_vals) == 0 {
+        if tr.kind == AbiPassKind.Ignore || ret_vals.len() == 0 {
             return (self.const_i64(0), ret_ty)
         }
         let r0 = ret_vals[0]
@@ -999,8 +433,8 @@ impl LowerCtx {
 /// Returns true iff the translation unit is a closed single-TU executable build.
 pub pure fn is_closed_single_tu_build(cu sema.CheckedUnit) Bool {
     let is_obj_export = cu.opts.stop_stage == options.PipelineStop.CompileObj || cu.opts.shared_lib
-    !is_obj_export && len(cu.opts.input_files) <= 1
-        && len(cu.opts.libs) == 0 && len(cu.opts.linker_flags) == 0
+    !is_obj_export && cu.opts.input_files.len() <= 1
+        && cu.opts.libs.len() == 0 && cu.opts.linker_flags.len() == 0
         && !tu_has_external_interop(cu)
 }
 
@@ -1017,7 +451,7 @@ impl LowerCtx {
         let sf = self.cu.syms.funcs[fid]
         if sf.is_variadic && sf.has_body {
             if self.can_take_internal_va_addr(fid) {
-                let sym = if fid < len(self.fn_abis) && !self.fn_abis[fid].internal_va_sym.is_empty() {
+                let sym = if fid < self.fn_abis.len() && !self.fn_abis[fid].internal_va_sym.is_empty() {
                     self.fn_abis[fid].internal_va_sym
                 } else {
                     sf.mangled_name
@@ -1042,7 +476,7 @@ impl LowerCtx {
         var rvals List[Int] = []
         var nrvo_skip_addr = -1
         let ret_temps = expr_id >= 0 && self.cu.opts.is_cxx && !self.coro.active && !self.in_call_temp_scope
-        let prev_ret_td = len(self.raii_scopes)
+        let prev_ret_td = self.raii_scopes.len()
         if ret_temps {
             self.raii_scopes.push([])
             self.in_call_temp_scope = true
@@ -1075,7 +509,7 @@ impl LowerCtx {
                     var src_ptr = v
                     let rdt = self.cu.type_of(self.cur_ret_ty)
                     let vdt = self.cu.type_of(self.cu.strip_ref(vt))
-                    if self.cu.opts.is_cxx && rdt.rec_id >= 0 && rdt.rec_id < len(self.cu.syms.records) {
+                    if self.cu.opts.is_cxx && rdt.rec_id >= 0 && rdt.rec_id < self.cu.syms.records.len() {
                         if vdt.rec_id >= 0 && vdt.rec_id != rdt.rec_id {
                             src_ptr = self.lower_adjust_derived_to_base_ptr(
                                 IrAddrId.from(v),
@@ -1085,7 +519,7 @@ impl LowerCtx {
                             )
                         }
                         let rrec = self.cu.syms.records[rdt.rec_id]
-                        let is_local_id = expr_id >= 0 && expr_id < len(self.cu.unit.exprs)
+                        let is_local_id = expr_id >= 0 && expr_id < self.cu.unit.exprs.len()
                             && self.cu.unit.exprs[expr_id].kind == front.ExprKind.Ident
                             && self.is_live_raii_slot(IrAddrId.from(v))
                         let is_xv_or_local = is_local_id || self.cu.is_xvalue_expr(expr_id)
@@ -1098,7 +532,7 @@ impl LowerCtx {
                         }
                     }
                     let is_ret_mv = expr_id >= 0 && (self.cu.is_xvalue_expr(expr_id) || !self.cu.is_lvalue_expr(expr_id)
-                        || (expr_id < len(self.cu.unit.exprs) && self.cu.unit.exprs[expr_id].kind == front.ExprKind.Ident
+                        || (expr_id < self.cu.unit.exprs.len() && self.cu.unit.exprs[expr_id].kind == front.ExprKind.Ident
                             && self.is_live_raii_slot(IrAddrId.from(v))))
                     if ctor_cid >= 0 {
                         let cf = self.cu.syms.funcs[ctor_cid]
@@ -1137,9 +571,9 @@ impl LowerCtx {
                     }
                 }
             }
-        } else if len(abi.ret_tys) > 0 {
+        } else if abi.ret_tys.len() > 0 {
             var rk = 0
-            while rk < len(abi.ret_tys) {
+            while rk < abi.ret_tys.len() {
                 let rtk = abi.ret_tys[rk]
                 if abi.sret_returns_ptr && rk == 0 && self.cur_sret_val >= 0 {
                     rvals.push(self.cur_sret_val)
@@ -1160,7 +594,7 @@ impl LowerCtx {
         let cur_sf = self.cu.syms.funcs[self.cur_fn_idx]
         self.lower_cxx26_return_post_contracts(cur_sf, rvals)
         self.emit_raii_dtors_for_normal_return(cur_sf.is_ctor, IrAddrId.from(nrvo_skip_addr))
-        if ret_temps && len(self.raii_scopes) > prev_ret_td {
+        if ret_temps && self.raii_scopes.len() > prev_ret_td {
             discard self.raii_scopes.pop()
         }
         if cur_sf.is_dtor {
@@ -1203,7 +637,7 @@ impl LowerCtx {
         var cur = addr.raw()
         var off = 0
         var steps = 0
-        while cur >= 0 && cur < len(self.cur_f.insts) && steps < 16 {
+        while cur >= 0 && cur < self.cur_f.insts.len() && steps < 16 {
             let ins = self.cur_f.insts[cur]
             if ins.op == IrOp.PtrAddImm {
                 off += ins.int_val
@@ -1215,7 +649,7 @@ impl LowerCtx {
             } else if ins.op == IrOp.SymAddr {
                 if (off & (want_al - 1)) != 0 { return 1 }
                 var gi = 0
-                while gi < len(self.mod.globals) {
+                while gi < self.mod.globals.len() {
                     if self.mod.globals[gi].name == ins.sym_name {
                         let gal = if self.mod.globals[gi].align > 0 { self.mod.globals[gi].align } else { 1 }
                         if gal < want_al { return 1 }
@@ -1244,12 +678,12 @@ impl LowerCtx {
 
     /// Inserts `ins` immediately BEFORE the terminator of basic block `bb`.
     pub pure fn emit_before_term(inout self, bb Int, ins IrInst) Int {
-        let id = len(self.cur_f.insts)
+        let id = self.cur_f.insts.len()
         var inst = ins
         inst.id = id
         self.cur_f.insts.push(inst)
         var blk = self.cur_f.blocks[bb]
-        let n = len(blk.insts)
+        let n = blk.insts.len()
         if n > 0 && self.cur_f.insts[blk.insts[n - 1]].op.is_terminator() {
             let term = blk.insts[n - 1]
             blk.insts[n - 1] = id
@@ -1277,7 +711,7 @@ impl LowerCtx {
         self.static_counter = StaticSymId.from(sc + 1)
         var t_ptys List[IrTy] = if is_ind { [IrTy.Ptr] } else { [] }
         var i = 0
-        while i < len(arg_tys) {
+        while i < arg_tys.len() {
             t_ptys.push(arg_tys[i])
             i += 1
         }
@@ -1294,7 +728,7 @@ impl LowerCtx {
         }
         var fwd_args List[Int] = []
         i = 0
-        while i < len(arg_tys) {
+        while i < arg_tys.len() {
             let pt = arg_tys[i]
             let p_res = if pt == IrTy.F64 { IrTy.F64 } else if pt == IrTy.F32 { IrTy.F32 } else { IrTy.I64 }
             var ap = IrInst.new(0, IrOp.Param, p_res)
@@ -1302,7 +736,7 @@ impl LowerCtx {
             fwd_args.push(tf.emit_in(0, ap))
             i += 1
         }
-        let res_ty = if len(ret_tys) == 0 {
+        let res_ty = if ret_tys.len() == 0 {
             IrTy.Void
         } else if ret_tys[0] == IrTy.F64 {
             IrTy.F64
@@ -1321,12 +755,12 @@ impl LowerCtx {
         ci.aux = if is_signed_narrow { 1 } else { 0 }
         let cid = tf.emit_in(0, ci)
         var ret_i = IrInst.new(0, IrOp.Ret, IrTy.Void)
-        if len(ret_tys) == 1 {
+        if ret_tys.len() == 1 {
             ret_i.args = [cid]
-        } else if len(ret_tys) > 1 {
+        } else if ret_tys.len() > 1 {
             var rargs List[Int] = [cid]
             var rk = 1
-            while rk < len(ret_tys) {
+            while rk < ret_tys.len() {
                 var rv = IrInst.new(0, IrOp.RetVal, ret_tys[rk])
                 rv.a0 = cid
                 rv.int_val = rk
@@ -1366,7 +800,7 @@ impl LowerCtx {
         is_noexcept Bool
     ) Int {
         let fp = fn_ptr_val.raw()
-        let res_ty = if len(ret_tys) == 0 {
+        let res_ty = if ret_tys.len() == 0 {
             IrTy.Void
         } else if ret_tys[0] == IrTy.F64 {
             IrTy.F64
@@ -1386,7 +820,7 @@ impl LowerCtx {
             ci.aux = if is_signed_narrow { 1 } else { 0 }
             return self.emit(ci)
         }
-        if call_abi == IrCallAbi.Default && len(ret_tys) <= 1 {
+        if call_abi == IrCallAbi.Default && ret_tys.len() <= 1 {
             self.cur_f.personality_sym = "__gxx_personality_v0"
             self.mod.uses_cxx_eh = true
             self.ensure_eh_extern("__gxx_personality_v0", [], [])
@@ -1402,14 +836,14 @@ impl LowerCtx {
             inv.aux = if is_signed_narrow { 1 } else { 0 }
             let call_id = self.emit(inv)
             self.emit_invoke_landingpad(norm_bb, lpad_bb)
-            return if len(ret_tys) == 0 { self.const_i64(0) } else { call_id }
+            return if ret_tys.len() == 0 { self.const_i64(0) } else { call_id }
         }
         let (tname, t_ptys) = self.emit_eh_trampoline_fn(
             true, cabi_sig_name, call_abi, arg_tys, ret_tys, is_signed_narrow
         )
         var all_args List[Int] = [fp]
         var i = 0
-        while i < len(args) {
+        while i < args.len() {
             all_args.push(args[i])
             i += 1
         }
