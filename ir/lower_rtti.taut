@@ -3,6 +3,7 @@
 import std.collections
 import abi
 import front
+import options
 import sema
 import spec
 
@@ -51,8 +52,73 @@ pure fn should_emit_class_rtti(cu sema.CheckedUnit, r sema.SemaRecord) Bool {
 }
 
 impl LowerCtx {
-    /// Emits `.rodata` `_ZTS` name strings and `.data` zero-sized buffers for `_ZTI` and `_ZTV`.
-    /// Actual pointer entries (including `+16` vtable address points) are populated in `@__carve_init_globals()`.
+    /// Idempotently emits `.rodata` `_ZTS` and `.data` `_ZTI` globals for record `rid` (and its bases).
+    pure fn emit_single_class_rtti_globals(inout self, rid Int, depth Int) {
+        if depth > 16 || rid < 0 || rid >= len(self.cu.syms.records) { return }
+        let r = self.cu.syms.records[rid]
+        if !should_emit_class_rtti(self.cu, r) || self.has_external_key_virtual_fn(r) { return }
+        self.sync_defined_syms()
+        if self.is_defined_local_sym(r.rtti_sym) { return }
+
+        var name_str = r.vtable_plan.rtti_name_str
+        if name_str.is_empty() {
+            var qp = r.scopes
+            qp.push(r.name)
+            name_str = abi.mangle_record_type(qp)
+        }
+        var raw = name_str.to_bytes()
+        raw.push(0u8)
+        let use_weak = !self.cu.opts.target.is_windows
+        if use_weak { self.mod.has_weak = true }
+        self.mod.globals.push(IrGlobal {
+                name = r.rtti_name_sym,
+                kind = IrGlobalKind.Rodata,
+                size = raw.len(),
+                align = 1,
+                data = raw,
+                is_local = false,
+                is_weak = use_weak,
+                is_hidden = false,
+                is_common = false,
+                section_name = "",
+                relocs = [],
+        })
+
+        let psz = self.cu.opts.target.ptr_size
+        let psz_v = if psz == 4 { 4 } else { 8 }
+        let nb = if len(r.bases) <= 64 { len(r.bases) } else { 64 }
+        let ti_sz = abi.itanium_rtti_bytes(nb, psz_v)
+        self.mod.globals.push(IrGlobal {
+                name = r.rtti_sym,
+                kind = IrGlobalKind.Data,
+                size = ti_sz,
+                align = psz_v,
+                data = make_zero_bytes(ti_sz),
+                is_local = false,
+                is_weak = use_weak,
+                is_hidden = false,
+                is_common = false,
+                section_name = "",
+                relocs = [],
+        })
+        self.defined_syms.insert(r.rtti_name_sym)
+        self.defined_syms.insert(r.rtti_sym)
+
+        var bi = 0
+        while bi < len(r.bases) {
+            self.emit_single_class_rtti_globals(r.bases[bi].base_rec_id, depth + 1)
+            bi += 1
+        }
+    }
+
+    /// Ensures `_ZTI`/`_ZTS` globals for `rid` (and its bases) exist on demand (`typeid`/`throw`/`catch`).
+    pub pure fn ensure_class_rtti_emitted(inout self, rid Int) {
+        self.emit_single_class_rtti_globals(rid, 0)
+    }
+
+    /// Emits `.rodata` `_ZTS` name strings and `.data` zero-sized buffers for polymorphic `_ZTI`/`_ZTV`.
+    /// Non-polymorphic `_ZTI`/`_ZTS` globals are emitted lazily on demand by `ensure_class_rtti_emitted`,
+    /// avoiding thousands of dead STL trait RTTI descriptors in `-stdlib=libc++` builds.
     pub pure fn emit_cxx_vtable_and_rtti_globals(inout self) {
         if !self.cu.opts.is_cxx { return }
         let psz = self.cu.opts.target.ptr_size
@@ -61,53 +127,13 @@ impl LowerCtx {
         var rid = 0
         while rid < len(self.cu.syms.records) {
             let r = self.cu.syms.records[rid]
-            if self.has_external_key_virtual_fn(r) {
+            if !r.is_polymorphic || self.has_external_key_virtual_fn(r) {
                 rid += 1
                 continue
             }
-            if should_emit_class_rtti(self.cu, r) {
-                var name_str = r.vtable_plan.rtti_name_str
-                if name_str.is_empty() {
-                    var qp = r.scopes
-                    qp.push(r.name)
-                    name_str = abi.mangle_record_type(qp)
-                }
-                var raw = name_str.to_bytes()
-                raw.push(0u8)
-                let use_weak = !self.cu.opts.target.is_windows
-                if use_weak { self.mod.has_weak = true }
-                self.mod.globals.push(IrGlobal {
-                        name = r.rtti_name_sym,
-                        kind = IrGlobalKind.Rodata,
-                        size = raw.len(),
-                        align = 1,
-                        data = raw,
-                        is_local = false,
-                        is_weak = use_weak,
-                        is_hidden = false,
-                        is_common = false,
-                        section_name = "",
-                        relocs = [],
-                })
+            self.emit_single_class_rtti_globals(rid, 0)
 
-                let nb = if len(r.bases) <= 64 { len(r.bases) } else { 64 }
-                let ti_sz = abi.itanium_rtti_bytes(nb, psz_v)
-                self.mod.globals.push(IrGlobal {
-                        name = r.rtti_sym,
-                        kind = IrGlobalKind.Data,
-                        size = ti_sz,
-                        align = psz_v,
-                        data = make_zero_bytes(ti_sz),
-                        is_local = false,
-                        is_weak = use_weak,
-                        is_hidden = false,
-                        is_common = false,
-                        section_name = "",
-                        relocs = [],
-                })
-            }
-
-            if r.is_polymorphic && r.vtable_plan.total_words > 0 && !r.vtable_sym.is_empty() {
+            if r.vtable_plan.total_words > 0 && !r.vtable_sym.is_empty() {
                 let vt_sz = r.vtable_plan.total_words * psz_v
                 let use_weak_vt = !self.cu.opts.target.is_windows
                 if use_weak_vt { self.mod.has_weak = true }
@@ -259,6 +285,137 @@ pure fn empty_dummy_global() IrGlobal {
 }
 
 impl LowerCtx {
+    /// Collects the exact set of record IDs whose `_ZTI`/`_ZTV` tables are reachable (or required by
+    /// Itanium ABI §5.2.3 in separate-compilation objects), so `@__carve_init_globals()` never pins
+    /// unreferenced STL/helper RTTI tables live through DCE.
+    pure fn collect_needed_rtti_recs(self) collections.Set[Int] {
+        var needed = collections.Set[Int].new()
+        var fn_map = collections.Map[Text, Int].new()
+        var has_main = false
+        var fi = 0
+        while fi < len(self.mod.funcs) {
+            fn_map.set(self.mod.funcs[fi].name, fi)
+            if self.mod.funcs[fi].name == "main" { has_main = true }
+            fi += 1
+        }
+        var glob_map = collections.Map[Text, Int].new()
+        var gi = 0
+        while gi < len(self.mod.globals) {
+            glob_map.set(self.mod.globals[gi].name, gi)
+            gi += 1
+        }
+        let whole_prog = !self.mod.emit_data_reloc
+            && self.cu.opts.stop_stage == options.PipelineStop.LinkExe
+            && !self.cu.opts.shared_lib
+            && has_main
+
+        var reach = collections.Set[Text].new()
+        var work List[Text] = []
+        if whole_prog {
+            mark_sym_reachable("main", reach, work)
+            for _, f in self.mod.funcs {
+                if f.is_ctor || !f.section_name.is_empty() {
+                    mark_sym_reachable(f.name, reach, work)
+                }
+            }
+            for _, g in self.mod.globals {
+                if !g.section_name.is_empty() {
+                    mark_sym_reachable(g.name, reach, work)
+                }
+            }
+            for _, dg in self.cu.syms.globals {
+                if !dg.is_extern && dg.init_expr >= 0 {
+                    mark_sym_reachable(dg.mangled_name, reach, work)
+                }
+            }
+        } else {
+            for _, f in self.mod.funcs {
+                if !f.is_local || f.is_ctor || !f.section_name.is_empty() {
+                    mark_sym_reachable(f.name, reach, work)
+                }
+            }
+            for _, g in self.mod.globals {
+                let is_rtti_sym = g.name.starts_with("_ZTI") || g.name.starts_with("_ZTS") || g.name.starts_with("_ZTV")
+                if !is_rtti_sym && (!g.is_local || !g.section_name.is_empty()) {
+                    mark_sym_reachable(g.name, reach, work)
+                }
+            }
+        }
+        // Also seed dynamic C++ global initializers so vtables/RTTI used by global ctors stay live.
+        let dyn_gids = self.collect_cxx_dyn_init_globals()
+        let has_dyn_inits = len(dyn_gids) > 0
+        for _, dgid in dyn_gids {
+            if dgid >= 0 && dgid < len(self.cu.syms.globals) {
+                mark_sym_reachable(self.cu.syms.globals[dgid].mangled_name, reach, work)
+            }
+        }
+
+        var wi = 0
+        while wi < len(work) {
+            let sym = work[wi]
+            wi += 1
+            match fn_map.get(sym) {
+                Some(fidx) => {
+                    let f = self.mod.funcs[fidx]
+                    mark_sym_reachable(f.personality_sym, reach, work)
+                    for _, ins in f.insts {
+                        if ins.op.match(IrOp.Call | IrOp.Invoke | IrOp.SymAddr | IrOp.LoadExternSym) {
+                            mark_sym_reachable(ins.sym_name, reach, work)
+                        } else if ins.op == IrOp.LandingPad {
+                            for _, cs in ins.catch_syms {
+                                mark_sym_reachable(cs, reach, work)
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            match glob_map.get(sym) {
+                Some(gidx) => {
+                    for _, rel in self.mod.globals[gidx].relocs {
+                        mark_sym_reachable(rel.sym_name, reach, work)
+                    }
+                }
+                None => {}
+            }
+        }
+
+        var rwork List[Int] = []
+        var rid = 0
+        while rid < len(self.cu.syms.records) {
+            let r = self.cu.syms.records[rid]
+            if !self.has_external_key_virtual_fn(r) {
+                let exp_poly = (!whole_prog || has_dyn_inits) && r.is_polymorphic
+                let is_ref = (!r.rtti_sym.is_empty() && reach.contains(r.rtti_sym))
+                    || (!r.rtti_name_sym.is_empty() && reach.contains(r.rtti_name_sym))
+                    || (!r.vtable_sym.is_empty() && reach.contains(r.vtable_sym))
+                if exp_poly || is_ref {
+                    needed.insert(rid)
+                    rwork.push(rid)
+                }
+            }
+            rid += 1
+        }
+
+        // Transitive closure over base classes whose `_ZTI` is referenced by derived `_ZTI` descriptors.
+        var rwi = 0
+        while rwi < len(rwork) {
+            let cur = rwork[rwi]
+            rwi += 1
+            let r = self.cu.syms.records[cur]
+            for _, b in r.bases {
+                let brid = b.base_rec_id
+                if brid >= 0 && brid < len(self.cu.syms.records) && !needed.contains(brid)
+                    && !self.has_external_key_virtual_fn(self.cu.syms.records[brid])
+                {
+                    needed.insert(brid)
+                    rwork.push(brid)
+                }
+            }
+        }
+        needed
+    }
+
     /// Populates Itanium `_ZTI` & `_ZTV` tables statically (constant words directly in `.data` bytes +
     /// `addend == 0` defined-TU pointers as static `IrGlobalReloc`s via `reloc_is_static_elidable`),
     /// falling back to `@__carve_init_globals()` ONLY for nonzero-addend or external-symbol entries!
@@ -268,6 +425,8 @@ impl LowerCtx {
         static_targets collections.Set[Text]
     ) Bool {
         if !self.cu.opts.is_cxx { return false }
+        let needed_recs = self.collect_needed_rtti_recs()
+        if needed_recs.is_empty() { return false }
         let psz = self.cu.opts.target.ptr_size
         let use_unix_abi_rtti = !self.cu.opts.target.is_windows && (self.cu.cxx.uses_exceptions || self.mod.uses_cxx_eh)
         var any = false
@@ -281,14 +440,22 @@ impl LowerCtx {
 
         var rid = 0
         while rid < len(self.cu.syms.records) {
+            if !needed_recs.contains(rid) {
+                rid += 1
+                continue
+            }
             let r = self.cu.syms.records[rid]
             if self.has_external_key_virtual_fn(r) {
                 rid += 1
                 continue
             }
-            if should_emit_class_rtti(self.cu, r) {
-                let ti_gi = glob_idx.get(r.rtti_sym).unwrap_or(-1)
-                var ti_g = if ti_gi >= 0 { self.mod.globals[ti_gi] } else { empty_dummy_global() }
+            let ti_gi = if should_emit_class_rtti(self.cu, r) {
+                glob_idx.get(r.rtti_sym).unwrap_or(-1)
+            } else {
+                -1
+            }
+            if ti_gi >= 0 {
+                var ti_g = self.mod.globals[ti_gi]
                 var ti_addr = -1
 
                 if use_unix_abi_rtti || ti_gi < 0 {
@@ -624,6 +791,7 @@ impl LowerCtx {
         let t = self.cu.type_of(self.cu.strip_ref(tgt))
         if t.rec_id >= 0 && t.rec_id < len(self.cu.syms.records)
             && !self.cu.syms.records[t.rec_id].rtti_sym.is_empty() {
+            self.ensure_class_rtti_emitted(t.rec_id)
             let rsym = self.cu.syms.records[t.rec_id].rtti_sym
             return (self.sym_addr(rsym), res_ty)
         }

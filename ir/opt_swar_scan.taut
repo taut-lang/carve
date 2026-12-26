@@ -1,0 +1,987 @@
+// ir/opt_swar_scan.taut — General-Purpose 64-Bit SWAR Byte-Array Threshold-Scan Loop Accelerator
+//
+// 100% general-purpose, target-agnostic, endian-independent, formally sound Carve IR loop pass:
+//   Matches counted unsigned-byte array threshold-filter loops of the form:
+//     for (j = j0; j < n; ++j) {
+//         uint8_t c = base[j];
+//         if (c > thresh) {
+//             /* pure local cold body (no calls/atomics/volatiles/exits; writes only unescaped locals) */
+//         }
+//     }
+//   Inserts a compact, zero-duplication 64-bit SWAR fast-skip loop checking 8 bytes per iteration using
+//   the exact carry-free identity for ALL `(b, t) in [0, 255]^2`:
+//     let H = (t >= 128) ? 0x8080808080808080 : 0;
+//     let C = (127 - (t & 127)) * 0x0101010101010101;
+//     exists k in 0..7: byte_k(w) > t  <==>  ((((((w & 0x7F..7F) + C) ^ H) | (w ^ H)) & 0x80..80) != H)
+//   Whenever ANY byte in the 8-byte chunk exceeds `thresh`, control delegates directly to the untouched
+//   original scalar loop body for those exact 8 elements (preserving exact side-effect order and any
+//   threshold updates), then reloads `thresh` and resumes the 8-byte SWAR scan!
+
+import std.collections
+
+/// Computes the set of `Alloca` IDs whose addresses never escape anywhere in `f`.
+@deny(wildcard_match)
+pure fn swar_compute_unescaped_allocas(f IrFunc) (List[Int], List[Bool]) {
+    let n = len(f.insts)
+    var base_alloca = List.filled(n, -1)
+    var i = 0
+    while i < n {
+        let ins = f.insts[i]
+        if ins.op == IrOp.Alloca && ins.int_val > 0 {
+            base_alloca[i] = i
+        } else if (ins.op == IrOp.PtrAdd || ins.op == IrOp.PtrAddImm) && ins.a0 >= 0 && ins.a0 < n {
+            base_alloca[i] = base_alloca[ins.a0]
+        }
+        i += 1
+    }
+    var escaped = List.filled(n, false)
+    i = 0
+    while i < n {
+        let ins = f.insts[i]
+        match ins.op {
+            IrOp.Nop | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr | IrOp.Param | IrOp.Alloca
+                | IrOp.Jump | IrOp.Trap | IrOp.Unreachable | IrOp.AtomicFence | IrOp.LandingPad
+                | IrOp.LandingPadSel | IrOp.LoadExternSym | IrOp.BlockParam | IrOp.Load
+                | IrOp.PtrAddImm | IrOp.Branch | IrOp.Assume | IrOp.LogicNot | IrOp.CmpEq
+                | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle | IrOp.CmpSgt | IrOp.CmpSge | IrOp.CmpUlt
+                | IrOp.CmpUle | IrOp.CmpUgt | IrOp.CmpUge => {}
+            IrOp.PtrAdd => {
+                if ins.a1 >= 0 && ins.a1 < n && base_alloca[ins.a1] >= 0 {
+                    escaped[base_alloca[ins.a1]] = true
+                }
+            }
+            IrOp.Store | IrOp.Memset => {
+                if ins.a1 >= 0 && ins.a1 < n && base_alloca[ins.a1] >= 0 {
+                    escaped[base_alloca[ins.a1]] = true
+                }
+            }
+            IrOp.Memcpy => {}
+            IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.SDiv | IrOp.UDiv | IrOp.SRem | IrOp.URem
+                | IrOp.Neg | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr
+                | IrOp.LShr | IrOp.BitNot | IrOp.FAdd | IrOp.FSub | IrOp.FMul | IrOp.FDiv
+                | IrOp.FNeg | IrOp.FCmpEq | IrOp.FCmpNe | IrOp.FCmpLt | IrOp.FCmpLe | IrOp.FCmpGt
+                | IrOp.FCmpGe | IrOp.Sitofp | IrOp.Uitofp | IrOp.Fptosi | IrOp.Fptoui | IrOp.Fext
+                | IrOp.Ftrunc | IrOp.Call | IrOp.CallIndirect | IrOp.RetVal | IrOp.Switch
+                | IrOp.Ret | IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg
+                | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas | IrOp.IntrinClz | IrOp.IntrinCtz
+                | IrOp.IntrinPopcnt | IrOp.IntrinBswap | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn
+                | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn | IrOp.Invoke | IrOp.Resume
+                | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
+                | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
+                if ins.a0 >= 0 && ins.a0 < n && !ins.op.match(IrOp.Invoke | IrOp.InvokeIndirect)
+                    && base_alloca[ins.a0] >= 0
+                {
+                    escaped[base_alloca[ins.a0]] = true
+                }
+                if ins.a1 >= 0 && ins.a1 < n && !ins.op.match(IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect)
+                    && base_alloca[ins.a1] >= 0
+                {
+                    escaped[base_alloca[ins.a1]] = true
+                }
+                if ins.op == IrOp.InvokeIndirect && ins.int_val >= 0 && ins.int_val < n
+                    && base_alloca[ins.int_val] >= 0
+                {
+                    escaped[base_alloca[ins.int_val]] = true
+                }
+                for _, av in ins.args {
+                    if av >= 0 && av < n && base_alloca[av] >= 0 { escaped[base_alloca[av]] = true }
+                }
+            }
+        }
+        i += 1
+    }
+    (base_alloca, escaped)
+}
+
+impl IrFunc {
+    /// Accelerates counted `uint8_t` threshold-filter scan loops using 64-bit SWAR 8-byte chunks.
+    pub pure fn accelerate_u8_threshold_scan_loops(inout self) {
+        let nb = len(self.blocks)
+        let n_orig = len(self.insts)
+        if nb < 4 || nb > 512 || n_orig == 0 { return }
+
+        let def_bb = dot_inst_def_blocks(self)
+        let (base_alloca, escaped) = swar_compute_unescaped_allocas(self)
+
+        var preds List[List[Int]] = []
+        var bi = 0
+        while bi < nb {
+            preds.push([])
+            bi += 1
+        }
+        bi = 0
+        while bi < nb {
+            for _, s in block_succs_of(self, bi) {
+                var ps = preds[s]
+                ps.push(bi)
+                preds[s] = ps
+            }
+            bi += 1
+        }
+
+        var j_hdr = 1
+        while j_hdr < nb {
+            if len(self.blocks[j_hdr].param_ids) > 0 {
+                j_hdr += 1
+                continue
+            }
+            let jh_term = block_term_inst(self, j_hdr)
+            if jh_term < 0 || self.insts[jh_term].op != IrOp.Branch {
+                j_hdr += 1
+                continue
+            }
+            let j_cond_id = self.insts[jh_term].a0
+            let j_body = self.insts[jh_term].a1
+            if j_cond_id < 0 || j_cond_id >= n_orig
+                || !self.insts[j_cond_id].op.match(IrOp.CmpUlt | IrOp.CmpSlt)
+            {
+                j_hdr += 1
+                continue
+            }
+            let j_cmp = self.insts[j_cond_id]
+            let j_lhs = strip_sext32(self, j_cmp.a0)
+            if j_lhs < 0 || self.insts[j_lhs].op != IrOp.Load || !self.insts[j_lhs].mem.may_opt_elide()
+                || self.insts[j_lhs].a0 < 0 || self.insts[self.insts[j_lhs].a0].op != IrOp.Alloca
+                || self.insts[j_lhs].aux != 8
+            {
+                j_hdr += 1
+                continue
+            }
+            let j_slot = self.insts[j_lhs].a0
+            if self.insts[j_slot].int_val != 8 || escaped[j_slot] {
+                j_hdr += 1
+                continue
+            }
+            let lim_id = j_cmp.a1
+
+            // Verify `j_body` ends in `Branch(cond, cold_entry, j_latch)` (or `Branch(cond, j_latch, cold_entry)`)
+            let jb_term = block_term_inst(self, j_body)
+            if jb_term < 0 || self.insts[jb_term].op != IrOp.Branch {
+                j_hdr += 1
+                continue
+            }
+            let bcond_id = self.insts[jb_term].a0
+            if bcond_id < 0 || bcond_id >= n_orig {
+                j_hdr += 1
+                continue
+            }
+            let bcond = self.insts[bcond_id]
+            var cold_entry = -1
+            var j_latch = -1
+            var c_id = -1
+            var t_id = -1
+            if bcond.op.match(IrOp.CmpSgt | IrOp.CmpUgt) {
+                cold_entry = self.insts[jb_term].a1
+                j_latch = self.insts[jb_term].aux
+                c_id = bcond.a0
+                t_id = bcond.a1
+            } else if bcond.op.match(IrOp.CmpSlt | IrOp.CmpUlt) {
+                cold_entry = self.insts[jb_term].a1
+                j_latch = self.insts[jb_term].aux
+                c_id = bcond.a1
+                t_id = bcond.a0
+            } else if bcond.op.match(IrOp.CmpSle | IrOp.CmpUle) {
+                j_latch = self.insts[jb_term].a1
+                cold_entry = self.insts[jb_term].aux
+                c_id = bcond.a0
+                t_id = bcond.a1
+            } else if bcond.op.match(IrOp.CmpSge | IrOp.CmpUge) {
+                j_latch = self.insts[jb_term].a1
+                cold_entry = self.insts[jb_term].aux
+                c_id = bcond.a1
+                t_id = bcond.a0
+            }
+            if cold_entry < 0 || j_latch < 0 || cold_entry == j_latch || cold_entry == j_hdr || j_latch == j_hdr {
+                j_hdr += 1
+                continue
+            }
+
+            // Verify `j_latch` ONLY increments `j_slot` by +1 and jumps to `j_hdr`!
+            let jl_term = block_term_inst(self, j_latch)
+            if jl_term < 0 || self.insts[jl_term].op != IrOp.Jump || self.insts[jl_term].a0 != j_hdr
+                || len(self.blocks[j_latch].param_ids) > 0
+            {
+                j_hdr += 1
+                continue
+            }
+            var j_step_ok = false
+            var j_latch_ok = true
+            var j_inc_val_id = -1
+            for _, iid in self.blocks[j_latch].insts {
+                let ins = self.insts[iid]
+                if ins.op == IrOp.Nop { continue }
+                if !ins.mem.may_opt_elide() || ins.op.is_atomic_op()
+                    || ins.op.match(IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Memcpy
+                    | IrOp.Memset)
+                {
+                    j_latch_ok = false; break
+                }
+                if ins.op == IrOp.Store {
+                    if ins.a0 == j_slot && ins.aux == 8 {
+                        let (okp, sl, dv) = match_slot_plus_const(self, ins.a1)
+                        if okp && sl == j_slot && dv == 1 {
+                            j_step_ok = true
+                            j_inc_val_id = ins.a1
+                        } else {
+                            j_latch_ok = false; break
+                        }
+                    } else {
+                        j_latch_ok = false; break
+                    }
+                }
+            }
+            if !j_step_ok || !j_latch_ok || j_inc_val_id < 0 {
+                j_hdr += 1
+                continue
+            }
+
+            // Verify `j_body` loads `uint8_t` from `PtrAdd(base_id, Load(j_slot))`, with at most 1 optional `c_slot` store.
+            var jb_ok = true
+            var c_slot = -1
+            var byte_ld_id = -1
+            for _, iid in self.blocks[j_body].insts {
+                let ins = self.insts[iid]
+                if ins.op == IrOp.Nop { continue }
+                if !ins.mem.may_opt_elide() || ins.op.is_atomic_op()
+                    || ins.op.match(IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Memcpy
+                    | IrOp.Memset)
+                {
+                    jb_ok = false; break
+                }
+                if ins.op == IrOp.Store {
+                    if c_slot < 0 && ins.aux == 1 && ins.a0 >= 0 && self.insts[ins.a0].op == IrOp.Alloca
+                        && !escaped[ins.a0] && ins.a0 != j_slot
+                    {
+                        c_slot = ins.a0
+                        byte_ld_id = ins.a1
+                    } else {
+                        jb_ok = false; break
+                    }
+                }
+            }
+            if !jb_ok {
+                j_hdr += 1
+                continue
+            }
+
+            // Resolve `c_id` to the actual `Load.u8(PtrAdd(base_id, Load(j_slot)))`
+            var actual_ld = c_id
+            if c_slot >= 0 && actual_ld >= 0 && actual_ld < n_orig && self.insts[actual_ld].op == IrOp.Load
+                && self.insts[actual_ld].a0 == c_slot && self.insts[actual_ld].aux == 1
+                && self.insts[actual_ld].int_val == 0 && self.insts[actual_ld].mem.may_opt_elide()
+            {
+                actual_ld = byte_ld_id
+            }
+            if actual_ld < 0 || actual_ld >= n_orig || self.insts[actual_ld].op != IrOp.Load
+                || self.insts[actual_ld].res_ty != IrTy.I64 || self.insts[actual_ld].aux != 1
+                || self.insts[actual_ld].int_val != 0 || !self.insts[actual_ld].mem.may_opt_elide()
+            {
+                j_hdr += 1
+                continue
+            }
+            let ptr_id = self.insts[actual_ld].a0
+            if ptr_id < 0 || ptr_id >= n_orig || self.insts[ptr_id].op != IrOp.PtrAdd {
+                j_hdr += 1
+                continue
+            }
+            let pa_ins = self.insts[ptr_id]
+            let base_id = if match_load_of_slot(self, pa_ins.a1, j_slot) {
+                pa_ins.a0
+            } else if match_load_of_slot(self, pa_ins.a0, j_slot) {
+                pa_ins.a1
+            } else {
+                -1
+            }
+            if base_id < 0 || base_id >= n_orig {
+                j_hdr += 1
+                continue
+            }
+            // Reject tiny static arrays (< 8B) so `verify_ir` never flags the 8-byte SWAR load OOB!
+            if self.insts[base_id].op == IrOp.Alloca && self.insts[base_id].int_val < 8 {
+                j_hdr += 1
+                continue
+            }
+            if self.insts[base_id].op == IrOp.SymAddr {
+                j_hdr += 1
+                continue
+            }
+
+            // Resolve `t_id` (`thresh`): either an unescaped `uint8_t` `Alloca` load, or a loop-invariant `[0, 255]` const!
+            var thresh_slot = -1
+            var thresh_const = -1
+            if t_id >= 0 && t_id < n_orig {
+                let ti = self.insts[t_id]
+                if ti.op == IrOp.Load && ti.res_ty == IrTy.I64 && ti.aux == 1 && ti.int_val == 0
+                    && ti.mem.may_opt_elide() && ti.a0 >= 0 && self.insts[ti.a0].op == IrOp.Alloca
+                    && !escaped[ti.a0] && ti.a0 != j_slot && ti.a0 != c_slot
+                {
+                    thresh_slot = ti.a0
+                } else if ti.op == IrOp.ConstInt && ti.int_val >= 0 && ti.int_val <= 255 {
+                    thresh_const = ti.int_val
+                }
+            }
+            if thresh_slot < 0 && thresh_const < 0 {
+                j_hdr += 1
+                continue
+            }
+
+            // Collect `cold_bbs`: all blocks reachable from `cold_entry` before reaching `j_latch`.
+            var in_cold = List.filled(nb, false)
+            var cold_bbs List[Int] = [cold_entry]
+            in_cold[cold_entry] = true
+            var ci = 0
+            var cold_ok = true
+            while ci < len(cold_bbs) {
+                let cb = cold_bbs[ci]
+                ci += 1
+                if cb == j_hdr || cb == j_body || len(self.blocks[cb].param_ids) > 0 {
+                    cold_ok = false; break
+                }
+                let ss = block_succs_of(self, cb)
+                if len(ss) == 0 {
+                    cold_ok = false; break
+                }
+                for _, s in ss {
+                    if s == j_latch { continue }
+                    if s == j_hdr || s == j_body {
+                        cold_ok = false; break
+                    }
+                    if !in_cold[s] {
+                        in_cold[s] = true
+                        cold_bbs.push(s)
+                    }
+                }
+                if !cold_ok { break }
+            }
+            if !cold_ok || len(cold_bbs) > 24 {
+                j_hdr += 1
+                continue
+            }
+
+            // Build complete `in_loop` set and verify single-entry reducibility!
+            var in_loop = List.filled(nb, false)
+            in_loop[j_hdr] = true
+            in_loop[j_body] = true
+            in_loop[j_latch] = true
+            for _, cb in cold_bbs { in_loop[cb] = true }
+
+            var pre_bbs List[Int] = []
+            var red_ok = true
+            for _, p in preds[j_hdr] {
+                if !in_loop[p] {
+                    let pt = block_term_inst(self, p)
+                    if pt < 0 || self.insts[pt].op.match(IrOp.Invoke | IrOp.InvokeIndirect) {
+                        red_ok = false; break
+                    }
+                    pre_bbs.push(p)
+                }
+            }
+            if !red_ok || len(pre_bbs) == 0 {
+                j_hdr += 1
+                continue
+            }
+            var non_hdr List[Int] = [j_body, j_latch]
+            for _, cb in cold_bbs { non_hdr.push(cb) }
+            for _, b in non_hdr {
+                for _, p in preds[b] {
+                    if !in_loop[p] {
+                        red_ok = false
+                        break
+                    }
+                }
+                if !red_ok { break }
+            }
+            if !red_ok || def_bb[j_slot] < 0 || in_loop[def_bb[j_slot]] {
+                j_hdr += 1
+                continue
+            }
+            if thresh_slot >= 0 && (def_bb[thresh_slot] < 0 || in_loop[def_bb[thresh_slot]]) {
+                j_hdr += 1
+                continue
+            }
+            if c_slot >= 0 && !dot_slot_only_used_in_loop(self, c_slot, in_loop) {
+                j_hdr += 1
+                continue
+            }
+
+            // Verify EVERY block in `cold_bbs` is pure local computation writing ONLY to unescaped local `Alloca`s
+            // disjoint from `j_slot`, `base_id`, and `lim_id`!
+            var dirty_slots = collections.Set[Int].new()
+            dirty_slots.insert(j_slot)
+            if c_slot >= 0 { dirty_slots.insert(c_slot) }
+            if thresh_slot >= 0 { dirty_slots.insert(thresh_slot) }
+            let base_alloca_root = base_alloca[base_id]
+
+            for _, cb in cold_bbs {
+                for _, iid in self.blocks[cb].insts {
+                    let ins = self.insts[iid]
+                    if ins.op == IrOp.Nop { continue }
+                    if !ins.mem.may_opt_elide() || ins.op.is_atomic_op()
+                        || ins.op.match(
+                        IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect
+                        | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Resume | IrOp.Trap
+                        | IrOp.Unreachable | IrOp.Ret | IrOp.IntrinMemcpyDyn
+                        | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn
+                    )
+                    {
+                        cold_ok = false; break
+                    }
+                    if ins.op.match(IrOp.Store | IrOp.Memcpy | IrOp.Memset) {
+                        let dba = if ins.a0 >= 0 && ins.a0 < n_orig { base_alloca[ins.a0] } else { -1 }
+                        if dba < 0 || escaped[dba] || dba == j_slot
+                            || (base_alloca_root >= 0 && dba == base_alloca_root) {
+                            cold_ok = false; break
+                        }
+                        dirty_slots.insert(dba)
+                    }
+                }
+                if !cold_ok { break }
+            }
+            if !cold_ok {
+                j_hdr += 1
+                continue
+            }
+
+            if !dot_can_materialize_inv(self, base_id, in_loop, def_bb, dirty_slots, 0)
+                || !dot_can_materialize_inv(self, lim_id, in_loop, def_bb, dirty_slots, 0)
+            {
+                j_hdr += 1
+                continue
+            }
+
+            // TRANSFORM! Allocate two 8B scratch slots in `bb0`: `swar_active` and `swar_stop`.
+            var act_alloca = IrInst.new(len(self.insts), IrOp.Alloca, IrTy.I64)
+            act_alloca.int_val = 8; act_alloca.aux = 8
+            let act_slot = act_alloca.id
+            self.insts.push(act_alloca)
+
+            var stop_alloca = IrInst.new(len(self.insts), IrOp.Alloca, IrTy.I64)
+            stop_alloca.int_val = 8; stop_alloca.aux = 8
+            let stop_slot = stop_alloca.id
+            self.insts.push(stop_alloca)
+
+            var new_bb0 List[Int] = [act_slot, stop_slot]
+            for _, oid in self.blocks[0].insts { new_bb0.push(oid) }
+            var b0_upd = self.blocks[0]
+            b0_upd.insts = new_bb0
+            self.blocks[0] = b0_upd
+
+            let swar_enter = self.add_block()
+            let swar_reload = self.add_block()
+            let swar_loop = self.add_block()
+            let swar_next = self.add_block()
+            let swar_hit = self.add_block()
+            let swar_tail = self.add_block()
+            let latch_chk = self.add_block()
+
+            // Redirect outside predecessors of `j_hdr` -> `swar_enter`
+            for _, p in pre_bbs {
+                let pt = block_term_inst(self, p)
+                if pt >= 0 {
+                    var tins = self.insts[pt]
+                    if tins.op == IrOp.Jump && tins.a0 == j_hdr {
+                        tins.a0 = swar_enter
+                    } else if tins.op == IrOp.Branch {
+                        if tins.a1 == j_hdr { tins.a1 = swar_enter }
+                        if tins.aux == j_hdr { tins.aux = swar_enter }
+                    } else if tins.op == IrOp.Switch {
+                        if tins.a1 == j_hdr { tins.a1 = swar_enter }
+                        var si = 0
+                        while si < len(tins.sw_bbs) {
+                            if tins.sw_bbs[si] == j_hdr { tins.sw_bbs[si] = swar_enter }
+                            si += 1
+                        }
+                    }
+                    self.insts[pt] = tins
+                }
+            }
+
+            // 1. `swar_enter`: materialize `base_v`, `lim_v`, load `j0`, check `0 <= j0 <= lim - 8 && 8 <= lim <= 2^40`
+            let c0 = self.dot_emit_const(swar_enter, 0)
+            let c1 = self.dot_emit_const(swar_enter, 1)
+            let c7 = self.dot_emit_const(swar_enter, 7)
+            let c8 = self.dot_emit_const(swar_enter, 8)
+            let c127 = self.dot_emit_const(swar_enter, 127)
+            let c_max_n = self.dot_emit_const(swar_enter, 1099511627776)
+            let c_ones = self.dot_emit_const(swar_enter, 72340172838076673) // 0x0101010101010101
+            let c_7f = self.dot_emit_const(swar_enter, 9187201950435737471) // 0x7F7F7F7F7F7F7F7F
+            let c_80 = self.dot_emit_const(swar_enter, 0 - 9187201950435737471 - 1) // 0x8080808080808080
+
+            var st_a0 = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_a0.a0 = act_slot; st_a0.a1 = c0; st_a0.aux = 8
+            discard self.emit_in(swar_enter, st_a0)
+
+            let base_v = self.dot_materialize_inv_in(base_id, swar_enter, in_loop, def_bb, 0)
+            let lim_v = self.dot_materialize_inv_in(lim_id, swar_enter, in_loop, def_bb, 0)
+            var ld_j0 = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ld_j0.a0 = j_slot; ld_j0.aux = 8; ld_j0.int_val = 0
+            let j0_v = self.emit_in(swar_enter, ld_j0)
+
+            let g_j0 = self.dot_emit_bin(swar_enter, IrOp.CmpSge, j0_v, c0)
+            let g_n_lo = self.dot_emit_bin(swar_enter, IrOp.CmpSge, lim_v, c8)
+            let g_n_hi = self.dot_emit_bin(swar_enter, IrOp.CmpSle, lim_v, c_max_n)
+            let lim8_v = self.dot_emit_bin(swar_enter, IrOp.Sub, lim_v, c8)
+            let g_rem = self.dot_emit_bin(swar_enter, IrOp.CmpSle, j0_v, lim8_v)
+            let g1 = self.dot_emit_bin(swar_enter, IrOp.BitAnd, g_j0, g_n_lo)
+            let g2 = self.dot_emit_bin(swar_enter, IrOp.BitAnd, g_n_hi, g_rem)
+            let g_ok = self.dot_emit_bin(swar_enter, IrOp.BitAnd, g1, g2)
+            var br_ent = IrInst.new(0, IrOp.Branch, IrTy.Void)
+            br_ent.a0 = g_ok; br_ent.a1 = swar_reload; br_ent.aux = j_hdr
+            br_ent.args = [j0_v]
+            discard self.emit_in(swar_enter, br_ent)
+
+            // 2. `swar_reload(j_r: I64)`: check `j_r <=u lim8_v`, load `thresh`, compute `(t_add, H)`, jump to `swar_loop`
+            var bp_jr = IrInst.new(len(self.insts), IrOp.BlockParam, IrTy.I64)
+            let j_r = bp_jr.id; self.insts.push(bp_jr)
+            var sr_blk = self.blocks[swar_reload]
+            sr_blk.param_ids = [j_r]
+            self.blocks[swar_reload] = sr_blk
+
+            let swar_prep = self.add_block()
+            let r_ok = self.dot_emit_bin(swar_reload, IrOp.CmpUle, j_r, lim8_v)
+            var br_sr = IrInst.new(0, IrOp.Branch, IrTy.Void)
+            br_sr.a0 = r_ok; br_sr.a1 = swar_prep; br_sr.aux = swar_tail
+            br_sr.sw_vals = [j_r]
+            discard self.emit_in(swar_reload, br_sr)
+
+            let tv = if thresh_slot >= 0 {
+                var ldt = IrInst.new(0, IrOp.Load, IrTy.I64)
+                ldt.a0 = thresh_slot; ldt.aux = 1; ldt.int_val = 0
+                self.emit_in(swar_prep, ldt)
+            } else {
+                self.dot_emit_const(swar_prep, thresh_const)
+            }
+            let t_lo = self.dot_emit_bin(swar_prep, IrOp.BitAnd, tv, c127)
+            let t_diff = self.dot_emit_bin(swar_prep, IrOp.Sub, c127, t_lo)
+            let t_add = self.dot_emit_bin(swar_prep, IrOp.Mul, t_diff, c_ones)
+            let t_hi_raw = self.dot_emit_bin(swar_prep, IrOp.LShr, tv, c7)
+            let t_hi_bit = self.dot_emit_bin(swar_prep, IrOp.BitAnd, t_hi_raw, c1)
+            let t_hi_neg = self.dot_emit_bin(swar_prep, IrOp.Sub, c0, t_hi_bit)
+            let h_mask = self.dot_emit_bin(swar_prep, IrOp.BitAnd, t_hi_neg, c_80)
+
+            var jmp_sl = IrInst.new(0, IrOp.Jump, IrTy.Void)
+            jmp_sl.a0 = swar_loop
+            jmp_sl.args = [j_r, t_add, h_mask]
+            discard self.emit_in(swar_prep, jmp_sl)
+
+            // 3. `swar_loop(j_c, c_add, h_cur)`: 8-byte-at-a-time carry-free SWAR threshold test!
+            var bp_jc = IrInst.new(len(self.insts), IrOp.BlockParam, IrTy.I64)
+            let j_c = bp_jc.id; self.insts.push(bp_jc)
+            var bp_ca = IrInst.new(len(self.insts), IrOp.BlockParam, IrTy.I64)
+            let c_add = bp_ca.id; self.insts.push(bp_ca)
+            var bp_hc = IrInst.new(len(self.insts), IrOp.BlockParam, IrTy.I64)
+            let h_cur = bp_hc.id; self.insts.push(bp_hc)
+            var sl_blk = self.blocks[swar_loop]
+            sl_blk.param_ids = [j_c, c_add, h_cur]
+            self.blocks[swar_loop] = sl_blk
+
+            let wp = self.dot_emit_bin(swar_loop, IrOp.PtrAdd, base_v, j_c)
+            var ldw = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ldw.a0 = wp; ldw.aux = 8; ldw.int_val = 0; ldw.mem = MemQual.access(false, 1)
+            let w_v = self.emit_in(swar_loop, ldw)
+
+            let lo_v = self.dot_emit_bin(swar_loop, IrOp.BitAnd, w_v, c_7f)
+            let s_v = self.dot_emit_bin(swar_loop, IrOp.Add, lo_v, c_add)
+            let x1_v = self.dot_emit_bin(swar_loop, IrOp.BitXor, s_v, h_cur)
+            let x2_v = self.dot_emit_bin(swar_loop, IrOp.BitXor, w_v, h_cur)
+            let or_v = self.dot_emit_bin(swar_loop, IrOp.BitOr, x1_v, x2_v)
+            let m_v = self.dot_emit_bin(swar_loop, IrOp.BitAnd, or_v, c_80)
+            let hit_v = self.dot_emit_bin(swar_loop, IrOp.CmpNe, m_v, h_cur)
+            var br_sl = IrInst.new(0, IrOp.Branch, IrTy.Void)
+            br_sl.a0 = hit_v; br_sl.a1 = swar_hit; br_sl.aux = swar_next
+            discard self.emit_in(swar_loop, br_sl)
+
+            // 4. `swar_next`: advance by 8 and continue SWAR scan (or jump to scalar tail)
+            let j_n = self.dot_emit_bin(swar_next, IrOp.Add, j_c, c8)
+            let cont_v = self.dot_emit_bin(swar_next, IrOp.CmpUle, j_n, lim8_v)
+            var br_sn = IrInst.new(0, IrOp.Branch, IrTy.Void)
+            br_sn.a0 = cont_v; br_sn.a1 = swar_loop; br_sn.aux = swar_tail
+            br_sn.args = [j_n, c_add, h_cur]
+            br_sn.sw_vals = [j_n]
+            discard self.emit_in(swar_next, br_sn)
+
+            // 5. `swar_hit`: run untouched original scalar loop body for exact 8 bytes `[j_c, j_c + 8)`!
+            let j_stop = self.dot_emit_bin(swar_hit, IrOp.Add, j_c, c8)
+            var st_a1 = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_a1.a0 = act_slot; st_a1.a1 = c1; st_a1.aux = 8
+            discard self.emit_in(swar_hit, st_a1)
+            var st_sp = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_sp.a0 = stop_slot; st_sp.a1 = j_stop; st_sp.aux = 8
+            discard self.emit_in(swar_hit, st_sp)
+            var st_jc = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_jc.a0 = j_slot; st_jc.a1 = j_c; st_jc.aux = 8
+            discard self.emit_in(swar_hit, st_jc)
+            var jmp_jb = IrInst.new(0, IrOp.Jump, IrTy.Void)
+            jmp_jb.a0 = j_body
+            discard self.emit_in(swar_hit, jmp_jb)
+
+            // 6. `swar_tail(j_t: I64)`: disable SWAR mode, store `j_t`, finish remaining 0..7 bytes in `j_hdr`
+            var bp_jt = IrInst.new(len(self.insts), IrOp.BlockParam, IrTy.I64)
+            let j_t = bp_jt.id; self.insts.push(bp_jt)
+            var st_blk = self.blocks[swar_tail]
+            st_blk.param_ids = [j_t]
+            self.blocks[swar_tail] = st_blk
+
+            var st_ta0 = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_ta0.a0 = act_slot; st_ta0.a1 = c0; st_ta0.aux = 8
+            discard self.emit_in(swar_tail, st_ta0)
+            var st_tj = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_tj.a0 = j_slot; st_tj.a1 = j_t; st_tj.aux = 8
+            discard self.emit_in(swar_tail, st_tj)
+            var jmp_th = IrInst.new(0, IrOp.Jump, IrTy.Void)
+            jmp_th.a0 = j_hdr
+            discard self.emit_in(swar_tail, jmp_th)
+
+            // 7. Patch `j_latch` terminator: if `swar_active != 0 && j_next == swar_stop` -> `swar_reload(j_next)`!
+            var jl_jmp = self.insts[jl_term]
+            jl_jmp.a0 = latch_chk
+            self.insts[jl_term] = jl_jmp
+
+            var ld_act = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ld_act.a0 = act_slot; ld_act.aux = 8; ld_act.int_val = 0
+            let act_v = self.emit_in(latch_chk, ld_act)
+            let lc_c0 = self.dot_emit_const(latch_chk, 0)
+            let is_act = self.dot_emit_bin(latch_chk, IrOp.CmpNe, act_v, lc_c0)
+            let latch_cmp = self.add_block()
+            var br_la = IrInst.new(0, IrOp.Branch, IrTy.Void)
+            br_la.a0 = is_act; br_la.a1 = latch_cmp; br_la.aux = j_hdr
+            discard self.emit_in(latch_chk, br_la)
+
+            var ld_sp = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ld_sp.a0 = stop_slot; ld_sp.aux = 8; ld_sp.int_val = 0
+            let sp_v = self.emit_in(latch_cmp, ld_sp)
+            let at_stop = self.dot_emit_bin(latch_cmp, IrOp.CmpEq, j_inc_val_id, sp_v)
+            var br_ls = IrInst.new(0, IrOp.Branch, IrTy.Void)
+            br_ls.a0 = at_stop; br_ls.a1 = swar_reload; br_ls.aux = j_hdr
+            br_ls.args = [j_inc_val_id]
+            discard self.emit_in(latch_cmp, br_ls)
+
+            return
+        }
+    }
+}
+
+pure fn swar_match_slot_step(f IrFunc, id Int, slot Int) (Bool, Int) {
+    let cid = strip_sext32(f, id)
+    if cid < 0 || cid >= len(f.insts) { return (false, 0) }
+    let ins = f.insts[cid]
+    if ins.op == IrOp.PtrAddImm {
+        if match_load_of_slot(f, ins.a0, slot) { return (true, ins.int_val) }
+        return (false, 0)
+    }
+    if ins.op == IrOp.Add || ins.op == IrOp.PtrAdd {
+        let (ok1, c1) = f.is_const_int(ins.a1)
+        if ok1 && match_load_of_slot(f, ins.a0, slot) { return (true, c1) }
+        let (ok0, c0) = f.is_const_int(ins.a0)
+        if ok0 && match_load_of_slot(f, ins.a1, slot) { return (true, c0) }
+        return (false, 0)
+    }
+    if ins.op == IrOp.Sub {
+        let (ok1, c1) = f.is_const_int(ins.a1)
+        if ok1 && match_load_of_slot(f, ins.a0, slot) { return (true, 0 - c1) }
+    }
+    (false, 0)
+}
+
+impl IrFunc {
+    /// Eliminates side-effect-free constant-step counting loops (`while (p != target) p += step;`)
+    /// on unescaped 8-byte local slots with zero UB assumptions:
+    ///   - For `|step| == 1`, modular `add.wrap.i64` mathematically reaches `target` for every 64-bit
+    ///     `(p, target)`, collapsing the entire loop unconditionally to `store(slot, target); jmp exit`.
+    ///   - For `1 < |step| <= 1024`, inserts a pre-header divisibility guard
+    ///     (`(p >=u target && (p - target) % |step| == 0)` for `step < 0`, symmetric for `step > 0`)
+    ///     that skips the loop in O(1) whenever aligned and falls back to the original loop otherwise.
+    pub pure fn eliminate_empty_step_loops(inout self) {
+        let nb = len(self.blocks)
+        let n_orig = len(self.insts)
+        if nb < 3 || nb > 512 || n_orig == 0 { return }
+
+        let def_bb = dot_inst_def_blocks(self)
+        let (_, escaped) = swar_compute_unescaped_allocas(self)
+        var changed = false
+
+        var preds List[List[Int]] = []
+        var bi = 0
+        while bi < nb {
+            preds.push([])
+            bi += 1
+        }
+        bi = 0
+        while bi < nb {
+            for _, s in block_succs_of(self, bi) {
+                var ps = preds[s]
+                ps.push(bi)
+                preds[s] = ps
+            }
+            bi += 1
+        }
+
+        var hdr = 1
+        while hdr < nb {
+            if len(self.blocks[hdr].param_ids) > 0 {
+                hdr += 1
+                continue
+            }
+            let h_term = block_term_inst(self, hdr)
+            if h_term < 0 || self.insts[h_term].op != IrOp.Branch {
+                hdr += 1
+                continue
+            }
+            let cmp_id = self.insts[h_term].a0
+            if cmp_id < 0 || cmp_id >= n_orig {
+                hdr += 1
+                continue
+            }
+            let cmp_ins = self.insts[cmp_id]
+            var body = -1
+            var exit_bb = -1
+            if cmp_ins.op == IrOp.CmpNe {
+                body = self.insts[h_term].a1
+                exit_bb = self.insts[h_term].aux
+            } else if cmp_ins.op == IrOp.CmpEq {
+                exit_bb = self.insts[h_term].a1
+                body = self.insts[h_term].aux
+            }
+            if body < 0 || exit_bb < 0 || body == hdr || exit_bb == hdr || body == exit_bb
+                || len(self.blocks[body].param_ids) > 0 || len(self.blocks[exit_bb].param_ids) > 0
+                || len(preds[body]) != 1 || preds[body][0] != hdr
+            {
+                hdr += 1
+                continue
+            }
+
+            // Identify `(slot, target)` from `cmp_ins`
+            var slot = -1
+            var target_id = -1
+            if cmp_ins.a0 >= 0 && cmp_ins.a0 < n_orig && self.insts[cmp_ins.a0].op == IrOp.Load
+                && self.insts[cmp_ins.a0].aux == 8 && self.insts[cmp_ins.a0].mem.may_opt_elide()
+                && self.insts[cmp_ins.a0].a0 >= 0 && self.insts[self.insts[cmp_ins.a0].a0].op == IrOp.Alloca
+                && self.insts[self.insts[cmp_ins.a0].a0].int_val == 8
+                && !escaped[self.insts[cmp_ins.a0].a0]
+            {
+                slot = self.insts[cmp_ins.a0].a0
+                target_id = cmp_ins.a1
+            } else if cmp_ins.a1 >= 0 && cmp_ins.a1 < n_orig && self.insts[cmp_ins.a1].op == IrOp.Load
+                && self.insts[cmp_ins.a1].aux == 8 && self.insts[cmp_ins.a1].mem.may_opt_elide()
+                && self.insts[cmp_ins.a1].a0 >= 0 && self.insts[self.insts[cmp_ins.a1].a0].op == IrOp.Alloca
+                && self.insts[self.insts[cmp_ins.a1].a0].int_val == 8
+                && !escaped[self.insts[cmp_ins.a1].a0]
+            {
+                slot = self.insts[cmp_ins.a1].a0
+                target_id = cmp_ins.a0
+            }
+            if slot < 0 || target_id < 0 || target_id >= n_orig
+                || !self.insts[target_id].res_ty.match(IrTy.I64 | IrTy.Ptr)
+                || def_bb[target_id] < 0 || def_bb[target_id] == hdr || def_bb[target_id] == body
+            {
+                hdr += 1
+                continue
+            }
+
+            // Verify `hdr` is pure (zero stores/calls/volatiles/atomics; no instructions used outside `hdr`/`body`)
+            var hdr_ok = true
+            for _, iid in self.blocks[hdr].insts {
+                let ins = self.insts[iid]
+                if ins.op == IrOp.Nop || iid == h_term { continue }
+                if !ins.mem.may_opt_elide() || ins.op.is_atomic_op()
+                    || ins.op.match(
+                    IrOp.Store | IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect
+                    | IrOp.Memcpy | IrOp.Memset | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn
+                    | IrOp.IntrinMemsetDyn | IrOp.Trap | IrOp.Unreachable | IrOp.Ret | IrOp.Resume
+                )
+                {
+                    hdr_ok = false; break
+                }
+            }
+            if !hdr_ok {
+                hdr += 1
+                continue
+            }
+
+            // Verify `body` ONLY does `store(slot, load(slot) + step); jump hdr` with nonzero `|step| <= 1024`
+            let b_term = block_term_inst(self, body)
+            if b_term < 0 || self.insts[b_term].op != IrOp.Jump || self.insts[b_term].a0 != hdr {
+                hdr += 1
+                continue
+            }
+            var body_ok = true
+            var step_val = 0
+            var st_cnt = 0
+            for _, iid in self.blocks[body].insts {
+                let ins = self.insts[iid]
+                if ins.op == IrOp.Nop || iid == b_term { continue }
+                if !ins.mem.may_opt_elide() || ins.op.is_atomic_op()
+                    || ins.op.match(
+                    IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect
+                    | IrOp.Memcpy | IrOp.Memset | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn
+                    | IrOp.IntrinMemsetDyn | IrOp.Trap | IrOp.Unreachable | IrOp.Ret | IrOp.Resume
+                )
+                {
+                    body_ok = false; break
+                }
+                if ins.op == IrOp.Store {
+                    if ins.a0 == slot && ins.aux == 8 {
+                        let (okp, dv) = swar_match_slot_step(self, ins.a1, slot)
+                        if okp && dv != 0 && dv >= -1024 && dv <= 1024 {
+                            st_cnt += 1
+                            step_val = dv
+                        } else {
+                            body_ok = false; break
+                        }
+                    } else {
+                        body_ok = false; break
+                    }
+                }
+            }
+            if !body_ok || st_cnt != 1 || step_val == 0 {
+                hdr += 1
+                continue
+            }
+
+            // Verify NO value defined in `hdr` or `body` is used outside `{hdr, body}`!
+            var loop_defs = collections.Set[Int].new()
+            for _, iid in self.blocks[hdr].insts { loop_defs.insert(iid) }
+            for _, iid in self.blocks[body].insts { loop_defs.insert(iid) }
+            var escaped_def = false
+            var ob = 0
+            while ob < nb {
+                if ob != hdr && ob != body {
+                    for _, iid in self.blocks[ob].insts {
+                        let ins = self.insts[iid]
+                        if ins.op == IrOp.Nop { continue }
+                        if !ins.op.match(IrOp.Jump | IrOp.Invoke | IrOp.InvokeIndirect) && loop_defs.contains(ins.a0) {
+                            escaped_def = true; break
+                        }
+                        if !ins.op.match(IrOp.Jump | IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect)
+                            && loop_defs.contains(ins.a1)
+                        {
+                            escaped_def = true; break
+                        }
+                        for _, av in ins.args {
+                            if loop_defs.contains(av) {
+                                escaped_def = true
+                                break
+                            }
+                        }
+                        if escaped_def { break }
+                        for _, sv in ins.sw_vals {
+                            if loop_defs.contains(sv) {
+                                escaped_def = true
+                                break
+                            }
+                        }
+                        if escaped_def { break }
+                    }
+                }
+                if escaped_def { break }
+                ob += 1
+            }
+            if escaped_def {
+                hdr += 1
+                continue
+            }
+
+            // Case 1 (`|step| == 1`): unconditionally collapses to `store(slot, target); jmp exit_bb`!
+            if step_val == 1 || step_val == -1 {
+                var st_done = IrInst.new(len(self.insts), IrOp.Store, IrTy.Void)
+                st_done.a0 = slot; st_done.a1 = target_id; st_done.aux = 8
+                let st_id = st_done.id
+                self.insts.push(st_done)
+
+                var jmp_ex = IrInst.new(len(self.insts), IrOp.Jump, IrTy.Void)
+                jmp_ex.a0 = exit_bb
+                let jmp_id = jmp_ex.id
+                self.insts.push(jmp_ex)
+
+                var h_blk = self.blocks[hdr]
+                h_blk.insts = [st_id, jmp_id]
+                self.blocks[hdr] = h_blk
+                changed = true
+                hdr += 1
+                continue
+            }
+
+            // Case 2 (`1 < |step| <= 1024`): guarded O(1) skip preheader when `target_id` dominates preheader!
+            var pre_bbs List[Int] = []
+            var pre_ok = true
+            for _, p in preds[hdr] {
+                if p != body {
+                    let pt = block_term_inst(self, p)
+                    if pt < 0 || self.insts[pt].op.match(IrOp.Invoke | IrOp.InvokeIndirect) {
+                        pre_ok = false; break
+                    }
+                    pre_bbs.push(p)
+                }
+            }
+            if !pre_ok || len(pre_bbs) == 0 || (len(pre_bbs) > 1 && def_bb[target_id] != 0) {
+                hdr += 1
+                continue
+            }
+
+            let step_abs = if step_val < 0 { 0 - step_val } else { step_val }
+            let pre_chk = self.add_block()
+            let fast_skip = self.add_block()
+
+            for _, p in pre_bbs {
+                let pt = block_term_inst(self, p)
+                if pt >= 0 {
+                    var tins = self.insts[pt]
+                    if tins.op == IrOp.Jump && tins.a0 == hdr {
+                        tins.a0 = pre_chk
+                    } else if tins.op == IrOp.Branch {
+                        if tins.a1 == hdr { tins.a1 = pre_chk }
+                        if tins.aux == hdr { tins.aux = pre_chk }
+                    } else if tins.op == IrOp.Switch {
+                        if tins.a1 == hdr { tins.a1 = pre_chk }
+                        var si = 0
+                        while si < len(tins.sw_bbs) {
+                            if tins.sw_bbs[si] == hdr { tins.sw_bbs[si] = pre_chk }
+                            si += 1
+                        }
+                    }
+                    self.insts[pt] = tins
+                }
+            }
+
+            var ld_p = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ld_p.a0 = slot; ld_p.aux = 8; ld_p.int_val = 0
+            let p_v = self.emit_in(pre_chk, ld_p)
+            let ord_ok = if step_val < 0 {
+                self.dot_emit_bin(pre_chk, IrOp.CmpUge, p_v, target_id)
+            } else {
+                self.dot_emit_bin(pre_chk, IrOp.CmpUle, p_v, target_id)
+            }
+            let diff_v = if step_val < 0 {
+                self.dot_emit_bin(pre_chk, IrOp.Sub, p_v, target_id)
+            } else {
+                self.dot_emit_bin(pre_chk, IrOp.Sub, target_id, p_v)
+            }
+            let rem_v = if (step_abs & (step_abs - 1)) == 0 {
+                let mask_c = self.dot_emit_const(pre_chk, step_abs - 1)
+                self.dot_emit_bin(pre_chk, IrOp.BitAnd, diff_v, mask_c)
+            } else {
+                let step_c = self.dot_emit_const(pre_chk, step_abs)
+                self.dot_emit_bin(pre_chk, IrOp.URem, diff_v, step_c)
+            }
+            let zero_c = self.dot_emit_const(pre_chk, 0)
+            let div_ok = self.dot_emit_bin(pre_chk, IrOp.CmpEq, rem_v, zero_c)
+            let skip_ok = self.dot_emit_bin(pre_chk, IrOp.BitAnd, ord_ok, div_ok)
+            var br_pc = IrInst.new(0, IrOp.Branch, IrTy.Void)
+            br_pc.a0 = skip_ok; br_pc.a1 = fast_skip; br_pc.aux = hdr
+            discard self.emit_in(pre_chk, br_pc)
+
+            var st_fs = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_fs.a0 = slot; st_fs.a1 = target_id; st_fs.aux = 8
+            discard self.emit_in(fast_skip, st_fs)
+            var jmp_fs = IrInst.new(0, IrOp.Jump, IrTy.Void)
+            jmp_fs.a0 = exit_bb
+            discard self.emit_in(fast_skip, jmp_fs)
+
+            changed = true
+            hdr += 1
+        }
+        if changed {
+            self.compact_reachable_blocks()
+        }
+    }
+}

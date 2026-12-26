@@ -132,11 +132,13 @@ impl IrFunc {
     ) Bool {
         var changed = false
         var inlined_calls = 0
+        var multi_inlined = 0
         var added_insts = 0
+        var bb0_allocas List[Int] = []
         var repl_map = collections.Map[IrInstId, IrInstId].new()
 
         var bi = 0
-        while bi < len(self.blocks) && inlined_calls < 32 && added_insts < 400 {
+        while bi < len(self.blocks) && inlined_calls < 256 && added_insts < 2400 {
             let old_ids = self.blocks[bi].insts
             var blk_changed = false
             var new_ids List[Int] = []
@@ -145,7 +147,7 @@ impl IrFunc {
                 let cid = old_ids[k]
                 let ins = self.insts[cid]
                 var did_inline = false
-                if ins.op == IrOp.Call && ins.sym_name != self.name && inlined_calls < 32 && added_insts < 400 {
+                if ins.op == IrOp.Call && ins.sym_name != self.name && inlined_calls < 256 && added_insts < 2400 {
                     match callee_idx.get(ins.sym_name) {
                         Some(ci) => {
                             let callee = callees[ci]
@@ -165,7 +167,7 @@ impl IrFunc {
                             if sig_ok && len(callee.ret_tys) == 1 && ins.ret_tys[0] != callee.ret_tys[0] {
                                 sig_ok = false
                             }
-                            if sig_ok && len(callee.blocks) > 1 && self.personality_sym.is_empty()
+                            if sig_ok && len(callee.blocks) > 1 && multi_inlined < 16 && self.personality_sym.is_empty()
                                 && len(self.blocks) + len(callee.blocks) + 1 <= 128
                             {
                                 // Multi-block tiny leaf inlining (e.g. `skip_ws`, `clamp`, small loops):
@@ -320,6 +322,7 @@ impl IrFunc {
                                 blk_changed = true
                                 changed = true
                                 inlined_calls += 1
+                                multi_inlined += 1
                                 break
                             } else if sig_ok && len(callee.blocks) == 1 {
                                 // Build callee_id -> caller_id remap table
@@ -415,7 +418,16 @@ impl IrFunc {
                                         ni.args[ak] = remap_id(ni.args[ak], id_map)
                                         ak += 1
                                     }
-                                    let nid = self.append_inlined_inst(ni, new_ids)
+                                    let nid = if ni.op == IrOp.Alloca && bi > 0 {
+                                        var ai_ins = ni
+                                        let aid = len(self.insts)
+                                        ai_ins.id = aid
+                                        self.insts.push(ai_ins)
+                                        bb0_allocas.push(aid)
+                                        aid
+                                    } else {
+                                        self.append_inlined_inst(ni, new_ids)
+                                    }
                                     id_map[old_iid] = nid
                                     added_insts += 1
                                     ck += 1
@@ -451,6 +463,14 @@ impl IrFunc {
             bi += 1
         }
 
+        if len(bb0_allocas) > 0 && len(self.blocks) > 0 {
+            var new_bb0 List[Int] = []
+            for _, aid in bb0_allocas { new_bb0.push(aid) }
+            for _, oid in self.blocks[0].insts { new_bb0.push(oid) }
+            var b0 = self.blocks[0]
+            b0.insts = new_bb0
+            self.blocks[0] = b0
+        }
         if !repl_map.is_empty() {
             // Chase transitive replacements in case an inlined call's result fed another inlined call
             var flat List[Int] = []
@@ -487,11 +507,11 @@ impl IrFunc {
 }
 
 impl IrModule {
-    /// Runs up to 2 rounds of tiny single-block leaf inlining across reachable functions
+    /// Runs up to 3 rounds of tiny leaf inlining across reachable functions
     /// (with per-caller peephole cleanup on touched callers) before Kova KIR emission.
     pub pure fn inline_tiny_leaf_funcs(inout self, whole_prog Bool) {
         var round = 0
-        while round < 2 {
+        while round < 3 {
             var callees List[IrFunc] = []
             var callee_idx = collections.Map[Text, Int].new()
             var fi = 0

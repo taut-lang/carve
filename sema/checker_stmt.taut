@@ -441,6 +441,9 @@ impl CheckedUnit {
                             if conv_fid >= 0 {
                                 self.mark_func_odr_used(conv_fid)
                                 self.cxx.stmt_var_conv_op.set(f"{stmt_id}:{di}", conv_fid)
+                            } else if self.is_cxx_record_nontrivial_for_abi(vt_fin.rec_id) {
+                                let is_mv = self.is_xvalue_expr(d.init_expr) || !self.is_lvalue_expr(d.init_expr)
+                                self.mark_implicit_copy_move_subobjs_used(vt_fin.rec_id, is_mv, 0)
                             }
                         }
                     }
@@ -861,6 +864,11 @@ impl CheckedUnit {
                                     s.line,
                                     s.col
                                 )
+                            } else if has_ret_rec == 1 && not_ref == 1 && same_or_der == 1
+                                && !self.is_trivially_copyable_type(ctx.cur_ret_ty)
+                            {
+                                let is_mv_ret = self.is_xvalue_expr(s.expr_a) || !self.is_lvalue_expr(s.expr_a)
+                                self.mark_implicit_copy_move_subobjs_used(ret_t.rec_id, is_mv_ret, 0)
                             }
                         }
                     }
@@ -989,6 +997,242 @@ impl CheckedUnit {
             } else {
                 discard self.state.cur_local_typedefs.remove(nm)
             }
+        }
+    }
+
+    /// Ensures any converting constructor or conversion operator needed by default argument `pdi`
+    /// of function `fid` (e.g. `basic_string::__reset_internal_buffer(__rep = __short())`) is marked ODR-used.
+    pub pure fn ensure_default_arg_converting_ctor(
+        inout self,
+        fid Int,
+        pdi Int,
+        file Text,
+        line Int,
+        col Int
+    ) {
+        if !self.opts.is_cxx || self.tpl.in_sfinae_probe || fid < 0 || fid >= len(self.syms.funcs) { return }
+        let f = self.syms.funcs[fid]
+        let p_off = if f.is_method && !f.has_explicit_this { 1 } else { 0 }
+        let pidx = pdi + p_off
+        if pdi < 0 || pdi >= len(f.param_defaults) || pidx < 0 || pidx >= len(f.param_types) { return }
+        let def_e = f.param_defaults[pdi]
+        if def_e < 0 || def_e >= len(self.unit.exprs) { return }
+
+        var def_ty = if def_e < len(self.cxx.expr_types) { self.cxx.expr_types[def_e] } else { -1 }
+        if def_ty < 0 {
+            var dctx = CheckCtx.new(f.ret_type, f.owner_rec_id, f.scopes, self.syms.using_namespaces)
+            dctx.cur_is_const_meth = f.is_const_method
+            dctx.cur_is_volatile_meth = f.is_volatile_method
+            let prev_do = self.state.cur_owner_rec_id
+            let prev_ds = self.state.cur_eval_scopes
+            if f.owner_rec_id >= 0 { self.state.cur_owner_rec_id = RecordId.from(f.owner_rec_id) }
+            if len(f.scopes) > 0 { self.state.cur_eval_scopes = f.scopes }
+            def_ty = self.check_expr(dctx, def_e)
+            self.state.cur_owner_rec_id = prev_do
+            self.state.cur_eval_scopes = prev_ds
+        }
+        if def_ty < 0 { return }
+
+        let raw_pt = self.type_of(f.param_types[pidx])
+        let allows_temp = raw_pt.kind != SemaTypeKind.Ref || self.type_of(raw_pt.inner).is_const
+        let pty = self.strip_ref(f.param_types[pidx])
+        let pt = self.type_of(pty)
+        if !allows_temp || pt.rec_id < 0 || pt.rec_id >= len(self.syms.records) { return }
+        let prec = self.syms.records[pt.rec_id]
+        let has_ctor_cands = len(prec.ctor_ids) > 0
+            || self.tpl.template_methods.contains_key(f"{pt.rec_id}:<ctor>")
+            || prec.has_inherited_ctors
+        if !has_ctor_cands { return }
+
+        let aty = self.strip_ref(def_ty)
+        let at = self.type_of(aty)
+        var same_or_der = at.rec_id == pt.rec_id
+        if !same_or_der && at.rec_id >= 0 {
+            let (is_d, _) = self.is_derived_from(at.rec_id, pt.rec_id)
+            same_or_der = is_d
+        }
+        if spec.call_arg_conv_ctor_odr_used(1, 1, if same_or_der { 1 } else { 0 }) == 1 {
+            let lv = self.is_lvalue_expr(def_e)
+            let xv = self.is_xvalue_expr(def_e)
+            discard self.resolve_ctor_overload(pt.rec_id, [def_ty], [lv], [xv], true, file, line, col)
+        }
+        if !same_or_der && at.rec_id >= 0 {
+            let clst = self.syms.conv_op_methods.get(at.rec_id).unwrap_or([])
+            var ci = 0
+            while ci < len(clst) {
+                let cfi = clst[ci]
+                let mf = self.syms.funcs[cfi]
+                if !mf.is_deleted && len(mf.param_types) == 1
+                    && self.type_of(self.strip_ref(mf.ret_type)).rec_id == pt.rec_id
+                {
+                    self.mark_func_odr_used(cfi)
+                    break
+                }
+                ci += 1
+            }
+        }
+    }
+
+    /// Recursively marks base & non-static field copy/move constructors (and destructors for unwind)
+    /// ODR-used when an implicit memberwise copy/move construction of `rec_id` is invoked.
+    pub pure fn mark_implicit_copy_move_subobjs_used(inout self, rec_id Int, is_move Bool, depth Int) {
+        if !self.opts.is_cxx || self.tpl.in_sfinae_probe || depth > 16
+            || rec_id < 0 || rec_id >= len(self.syms.records)
+        {
+            return
+        }
+        let rec = self.syms.records[rec_id]
+        if rec.is_union { return }
+
+        var sub_rids List[Int] = []
+        var vi = 0
+        while vi < len(rec.vbases) {
+            sub_rids.push(rec.vbases[vi].base_rec_id)
+            vi += 1
+        }
+        var bi = 0
+        while bi < len(rec.bases) {
+            if !rec.bases[bi].is_virtual {
+                sub_rids.push(rec.bases[bi].base_rec_id)
+            }
+            bi += 1
+        }
+        var fi = 0
+        while fi < len(rec.fields) {
+            let fl = rec.fields[fi]
+            if fl.owner_rec_id == rec_id && !fl.is_bitfield && fl.name != "__vptr" {
+                var fty = fl.type_id
+                var ad = 0
+                while ad < 8 && self.type_of(fty).kind == SemaTypeKind.Array {
+                    fty = self.type_of(fty).inner
+                    ad += 1
+                }
+                let frid = self.type_of(fty).rec_id
+                if frid >= 0 { sub_rids.push(frid) }
+            }
+            fi += 1
+        }
+
+        var si = 0
+        while si < len(sub_rids) {
+            let srid = sub_rids[si]
+            if srid >= 0 && srid < len(self.syms.records) {
+                let srec = self.syms.records[srid]
+                let cfid = if is_move && srec.move_ctor_id >= 0 && !self.syms.funcs[srec.move_ctor_id].is_deleted {
+                    srec.move_ctor_id
+                } else if srec.copy_ctor_id >= 0 && !self.syms.funcs[srec.copy_ctor_id].is_deleted {
+                    srec.copy_ctor_id
+                } else {
+                    -1
+                }
+                if cfid >= 0 {
+                    let was_used = self.tpl.odr_used_tpl_methods.contains(cfid)
+                    self.mark_func_odr_used(cfid)
+                    if !was_used {
+                        self.mark_defaulted_ctor_subobjs_used(srid, cfid)
+                    }
+                } else if self.is_cxx_record_nontrivial_for_abi(srid) {
+                    self.mark_implicit_copy_move_subobjs_used(srid, is_move, depth + 1)
+                }
+                if self.record_needs_dtor_call(srid) && srec.dtor_fn_id >= 0 {
+                    self.mark_func_odr_used(srec.dtor_fn_id)
+                }
+            }
+            si += 1
+        }
+    }
+
+    /// Resolves a record's copy (`!is_move`) or move (`is_move`) `operator=` method ID, returning `-1` if none.
+    pub pure fn find_record_copy_move_assign_op(self, rec_id Int, is_move Bool) Int {
+        if rec_id < 0 || rec_id >= len(self.syms.records) { return -1 }
+        let cands = self.collect_method_candidates(rec_id, "operator=")
+        var move_fid = -1
+        var copy_ref_fid = -1
+        var const_ref_fid = -1
+        var byval_fid = -1
+        var ci = 0
+        while ci < len(cands) {
+            let fid = cands[ci].0
+            if fid >= 0 && fid < len(self.syms.funcs) {
+                let mf = self.syms.funcs[fid]
+                if !mf.is_deleted && mf.owner_rec_id == rec_id && len(mf.param_types) == 2 {
+                    let p1 = self.type_of(mf.param_types[1])
+                    if p1.kind == SemaTypeKind.RValueRef && self.type_of(p1.inner).rec_id == rec_id {
+                        if move_fid < 0 { move_fid = fid }
+                    } else if p1.kind == SemaTypeKind.Ref && self.type_of(p1.inner).rec_id == rec_id {
+                        if self.type_of(p1.inner).is_const {
+                            if const_ref_fid < 0 { const_ref_fid = fid }
+                        } else if copy_ref_fid < 0 {
+                            copy_ref_fid = fid
+                        }
+                    } else if p1.rec_id == rec_id {
+                        if byval_fid < 0 { byval_fid = fid }
+                    }
+                }
+            }
+            ci += 1
+        }
+        if is_move {
+            if move_fid >= 0 { move_fid }
+            else if const_ref_fid >= 0 { const_ref_fid }
+            else if byval_fid >= 0 { byval_fid }
+            else { -1 }
+        } else {
+            if copy_ref_fid >= 0 { copy_ref_fid }
+            else if const_ref_fid >= 0 { const_ref_fid }
+            else if byval_fid >= 0 { byval_fid }
+            else { -1 }
+        }
+    }
+
+    /// Recursively marks base & non-static field copy/move `operator=` methods ODR-used when
+    /// an implicit memberwise copy/move assignment of `rec_id` is invoked.
+    pub pure fn mark_implicit_assign_subobjs_used(inout self, rec_id Int, is_move Bool, depth Int) {
+        if !self.opts.is_cxx || self.tpl.in_sfinae_probe || depth > 16
+            || rec_id < 0 || rec_id >= len(self.syms.records)
+        {
+            return
+        }
+        let rec = self.syms.records[rec_id]
+        if rec.is_union { return }
+
+        var sub_rids List[Int] = []
+        var bi = 0
+        while bi < len(rec.bases) {
+            let brid = rec.bases[bi].base_rec_id
+            if brid >= 0 && brid < len(self.syms.records) {
+                sub_rids.push(brid)
+            }
+            bi += 1
+        }
+        var fi = 0
+        while fi < len(rec.fields) {
+            let fl = rec.fields[fi]
+            if fl.owner_rec_id == rec_id && !fl.is_bitfield && fl.name != "__vptr" {
+                var fty = fl.type_id
+                var ad = 0
+                while ad < 8 && self.type_of(fty).kind == SemaTypeKind.Array {
+                    fty = self.type_of(fty).inner
+                    ad += 1
+                }
+                let frid = self.type_of(fty).rec_id
+                if frid >= 0 { sub_rids.push(frid) }
+            }
+            fi += 1
+        }
+
+        var si = 0
+        while si < len(sub_rids) {
+            let srid = sub_rids[si]
+            if srid >= 0 && srid < len(self.syms.records) {
+                let op_fid = self.find_record_copy_move_assign_op(srid, is_move)
+                if op_fid >= 0 {
+                    self.mark_func_odr_used(op_fid)
+                } else if self.is_cxx_record_nontrivial_for_abi(srid) {
+                    self.mark_implicit_assign_subobjs_used(srid, is_move, depth + 1)
+                }
+            }
+            si += 1
         }
     }
 }
