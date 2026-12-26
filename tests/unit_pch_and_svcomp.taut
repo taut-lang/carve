@@ -1,0 +1,167 @@
+// tests/unit_pch_and_svcomp.taut — Unit Tests for Content-Addressed PCH, SV-COMP 2027 Verdicts & C++23 ABI
+//
+// FTDD positive & negative controls (Perceus `live=0`):
+//   1. `spec.pch_cache_entry_valid` & `spec.pch_decl_body_skippable` fail-closed invariants
+//   2. `preproc.split_leading_include_preamble`, 128-bit `pch_hash128_bytes`/`pch_hash128_text` avalanche sensitivity,
+//      and `preproc.PpSnapshot` binary roundtrip + truncation fail-closed check
+//   3. `front.encode_pch_ast_and_parser` / `decode_pch_ast_and_parser` lossless AST + ParserSnapshot roundtrip
+//   4. `spec.svcomp_verdict_code`, `spec.svcomp_loop_inv_verdict`, `verify_c.SvcompProp.resolve`,
+//      and `verify_c.classify_svcomp_verdict` fail-closed negative controls
+//   5. Itanium ABI §5.1.8 `std::<Class>` `S_` self-substitution (`std::exception_ptr` copy ctor/assign)
+
+import std.collections
+import spec
+import layout
+import options
+import preproc
+import abi
+import front
+import verify_c
+
+@test
+fn test_pch_spec_and_codec_roundtrip() {
+    // 1. Formally verified PCH admission & lazy-body skip kernels (positive + negative controls)
+    assert spec.pch_cache_entry_valid(1, 1, 1, 1, 1) == 1
+    assert spec.pch_cache_entry_valid(0, 1, 1, 1, 1) == 0 // bad magic
+    assert spec.pch_cache_entry_valid(1, 0, 1, 1, 1) == 0 // bad schema
+    assert spec.pch_cache_entry_valid(1, 1, 0, 1, 1) == 0 // flags mismatch
+    assert spec.pch_cache_entry_valid(1, 1, 1, 0, 1) == 0 // stale disk header
+    assert spec.pch_cache_entry_valid(1, 1, 1, 1, 0) == 0 // corrupted payload
+
+    assert spec.pch_decl_body_skippable(0, 10, 1, 0) == 1
+    assert spec.pch_decl_body_skippable(9, 10, 1, 0) == 1
+    assert spec.pch_decl_body_skippable(10, 10, 1, 0) == 0 // user TU decl never skipped
+    assert spec.pch_decl_body_skippable(5, 10, 1, 1) == 0  // ODR-used PCH decl never skipped
+    assert spec.pch_decl_body_skippable(5, 10, 0, 0) == 0  // external non-inline decl never skipped
+    assert spec.pch_decl_body_skippable(-1, 10, 1, 0) == 0 // synthetic decl never skipped
+
+    // 2. Preamble splitter: eligible leading system `#include <...>` vs non-eligible `#define` / local `#include "..."`
+    let src_ok = "// header comment\n#include <stdint.h>\n#include <stddef.h>\nint add(int a, int b) { return a + b; }\n"
+    let (pre_ok, rest_ok, line_ok, elig_ok) = preproc.split_leading_include_preamble(src_ok)
+    assert elig_ok
+    assert pre_ok.contains("#include <stdint.h>") && pre_ok.contains("#include <stddef.h>")
+    assert rest_ok.contains("int add(int a, int b)") && line_ok == 4
+
+    let src_def = "#define FOO 1\n#include <stdint.h>\nint x = FOO;\n"
+    let (_, _, _, elig_def) = preproc.split_leading_include_preamble(src_def)
+    assert !elig_def
+
+    let src_loc = "#include \"local.h\"\nint x = 1;\n"
+    let (_, _, _, elig_loc) = preproc.split_leading_include_preamble(src_loc)
+    assert !elig_loc
+
+    // 3. 128-bit PCH content hash: deterministic & sensitive to single-byte same-length flips
+    let h1 = preproc.pch_hash128_text("int answer = 42;\n")
+    let h2 = preproc.pch_hash128_text("int answer = 42;\n")
+    let h3 = preproc.pch_hash128_text("int answer = 43;\n")
+    assert h1.len() == 32 && h1 == h2 && h1 != h3
+
+    var b1 = Bytes.with_capacity(16)
+    b1.push_text("0123456789abcdef")
+    var b2 = Bytes.with_capacity(16)
+    b2.push_text("0123456789abcdeg")
+    assert preproc.pch_hash128_bytes(b1) != preproc.pch_hash128_bytes(b2)
+
+    // 4. Full PpSnapshot + ParserSnapshot + AstUnit binary roundtrip + fail-closed truncation rejection
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let opts = options.LangOptions.for_std(options.LangStd.Cxx23, tgt)
+    let hdr = "namespace m { struct Pair { int a; int b; }; inline int sum(Pair p) { return p.a + p.b; } }\n"
+    let (pp, pp_snap) = preproc.preprocess_source_with_snapshot("pch_test.hpp", hdr, opts, true)
+    assert !pp.diags.has_errors()
+    var diags = pp.diags
+    let toks = front.lex_c_tokens(pp.output, "pch_test.hpp", opts, diags)
+    assert !diags.has_errors()
+    let (ast_u, p_snap, p_diags) = front.parse_translation_unit_with_snapshot("pch_test.hpp", toks, opts, diags)
+    assert !p_diags.has_errors()
+
+    var pp_buf = Bytes.with_capacity(1024)
+    pp_snap.encode_to(pp_buf)
+    var pp_pos = 0
+    let pp_dec = preproc.PpSnapshot.decode_from(pp_buf, pp_pos)
+    assert pp_dec.is_ok() && pp_pos == pp_buf.len()
+    var trunc_pp = Bytes.with_capacity(4)
+    trunc_pp.push_u32_le(999)
+    var bad_pos = 0
+    assert preproc.PpSnapshot.decode_from(trunc_pp, bad_pos).is_err()
+
+    var ast_buf = Bytes.with_capacity(4096)
+    front.encode_pch_ast_and_parser(p_snap, ast_u, ast_buf)
+    var ast_pos = 0
+    match front.decode_pch_ast_and_parser(ast_buf, ast_pos) {
+        Ok((dec_ps, dec_ast)) => {
+            assert ast_pos == ast_buf.len()
+            assert dec_ast.decls.len() == ast_u.decls.len()
+            assert dec_ast.types.len() == ast_u.types.len()
+            assert dec_ast.exprs.len() == ast_u.exprs.len()
+            assert dec_ast.stmts.len() == ast_u.stmts.len()
+            let user_src = "int main() { m::Pair p{3, 4}; return m::sum(p); }\n"
+            let pp2 = preproc.preprocess_from_snapshot("user.cpp", user_src, 1, opts, pp_snap)
+            assert !pp2.diags.has_errors()
+            var d2 = pp2.diags
+            let t2 = front.lex_c_tokens(pp2.output, "user.cpp", opts, d2)
+            let (full_ast, full_d) = front.parse_translation_unit_from_snapshot(
+                "user.cpp", t2, opts, d2, dec_ast, dec_ps
+            )
+            assert !full_d.has_errors()
+            assert full_ast.decls.len() > ast_u.decls.len()
+        }
+        Err(_) => { assert false }
+    }
+    var bad_ast = Bytes.with_capacity(8)
+    bad_ast.push_u32_le(42)
+    var bad_apos = 0
+    assert front.decode_pch_ast_and_parser(bad_ast, bad_apos).is_err()
+
+    // 5. CLI flag parsing & deterministic `pch_flags_fingerprint` sensitivity
+    let o_a = must_opts("carve++", ["-std=c++23", "-DFOO=1", "-O2", "a.cpp"])
+    let o_b = must_opts("carve++", ["-std=c++23", "-DFOO=2", "-O2", "a.cpp"])
+    assert o_a.pch_flags_fingerprint() != o_b.pch_flags_fingerprint()
+    let o_emit = must_opts("carve++", ["-x", "c++-header", "-std=c++23", "h.hpp", "-o", "h.pch"])
+    assert o_emit.stop_stage == options.PipelineStop.EmitPch
+}
+
+@test
+fn test_svcomp27_spec_and_itanium_std_self_subst() {
+    // 1. Formally verified SV-COMP 2027 verdict classifier (fail-closed on unknown!)
+    assert spec.svcomp_verdict_code(0, 0, 0, 0, 0) == 0 // TRUE
+    assert spec.svcomp_verdict_code(0, 1, 0, 0, 0) == 1 // FALSE(unreach-call)
+    assert spec.svcomp_verdict_code(0, 0, 1, 0, 0) == 2 // FALSE(no-overflow)
+    assert spec.svcomp_verdict_code(0, 0, 0, 1, 0) == 3 // FALSE(valid-deref)
+    assert spec.svcomp_verdict_code(0, 0, 0, 0, 1) == 4 // UNKNOWN (never TRUE!)
+    assert spec.svcomp_verdict_code(1, 0, 1, 0, 0) == 0 // unreach-call property ignores unrelated overflow
+    assert spec.svcomp_verdict_code(2, 0, 1, 0, 0) == 2 // no-overflow property reports overflow
+    assert spec.svcomp_verdict_code(3, 0, 0, 1, 0) == 3 // valid-deref property reports deref
+    assert spec.svcomp_verdict_code(1, 0, 0, 0, 1) == 4 // unknown forces UNKNOWN for every property
+
+    // 2. Formally verified Hoare inductive loop invariant discharge kernel
+    assert spec.svcomp_loop_inv_verdict(1, 1, 1) == 1
+    assert spec.svcomp_loop_inv_verdict(0, 1, 1) == 0 // base failed
+    assert spec.svcomp_loop_inv_verdict(1, 0, 1) == 0 // step UB failed
+    assert spec.svcomp_loop_inv_verdict(1, 1, 0) == 0 // inductive step failed
+
+    // 3. SV-COMP property parser & fail-closed verdict wrapper
+    assert verify_c.SvcompProp.resolve("unreach-call") == verify_c.SvcompProp.UnreachCall
+    assert verify_c.SvcompProp.resolve("no-overflow") == verify_c.SvcompProp.NoOverflow
+    assert verify_c.SvcompProp.resolve("valid-deref") == verify_c.SvcompProp.ValidDeref
+    assert verify_c.SvcompProp.resolve("CHECK( init(main()), LTL(G ! call(reach_error())) )")
+    == verify_c.SvcompProp.UnreachCall
+    assert verify_c.SvcompProp.resolve("CHECK( init(main()), LTL(G ! overflow) )")
+    == verify_c.SvcompProp.NoOverflow
+    assert verify_c.SvcompProp.resolve("CHECK( init(main()), LTL(G valid-deref) )")
+    == verify_c.SvcompProp.ValidDeref
+    let (ec, ev, _) = verify_c.SvcompProp.All.classify_verdict([], false)
+    assert ec == 4 && ev == "UNKNOWN"
+    let skip_r = verify_c.FnVerifyReceipt.budget_skipped("main", "", options.VerifyMs.from(10))
+    let (bc, bv, _) = verify_c.SvcompProp.All.classify_verdict([skip_r], true)
+    assert bc == 4 && bv == "UNKNOWN"
+
+    // 4. Itanium C++ ABI §5.1.8 `std::<Class>` `S_` self-substitution
+    assert abi.mangle_itanium_fn(["std", "exception_ptr"], "<ctor>", ["RKSt13exception_ptr"], false, false)
+    == "_ZNSt13exception_ptrC1ERKS_"
+    assert abi.mangle_itanium_fn(["std", "exception_ptr"], "operator=", ["RKSt13exception_ptr"], false, false)
+    == "_ZNSt13exception_ptraSERKS_"
+    assert abi.mangle_itanium_fn(["std", "exception_ptr"], "operator=", ["OSt13exception_ptr"], false, false)
+    == "_ZNSt13exception_ptraSEOS_"
+    assert abi.mangle_itanium_fn(["std", "exception"], "<dtor>", [], false, false)
+    == "_ZNSt9exceptionD1Ev"
+}

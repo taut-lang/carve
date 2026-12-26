@@ -1,0 +1,425 @@
+// sema/cxx_scope_lookup.taut — C++20/23 Scope Lookup, Template Pack/Signature & Enum Helpers
+//
+// Cohesive lookup, ODR-use, `using enum`, inline-namespace candidate, and pack-signature helpers.
+
+import std.collections
+import std.text
+import abi
+import front
+
+pure fn tpl_param_index(tparams List[front.TemplateParam], name Text) Int {
+    var i = 0
+    while i < tparams.len() {
+        if tparams[i].name == name { return i }
+        i += 1
+    }
+    -1
+}
+
+pure fn join_scopes(scopes List[Text], name Text) Text {
+    let n = scopes.len()
+    if n == 0 { return name }
+    if n == 1 { return f"{scopes[0]}::{name}" }
+    if n == 2 { return f"{scopes[0]}::{scopes[1]}::{name}" }
+    if n == 3 { return f"{scopes[0]}::{scopes[1]}::{scopes[2]}::{name}" }
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < n {
+        tb.push(scopes[i])
+        tb.push("::")
+        i += 1
+    }
+    tb.push(name)
+    tb.finish()
+}
+
+pure fn append_text(xs List[Text], extra Text) List[Text] {
+    var out List[Text] = []
+    var i = 0
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1
+    }
+    out.push(extra)
+    out
+}
+
+pure fn list_contains_text(xs List[Text], needle Text) Bool {
+    var i = 0
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn collect_idents_in_expr(u front.AstUnit, eid Int, inout out List[Text], inout seen collections.Set[Text]) {
+    if eid < 0 || eid >= u.exprs.len() { return }
+    let e = u.exprs[eid]
+    if e.kind == front.ExprKind.Ident {
+        if !seen.contains(e.text_val) {
+            seen.insert(e.text_val)
+            out.push(e.text_val)
+        }
+    }
+    collect_idents_in_expr(u, e.a, out, seen)
+    collect_idents_in_expr(u, e.b, out, seen)
+    collect_idents_in_expr(u, e.c, out, seen)
+    if e.stmt_id >= 0 { collect_idents_in_stmt(u, e.stmt_id, out, seen) }
+    var i = 0
+    while i < e.args.len() {
+        collect_idents_in_expr(u, e.args[i], out, seen)
+        i += 1
+    }
+    var j = 0
+    while j < e.init_elems.len() {
+        collect_idents_in_expr(u, e.init_elems[j].value, out, seen)
+        j += 1
+    }
+}
+
+pure fn collect_idents_in_stmt(u front.AstUnit, sid Int, inout out List[Text], inout seen collections.Set[Text]) {
+    if sid < 0 || sid >= u.stmts.len() { return }
+    let s = u.stmts[sid]
+    collect_idents_in_expr(u, s.expr_a, out, seen)
+    collect_idents_in_expr(u, s.expr_b, out, seen)
+    collect_idents_in_expr(u, s.expr_c, out, seen)
+    collect_idents_in_stmt(u, s.stmt_a, out, seen)
+    collect_idents_in_stmt(u, s.stmt_b, out, seen)
+    var i = 0
+    while i < s.stmts.len() {
+        collect_idents_in_stmt(u, s.stmts[i], out, seen)
+        i += 1
+    }
+    var d = 0
+    while d < s.decls.len() {
+        collect_idents_in_expr(u, s.decls[d].init_expr, out, seen)
+        d += 1
+    }
+}
+
+pure fn has_any_active_pack(sm SubstMap) Bool {
+    !sm.pack_var_name.is_empty() || !sm.pack_ty_name.is_empty() || !sm.pack_val_name.is_empty()
+        || !sm.extra_ty_packs.is_empty() || !sm.extra_val_packs.is_empty()
+}
+
+pure fn strip_active_packs(sm SubstMap) SubstMap {
+    var out = sm
+    out.pack_var_name = ""
+    out.pack_var_names = []
+    out.pack_ty_name = ""
+    out.pack_ast_tys = []
+    out.extra_ty_packs = collections.Map[Text, List[Int]].new()
+    out.pack_val_name = ""
+    out.pack_vals = []
+    out.extra_val_packs = collections.Map[Text, List[Int]].new()
+    out
+}
+
+pure fn ast_type_is_dependent(u front.AstUnit, tid Int, depth Int) Bool {
+    if depth > 12 || tid < 0 || tid >= u.types.len() { return false }
+    let t = u.types[tid]
+    if t.kind == front.AstTypeKind.TemplateParamRef {
+        return true
+    }
+    if t.inner >= 0 && ast_type_is_dependent(u, t.inner, depth + 1) { return true }
+    var i = 0
+    while i < t.template_args.len() {
+        if t.template_args[i].is_type && ast_type_is_dependent(u, t.template_args[i].type_id, depth + 1) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn tpl_nontype_sibling_sig(key_codes List[Text], arg_is_ty List[Bool]) Text {
+    var has_nt = false
+    var n = key_codes.len()
+    if arg_is_ty.len() < n { n = arg_is_ty.len() }
+    var ty_codes List[Text] = []
+    var i = 0
+    while i < n {
+        if arg_is_ty[i] { ty_codes.push(key_codes[i]) } else { has_nt = true }
+        i += 1
+    }
+    if !has_nt { return "" }
+    f"nt:{abi.mangle_template_args(ty_codes)}"
+}
+
+impl CheckedUnit {
+    /// Marks copy constructor & destructor of a thrown exception object ODR-used (`[except.throw]/3`).
+    pub pure fn mark_throw_expr_odr_used(inout self, raw_t Int) {
+        let t_ty = self.strip_ref(raw_t)
+        let trid = self.type_of(t_ty).rec_id
+        if trid >= 0 && trid < self.syms.records.len() {
+            let trec = self.syms.records[trid]
+            if trec.copy_ctor_id >= 0 { self.mark_func_odr_used(trec.copy_ctor_id) }
+            if trec.dtor_fn_id >= 0 { self.mark_func_odr_used(trec.dtor_fn_id) }
+        }
+    }
+
+    pure fn check_delete_expr(inout self, inout ctx CheckCtx, expr_id Int, target_e Int) Int {
+        let del_ty = self.check_expr(ctx, target_e)
+        let pt = self.type_of(self.strip_ref(del_ty))
+        if pt.kind == SemaTypeKind.Ptr && pt.inner >= 0 {
+            let dt = self.resolve_cxx_dtor_target(pt.inner)
+            if dt.dtor_fid >= 0 {
+                self.cxx.expr_del_dtor.set(expr_id, dt.dtor_fid)
+                self.mark_func_odr_used(dt.dtor_fid)
+            }
+        }
+        self.tys.ty_void
+    }
+
+    pure fn find_enum_by_name(self, name Text, scs List[Text]) Int {
+        if scs.len() > 0 {
+            let qn = join_scopes(scs, name)
+            match self.syms.enum_by_name.get(qn) {
+                Some(eid) => { return eid }
+                None => {}
+            }
+        }
+        match self.syms.enum_by_name.get(name) {
+            Some(eid) => eid
+            None => {
+                var i = 0
+                while i < self.syms.enums.len() {
+                    if self.syms.enums[i].name == name { return i }
+                    i += 1
+                }
+                -1
+            }
+        }
+    }
+
+    pub pure fn apply_using_enum_global(inout self, d front.DeclNode) {
+        let eid = self.find_enum_by_name(d.name, d.using_ns)
+        if eid < 0 || eid >= self.syms.enums.len() {
+            self.diags.error("E_CXX20_USING_ENUM", d.file, d.line, d.col, f"unknown enum `{d.name}` in `using enum`")
+            return
+        }
+        let en = self.syms.enums[eid]
+        var i = 0
+        while i < en.enumerator_names.len() {
+            self.syms.enumerator_vals.set(en.enumerator_names[i], en.enumerator_vals[i])
+            i += 1
+        }
+    }
+
+    pub pure fn apply_using_enum_local(inout self, inout ctx CheckCtx, s front.StmtNode) {
+        let eid = self.find_enum_by_name(s.label_name, s.bind_names)
+        if eid < 0 || eid >= self.syms.enums.len() {
+            self.diags.error(
+                "E_CXX20_USING_ENUM",
+                s.file,
+                s.line,
+                s.col,
+                f"unknown enum `{s.label_name}` in `using enum`"
+            )
+            return
+        }
+        let en = self.syms.enums[eid]
+        var i = 0
+        while i < en.enumerator_names.len() {
+            let enm = en.enumerator_names[i]
+            let ev = en.enumerator_vals[i]
+            ctx.define(enm, LocalVarInfo {
+                    type_id = self.tys.ty_int,
+                    is_const = true,
+                    has_cval = true,
+                    cval = ev,
+                    used = true,
+                    name = enm,
+                    file = s.file,
+                    line = s.line,
+                    col = s.col,
+            })
+            self.syms.enumerator_vals.set(enm, ev)
+            i += 1
+        }
+    }
+
+    pure fn infer_quick_builtin_call_ty(self, name Text) Int {
+        if name == "__builtin_source_location" { return self.tys.ty_void_ptr }
+        if name == "__atomic_always_lock_free" || name == "__atomic_is_lock_free" { return self.tys.ty_bool }
+        -1
+    }
+
+    /// Resolves `ScopedIdent` type during Pass 2 `auto` deduction (`inline constexpr auto x = Enum::Val;`),
+    /// never returning uninitialized `-1` from `expr_types`!
+    pub pure fn infer_quick_scoped_ident_ty(inout self, expr_id Int, e front.ExprNode) Int {
+        match self.resolve_scoped_global_id(e.scopes, e.text_val) {
+            Some(gid) => {
+                let gt = self.syms.globals[gid].type_id
+                if gt >= 0 { return gt }
+            }
+            None => {}
+        }
+        if e.scopes.len() >= 1 {
+            let enum_nm = e.scopes[e.scopes.len() - 1]
+            var esc List[Text] = []
+            var ei = 0
+            while ei + 1 < e.scopes.len() {
+                esc.push(e.scopes[ei])
+                ei += 1
+            }
+            var cands = self.expand_inline_ns_candidates(esc)
+            if esc.len() == 0 {
+                cands = [[]]
+                var plen = self.state.cur_eval_scopes.len()
+                while plen > 0 {
+                    var psc List[Text] = []
+                    var pi = 0
+                    while pi < plen {
+                        psc.push(self.state.cur_eval_scopes[pi])
+                        pi += 1
+                    }
+                    cands.push(psc)
+                    plen -= 1
+                }
+            }
+            var ci = 0
+            while ci < cands.len() {
+                let qen = join_scopes(cands[ci], enum_nm)
+                match self.syms.enum_by_name.get(qen) {
+                    Some(eid) => {
+                        if eid >= 0 && eid < self.syms.enums.len() {
+                            return self.make_enum_sema_type(eid)
+                        }
+                    }
+                    None => {}
+                }
+                ci += 1
+            }
+        }
+        if expr_id >= 0 && expr_id < self.cxx.expr_types.len() && self.cxx.expr_types[expr_id] >= 0 {
+            return self.cxx.expr_types[expr_id]
+        }
+        self.tys.ty_int
+    }
+
+    /// Checks if source record `arg_rec_id` has a conversion operator (`operator Target()`) matching `param_rec_id`.
+    pub pure fn rank_conv_op_conv(self, arg_rec_id Int, param_rec_id Int) Int {
+        if arg_rec_id < 0 || param_rec_id < 0 { return -1 }
+        let conv_list = self.syms.conv_op_methods.get(arg_rec_id) ?? []
+        var ci = 0
+        while ci < conv_list.len() {
+            let mf = self.syms.funcs[conv_list[ci]]
+            if !mf.is_deleted && mf.param_types.len() == 1 {
+                let rty = self.type_of(self.strip_ref(mf.ret_type))
+                if rty.rec_id == param_rec_id { return 20 }
+            }
+            ci += 1
+        }
+        -1
+    }
+
+    /// Collects qualified function template candidates across `qn` AND inline sub-namespaces of `scopes`
+    /// per ISO C++11 `[namespace.def.inline]/8` (e.g. `std::swap` finds BOTH `std::swap` and `std::__1::swap`).
+    pub pure fn collect_scoped_tpl_cands_inline(
+        self,
+        scopes List[Text],
+        name Text,
+        qn Text
+    ) List[Int] {
+        var raw List[Int] = []
+        var seen = collections.Set[Int].new()
+        match self.tpl.template_funcs.get(qn) {
+            Some(lst) => {
+                var i = 0
+                while i < lst.len() {
+                    if !seen.contains(lst[i]) {
+                        seen.insert(lst[i])
+                        raw.push(lst[i])
+                    }
+                    i += 1
+                }
+            }
+            None => {}
+        }
+        let exps = self.expand_inline_ns_candidates(scopes)
+        var ei = 0
+        while ei < exps.len() {
+            let eq = join_scopes(exps[ei], name)
+            if eq != qn {
+                match self.tpl.template_funcs.get(eq) {
+                    Some(lst) => {
+                        var i = 0
+                        while i < lst.len() {
+                            if !seen.contains(lst[i]) {
+                                seen.insert(lst[i])
+                                raw.push(lst[i])
+                            }
+                            i += 1
+                        }
+                    }
+                    None => {}
+                }
+            }
+            ei += 1
+        }
+        if raw.len() == 0 { [] } else { self.filter_qualified_tpl_cands(raw) }
+    }
+
+    /// Returns true iff every type argument in `arg_sema_tys` is a non-record leaf scalar/enum/ptr
+    /// (e.g. `const std::byte` in `span<const byte, dynamic_extent>`), preventing recursive
+    /// expression-template explosion (such as `<valarray>::__val_expr`) during method registration.
+    pub pure fn tpl_args_all_non_record(self, arg_is_ty List[Bool], arg_sema_tys List[Int]) Bool {
+        var n = arg_is_ty.len()
+        if arg_sema_tys.len() < n { n = arg_sema_tys.len() }
+        var i = 0
+        while i < n {
+            if arg_is_ty[i] {
+                let tk = self.type_of(self.strip_ref(arg_sema_tys[i])).kind
+                if tk.match(SemaTypeKind.Struct | SemaTypeKind.Union) { return false }
+            }
+            i += 1
+        }
+        true
+    }
+
+    /// Resolves the owner record of an out-of-line member definition, instantiating explicit
+    /// class-template specializations (`char_traits<char16_t>::compare`) so inherited static
+    /// methods and member typedefs resolve cleanly.
+    pub pure fn resolve_func_owner_record(inout self, d front.DeclNode, inout eff_scopes List[Text]) Int {
+        if d.spec_targs.len() > 0 && self.tpl.template_records.contains_key(d.owner_record) {
+            let ts_ty = self.instantiate_template_spec_type(d.owner_record, d.spec_targs, d.file, d.line, d.col)
+            let rid = self.type_of(ts_ty).rec_id
+            if rid >= 0 && rid < self.syms.records.len() {
+                let n = eff_scopes.len()
+                if n > 0 && eff_scopes[n - 1] == d.owner_record {
+                    var ns List[Text] = []
+                    var i = 0
+                    while i + 1 < n {
+                        ns.push(eff_scopes[i])
+                        i += 1
+                    }
+                    ns.push(self.syms.records[rid].name)
+                    eff_scopes = ns
+                }
+                return rid
+            }
+        }
+        self.ensure_scoped_record_slot(self.owner_ns_scopes(d.scopes, d.owner_record), d.owner_record, false)
+    }
+
+    /// Records IEEE-754 `f64` bits for floating-point variable templates (`std::numbers::pi_v<double>`).
+    pub pure fn record_var_tpl_float_if_lit(inout self, cache_k Text, sub_e Int) {
+        self.state.last_var_tpl_f64_bits = None
+        if sub_e < 0 || sub_e >= self.unit.exprs.len() { return }
+        let se = self.unit.exprs[sub_e]
+        if se.kind == front.ExprKind.FloatLit {
+            let bits = if se.is_f32 {
+                match Float.parse(se.text_val) {
+                    Ok(v) => v.to_bits()
+                    Err(_) => se.float_bits
+                }
+            } else {
+                se.float_bits
+            }
+            self.tpl.var_tpl_f64_cache.set(cache_k, bits)
+            self.state.last_var_tpl_f64_bits = Some(bits)
+        }
+    }
+}

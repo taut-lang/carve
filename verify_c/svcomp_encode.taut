@@ -1,0 +1,699 @@
+// verify_c/svcomp_encode.taut — SV-COMP 2027 C Intrinsics, Pure-C Memory/Pointer Tracking & Sound Inductive Loops
+//
+// Extends `verify_c` cleanly (`<= 1,450 LOC`) with:
+//   1. SV-COMP C verification primitives:
+//        - `reach_error()` / `__VERIFIER_error()` / `__assert_fail(...)` -> `reach_error` obligation
+//        - `__VERIFIER_assume(c)` / `assume_abort_if_not(c)` -> path-guarded assumption on `pre_cond`
+//        - `__VERIFIER_assert(c)` -> `reach_error` obligation on `!c`
+//        - `__VERIFIER_nondet_{int,uint,char,uchar,schar,short,ushort,long,ulong,bool,_Bool,size_t}()`
+//          -> fresh symbolic bitvector recorded for concrete witness extraction
+//   2. Pure-C pointer & bounded heap safety (without requiring C++26 `pre(...)`):
+//        - Bounded constant-size `malloc(bytes)` / `calloc(n, sz)` + `free(p)` with symbolic nullability,
+//          exact capacity bounds, use-after-free (`ub_use_after_free`), and double/invalid free (`ub_valid_free`)
+//        - Coherent local array-to-pointer decay (`int a[N]; int *p = a;`), `&a[k]`, `(T*)0`, and
+//          conditional pointer expressions `c ? a : 0` (distinct non-null bases still fail closed!)
+//   3. Sound Hoare-logic inductive loop invariants (`__VERIFIER_loop_invariant(inv)`):
+//        - Checks base case (`inv` at entry), havoc step UB-freedom, AND inductive preservation (`inv && cond => inv'`)
+//        - Discharges loop via `spec.svcomp_loop_inv_verdict(base_ok, step_ub_ok, step_preserves_ok)`
+//        - NEVER emits a spurious `FALSE` from a havoc state; any failed inductive obligation falls back to
+//          concrete bounded unrolling -> fail-closed `UNKNOWN` (or real concrete counterexample)!
+
+import std.collections
+import front
+import sema
+
+/// Sound inductive loop verification package evaluated by Z3 in `runner.taut`.
+/// If ALL checks are UNSAT (`spec.svcomp_loop_inv_verdict(1, 1, 1) == 1`), the loop is proved for ALL iterations;
+/// otherwise the verifier falls back cleanly (zero unsound accepts and zero spurious refutations!).
+pub record InductiveLoopCheck {
+    pub file          Text
+    pub line          Int
+    pub col           Int
+    pub base_cond     Text // SAT => invariant fails at loop entry
+    pub step_ub_conds List[Text] // SAT => UB or reach_error may occur in inductive step
+    pub step_inv_cond Text // SAT => invariant not preserved by loop body
+}
+
+pure fn clone_bool_map(m collections.Map[Text, Text]) collections.Map[Text, Text] {
+    var out = collections.Map[Text, Text].new()
+    let ks = m.keys()
+    var i = 0
+    while i < ks.len() {
+        let k = ks[i]
+        match m.get(k) {
+            Some(v) => { out.set(k, v) }
+            None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+pure fn nondet_call_spec(name Text, long_bits Int) Option[(BitWidth, Bool)] {
+    match name {
+        "__VERIFIER_nondet_int" | "nondet_int" => Some((BW_32, true))
+        "__VERIFIER_nondet_uint" | "nondet_uint" => Some((BW_32, false))
+        "__VERIFIER_nondet_char" | "__VERIFIER_nondet_schar" => Some((BW_8, true))
+        "__VERIFIER_nondet_uchar" => Some((BW_8, false))
+        "__VERIFIER_nondet_short" => Some((BW_16, true))
+        "__VERIFIER_nondet_ushort" => Some((BW_16, false))
+        "__VERIFIER_nondet_long" => Some((BitWidth.from(long_bits), true))
+        "__VERIFIER_nondet_ulong" | "__VERIFIER_nondet_size_t" => Some((BitWidth.from(long_bits), false))
+        "__VERIFIER_nondet_longlong" => Some((BW_64, true))
+        "__VERIFIER_nondet_ulonglong" => Some((BW_64, false))
+        "__VERIFIER_nondet_bool" | "__VERIFIER_nondet__Bool" => Some((BW_32, false))
+        _ => None
+    }
+}
+
+impl EncCtx {
+    /// Handles SV-COMP C intrinsic calls (`reach_error`, `__VERIFIER_*`, `free`) inside `ExprKind.Call`.
+    /// Returns `Some(bv)` if handled, `None` for ordinary/unsupported calls.
+    pub pure fn try_encode_svcomp_call(
+        inout self,
+        u front.AstUnit,
+        e front.ExprNode,
+        path_cond Text,
+        is_contract Bool
+    ) Option[BvVal] {
+        if e.a < 0 || e.a >= u.exprs.len() { return None }
+        let ce = u.exprs[e.a]
+        if ce.kind != front.ExprKind.Ident { return None }
+        let cname = ce.text_val
+
+        // 1. `reach_error()` / `__VERIFIER_error()` / `__assert_fail(...)`
+        if cname.match("reach_error" | "__VERIFIER_error" | "__assert_fail") {
+            if !is_contract {
+                self.add_ub(
+                    "reach_error",
+                    cname,
+                    path_cond,
+                    "true",
+                    e.file,
+                    e.line,
+                    e.col,
+                    f"SV-COMP error location `{cname}()` is reachable"
+                )
+            }
+            return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+        }
+
+        // 2. `__VERIFIER_assume(cond)` / `assume_abort_if_not(cond)`
+        if cname.match("__VERIFIER_assume" | "assume_abort_if_not") && e.args.len() == 1 {
+            let av = self.encode_expr_u(u, e.args[0], path_cond, true)
+            let ab = self.fresh_bool("vasm", av.to_bool())
+            let active = and_cond(path_cond, self.not_exited_cond())
+            self.pre_cond = and_cond(self.pre_cond, f"(=> {active} {ab})")
+            return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+        }
+
+        // 3. `__VERIFIER_assert(cond)`
+        if cname == "__VERIFIER_assert" && e.args.len() == 1 {
+            let cv = self.encode_expr_u(u, e.args[0], path_cond, false)
+            let cb = self.fresh_bool("vchk", cv.to_bool())
+            if !is_contract {
+                self.add_ub(
+                    "reach_error",
+                    "__VERIFIER_assert",
+                    path_cond,
+                    f"(not {cb})",
+                    e.file,
+                    e.line,
+                    e.col,
+                    "SV-COMP `__VERIFIER_assert` condition violated"
+                )
+            }
+            return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+        }
+
+        // 4. `__VERIFIER_loop_invariant(inv)` — consumed by `try_encode_inductive_loop`; no-op in unrolled fallback
+        if cname == "__VERIFIER_loop_invariant" && e.args.len() == 1 {
+            return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+        }
+
+        // 5. `__VERIFIER_nondet_*()`
+        match nondet_call_spec(cname, self.cu.opts.target.long_size * 8) {
+            Some((w, is_s)) => {
+                let idx = self.nondet_names.len()
+                let sym = f"nd_{idx}"
+                self.decls.push(f"(declare-const {sym} (_ BitVec {w.raw()}))")
+                if cname.match("__VERIFIER_nondet_bool" | "__VERIFIER_nondet__Bool") {
+                    self.pre_cond = and_cond(self.pre_cond, f"(or (= {sym} (_ bv0 32)) (= {sym} (_ bv1 32)))")
+                }
+                self.nondet_names.push(sym)
+                self.nondet_widths.push(w)
+                self.nondet_signed.push(is_s)
+                return Some(BvVal { term = sym, width = w, is_signed = is_s })
+            }
+            None => {}
+        }
+
+        // 6. `free(ptr)` for bounded heap allocations
+        if cname == "free" && e.args.len() == 1 {
+            match self.try_encode_ptr_expr(u, e.args[0], path_cond, false) {
+                Some(ps) => {
+                    if ps.base_name.is_empty() && ps.nonnull == "false" {
+                        // `free(NULL)` is a well-defined no-op in ISO C!
+                        return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+                    }
+                    match self.freed_mems.get(ps.base_name) {
+                        Some(old_freed) => {
+                            if !is_contract {
+                                // Check double-free AND freeing a non-base offset!
+                                self.add_ub(
+                                    "ub_valid_free",
+                                    "free",
+                                    path_cond,
+                                    f"(and {ps.nonnull} {old_freed})",
+                                    e.file,
+                                    e.line,
+                                    e.col,
+                                    f"pre-optimization double-free on heap allocation `{ps.base_name}`"
+                                )
+                                self.add_ub(
+                                    "ub_valid_free",
+                                    "free",
+                                    path_cond,
+                                    f"(and {ps.nonnull} (not (= {ps.off} (_ bv0 64))))",
+                                    e.file,
+                                    e.line,
+                                    e.col,
+                                    f"pre-optimization `free()` on non-base pointer offset of `{ps.base_name}`"
+                                )
+                            }
+                            let live_free = and_cond(self.not_exited_cond(), ps.nonnull)
+                            let next_f = self.fresh_bool("frd", or_cond(old_freed, live_free))
+                            self.freed_mems.set(ps.base_name, next_f)
+                            return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+                        }
+                        None => {
+                            // Attempting to free a stack array or parameter pointer!
+                            if !is_contract {
+                                self.add_ub(
+                                    "ub_valid_free",
+                                    "free",
+                                    path_cond,
+                                    ps.nonnull,
+                                    e.file,
+                                    e.line,
+                                    e.col,
+                                    f"pre-optimization `free()` on non-heap pointer `{ps.base_name}`"
+                                )
+                            }
+                            return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+                        }
+                    }
+                }
+                None => {
+                    self.fail("unsupported `free()` on untracked pointer")
+                    return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+                }
+            }
+        }
+        None
+    }
+
+    /// Promotes a 1D local fixed-size array `aname` into a coherent `QF_ABV` backed pointer slice
+    /// so pointer decay `int *p = a;` and direct indexing `a[i]` read/write the exact same memory!
+    pub pure fn promote_local_array_to_slice(inout self, aname Text) Option[BvPtrSlice] {
+        match self.ptr_envs.get(f"__arr_base_{aname}") {
+            Some(existing) => { return Some(existing) }
+            None => {}
+        }
+        let arr = match self.arr_envs.get(aname) {
+            Some(a) if a.dims.len() == 1 => a
+            _ => { return None }
+        }
+        self.use_abv = true
+        let base = f"arr_{aname}"
+        let sc = self.sym_counter.raw()
+        self.sym_counter = SmtSymIdx.from(sc + 1)
+        var mem = f"am_{aname}_{sc}"
+        self.decls.push(f"(declare-const {mem} (Array (_ BitVec 64) (_ BitVec {arr.elem_width.raw()})))")
+        var i = 0
+        while i < arr.arr_len {
+            let nsc = self.sym_counter.raw()
+            self.sym_counter = SmtSymIdx.from(nsc + 1)
+            let nxt = f"ams_{aname}_{nsc}"
+            self.decls.push(
+                f"(define-fun {nxt} () (Array (_ BitVec 64) (_ BitVec {arr.elem_width.raw()})) (store {mem} {bv_const(i, BW_64)} {arr.elems[i]}))"
+            )
+            mem = nxt
+            i += 1
+        }
+        self.ptr_mems.set(base, mem)
+        let ps = BvPtrSlice {
+            base_name = base,
+            elem_width = arr.elem_width,
+            elem_signed = arr.elem_signed,
+            nonnull = "true",
+            off = bv_const(0, BW_64),
+            len_term = bv_const(arr.arr_len, BW_64),
+        }
+        self.ptr_envs.set(f"__arr_base_{aname}", ps)
+        self.arr_ptr_alias.set(aname, base)
+        Some(ps)
+    }
+
+    /// Encodes bounded constant-size `malloc(const_bytes)` / `calloc(n, sz)` returning a typed `BvPtrSlice`
+    /// with symbolic nullability (`malloc` may return NULL!) and heap `freed` tracking.
+    pub pure fn try_encode_heap_alloc_ptr(
+        inout self,
+        u front.AstUnit,
+        eid Int,
+        elem_w BitWidth,
+        elem_s Bool
+    ) Option[BvPtrSlice] {
+        if eid < 0 || eid >= u.exprs.len() { return None }
+        var cur = eid
+        while cur >= 0 && cur < u.exprs.len() && u.exprs[cur].kind == front.ExprKind.Cast {
+            cur = u.exprs[cur].a
+        }
+        if cur < 0 || cur >= u.exprs.len() { return None }
+        let e = u.exprs[cur]
+        if e.kind != front.ExprKind.Call || e.a < 0 || e.a >= u.exprs.len() { return None }
+        let ce = u.exprs[e.a]
+        if ce.kind != front.ExprKind.Ident { return None }
+        let elem_bytes = elem_w.raw() / 8
+        if elem_bytes <= 0 { return None }
+        let empty_c = collections.Map[Text, Int].new()
+        var count = -1
+        var is_calloc = false
+        if ce.text_val == "malloc" && e.args.len() == 1 {
+            match self.cu.eval_const_int(e.args[0], empty_c) {
+                Some(total_bytes) if total_bytes > 0 && (total_bytes % elem_bytes) == 0 => {
+                    count = total_bytes / elem_bytes
+                }
+                _ => { return None }
+            }
+        } else if ce.text_val == "calloc" && e.args.len() == 2 {
+            match (self.cu.eval_const_int(e.args[0], empty_c), self.cu.eval_const_int(e.args[1], empty_c)) {
+                (Some(cn), Some(csz)) if cn > 0 && csz > 0 && ((cn * csz) % elem_bytes) == 0 => {
+                    count = (cn * csz) / elem_bytes
+                    is_calloc = true
+                }
+                _ => { return None }
+            }
+        } else {
+            return None
+        }
+        if count < 1 || count > MAX_VERIFY_ARRAY_LEN { return None }
+
+        self.use_abv = true
+        let sc = self.sym_counter.raw()
+        self.sym_counter = SmtSymIdx.from(sc + 1)
+        let base = f"heap_{sc}"
+        let nn_sym = f"h_nn_{sc}"
+        let mem_sym = f"h_mem_{sc}"
+        self.decls.push(f"(declare-const {nn_sym} Bool)")
+        if is_calloc {
+            self.decls.push(
+                f"(define-fun {mem_sym} () (Array (_ BitVec 64) (_ BitVec {elem_w.raw()})) ((as const (Array (_ BitVec 64) (_ BitVec {elem_w.raw()}))) {bv_const(0, elem_w)}))"
+            )
+        } else {
+            self.decls.push(f"(declare-const {mem_sym} (Array (_ BitVec 64) (_ BitVec {elem_w.raw()})))")
+        }
+        self.ptr_mems.set(base, mem_sym)
+        self.freed_mems.set(base, "false")
+        Some(BvPtrSlice {
+                base_name = base,
+                elem_width = elem_w,
+                elem_signed = elem_s,
+                nonnull = nn_sym,
+                off = bv_const(0, BW_64),
+                len_term = bv_const(count, BW_64),
+        })
+    }
+
+    /// Merges `freed_mems` across a conditional split `(cb ? then : else)`.
+    pub pure fn merge_freed_mems(
+        inout self,
+        cb Text,
+        base_f collections.Map[Text, Text],
+        then_f collections.Map[Text, Text],
+        else_f collections.Map[Text, Text]
+    ) {
+        var out = collections.Map[Text, Text].new()
+        let ks = base_f.keys()
+        var i = 0
+        while i < ks.len() {
+            let k = ks[i]
+            let bf = base_f.get(k) ?? "false"
+            let tf = then_f.get(k) ?? bf
+            let ef = else_f.get(k) ?? bf
+            if tf == ef {
+                out.set(k, tf)
+            } else {
+                out.set(k, self.fresh_bool(f"mfr_{k}", f"(ite {cb} {tf} {ef})"))
+            }
+            i += 1
+        }
+        self.freed_mems = out
+    }
+}
+
+/// Extracts all `__VERIFIER_loop_invariant(inv_expr)` arguments from the top level of a loop body block.
+pure fn extract_loop_invariants(u front.AstUnit, body_sid Int) List[Int] {
+    var invs List[Int] = []
+    if body_sid < 0 || body_sid >= u.stmts.len() { return invs }
+    let bs = u.stmts[body_sid]
+    if bs.kind != front.StmtKind.Block { return invs }
+    var i = 0
+    while i < bs.stmts.len() {
+        let sid = bs.stmts[i]
+        if sid >= 0 && sid < u.stmts.len() && u.stmts[sid].kind == front.StmtKind.Expr {
+            let eid = u.stmts[sid].expr_a
+            if eid >= 0 && eid < u.exprs.len() && u.exprs[eid].kind == front.ExprKind.Call {
+                let ce = u.exprs[eid]
+                if ce.a >= 0 && ce.a < u.exprs.len() && u.exprs[ce.a].kind == front.ExprKind.Ident
+                    && u.exprs[ce.a].text_val == "__VERIFIER_loop_invariant" && ce.args.len() == 1
+                {
+                    invs.push(ce.args[0])
+                }
+            }
+        }
+        i += 1
+    }
+    invs
+}
+
+/// Conservatively collects scalar variables assigned inside an expression/statement subtree.
+/// Sets `clean = false` if any array/pointer/struct write, break/continue/return, or heap op is seen,
+/// ensuring inductive loop encoding NEVER skips side effects (fails closed to bounded unrolling!).
+pure fn collect_expr_mod_scalars(
+    u front.AstUnit,
+    eid Int,
+    inout mods collections.Set[Text],
+    inout clean Bool
+) {
+    if !clean || eid < 0 || eid >= u.exprs.len() { return }
+    let e = u.exprs[eid]
+    if e.kind == front.ExprKind.Assign {
+        if e.a >= 0 && e.a < u.exprs.len() && u.exprs[e.a].kind == front.ExprKind.Ident {
+            mods.insert(u.exprs[e.a].text_val)
+        } else {
+            clean = false
+        }
+        collect_expr_mod_scalars(u, e.b, mods, clean)
+        return
+    }
+    if e.kind == front.ExprKind.Unary && e.op.match("++pre" | "--pre" | "++post" | "--post") {
+        if e.a >= 0 && e.a < u.exprs.len() && u.exprs[e.a].kind == front.ExprKind.Ident {
+            mods.insert(u.exprs[e.a].text_val)
+        } else {
+            clean = false
+        }
+        return
+    }
+    if e.kind == front.ExprKind.Call {
+        if e.a >= 0 && e.a < u.exprs.len() && u.exprs[e.a].kind == front.ExprKind.Ident {
+            let nm = u.exprs[e.a].text_val
+            if nm.match("malloc" | "calloc" | "free") { clean = false }
+        }
+        var ai = 0
+        while ai < e.args.len() {
+            collect_expr_mod_scalars(u, e.args[ai], mods, clean)
+            ai += 1
+        }
+        return
+    }
+    collect_expr_mod_scalars(u, e.a, mods, clean)
+    collect_expr_mod_scalars(u, e.b, mods, clean)
+    collect_expr_mod_scalars(u, e.c, mods, clean)
+}
+
+pure fn collect_stmt_mod_scalars(
+    u front.AstUnit,
+    sid Int,
+    inout mods collections.Set[Text],
+    inout clean Bool
+) {
+    if !clean || sid < 0 || sid >= u.stmts.len() { return }
+    let s = u.stmts[sid]
+    match s.kind {
+        front.StmtKind.Empty | front.StmtKind.StaticAssert => {}
+        front.StmtKind.Expr | front.StmtKind.Assume | front.StmtKind.ContractAssert => {
+            collect_expr_mod_scalars(u, s.expr_a, mods, clean)
+        }
+        front.StmtKind.Block => {
+            var i = 0
+            while i < s.stmts.len() {
+                collect_stmt_mod_scalars(u, s.stmts[i], mods, clean)
+                i += 1
+            }
+        }
+        front.StmtKind.VarDecl => {
+            var di = 0
+            while di < s.decls.len() {
+                collect_expr_mod_scalars(u, s.decls[di].init_expr, mods, clean)
+                di += 1
+            }
+        }
+        front.StmtKind.If => {
+            collect_expr_mod_scalars(u, s.expr_a, mods, clean)
+            collect_stmt_mod_scalars(u, s.stmt_a, mods, clean)
+            collect_stmt_mod_scalars(u, s.stmt_b, mods, clean)
+        }
+        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.Switch
+            | front.StmtKind.Case | front.StmtKind.Default | front.StmtKind.Break | front.StmtKind.Continue
+            | front.StmtKind.Return | front.StmtKind.Goto | front.StmtKind.Label | front.StmtKind.TryCatch
+            | front.StmtKind.IndirectGoto | front.StmtKind.RangeFor | front.StmtKind.StructBind
+            | front.StmtKind.IfConstexpr | front.StmtKind.UsingDir | front.StmtKind.UsingEnum
+            | front.StmtKind.CoReturn | front.StmtKind.IfConsteval | front.StmtKind.TemplateFor => {
+            clean = false
+        }
+    }
+}
+
+impl EncCtx {
+    pure fn eval_conj_invs(inout self, u front.AstUnit, inv_eids List[Int], path_cond Text) Text {
+        var conj = "true"
+        var i = 0
+        while i < inv_eids.len() && self.supported {
+            let iv = self.encode_expr_u(u, inv_eids[i], path_cond, true)
+            let ib = self.fresh_bool("linv", iv.to_bool())
+            conj = and_cond(conj, ib)
+            i += 1
+        }
+        conj
+    }
+
+    /// Attempts sound Hoare-logic inductive verification for a `for`/`while` loop carrying
+    /// `__VERIFIER_loop_invariant(...)`. Returns `true` iff inductive check was encoded cleanly.
+    /// NOTE: `runner.taut` verifies `base`, `step_ub`, and `step_inv` via `spec.svcomp_loop_inv_verdict`;
+    /// if ANY inductive check fails, `runner.taut` re-runs the function with `allow_inductive_loops = false`
+    /// (pure bounded unrolling!) so there are ZERO unsound accepts AND ZERO spurious refutations!
+    pub pure fn try_encode_inductive_loop(
+        inout self,
+        is_for Bool,
+        s front.StmtNode,
+        path_cond Text
+    ) Bool {
+        if !self.allow_inductive_loops { return false }
+        let u = self.cu.unit
+        let body_stmt = if is_for { s.stmt_b } else { s.stmt_a }
+        let cond_expr = if is_for { s.expr_b } else { s.expr_a }
+        let step_expr = if is_for { s.expr_c } else { -1 }
+        let invs = extract_loop_invariants(u, body_stmt)
+        if invs.len() == 0 { return false }
+
+        var mod_set = collections.Set[Text].new()
+        var clean = true
+        collect_stmt_mod_scalars(u, body_stmt, mod_set, clean)
+        collect_expr_mod_scalars(u, step_expr, mod_set, clean)
+        if !clean { return false }
+
+        // Save pre-init outer keys to prune `for`-init locals after loop exit
+        let outer_env_keys = self.env.keys()
+        if is_for {
+            if s.stmt_a >= 0 { self.encode_stmt(s.stmt_a, path_cond) }
+            if s.expr_a >= 0 { discard self.encode_expr_u(u, s.expr_a, path_cond, false) }
+        }
+        if !self.supported { return true }
+
+        // Filter `mod_set` to variables currently in `self.env`
+        var mod_vars List[Text] = []
+        let all_mods = mod_set.items()
+        var mi = 0
+        while mi < all_mods.len() {
+            if self.env.contains_key(all_mods[mi]) {
+                mod_vars.push(all_mods[mi])
+            }
+            mi += 1
+        }
+
+        // 1. Base case: `active => inv(entry_state)` (fail if `active && !inv` is SAT)
+        let active_entry = and_cond(path_cond, self.not_exited_cond())
+        let base_inv = self.eval_conj_invs(u, invs, active_entry)
+        let base_fail = and_cond(active_entry, f"(not {base_inv})")
+
+        // 2. Inductive step: havoc modified scalars -> assume `inv && cond` -> run body + step
+        let saved_env = clone_env(self.env)
+        let ub_mark = self.ub_obligations.len()
+        var i = 0
+        while i < mod_vars.len() {
+            let vn = mod_vars[i]
+            let ov = self.env.get(vn).unwrap_or(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+            let sc = self.sym_counter.raw()
+            self.sym_counter = SmtSymIdx.from(sc + 1)
+            let hnm = f"ihav_{vn}_{sc}"
+            self.decls.push(f"(declare-const {hnm} (_ BitVec {ov.width.raw()}))")
+            self.env.set(vn, BvVal { term = hnm, width = ov.width, is_signed = ov.is_signed })
+            i += 1
+        }
+        let step_inv_pre = self.eval_conj_invs(u, invs, active_entry)
+        let step_cond = if cond_expr >= 0 {
+            let cv = self.encode_expr_u(u, cond_expr, and_cond(active_entry, step_inv_pre), false)
+            self.fresh_bool("icnd", cv.to_bool())
+        } else {
+            "true"
+        }
+        let step_path = and_cond(active_entry, and_cond(step_inv_pre, step_cond))
+        self.encode_stmt(body_stmt, step_path)
+        if step_expr >= 0 && self.supported {
+            discard self.encode_expr_u(u, step_expr, step_path, false)
+        }
+        if !self.supported { return true }
+        let step_inv_post = self.eval_conj_invs(u, invs, step_path)
+        let step_inv_fail = and_cond(step_path, f"(not {step_inv_post})")
+
+        // Harvest UB / reach_error obligations emitted inside the inductive step into `InductiveLoopCheck`
+        // (never leaving havoc-dependent obligations in `ub_obligations` so spurious FALSE is impossible!)
+        var step_ubs List[Text] = []
+        var ui = ub_mark
+        while ui < self.ub_obligations.len() {
+            let ob = self.ub_obligations[ui]
+            step_ubs.push(and_cond(ob.path_cond, ob.ub_cond))
+            ui += 1
+        }
+        var kept_ubs List[UbObligation] = []
+        ui = 0
+        while ui < ub_mark {
+            kept_ubs.push(self.ub_obligations[ui])
+            ui += 1
+        }
+        self.ub_obligations = kept_ubs
+        self.inductive_loops.push(InductiveLoopCheck {
+                file = s.file,
+                line = s.line,
+                col = s.col,
+                base_cond = base_fail,
+                step_ub_conds = step_ubs,
+                step_inv_cond = step_inv_fail,
+        })
+
+        // 3. Post-loop state: fresh havoc scalars satisfying `active => (inv && !cond)`!
+        self.env = saved_env
+        i = 0
+        while i < mod_vars.len() {
+            let vn = mod_vars[i]
+            let ov = self.env.get(vn).unwrap_or(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+            let sc = self.sym_counter.raw()
+            self.sym_counter = SmtSymIdx.from(sc + 1)
+            let pnm = f"ipost_{vn}_{sc}"
+            self.decls.push(f"(declare-const {pnm} (_ BitVec {ov.width.raw()}))")
+            self.env.set(vn, BvVal { term = pnm, width = ov.width, is_signed = ov.is_signed })
+            i += 1
+        }
+        let post_inv = self.eval_conj_invs(u, invs, active_entry)
+        let post_cond = if cond_expr >= 0 {
+            let cv = self.encode_expr_u(u, cond_expr, active_entry, true)
+            self.fresh_bool("ipcd", cv.to_bool())
+        } else {
+            "true"
+        }
+        let exit_fact = and_cond(post_inv, f"(not {post_cond})")
+        self.pre_cond = and_cond(self.pre_cond, f"(=> {active_entry} {exit_fact})")
+
+        // Prune `for`-init local variables out of outer env
+        if is_for && s.stmt_a >= 0 {
+            var pruned_env = collections.Map[Text, BvVal].new()
+            var ok_i = 0
+            while ok_i < outer_env_keys.len() {
+                let k = outer_env_keys[ok_i]
+                match self.env.get(k) {
+                    Some(v) => { pruned_env.set(k, v) }
+                    None => {}
+                }
+                ok_i += 1
+            }
+            self.env = pruned_env
+        }
+        true
+    }
+
+    pure fn encode_cxx26_pre_contracts(inout self, contracts List[front.ContractSpec]) {
+        if !self.supported || contracts.len() == 0 { return }
+        let u = self.cu.unit
+        var ci = 0
+        while ci < contracts.len() && self.supported {
+            let cs = contracts[ci]
+            if !cs.is_post && cs.cond_expr >= 0 {
+                let pv = self.encode_expr_u(u, cs.cond_expr, "true", true)
+                let pb = self.fresh_bool("pre", pv.to_bool())
+                self.pre_cond = and_cond(self.pre_cond, pb)
+            }
+            ci += 1
+        }
+    }
+
+    pure fn encode_cxx26_post_contracts(inout self, contracts List[front.ContractSpec], r_w BitWidth, r_s Bool) {
+        if !self.supported || contracts.len() == 0 { return }
+        let u = self.cu.unit
+        var ci = 0
+        while ci < contracts.len() && self.supported {
+            let cs = contracts[ci]
+            if cs.is_post && cs.cond_expr >= 0 {
+                let saved_env = clone_env(self.env)
+                if !cs.result_name.is_empty() {
+                    self.env.set(cs.result_name, BvVal { term = "p_result", width = r_w, is_signed = r_s })
+                }
+                let qv = self.encode_expr_u(u, cs.cond_expr, "true", true)
+                let qb = self.fresh_bool("post", qv.to_bool())
+                self.env = saved_env
+                self.post_obligations.push(UbObligation {
+                        kind = "contract_violation",
+                        op = "post",
+                        path_cond = "true",
+                        ub_cond = f"(not {qb})",
+                        file = cs.file,
+                        line = cs.line,
+                        col = cs.col,
+                        desc = "C++26 `post(...)` contract violation",
+                })
+            }
+            ci += 1
+        }
+    }
+}
+
+/// Encodes a user `--contract "<c-expr>"` over `(params..., result)` into a `QF_BV` Bool predicate + helper decls!
+pub pure fn encode_contract_expr(
+    cu sema.CheckedUnit,
+    ef EncodedFn,
+    contract_src Text
+) Result[(List[Text], Text), Text] {
+    let (c_unit, root_eid, c_diags) = front.parse_standalone_expr(contract_src, cu.opts)
+    if c_diags.has_errors() {
+        return Err(f"failed to parse --contract `{contract_src}`:\n{c_diags.format_all()}")
+    }
+    var ec = EncCtx.new(cu, true, SmtSymIdx.from(9000), "p_result", ef.ret_width, ef.ret_signed)
+    var pi = 0
+    while pi < ef.param_names.len() {
+        ec.env.set(
+            ef.param_names[pi],
+            BvVal {
+                term = ef.param_smt_names[pi],
+                width = ef.param_widths[pi],
+                is_signed = ef.param_signed[pi],
+            },
+        )
+        pi += 1
+    }
+    ec.env.set("result", BvVal { term = "p_result", width = ef.ret_width, is_signed = ef.ret_signed })
+    let v = ec.encode_expr_u(c_unit, root_eid, "true", true)
+    if !ec.supported {
+        return Err(f"unsupported contract expression: {ec.unsupported_why}")
+    }
+    Ok((ec.decls, v.to_bool()))
+}

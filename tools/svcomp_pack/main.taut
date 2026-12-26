@@ -1,0 +1,406 @@
+// tools/svcomp_pack/main.taut — 100% Pure-Taut SV-COMP 2027 `fm-tools` Verifier Archive Packager & Self-Test
+//
+// Produces a deterministic, SHA-256-sealed SV-COMP 2027 `fm-tools` archive directory containing:
+//   - `fm-tools/carve.yml` (`fmtools_format_version: "2.0"`, tracks `NoOverflows`, `ReachSafety-BitVectors`,
+//     `MemSafety-MemDeref`, Witness Format 2.0 metadata)
+//   - `properties/{unreach-call,no-overflow,valid-deref}.prp` (official SV-COMP LTL property specs)
+//   - `bin/carve` (copied standalone binary when present)
+//   - `README.txt` & `SHA256SUMS` (100% Pure Taut SHA-256 manifest, ZERO `.py` scripts!)
+//
+// `--self-test` verifies archive integrity AND runs `carve --verify-c --svcomp` across both
+// positive `TRUE` proofs and negative `FALSE(unreach-call)` / `FALSE(no-overflow)` / `FALSE(valid-deref)` /
+// fail-closed `UNKNOWN` C verification tasks with Witness 2.0 YAML validation (0 unsound accepts!).
+
+import std.crypto
+import std.os.args
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+
+const SVCOMP_TOOL_VERSION Text = "0.1.0-svcomp27"
+
+pure fn render_fm_tools_yaml() Text {
+    let tb = text.TextBuilder.new()
+    tb.push("# SV-COMP 2027 Official fm-tools Verifier Metadata (Carve)\n")
+    tb.push("name: Carve\n")
+    tb.push("input_languages:\n")
+    tb.push("  - C\n")
+    tb.push("project_url: https://github.com/taut-lang/carve\n")
+    tb.push("repository_url: https://github.com/taut-lang/carve\n")
+    tb.push("spdx_license_identifier: Apache-2.0\n")
+    tb.push("benchexec_toolinfo_module: carve.py\n")
+    tb.push("fmtools_format_version: \"2.0\"\n")
+    tb.push("fmtools_entry_maintainers:\n")
+    tb.push("  - cpunion\n")
+    tb.push("maintainers:\n")
+    tb.push("  - name: Taut Language Project\n")
+    tb.push("    institution: taut-lang\n")
+    tb.push("    country: Global\n")
+    tb.push("versions:\n")
+    tb.push(f"  - version: \"{SVCOMP_TOOL_VERSION}\"\n")
+    tb.push("    doi: pending-zenodo-archive\n")
+    tb.push("    benchexec_toolinfo_options:\n")
+    tb.push("      - \"--verify-c\"\n")
+    tb.push("      - \"--svcomp\"\n")
+    tb.push("      - \"-std=c17\"\n")
+    tb.push("      - \"--verify-timeout\"\n")
+    tb.push("      - \"15000\"\n")
+    tb.push("      - \"--verify-rlimit\"\n")
+    tb.push("      - \"2000000\"\n")
+    tb.push("    required_ubuntu_packages:\n")
+    tb.push("      - z3\n")
+    tb.push("competition_participations:\n")
+    tb.push("  - competition: SV-COMP 2027\n")
+    tb.push("    track: Verification\n")
+    tb.push("    label:\n")
+    tb.push("      - NoOverflows\n")
+    tb.push("      - ReachSafety-BitVectors\n")
+    tb.push("      - MemSafety-MemDeref\n")
+    tb.push(f"    tool_version: \"{SVCOMP_TOOL_VERSION}\"\n")
+    tb.push("techniques:\n")
+    tb.push("  - Bit-Precise Analysis\n")
+    tb.push("  - SMT-Based Bounded Model Checking\n")
+    tb.push("  - Inductive Loop Invariant Verification\n")
+    tb.push("  - Pre-Optimization AST Verification\n")
+    tb.push("frameworks_solvers:\n")
+    tb.push("  - Z3\n")
+    tb.push("  - Taut\n")
+    tb.push("  - Kova\n")
+    tb.push("witness_format: \"2.0\"\n")
+    tb.finish()
+}
+
+pure fn render_readme() Text {
+    let tb = text.TextBuilder.new()
+    tb.push(f"Carve SV-COMP 2027 Verification Archive ({SVCOMP_TOOL_VERSION})\n")
+    tb.push("================================================================\n\n")
+    tb.push("100% Pure-Taut + Kova formally verified C/C++ compiler with pre-optimization\n")
+    tb.push("bit-precise QF_BV / QF_ABV SMT verification (`carve --verify-c --svcomp`).\n\n")
+    tb.push("USAGE:\n")
+    tb.push("  ./bin/carve --verify-c --svcomp --svcomp-property properties/no-overflow.prp \\\n")
+    tb.push("              --svcomp-witness witness.yml task.c\n\n")
+    tb.push("VERDICTS (fail-closed, backed by Lean 4 + Taut @verify.checkfree spec kernel):\n")
+    tb.push("  TRUE                 - all obligations proved UNSAT across entire QF_BV/QF_ABV domain\n")
+    tb.push("  FALSE(unreach-call)  - concrete witness reaches reach_error() / __VERIFIER_error()\n")
+    tb.push("  FALSE(no-overflow)   - concrete witness triggers pre-optimization signed overflow / div0 / shift UB\n")
+    tb.push("  FALSE(valid-deref)   - concrete witness triggers null deref, OOB, use-after-free, or invalid free\n")
+    tb.push("  UNKNOWN              - fail-closed on unbounded loops without valid invariant, timeout, or unsupported construct\n")
+    tb.finish()
+}
+
+fn sha256_file_hex(path Text) Result[Text, Text] {
+    match fs.read_bytes(path) {
+        Ok(b) => Ok(crypto.crypto_sha256_bytes(b).to_hex())
+        Err(e) => Err(f"cannot read `{path}`: {e.message()}")
+    }
+}
+
+fn write_archive_file(path Text, content Text) Result[Unit, Text] {
+    match fs.write(path, content) {
+        Ok(_) => Ok(())
+        Err(e) => Err(f"cannot write `{path}`: {e.message()}")
+    }
+}
+
+fn build_svcomp_archive(out_dir Text, carve_bin Text) Result[Int, Text] {
+    discard fs.mkdir_all(f"{out_dir}/fm-tools")
+    discard fs.mkdir_all(f"{out_dir}/properties")
+    discard fs.mkdir_all(f"{out_dir}/bin")
+
+    let yaml_rel = "fm-tools/carve.yml"
+    let prp_reach = "properties/unreach-call.prp"
+    let prp_ovf = "properties/no-overflow.prp"
+    let prp_deref = "properties/valid-deref.prp"
+    let readme_rel = "README.txt"
+
+    write_archive_file(f"{out_dir}/{yaml_rel}", render_fm_tools_yaml())?
+    write_archive_file(
+        f"{out_dir}/{prp_reach}",
+        "CHECK( init(main()), LTL(G ! call(reach_error())) )\n"
+    )?
+    write_archive_file(
+        f"{out_dir}/{prp_ovf}",
+        "CHECK( init(main()), LTL(G ! overflow) )\n"
+    )?
+    write_archive_file(
+        f"{out_dir}/{prp_deref}",
+        "CHECK( init(main()), LTL(G valid-deref) )\n"
+    )?
+    write_archive_file(f"{out_dir}/{readme_rel}", render_readme())?
+
+    var manifest_files List[Text] = [yaml_rel, prp_reach, prp_ovf, prp_deref, readme_rel]
+    if !carve_bin.is_empty() && fs.is_file(carve_bin) {
+        let bin_dst = f"{out_dir}/bin/carve"
+        match fs.read_bytes(carve_bin) {
+            Ok(raw) => {
+                match fs.write_bytes(bin_dst, raw) {
+                    Ok(_) => { manifest_files.push("bin/carve") }
+                    Err(e) => { return Err(f"cannot copy `{carve_bin}` to `{bin_dst}`: {e.message()}") }
+                }
+            }
+            Err(e) => { return Err(f"cannot read `{carve_bin}`: {e.message()}") }
+        }
+    }
+
+    let sums = text.TextBuilder.new()
+    var i = 0
+    while i < manifest_files.len() {
+        let rel = manifest_files[i]
+        let h = sha256_file_hex(f"{out_dir}/{rel}")?
+        sums.push(f"{h}  {rel}\n")
+        i += 1
+    }
+    write_archive_file(f"{out_dir}/SHA256SUMS", sums.finish())?
+    Ok(manifest_files.len())
+}
+
+fn verify_sha256sums(out_dir Text) Result[Int, Text] {
+    let raw = match fs.read(f"{out_dir}/SHA256SUMS") {
+        Ok(s) => s
+        Err(e) => { return Err(f"missing SHA256SUMS: {e.message()}") }
+    }
+    let lines = raw.split("\n")
+    var checked = 0
+    for _, line in lines {
+        let tr = line.trim()
+        if tr.is_empty() { continue }
+        if tr.len() < 67 || tr[64..66] != "  " {
+            return Err(f"malformed SHA256SUMS line: `{tr}`")
+        }
+        let exp_h = tr[0..64]
+        let rel = tr[66..tr.len()]
+        let live_h = sha256_file_hex(f"{out_dir}/{rel}")?
+        if live_h != exp_h {
+            return Err(f"SHA256 mismatch on `{rel}`: expected {exp_h}, got {live_h}")
+        }
+        checked += 1
+    }
+    if checked < 5 {
+        return Err(f"incomplete archive manifest ({checked} entries)")
+    }
+    Ok(checked)
+}
+
+record SvcompCase {
+    name           Text
+    src            Text
+    fn_name        Text
+    prp            Text
+    expect_verdict Text
+    expect_exit0   Bool
+    expect_wit_sub Text
+}
+
+fn run_svcomp_self_test(out_dir Text, carve_bin Text) Int {
+    let nfiles = match build_svcomp_archive(out_dir, carve_bin) {
+        Ok(n) => n
+        Err(msg) => {
+            io.eprintln(f"SVCOMP PACK ERROR: {msg}")
+            return 1
+        }
+    }
+    let nchecked = match verify_sha256sums(out_dir) {
+        Ok(n) => n
+        Err(msg) => {
+            io.eprintln(f"SVCOMP SHA256 VERIFY ERROR: {msg}")
+            return 1
+        }
+    }
+    let yml = fs.read(f"{out_dir}/fm-tools/carve.yml").unwrap_or("")
+    if !yml.contains("fmtools_format_version: \"2.0\"")
+        || !yml.contains("SV-COMP 2027")
+        || !yml.contains("MemSafety-MemDeref")
+        || !yml.contains("ReachSafety-BitVectors")
+        || !yml.contains("NoOverflows")
+    {
+        io.eprintln("SVCOMP SELF-TEST FAIL: fm-tools/carve.yml missing required SV-COMP 2027 fields")
+        return 1
+    }
+    io.println(f"SVCOMP ARCHIVE PASS: {nfiles} file(s) packaged & {nchecked}/{nfiles} SHA-256 verified in `{out_dir}`")
+
+    if carve_bin.is_empty() || !fs.is_file(carve_bin) {
+        io.eprintln(f"SVCOMP SELF-TEST FAIL: carve binary `{carve_bin}` not found")
+        return 1
+    }
+    let has_z3 = process.Process.spawn_capture("z3", ["--version"]).is_ok()
+    if !has_z3 {
+        io.println("SVCOMP SELF-TEST SKIP: z3 not installed on PATH (archive packaging verified)")
+        return 0
+    }
+
+    let cases List[SvcompCase] = [
+        SvcompCase {
+            name = "sv01_safe_inductive_and_mem",
+            src = "tests/verify_c/svcomp_task_safe_inductive.c",
+            fn_name = "",
+            prp = "all",
+            expect_verdict = "SVCOMP_VERDICT: TRUE",
+            expect_exit0 = true,
+            expect_wit_sub = "correctness_witness",
+        },
+        SvcompCase {
+            name = "sv02_bug_reach_error",
+            src = "tests/verify_c/svcomp_task_bug_reach.c",
+            fn_name = "",
+            prp = f"{out_dir}/properties/unreach-call.prp",
+            expect_verdict = "SVCOMP_VERDICT: FALSE(unreach-call)",
+            expect_exit0 = false,
+            expect_wit_sub = "violation_witness",
+        },
+        SvcompCase {
+            name = "sv03_bug_signed_overflow",
+            src = "tests/verify_c/svcomp_task_bug_overflow.c",
+            fn_name = "",
+            prp = f"{out_dir}/properties/no-overflow.prp",
+            expect_verdict = "SVCOMP_VERDICT: FALSE(no-overflow)",
+            expect_exit0 = false,
+            expect_wit_sub = "violation_witness",
+        },
+        SvcompCase {
+            name = "sv04_bug_heap_use_after_free",
+            src = "tests/verify_c/svcomp_task_bug_deref.c",
+            fn_name = "",
+            prp = f"{out_dir}/properties/valid-deref.prp",
+            expect_verdict = "SVCOMP_VERDICT: FALSE(valid-deref)",
+            expect_exit0 = false,
+            expect_wit_sub = "violation_witness",
+        },
+        SvcompCase {
+            name = "sv05_unknown_unbounded_fail_closed",
+            src = "tests/verify_c/svcomp_task_unknown_unbounded.c",
+            fn_name = "",
+            prp = "all",
+            expect_verdict = "SVCOMP_VERDICT: UNKNOWN",
+            expect_exit0 = false,
+            expect_wit_sub = "",
+        },
+        SvcompCase {
+            name = "sv06_bug_null_deref",
+            src = "tests/verify_c/svcomp_memsafety_negatives.c",
+            fn_name = "bug_null_deref",
+            prp = f"{out_dir}/properties/valid-deref.prp",
+            expect_verdict = "SVCOMP_VERDICT: FALSE(valid-deref)",
+            expect_exit0 = false,
+            expect_wit_sub = "violation_witness",
+        },
+        SvcompCase {
+            name = "sv07_bug_heap_oob",
+            src = "tests/verify_c/svcomp_memsafety_negatives.c",
+            fn_name = "bug_heap_oob",
+            prp = f"{out_dir}/properties/valid-deref.prp",
+            expect_verdict = "SVCOMP_VERDICT: FALSE(valid-deref)",
+            expect_exit0 = false,
+            expect_wit_sub = "violation_witness",
+        },
+        SvcompCase {
+            name = "sv08_bug_double_free",
+            src = "tests/verify_c/svcomp_memsafety_negatives.c",
+            fn_name = "bug_double_free",
+            prp = f"{out_dir}/properties/valid-deref.prp",
+            expect_verdict = "SVCOMP_VERDICT: FALSE(valid-deref)",
+            expect_exit0 = false,
+            expect_wit_sub = "violation_witness",
+        },
+        SvcompCase {
+            name = "sv09_weak_loop_inv_fail_closed",
+            src = "tests/verify_c/svcomp_memsafety_negatives.c",
+            fn_name = "bug_weak_loop_inv",
+            prp = "all",
+            expect_verdict = "SVCOMP_VERDICT: UNKNOWN",
+            expect_exit0 = false,
+            expect_wit_sub = "",
+        },
+        SvcompCase {
+            name = "sv10_inductive_loop_overflow_caught",
+            src = "tests/verify_c/svcomp_memsafety_negatives.c",
+            fn_name = "bug_inductive_loop_overflow",
+            prp = f"{out_dir}/properties/no-overflow.prp",
+            expect_verdict = "SVCOMP_VERDICT: FALSE(no-overflow)",
+            expect_exit0 = false,
+            expect_wit_sub = "violation_witness",
+        },
+    ]
+
+    var passed = 0
+    var failed = 0
+    var ci = 0
+    while ci < cases.len() {
+        let c = cases[ci]
+        let wit_path = f"{out_dir}/witness_{c.name}.yml"
+        discard fs.remove_file(wit_path)
+        var cargs List[Text] = [
+            "--verify-c",
+            "--svcomp",
+            "-std=c17",
+            "--svcomp-property",
+            c.prp,
+            "--svcomp-witness",
+            wit_path,
+        ]
+        if !c.fn_name.is_empty() {
+            cargs.push("--fn")
+            cargs.push(c.fn_name)
+        }
+        cargs.push(c.src)
+        let res = process.Process.spawn_capture(carve_bin, cargs)
+        let ok_exit = if c.expect_exit0 { res.is_ok() } else { !res.is_ok() }
+        var ok_wit = true
+        if !c.expect_wit_sub.is_empty() {
+            let wtxt = fs.read(wit_path).unwrap_or("")
+            ok_wit = wtxt.contains("format_version: \"2.0\"") && wtxt.contains(c.expect_wit_sub)
+        }
+        discard fs.remove_file(wit_path)
+        if ok_exit && res.stdout.contains(c.expect_verdict) && ok_wit {
+            io.println(f"  PASS {c.name}: {c.expect_verdict}")
+            passed += 1
+        } else {
+            io.eprintln(
+                f"  FAIL {c.name}: exit={res.exit_code} ok_exit={ok_exit} ok_wit={ok_wit}\n  expected: {c.expect_verdict}\n  stdout:\n{res.stdout}\n  stderr:\n{res.stderr}"
+            )
+            failed += 1
+        }
+        ci += 1
+    }
+
+    if failed > 0 {
+        io.eprintln(f"SVCOMP 2027 SELF-TEST FAILED: {passed}/{len(cases)} passed, {failed} failed")
+        return 1
+    }
+    io.println(f"SVCOMP 2027 SELF-TEST PASS: {passed}/{len(cases)} cases verified (0 unsound accepts!)")
+    0
+}
+
+pub fn main() Int {
+    let argv = args.program_args()
+    var out_dir = "build/svcomp2027"
+    var carve_bin = "./carve"
+    var self_test = false
+    var i = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--self-test" {
+            self_test = true
+        } else if a == "--out" && i + 1 < argv.len() {
+            i += 1
+            out_dir = argv[i]
+        } else if a == "--carve" && i + 1 < argv.len() {
+            i += 1
+            carve_bin = argv[i]
+        }
+        i += 1
+    }
+    if self_test {
+        return run_svcomp_self_test(out_dir, carve_bin)
+    }
+    match build_svcomp_archive(out_dir, carve_bin) {
+        Ok(n) => {
+            io.println(f"SV-COMP 2027 archive built in `{out_dir}` ({n} file(s), SHA256SUMS sealed)")
+            0
+        }
+        Err(msg) => {
+            io.eprintln(f"carve svcomp_pack: error: {msg}")
+            1
+        }
+    }
+}

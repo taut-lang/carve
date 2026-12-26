@@ -12,7 +12,6 @@ import std.collections
 import std.text
 import spec
 import front
-import sema
 
 pub const MAX_VERIFY_ARRAY_LEN Int = 64
 pub const MAX_LOOP_UNROLL      Int = 16
@@ -29,19 +28,19 @@ pure fn clone_arr_envs(m collections.Map[Text, BvArr]) collections.Map[Text, BvA
     var out = collections.Map[Text, BvArr].new()
     let ks = m.keys()
     var i = 0
-    while i < len(ks) {
+    while i < ks.len() {
         let k = ks[i]
         match m.get(k) {
             Some(a) => {
                 var cp List[Text] = []
                 var j = 0
-                while j < len(a.elems) {
+                while j < a.elems.len() {
                     cp.push(a.elems[j])
                     j += 1
                 }
                 var dp List[Int] = []
                 var dj = 0
-                while dj < len(a.dims) {
+                while dj < a.dims.len() {
                     dp.push(a.dims[dj])
                     dj += 1
                 }
@@ -75,7 +74,7 @@ impl EncCtx {
         c
     }
 
-    /// Returns SMT Bool predicate holding iff neither `return`, `break`, nor `continue` has fired.
+    /// Returns SMT Bool predicate holding iff neither `return`, `break`, `continue`, nor loop-bound truncation has fired.
     pub pure fn not_exited_cond(self) Text {
         var c = if self.ret_flag == "false" { "true" } else { f"(not {self.ret_flag})" }
         if self.brk_flag != "false" {
@@ -83,6 +82,9 @@ impl EncCtx {
         }
         if self.cont_flag != "false" {
             c = and_cond(c, f"(not {self.cont_flag})")
+        }
+        if self.trunc_flag != "false" {
+            c = and_cond(c, f"(not {self.trunc_flag})")
         }
         c
     }
@@ -128,11 +130,11 @@ impl EncCtx {
         var merged_env = collections.Map[Text, BvVal].new()
         let bkeys = base_env.keys()
         var ki = 0
-        while ki < len(bkeys) {
+        while ki < bkeys.len() {
             let k = bkeys[ki]
             let bv0 = base_env.get(k).unwrap_or(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
-            let tv = then_env.get(k).unwrap_or(bv0)
-            let ev = else_env.get(k).unwrap_or(bv0)
+            let tv = then_env.get(k) ?? bv0
+            let ev = else_env.get(k) ?? bv0
             if tv.term == ev.term {
                 merged_env.set(k, tv)
             } else {
@@ -146,17 +148,17 @@ impl EncCtx {
         var merged_arrs = collections.Map[Text, BvArr].new()
         let akeys = base_arrs.keys()
         var ai = 0
-        while ai < len(akeys) {
+        while ai < akeys.len() {
             let ak = akeys[ai]
             match base_arrs.get(ak) {
                 Some(ba0) => {
-                    let ta = then_arrs.get(ak).unwrap_or(ba0)
-                    let ea = else_arrs.get(ak).unwrap_or(ba0)
+                    let ta = then_arrs.get(ak) ?? ba0
+                    let ea = else_arrs.get(ak) ?? ba0
                     var mel List[Text] = []
                     var ei = 0
                     while ei < ba0.arr_len {
-                        let t_el = if ei < len(ta.elems) { ta.elems[ei] } else { bv_const(0, ba0.elem_width) }
-                        let e_el = if ei < len(ea.elems) { ea.elems[ei] } else { bv_const(0, ba0.elem_width) }
+                        let t_el = if ei < ta.elems.len() { ta.elems[ei] } else { bv_const(0, ba0.elem_width) }
+                        let e_el = if ei < ea.elems.len() { ea.elems[ei] } else { bv_const(0, ba0.elem_width) }
                         if t_el == e_el {
                             mel.push(t_el)
                         } else {
@@ -268,18 +270,18 @@ impl EncCtx {
         line Int,
         col Int
     ) (Text, BitWidth) {
-        if len(idx_eids) != len(arr.dims) {
+        if idx_eids.len() != arr.dims.len() {
             self.fail(f"unsupported partial/over-indexed array `{aname}` ({len(idx_eids)} indices for {len(arr.dims)}D array)")
             return (bv_const(0, BW_64), BW_64)
         }
-        if len(arr.dims) >= 2 {
+        if arr.dims.len() >= 2 {
             let d0 = if arr.dims[0] >= 1 && arr.dims[0] <= 1024 { arr.dims[0] } else { 1 }
             let d1 = if arr.dims[1] >= 1 && arr.dims[1] <= 1024 { arr.dims[1] } else { 1 }
             discard spec.verify_c_nd_array_index_oob(d0, d0, 0, d1)
         }
         var flat_t = bv_const(0, BW_64)
         var k = 0
-        while k < len(arr.dims) && self.supported {
+        while k < arr.dims.len() && self.supported {
             let dk = arr.dims[k]
             let iv = self.encode_expr_u(u, idx_eids[k], path_cond, is_contract)
             let (it, iw) = self.check_and_norm_array_index(aname, dk, iv, path_cond, is_contract, file, line, col)
@@ -333,7 +335,27 @@ impl EncCtx {
         path_cond Text,
         is_contract Bool
     ) BvVal {
-        // 1. Contracted pointer-slice indexing `p[i]` or `(p + k)[i]`
+        // 1. Contracted pointer-slice indexing `p[i]` or `(p + k)[i]` (and pointer-decayed local arrays!)
+        if e.a >= 0 && e.a < u.exprs.len() && u.exprs[e.a].kind == front.ExprKind.Ident
+            && self.arr_ptr_alias.contains_key(u.exprs[e.a].text_val)
+        {
+            match self.ptr_envs.get(f"__arr_base_{u.exprs[e.a].text_val}") {
+                Some(aps) => {
+                    let idx_v = self.encode_expr_u(u, e.b, path_cond, is_contract)
+                    return self.encode_ptr_slice_read(
+                        aps,
+                        Some(idx_v),
+                        "[]",
+                        path_cond,
+                        is_contract,
+                        e.file,
+                        e.line,
+                        e.col
+                    )
+                }
+                None => {}
+            }
+        }
         match self.try_encode_ptr_expr(u, e.a, path_cond, is_contract) {
             Some(ps) => {
                 let idx_v = self.encode_expr_u(u, e.b, path_cond, is_contract)
@@ -510,7 +532,18 @@ impl EncCtx {
         path_cond Text
     ) BvVal {
         let lhs_e = u.exprs[e.a]
-        // 1. Contracted pointer-slice write `p[i] = v`
+        // 1. Contracted pointer-slice write `p[i] = v` (and pointer-decayed local arrays!)
+        if lhs_e.a >= 0 && lhs_e.a < u.exprs.len() && u.exprs[lhs_e.a].kind == front.ExprKind.Ident
+            && self.arr_ptr_alias.contains_key(u.exprs[lhs_e.a].text_val)
+        {
+            match self.ptr_envs.get(f"__arr_base_{u.exprs[lhs_e.a].text_val}") {
+                Some(aps) => {
+                    let idx_v = self.encode_expr_u(u, lhs_e.b, path_cond, false)
+                    return self.encode_ptr_slice_assign(u, aps, Some(idx_v), e, path_cond)
+                }
+                None => {}
+            }
+        }
         match self.try_encode_ptr_expr(u, lhs_e.a, path_cond, false) {
             Some(ps) => {
                 let idx_v = self.encode_expr_u(u, lhs_e.b, path_cond, false)
@@ -603,6 +636,9 @@ impl EncCtx {
         s front.StmtNode,
         path_cond Text
     ) {
+        if self.try_encode_inductive_loop(is_for, s, path_cond) {
+            return
+        }
         let u = self.cu.unit
         let outer_env_keys = self.env.keys()
         let outer_arr_keys = self.arr_envs.keys()
@@ -632,6 +668,7 @@ impl EncCtx {
             let pre_arrs = clone_arr_envs(self.arr_envs)
             let pre_ptrs = clone_ptr_envs(self.ptr_envs)
             let pre_mems = clone_ptr_mems(self.ptr_mems)
+            let pre_freed = clone_bool_map(self.freed_mems)
             let pre_rf = self.ret_flag
             let pre_rv = self.ret_val
             let pre_bf = self.brk_flag
@@ -675,6 +712,7 @@ impl EncCtx {
             let post_arrs = clone_arr_envs(self.arr_envs)
             let post_ptrs = clone_ptr_envs(self.ptr_envs)
             let post_mems = clone_ptr_mems(self.ptr_mems)
+            let post_freed = clone_bool_map(self.freed_mems)
             let post_rf = self.ret_flag
             let post_rv = self.ret_val
             let post_bf = self.brk_flag
@@ -697,6 +735,7 @@ impl EncCtx {
                 "false"
             )
             self.merge_ptr_states(state_active, pre_ptrs, post_ptrs, pre_ptrs, pre_mems, post_mems, pre_mems)
+            self.merge_freed_mems(state_active, pre_freed, post_freed, pre_freed)
             loop_active = state_active
             iter += 1
         }
@@ -722,6 +761,8 @@ impl EncCtx {
                     col = s.col,
                     desc = f"loop may exceed bounded unroll limit ({MAX_LOOP_UNROLL}); fail closed as unknown",
             })
+            // Guard all post-loop obligations against truncated loop paths (preventing spurious post-loop refutations!).
+            self.trunc_flag = self.fresh_bool("trf", or_cond(self.trunc_flag, still_running))
         }
 
         // Restore outer break/continue flags and prune `for`-init-only variables out of outer env
@@ -731,7 +772,7 @@ impl EncCtx {
         if is_for && s.stmt_a >= 0 {
             var pruned_env = collections.Map[Text, BvVal].new()
             var ok_i = 0
-            while ok_i < len(outer_env_keys) {
+            while ok_i < outer_env_keys.len() {
                 let k = outer_env_keys[ok_i]
                 match self.env.get(k) {
                     Some(v) => { pruned_env.set(k, v) }
@@ -742,7 +783,7 @@ impl EncCtx {
             self.env = pruned_env
             var pruned_arrs = collections.Map[Text, BvArr].new()
             var ak_i = 0
-            while ak_i < len(outer_arr_keys) {
+            while ak_i < outer_arr_keys.len() {
                 let k = outer_arr_keys[ak_i]
                 match self.arr_envs.get(k) {
                     Some(a) => { pruned_arrs.set(k, a) }
@@ -757,7 +798,7 @@ impl EncCtx {
     /// Encodes a structured `switch (sel) { case C: ... break; default: ... }` statement with exact fallthrough.
     pub pure fn encode_switch_stmt(inout self, s front.StmtNode, path_cond Text) {
         let u = self.cu.unit
-        if s.stmt_a < 0 || s.stmt_a >= len(u.stmts) || u.stmts[s.stmt_a].kind != front.StmtKind.Block {
+        if s.stmt_a < 0 || s.stmt_a >= u.stmts.len() || u.stmts[s.stmt_a].kind != front.StmtKind.Block {
             self.fail("unsupported non-block `switch` body in pure-int verifier")
             return
         }
@@ -769,9 +810,9 @@ impl EncCtx {
         // Pass 1: collect all top-level (and chained `case 1: case 2: stmt;`) constant case values
         var default_cond = "true"
         var si = 0
-        while si < len(body.stmts) {
+        while si < body.stmts.len() {
             var cur_cid = body.stmts[si]
-            while cur_cid >= 0 && cur_cid < len(u.stmts) {
+            while cur_cid >= 0 && cur_cid < u.stmts.len() {
                 let cs = u.stmts[cur_cid]
                 if cs.kind == front.StmtKind.Case {
                     if cs.expr_b >= 0 {
@@ -804,12 +845,12 @@ impl EncCtx {
 
         var fall_active = "false"
         si = 0
-        while si < len(body.stmts) && self.supported {
+        while si < body.stmts.len() && self.supported {
             var run_sid = body.stmts[si]
-            while run_sid >= 0 && run_sid < len(u.stmts) {
+            while run_sid >= 0 && run_sid < u.stmts.len() {
                 let st = u.stmts[run_sid]
                 if st.kind == front.StmtKind.Case {
-                    let cv = self.cu.eval_const_int(st.expr_a, empty_c).unwrap_or(0)
+                    let cv = self.cu.eval_const_int(st.expr_a, empty_c) ?? 0
                     let hit = f"(= {sv.term} {bv_const(cv, sv.width)})"
                     fall_active = self.fresh_bool("swc", or_cond(and_cond(fall_active, self.not_exited_cond()), hit))
                     run_sid = st.stmt_a

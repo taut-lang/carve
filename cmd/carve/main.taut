@@ -64,26 +64,6 @@ fn print_help() {
     io.println("  -I -isystem -iquote -D -U -include -nostdinc -nostdinc++ -M -MM -MD -MMD -MF -MT")
 }
 
-pure fn host_is_windows() Bool {
-    let ht = layout.host_target_id()
-    ht == layout.TargetId.WindowsAmd64 || ht == layout.TargetId.WindowsArm64
-}
-
-pure fn strip_ext(path Text) Text {
-    let is_win = host_is_windows()
-    let n = path.len()
-    var last_dot = -1
-    var last_sep = -1
-    var i = 0
-    while i < n {
-        let c = path.byte_at(i)
-        if c == 47 || (is_win && c == 92) { last_sep = i }
-        if c == 46 { last_dot = i }
-        i += 1
-    }
-    if last_dot > last_sep { path[..last_dot] } else { path }
-}
-
 @deny(wildcard_match)
 pure fn default_output_name(in_path Text, opts options.LangOptions) Text {
     if opts.precompile_pcm {
@@ -92,6 +72,7 @@ pure fn default_output_name(in_path Text, opts options.LangOptions) Text {
     match opts.stop_stage {
         options.PipelineStop.EmitKir => f"{strip_ext(in_path)}.kir"
         options.PipelineStop.EmitKbc => f"{strip_ext(in_path)}.kbc"
+        options.PipelineStop.EmitPch => f"{in_path}.pch"
         options.PipelineStop.CompileObj => {
             let ext = if opts.target.is_windows { "obj" } else { "o" }
             f"{strip_ext(in_path)}.{ext}"
@@ -214,8 +195,7 @@ fn stage_check_and_lower(
     emit_data_reloc Bool,
     inout pcm_map collections.Map[Text, Text]
 ) Result[(ir.IrModule, List[Text]), Text] {
-    let (ast_u, p_diags, deps) = stage_parse_unit(in_path, opts, pcm_map)?
-    let checked = sema.check_unit(ast_u, opts, p_diags)
+    let (checked, deps) = stage_parse_and_check_with_pch(in_path, opts, pcm_map)?
     if checked.diags.has_errors() {
         return Err(checked.diags.format_all())
     }
@@ -226,10 +206,10 @@ fn stage_check_and_lower(
         return Ok((make_empty_ir_mod(in_path, opts), deps))
     }
     let ir_mod = ir.lower_unit(checked, emit_data_reloc)
-    if len(ir_mod.lower_errors) > 0 {
+    if ir_mod.lower_errors.len() > 0 {
         var emsg = ""
         var ei = 0
-        while ei < len(ir_mod.lower_errors) {
+        while ei < ir_mod.lower_errors.len() {
             emsg = f"{emsg}{ir_mod.lower_errors[ei]}\n"
             ei += 1
         }
@@ -303,9 +283,9 @@ pure fn effective_unit_opts(
     auto_cxx_isystems List[Text]
 ) options.LangOptions {
     var opts = raw_opts.for_input_file(in_path)
-    if opts.is_cxx && !opts.nostdinc && !opts.nostdincxx && len(auto_cxx_isystems) > 0 {
+    if opts.is_cxx && !opts.nostdinc && !opts.nostdincxx && auto_cxx_isystems.len() > 0 {
         var ai = 0
-        while ai < len(auto_cxx_isystems) {
+        while ai < auto_cxx_isystems.len() {
             opts.isystem_dirs.push(auto_cxx_isystems[ai])
             ai += 1
         }
@@ -379,7 +359,7 @@ fn compile_single_unit(
         Err(verrs) => {
             var emsg = f"carve: internal MIR verification failed (pre-opt, {len(verrs)} error(s)):\n"
             var vi = 0
-            while vi < len(verrs) && vi < 25 {
+            while vi < verrs.len() && vi < 25 {
                 emsg = f"{emsg}  - {verrs[vi]}\n"
                 vi += 1
             }
@@ -400,16 +380,16 @@ fn compile_single_unit(
         Err(verrs) => {
             var emsg = f"carve: internal MIR verification failed (post-opt, {len(verrs)} error(s)):\n"
             var vi = 0
-            while vi < len(verrs) && vi < 25 {
+            while vi < verrs.len() && vi < 25 {
                 emsg = f"{emsg}  - {verrs[vi]}\n"
                 vi += 1
             }
             return Err(emsg)
         }
     }
-    let has_externs = len(ir_mod.externs) > 0
+    let has_externs = ir_mod.externs.len() > 0
     let needs_obj_link = ir_mod.has_tls || ir_mod.has_weak || ir_mod.has_custom_section
-        || ir_mod.uses_cxx_eh || ir_mod.uses_rtti_abi || len(ir_mod.ext_data_syms) > 0
+        || ir_mod.uses_cxx_eh || ir_mod.uses_rtti_abi || ir_mod.ext_data_syms.len() > 0
         || ir_mod_needs_cxx_runtime_link(ir_mod)
     let want_kir_text = opts.stop_stage == options.PipelineStop.EmitKir || !opts.emit_kir_path.is_empty()
         || !allow_kbc_direct
@@ -436,17 +416,17 @@ pure fn resolve_windows_multitu_weak(inout mods List[ir.IrModule]) {
     var strong_fns = collections.Set[Text].new()
     var strong_globs = collections.Set[Text].new()
     var mi = 0
-    while mi < len(mods) {
+    while mi < mods.len() {
         let m = mods[mi]
         var fi = 0
-        while fi < len(m.funcs) {
+        while fi < m.funcs.len() {
             if !m.funcs[fi].is_local && !m.funcs[fi].is_weak {
                 strong_fns.insert(m.funcs[fi].name)
             }
             fi += 1
         }
         var gi = 0
-        while gi < len(m.globals) {
+        while gi < m.globals.len() {
             if !m.globals[gi].is_local && !m.globals[gi].is_weak && !m.globals[gi].is_common {
                 strong_globs.insert(m.globals[gi].name)
             }
@@ -459,11 +439,11 @@ pure fn resolve_windows_multitu_weak(inout mods List[ir.IrModule]) {
     var emitted_weak_fns = collections.Set[Text].new()
     var emitted_weak_globs = collections.Set[Text].new()
     mi = 0
-    while mi < len(mods) {
+    while mi < mods.len() {
         var m = mods[mi]
         var kept_fns List[ir.IrFunc] = []
         var fi = 0
-        while fi < len(m.funcs) {
+        while fi < m.funcs.len() {
             let f = m.funcs[fi]
             if f.is_weak && !f.is_local {
                 if strong_fns.contains(f.name) || emitted_weak_fns.contains(f.name) {
@@ -483,7 +463,7 @@ pure fn resolve_windows_multitu_weak(inout mods List[ir.IrModule]) {
         var kept_globs List[ir.IrGlobal] = []
         var redirect_globs = collections.Set[Text].new()
         var gi = 0
-        while gi < len(m.globals) {
+        while gi < m.globals.len() {
             let g = m.globals[gi]
             if (g.is_weak || g.is_common) && !g.is_local {
                 if strong_globs.contains(g.name) || emitted_weak_globs.contains(g.name) {
@@ -512,10 +492,10 @@ pure fn resolve_windows_multitu_weak(inout mods List[ir.IrModule]) {
         // Rewrite `SymAddr @g` for any redirected weak/common global into `Call @__carve_addr_<g>()`!
         if !redirect_globs.is_empty() {
             var rfi = 0
-            while rfi < len(m.funcs) {
+            while rfi < m.funcs.len() {
                 var rf = m.funcs[rfi]
                 var ii = 0
-                while ii < len(rf.insts) {
+                while ii < rf.insts.len() {
                     let ins = rf.insts[ii]
                     if ins.op == ir.IrOp.SymAddr && redirect_globs.contains(ins.sym_name) {
                         var nc = ins
@@ -615,11 +595,11 @@ fn discover_host_cxx_isystems(opts options.LangOptions) List[Text] {
 @target(os = "windows")
 fn discover_host_cxx_isystems(opts options.LangOptions) List[Text] {
     var auto_isys List[Text] = []
-    let inc_env = env.Env.get("INCLUDE").unwrap_or("")
-    let vc_dir = env.Env.get("VCToolsInstallDir").unwrap_or("")
-    let sdk_dir = env.Env.get("WindowsSdkDir").unwrap_or("")
-    var sdk_ver = env.Env.get("WindowsSDKVersion").unwrap_or("")
-    let mingw_pfx = env.Env.get("MINGW_PREFIX").unwrap_or("")
+    let inc_env = env.Env.get("INCLUDE") ?? ""
+    let vc_dir = env.Env.get("VCToolsInstallDir") ?? ""
+    let sdk_dir = env.Env.get("WindowsSdkDir") ?? ""
+    var sdk_ver = env.Env.get("WindowsSDKVersion") ?? ""
+    let mingw_pfx = env.Env.get("MINGW_PREFIX") ?? ""
 
     // If `WindowsSdkDir` is set without `WindowsSDKVersion`, probe `<WindowsSdkDir>\Include\*` for latest UCRT SDK.
     if !sdk_dir.is_empty() && sdk_ver.trim().is_empty() {
@@ -655,10 +635,10 @@ fn discover_host_cxx_isystems(opts options.LangOptions) List[Text] {
 
 pub fn main() Int {
     let raw_argv = args.argv()
-    let argv0 = if len(raw_argv) > 0 { raw_argv[0] } else { "carve" }
+    let argv0 = if raw_argv.len() > 0 { raw_argv[0] } else { "carve" }
     var rest List[Text] = []
     var i = 1
-    while i < len(raw_argv) {
+    while i < raw_argv.len() {
         rest.push(raw_argv[i])
         i += 1
     }
@@ -688,8 +668,8 @@ pub fn main() Int {
         print_version(opts)
         return 0
     }
-    if opts.show_help || len(opts.input_files) == 0 {
-        if len(opts.input_files) == 0 && !opts.show_help {
+    if opts.show_help || opts.input_files.len() == 0 {
+        if opts.input_files.len() == 0 && !opts.show_help {
             io.eprintln("carve: error: no input files")
             return 1
         }
@@ -708,8 +688,8 @@ pub fn main() Int {
         }
     }
     // Pure object-file linking (`carve a.o b.o -o prog`)!
-    if len(src_files) == 0 {
-        if len(obj_files) == 0 {
+    if src_files.len() == 0 {
+        if obj_files.len() == 0 {
             io.eprintln("carve: error: no input files specified")
             return 1
         }
@@ -749,6 +729,11 @@ pub fn main() Int {
             io.eprintln(f"carve: error: {msg}")
             return 1
         }
+    }
+
+    // Handle explicit PCH emission (`-x c++-header` / `-x c-header` / `--emit-pch`)
+    if opts.stop_stage == options.PipelineStop.EmitPch {
+        return run_emit_pch_driver(primary, opts, effective_unit_opts(opts, primary, auto_cxx_isystems))
     }
 
     // Handle C++20 `--precompile` (emit deterministic `.pcm` BMI after full syntax+sema check!)
@@ -878,7 +863,7 @@ pub fn main() Int {
 
     // Handle `-fsyntax-only`
     if opts.stop_stage == options.PipelineStop.SyntaxOnly {
-        if len(src_files) > 1 && opts.dep_mode != options.DepMode.None {
+        if src_files.len() > 1 && opts.dep_mode != options.DepMode.None {
             if !opts.dep_file.is_empty() {
                 io.eprintln(
                     "carve: error: cannot specify `-MF` when checking multiple source files with `-fsyntax-only`"
@@ -889,7 +874,7 @@ pub fn main() Int {
                 let cwd = env.Env.cwd()
                 var seen_deps = collections.Map[Text, Text].new()
                 var di = 0
-                while di < len(src_files) {
+                while di < src_files.len() {
                     let sf = src_files[di]
                     let dep_out = if opts.output_path.is_empty() { f"{strip_ext(sf)}.o" } else { out_path }
                     let df = f"{strip_ext(dep_out)}.d"
@@ -908,10 +893,10 @@ pub fn main() Int {
             }
         }
         var si = 0
-        while si < len(src_files) {
+        while si < src_files.len() {
             match compile_single_unit(src_files[si], opts, auto_cxx_isystems, false, false, false, false, pcm_map) {
                 Ok(cu_s) => {
-                    let dep_out = if len(src_files) > 1 && opts.output_path.is_empty() {
+                    let dep_out = if src_files.len() > 1 && opts.output_path.is_empty() {
                         f"{strip_ext(src_files[si])}.o"
                     } else {
                         out_path
@@ -944,13 +929,13 @@ pub fn main() Int {
 
     let is_obj = opts.stop_stage == options.PipelineStop.CompileObj
     let is_kbc = opts.stop_stage == options.PipelineStop.EmitKbc
-    let is_multi_tu = len(src_files) > 1 || len(obj_files) > 0
-    let force_kir = env.Env.get("CARVE_BACKEND").unwrap_or("") == "kir"
+    let is_multi_tu = src_files.len() > 1 || obj_files.len() > 0
+    let force_kir = (env.Env.get("CARVE_BACKEND") ?? "") == "kir"
     let allow_kbc_direct = !force_kir && !opts.debug_info && !opts.pic && !opts.verify_mode
         && opts.emit_kir_path.is_empty() && opts.stop_stage != options.PipelineStop.EmitKir
 
     // Handle multi-file `-c` (`carve -c a.c b.c`) cleanly
-    if is_obj && len(src_files) > 1 {
+    if is_obj && src_files.len() > 1 {
         if !opts.dep_file.is_empty() && opts.dep_mode != options.DepMode.None {
             io.eprintln("carve: error: cannot specify `-MF` when compiling multiple source files with `-c`")
             return 1
@@ -959,7 +944,7 @@ pub fn main() Int {
         // Unified destination registry covering BOTH object (`.o`/`.obj`) and dependency (`.d`) outputs!
         var seen_dests = collections.Map[Text, Text].new()
         var ci = 0
-        while ci < len(src_files) {
+        while ci < src_files.len() {
             let sf = src_files[ci]
             let o_p = default_output_name(sf, opts)
             let ok = canonical_dest_key(o_p, cwd)
@@ -988,7 +973,7 @@ pub fn main() Int {
             ci += 1
         }
         var si = 0
-        while si < len(src_files) {
+        while si < src_files.len() {
             let sf = src_files[si]
             let cu_i = match compile_single_unit(
                 sf,
@@ -1048,10 +1033,10 @@ pub fn main() Int {
     }
 
     // Compile all `.c`/`.cpp` translation units
-    let need_win_weak = opts.target.is_windows && len(src_files) > 1
+    let need_win_weak = opts.target.is_windows && src_files.len() > 1
     var compiled List[CompiledUnit] = []
     var si = 0
-    while si < len(src_files) {
+    while si < src_files.len() {
         let cu_i = match compile_single_unit(
             src_files[si],
             opts,
@@ -1073,16 +1058,16 @@ pub fn main() Int {
     }
 
     // Windows PE-COFF multi-TU weak/common resolution
-    if opts.target.is_windows && len(compiled) > 1 {
+    if opts.target.is_windows && compiled.len() > 1 {
         var mods List[ir.IrModule] = []
         var mi = 0
-        while mi < len(compiled) {
+        while mi < compiled.len() {
             mods.push(compiled[mi].ir_mod)
             mi += 1
         }
         resolve_windows_multitu_weak(mods)
         mi = 0
-        while mi < len(compiled) {
+        while mi < compiled.len() {
             var c = compiled[mi]
             c.ir_mod = mods[mi]
             c.kbc_bytes = match kova.try_emit_kbc_module(mods[mi]) {
@@ -1194,7 +1179,7 @@ pub fn main() Int {
     } else {
         opts
     }
-    let fast_kova_exe = !opts.verify_mode && !is_obj && len(compiled) == 1
+    let fast_kova_exe = !opts.verify_mode && !is_obj && compiled.len() == 1
         && drv.will_use_kova_exe(has_externs, needs_obj_link, obj_files, link_opts)
     var tmp_kir = ""
     if !use_direct_kbc {
@@ -1234,7 +1219,7 @@ pub fn main() Int {
     // Compile additional `.c`/`.cpp` inputs into temporary objects when multi-TU linking
     var temp_objs List[Text] = []
     var extra_si = 1
-    while extra_si < len(compiled) {
+    while extra_si < compiled.len() {
         let ecu = compiled[extra_si]
         let eobj_ext = if opts.target.is_windows { "obj" } else { "o" }
         let eobj_p = f"{out_path}.tu{extra_si}.{eobj_ext}"

@@ -1,0 +1,297 @@
+// preproc/pp_include_guard.taut — Multiple-Include Optimization (MI Opt), Zero-Read Include Path
+// Resolution, and Fast Preprocessor Helper Predicates (Zero Hacks, Sound Under `#undef`!)
+
+import std.collections
+import std.os.fs
+import std.text
+import options
+
+/// Phase 1: Trigraph replacement (strictly gated on `opts.trigraphs`) + CRLF normalization.
+pub pure fn apply_trigraphs(src Text, enabled Bool) Text {
+    let n = src.len()
+    if !enabled {
+        var has_cr = false
+        var ci = 0
+        while ci < n {
+            if src.byte_at(ci) == 13 {
+                has_cr = true
+                break
+            }
+            ci += 1
+        }
+        if !has_cr { return src }
+    }
+    let tb = text.TextBuilder.new()
+    var i = 0
+    var run_st = 0
+    while i < n {
+        let b = src.byte_at(i)
+        if b == 13 {
+            if i > run_st { tb.push(src[run_st..i]) }
+            if i + 1 < n && src.byte_at(i + 1) == 10 {
+                i += 1
+                run_st = i
+                continue
+            }
+            tb.push_byte(10)
+            i += 1
+            run_st = i
+            continue
+        }
+        if enabled && b == 63 && i + 2 < n && src.byte_at(i + 1) == 63 {
+            let c2 = src.byte_at(i + 2)
+            let rep = match c2 {
+                61 => 35   // ??= -> #
+                47 => 92   // ??/ -> \
+                39 => 94   // ??' -> ^
+                40 => 91   // ??( -> [
+                41 => 93   // ??) -> ]
+                33 => 124  // ??! -> |
+                60 => 123  // ??< -> {
+                62 => 125  // ??> -> }
+                45 => 126  // ??- -> ~
+                _ => 0
+            }
+            if rep != 0 {
+                if i > run_st { tb.push(src[run_st..i]) }
+                tb.push_byte(rep)
+                i += 3
+                run_st = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if run_st < n { tb.push(src[run_st..n]) }
+    tb.finish()
+}
+
+/// Returns `true` iff `name` is one of the 7 dynamic built-in preprocessor macros.
+pub pure fn is_dynamic_pp_macro(name Text) Bool {
+    if name.len() < 8 || name.byte_at(0) != 95 || name.byte_at(1) != 95 { return false }
+    name.match("__LINE__" | "__FILE__" | "__BASE_FILE__" | "__INCLUDE_LEVEL__" | "__COUNTER__" | "__DATE__" |
+        "__TIME__")
+}
+
+/// Returns `true` iff any token in `body` is a `##` paste punctuator.
+pub pure fn pp_body_has_paste(body List[PpTok]) Bool {
+    var i = 0
+    while i < body.len() {
+        if body[i].kind == PpTokKind.Punct && body[i].text == "##" { return true }
+        i += 1
+    }
+    false
+}
+
+/// Maps common single-byte punctuators to static string literals (zero per-token slice allocations).
+pub pure fn static_punct_char(b Int) Option[Text] {
+    match b {
+        40 => Some("(")
+        41 => Some(")")
+        123 => Some("{")
+        125 => Some("}")
+        91 => Some("[")
+        93 => Some("]")
+        59 => Some(";")
+        44 => Some(",")
+        60 => Some("<")
+        62 => Some(">")
+        42 => Some("*")
+        38 => Some("&")
+        61 => Some("=")
+        58 => Some(":")
+        43 => Some("+")
+        45 => Some("-")
+        47 => Some("/")
+        37 => Some("%")
+        33 => Some("!")
+        126 => Some("~")
+        94 => Some("^")
+        124 => Some("|")
+        63 => Some("?")
+        46 => Some(".")
+        35 => Some("#")
+        _ => None
+    }
+}
+
+pure fn is_valid_guard_ident(s Text) Bool {
+    let n = s.len()
+    if n == 0 || !pp_is_alpha(s.byte_at(0)) { return false }
+    var i = 1
+    while i < n {
+        if !pp_is_alnum(s.byte_at(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Extracts the single controlling include-guard macro name from `#ifndef GUARD`,
+/// `#if !defined(GUARD)`, or `#if !defined GUARD`; returns `""` otherwise.
+pub pure fn extract_include_guard_macro(dkw Text, rest Text) Text {
+    let tr = rest.trim()
+    if dkw == "ifndef" {
+        return if is_valid_guard_ident(tr) { tr } else { "" }
+    }
+    if dkw == "if" {
+        var s = tr
+        if !s.starts_with("!") { return "" }
+        s = s[1..s.len()].trim_start()
+        if !s.starts_with("defined") { return "" }
+        s = s[7..s.len()].trim_start()
+        if s.starts_with("(") && s.ends_with(")") && s.len() >= 2 {
+            s = s[1..s.len() - 1].trim()
+        }
+        return if is_valid_guard_ident(s) { s } else { "" }
+    }
+    ""
+}
+
+/// Resolves `#include` / `#include_next` path & search slot WITHOUT reading file contents from disk,
+/// enabling O(1) `#pragma once` and Multiple-Include Optimization (`#ifndef` guard) skips with zero I/O!
+pub fn resolve_include_path(
+    inc_name Text,
+    is_angled Bool,
+    cur_file Text,
+    is_next Bool,
+    prev_slot SearchSlotIdx,
+    opts options.LangOptions
+) Option[(Text, Bool, SearchSlotIdx)] {
+    var dirs List[(SearchSlotIdx, Text, Bool)] = []
+    var slot_cur = 0
+    if !is_angled {
+        dirs.push((SearchSlotIdx.from(slot_cur), parent_dir_of(cur_file), false))
+    }
+    slot_cur += 1
+    var q = 0
+    while q < opts.iquote_dirs.len() {
+        if !is_angled {
+            dirs.push((SearchSlotIdx.from(slot_cur), opts.iquote_dirs[q], false))
+        }
+        slot_cur += 1
+        q += 1
+    }
+    var ii = 0
+    while ii < opts.include_dirs.len() {
+        dirs.push((SearchSlotIdx.from(slot_cur), opts.include_dirs[ii], false))
+        slot_cur += 1
+        ii += 1
+    }
+    var si = 0
+    while si < opts.isystem_dirs.len() {
+        dirs.push((SearchSlotIdx.from(slot_cur), opts.isystem_dirs[si], true))
+        slot_cur += 1
+        si += 1
+    }
+    dirs.push((SearchSlotIdx.from(slot_cur), "<builtin>", true))
+    slot_cur += 1
+    var ai = 0
+    while ai < opts.idirafter_dirs.len() {
+        dirs.push((SearchSlotIdx.from(slot_cur), opts.idirafter_dirs[ai], true))
+        slot_cur += 1
+        ai += 1
+    }
+
+    var idx = 0
+    while idx < dirs.len() {
+        let (slot, dir, is_sys) = dirs[idx]
+        if is_next && prev_slot.raw() >= 0 && slot.raw() <= prev_slot.raw() {
+            idx += 1
+            continue
+        }
+        if dir == "<builtin>" {
+            if lookup_builtin_header(inc_name, opts).is_some() {
+                return Some((f"<builtin>/{inc_name}", true, slot))
+            }
+        } else {
+            let full = if dir == "." { inc_name } else { f"{dir}/{inc_name}" }
+            if fs.is_file(full) {
+                return Some((full, is_sys, slot))
+            }
+        }
+        idx += 1
+    }
+    None
+}
+
+/// Loads source text for a resolved include path (`<builtin>/<name>` or host file path).
+pub fn read_resolved_include(rpath Text, inc_name Text, opts options.LangOptions) Option[Text] {
+    if rpath.starts_with("<builtin>/") {
+        return lookup_builtin_header(inc_name, opts)
+    }
+    match fs.read(rpath) {
+        Ok(src) => Some(src)
+        Err(_) => None
+    }
+}
+
+/// Parses `#define NAME[(params)] body` into a `PpMacro` with precomputed `has_paste`.
+pub pure fn parse_define_directive(rest Text, opts options.LangOptions) Option[PpMacro] {
+    let s = rest.trim_start()
+    let n = s.len()
+    if n == 0 || !pp_is_alpha(s.byte_at(0)) {
+        return None
+    }
+    var i = 1
+    while i < n && pp_is_alnum(s.byte_at(i)) {
+        i += 1
+    }
+    let name = s[..i]
+    if i < n && s.byte_at(i) == 40 {
+        i += 1
+        var params List[Text] = []
+        var is_var = false
+        var va_name = "__VA_ARGS__"
+        var cur = text.TextBuilder.new()
+        while i < n && s.byte_at(i) != 41 {
+            let c = s.byte_at(i)
+            if c == 44 {
+                let p = cur.finish().trim()
+                if p == "..." {
+                    is_var = true
+                } else if p.ends_with("...") && p.len() > 3 {
+                    is_var = true
+                    va_name = p[..p.len() - 3].trim()
+                } else if !p.is_empty() {
+                    params.push(p)
+                }
+                cur = text.TextBuilder.new()
+            } else {
+                cur.push_byte(c)
+            }
+            i += 1
+        }
+        let last_p = cur.finish().trim()
+        if last_p == "..." {
+            is_var = true
+        } else if last_p.ends_with("...") && last_p.len() > 3 {
+            is_var = true
+            va_name = last_p[..last_p.len() - 3].trim()
+        } else if !last_p.is_empty() {
+            params.push(last_p)
+        }
+        if i < n && s.byte_at(i) == 41 { i += 1 }
+        let body_str = s[i..n].trim()
+        let body_toks = lex_pp_tokens(body_str, opts)
+        return Some(PpMacro {
+                name,
+                is_func = true,
+                params,
+                is_variadic = is_var,
+                va_param = va_name,
+                body = body_toks,
+                has_paste = pp_body_has_paste(body_toks),
+        })
+    }
+    let body_str = s[i..n].trim()
+    let body_toks = lex_pp_tokens(body_str, opts)
+    Some(PpMacro {
+            name,
+            is_func = false,
+            params = [],
+            is_variadic = false,
+            va_param = "__VA_ARGS__",
+            body = body_toks,
+            has_paste = pp_body_has_paste(body_toks),
+    })
+}
