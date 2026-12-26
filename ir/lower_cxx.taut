@@ -9,42 +9,6 @@ import sema
 // =========================================================================
 // 1. Constructor Prologue, Destructor Epilogue & `this`-Adjustment Thunks
 // =========================================================================
-impl LowerCtx {
-    /// Resolves and lowers a call to constructor `ctor_fid` on object address `obj_addr` with `arg_exprs`.
-    pub pure fn lower_call_ctor(inout self, obj_addr Int, ctor_fid Int, arg_exprs List[Int]) {
-        if ctor_fid < 0 || ctor_fid >= len(self.cu.syms.funcs) { return }
-        let cf = self.cu.syms.funcs[ctor_fid]
-        let cabi = self.fn_abis[ctor_fid]
-        var cargs List[Int] = [obj_addr]
-        var catys List[IrTy] = [IrTy.Ptr]
-
-        let n_user_params = len(cf.param_types) - 1
-        var ai = 0
-        while ai < n_user_params {
-            let pty = cf.param_types[ai + 1]
-            let pa = cabi.param_abis[ai + 1]
-            let ptr = cabi.param_trs[ai + 1]
-            if ai + 1 < len(cabi.param_reg_pads) {
-                self.push_abi_reg_pads(cabi.param_reg_pads[ai + 1], cargs, catys)
-            }
-            let expr_id = if ai < len(arg_exprs) {
-                arg_exprs[ai]
-            } else if ai < len(cf.param_defaults) {
-                cf.param_defaults[ai]
-            } else {
-                -1
-            }
-            if expr_id >= 0 {
-                self.lower_pass_single_arg_tr(expr_id, pty, pa, ptr, cargs, catys)
-            } else {
-                cargs.push(self.const_i64(0))
-                catys.push(IrTy.I64)
-            }
-            ai += 1
-        }
-        discard self.emit_call_or_invoke(cf.mangled_name, cargs, catys, [], false, cf.is_noexcept)
-    }
-}
 
 /// Finds a viable non-deleted C++ converting constructor on aggregate `dst_ty` for `expr_id`
 /// (e.g., `return std::nullopt;` -> `std::optional<T>::optional(nullopt_t)`, `return "abc";` -> `string_view(const char*)`).
@@ -131,7 +95,7 @@ impl LowerCtx {
                 cargs.push(expr_id)
             }
         }
-        self.lower_call_ctor(dst_slot, ctor_fid, cargs)
+        self.lower_call_ctor(IrAddrId.from(dst_slot), ctor_fid, cargs)
     }
 
     /// Lowers a non-reference return expression, invoking a C++ converting constructor directly into
@@ -153,7 +117,7 @@ impl LowerCtx {
                 if self.cu.is_aggregate(self.cur_ret_ty) {
                     return (false, tmp, self.cur_ret_ty)
                 }
-                return (false, self.load_ty(tmp, self.cur_ret_ty), self.cur_ret_ty)
+                return (false, self.load_ty(IrAddrId.from(tmp), self.cur_ret_ty), self.cur_ret_ty)
             }
             // C++17 guaranteed copy elision: construct returned prvalue `Call`/`CompoundLit` directly in `cur_sret_val`!
             if has_sret && self.cur_sret_val >= 0 && self.cu.opts.is_cxx
@@ -295,12 +259,17 @@ impl LowerCtx {
                 let sz = if inner_t.size > 0 { inner_t.size } else { 8 }
                 let al = if inner_t.align > 0 { inner_t.align } else { 8 }
                 let tmp = self.alloca(sz, al)
-                self.store_ty(tmp, av, aty, inner_ty)
+                self.store_ty(IrAddrId.from(tmp), av, aty, inner_ty)
                 tmp
             }
             // Derived& -> Base& pointer offset adjustment (static or virtual base)!
             if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
-                ref_addr = self.lower_adjust_derived_to_base_ptr(ref_addr, arg_t.rec_id, inner_t.rec_id, false)
+                ref_addr = self.lower_adjust_derived_to_base_ptr(
+                    IrAddrId.from(ref_addr),
+                    arg_t.rec_id,
+                    inner_t.rec_id,
+                    false
+                )
             }
             cargs.push(ref_addr)
             catys.push(IrTy.Ptr)
@@ -326,7 +295,7 @@ impl LowerCtx {
                     let (ev0, evt0) = self.lower_expr(il_node.init_elems[ei].value)
                     let (ev, evt) = if self.cu.is_ref(evt0) { self.lower_deref_scalar_ref(ev0, evt0) } else { (ev0, evt0) }
                     let el_p = self.ptr_add_imm(arr_slot, ei * esz)
-                    self.store_ty(el_p, ev, evt, elem_ty)
+                    self.store_ty(IrAddrId.from(el_p), ev, evt, elem_ty)
                     ei += 1
                 }
                 let psz = self.cu.opts.target.ptr_size
@@ -381,7 +350,7 @@ impl LowerCtx {
             && at.rec_id >= 0 && at.rec_id != pt.rec_id && self.cu.is_derived_from(at.rec_id, pt.rec_id).0
         if is_same_rec || is_der_slice {
             let src_ptr = if is_der_slice {
-                self.lower_adjust_derived_to_base_ptr(av, at.rec_id, pt.rec_id, false)
+                self.lower_adjust_derived_to_base_ptr(IrAddrId.from(av), at.rec_id, pt.rec_id, false)
             } else {
                 av
             }
@@ -430,9 +399,9 @@ impl LowerCtx {
                 if self.cu.opts.target.is_windows {
                     // Win64 callee destroys parameter slot -> disarm caller temp if prvalue was already registered!
                     if !must_copy {
-                        self.disarm_raii_temp(dst_slot)
+                        self.disarm_raii_temp(IrAddrId.from(dst_slot))
                     }
-                } else if self.in_call_temp_scope && !self.is_live_raii_slot(dst_slot) {
+                } else if self.in_call_temp_scope && !self.is_live_raii_slot(IrAddrId.from(dst_slot)) {
                     self.register_local_raii(dst_slot, param_ty)
                 }
                 self.push_abi_transfer_arg(dst_slot, param_ty, param_ty, tr, cargs, catys)
@@ -462,7 +431,7 @@ impl LowerCtx {
             let p_in = self.cu.type_of(pt.inner)
             let a_in = self.cu.type_of(at.inner)
             if p_in.rec_id >= 0 && a_in.rec_id >= 0 && p_in.rec_id != a_in.rec_id {
-                adj_av = self.lower_adjust_derived_to_base_ptr(av, a_in.rec_id, p_in.rec_id, true)
+                adj_av = self.lower_adjust_derived_to_base_ptr(IrAddrId.from(av), a_in.rec_id, p_in.rec_id, true)
             }
         }
 
@@ -509,12 +478,13 @@ impl LowerCtx {
         }
         let psz = self.cu.opts.target.ptr_size
 
-        // 1. Check delegating constructor (`Cls(a) : Cls(a, 0) {}`)
-        if len(sf.member_inits) == 1 && sf.member_inits[0].name == rec.name {
+        // 1. Check delegating constructor (`Cls(a) : Cls(a, 0) {}` or template `pair(...) : pair(...)`)
+        if len(sf.member_inits) == 1 && spec.cxx_ctor_init_is_delegating(
+            if sf.member_inits[0].name == rec.name { 1 } else { 0 },
+            if !rec.orig_tpl_name.is_empty() && sf.member_inits[0].name == rec.orig_tpl_name { 1 } else { 0 }
+        ) == 1 {
             let dinit = sf.member_inits[0]
-            var catys List[Int] = []
-            var calvs List[Bool] = []
-            var caxvs List[Bool] = []
+            var catys List[Int] = []; var calvs List[Bool] = []; var caxvs List[Bool] = []
             var k = 0
             while k < len(dinit.args) {
                 catys.push(self.cu.cxx.expr_types[dinit.args[k]])
@@ -522,7 +492,7 @@ impl LowerCtx {
                 caxvs.push(self.cu.is_xvalue_expr(dinit.args[k]))
                 k += 1
             }
-            if self.try_lower_delegating_implicit_copy(rid, rec, this_ptr, dinit, catys) {
+            if self.try_lower_delegating_implicit_copy(rid, rec, IrAddrId.from(this_ptr), dinit, catys) {
                 return
             }
             var ccands List[(Int, Int)] = []
@@ -533,7 +503,7 @@ impl LowerCtx {
             }
             let (target_cfid, _) = self.cu.resolve_overload(ccands, catys, calvs, caxvs, false)
             if target_cfid >= 0 {
-                self.lower_call_ctor(this_ptr, target_cfid, dinit.args)
+                self.lower_call_ctor(IrAddrId.from(this_ptr), target_cfid, dinit.args)
                 // ISO C++11 `[except.ctor]/3`: once target ctor completes, throwing in delegating body runs `~T()`!
                 if self.cu.record_needs_dtor_call(rid)
                     && spec.delegating_ctor_unwind_dtor_needed(1, 1) == 1
@@ -545,11 +515,11 @@ impl LowerCtx {
         }
 
         // 2-4. Delegate virtual/non-virtual bases, vptrs, and own fields to M3 C1/C2 prologue!
-        self.lower_cxx_ctor_prologue_vbase(sf, false, -1)
+        self.lower_cxx_ctor_prologue_vbase(sf, false, NO_IR_ADDR)
     }
 
     /// Helper: initializes own non-static fields of `rec` during C1 or C2 construction.
-    pub pure fn lower_cxx_own_fields_init(inout self, sf sema.SemaFunc, rec sema.SemaRecord, this_ptr Int) {
+    pub pure fn lower_cxx_own_fields_init(inout self, sf sema.SemaFunc, rec sema.SemaRecord, this_ptr IrAddrId) {
         let rid = sf.owner_rec_id
         let psz = self.cu.opts.target.ptr_size
         var fi = 0
@@ -562,7 +532,7 @@ impl LowerCtx {
             let auto_life_ok = spec.union_member_auto_dtor_allowed(
                 if rec.is_union || fl.in_union { 1 } else { 0 }
             ) == 1
-            let f_addr = self.ptr_add_imm(this_ptr, fl.byte_offset)
+            let f_addr = self.ptr_add_imm(this_ptr.raw(), fl.byte_offset)
             var found_mi = -1
             var mi = 0
             while mi < len(sf.member_inits) {
@@ -582,7 +552,7 @@ impl LowerCtx {
                     sr.a0 = f_addr; sr.a1 = r_addr; sr.aux = psz
                     discard self.emit(sr)
                 } else if ft.kind == sema.SemaTypeKind.Array {
-                    if self.lower_cxx_array_construct_from_args(f_addr, fl.type_id, m_args, 2) {
+                    if self.lower_cxx_array_construct_from_args(IrAddrId.from(f_addr), fl.type_id, m_args, 2) {
                         array_raii_done = true
                     } else {
                         if ft.size > 0 {
@@ -634,8 +604,8 @@ impl LowerCtx {
                         ffid = rfid
                     }
                     if ffid >= 0 {
-                        self.maybe_zero_value_init_defaulted_ctor(f_addr, fl.type_id, ffid, len(m_args))
-                        self.lower_call_ctor(f_addr, ffid, m_args)
+                        self.maybe_zero_value_init_defaulted_ctor(IrAddrId.from(f_addr), fl.type_id, ffid, len(m_args))
+                        self.lower_call_ctor(IrAddrId.from(f_addr), ffid, m_args)
                     } else if len(m_args) == 1 {
                         let (v, vt) = self.lower_expr(m_args[0])
                         let src_rid = self.cu.type_of(self.cu.strip_ref(vt)).rec_id
@@ -647,16 +617,11 @@ impl LowerCtx {
                             0
                         }
                         if spec.agg_member_copy_compatible(same_rec, is_der) == 1 {
-                            self.store_ty(f_addr, v, vt, fl.type_id)
+                            self.store_ty(IrAddrId.from(f_addr), v, vt, fl.type_id)
                         }
                     }
                 } else if len(m_args) > 0 {
-                    let (v, vt) = self.lower_expr(m_args[0])
-                    if spec.ctor_bitfield_init_uses_rmw(if fl.is_bitfield { 1 } else { 0 }) == 1 {
-                        discard self.write_bitfield(this_ptr, fl, v, self.cu.type_of(fl.type_id).is_volatile)
-                    } else {
-                        self.store_ty(f_addr, v, vt, fl.type_id)
-                    }
+                    self.lower_nonctor_member_init(this_ptr, IrAddrId.from(f_addr), fl, m_args)
                 } else if spec.ctor_empty_mem_init_zeroes(0, len(m_args)) == 1
                     && ft.size > 0 && !(ft.rec_id >= 0 && self.cu.is_empty_cxx_record(ft.rec_id))
                 {
@@ -665,14 +630,14 @@ impl LowerCtx {
                     discard self.emit(ms)
                 }
             } else if fl.init_expr >= 0 {
-                if self.lower_cxx_array_construct_in_mode(f_addr, fl.type_id, fl.init_expr, 2) {
+                if self.lower_cxx_array_construct_in_mode(IrAddrId.from(f_addr), fl.type_id, fl.init_expr, 2) {
                     array_raii_done = true
                 } else {
                     self.lower_local_init(f_addr, fl.type_id, fl.init_expr)
                 }
             } else if !auto_life_ok {
                 // ISO C++ `[class.base.init]/9`: union / anonymous-union members are NEVER implicitly initialized!
-            } else if self.lower_cxx_array_construct_in_mode(f_addr, fl.type_id, -1, 2) {
+            } else if self.lower_cxx_array_construct_in_mode(IrAddrId.from(f_addr), fl.type_id, -1, 2) {
                 // Class member array of C++ objects default-constructed with ctor scope-0 partial unwind (`P0-12`)!
                 array_raii_done = true
             } else if ft.rec_id >= 0 && ft.rec_id < len(self.cu.syms.records)
@@ -686,7 +651,7 @@ impl LowerCtx {
                 }
                 let (ffid, _) = self.cu.resolve_overload(ccands, [], [], [], false)
                 if ffid >= 0 {
-                    self.lower_call_ctor(f_addr, ffid, [])
+                    self.lower_call_ctor(IrAddrId.from(f_addr), ffid, [])
                 }
             }
             if auto_life_ok && !array_raii_done {
@@ -795,10 +760,10 @@ impl LowerCtx {
         if e.b >= 0 {
             let (ptr, _) = self.lower_expr(e.b)
             if ctor_fid >= 0 {
-                self.lower_call_ctor(ptr, ctor_fid, e.args)
+                self.lower_call_ctor(IrAddrId.from(ptr), ctor_fid, e.args)
             } else if len(e.args) == 1 {
                 let (v, vt) = self.lower_expr(e.args[0])
-                self.store_ty(ptr, v, vt, elem_ty)
+                self.store_ty(IrAddrId.from(ptr), v, vt, elem_ty)
             }
             return (ptr, res_ty)
         }
@@ -861,7 +826,7 @@ impl LowerCtx {
                 var mo = IrInst.new(0, IrOp.Mul, IrTy.I64); mo.a0 = iv; mo.a1 = esz_v
                 var pa = IrInst.new(0, IrOp.PtrAdd, IrTy.I64); pa.a0 = base_ptr; pa.a1 = self.emit(mo)
                 let pa_v = self.emit(pa)
-                self.lower_call_ctor(pa_v, ctor_fid, [])
+                self.lower_call_ctor(IrAddrId.from(pa_v), ctor_fid, [])
                 let next_i = self.ptr_add_imm(iv, 1)
                 var s1 = IrInst.new(0, IrOp.Store, IrTy.Void)
                 s1.a0 = idx_slot; s1.a1 = next_i; s1.aux = 8
@@ -881,10 +846,10 @@ impl LowerCtx {
         mc.ret_tys = [IrTy.Ptr]
         let ptr = self.emit(mc)
         if ctor_fid >= 0 {
-            self.lower_call_ctor(ptr, ctor_fid, e.args)
+            self.lower_call_ctor(IrAddrId.from(ptr), ctor_fid, e.args)
         } else if len(e.args) == 1 {
             let (v, vt) = self.lower_expr(e.args[0])
-            self.store_ty(ptr, v, vt, elem_ty)
+            self.store_ty(IrAddrId.from(ptr), v, vt, elem_ty)
         } else if len(e.args) == 0 && self.cu.is_aggregate(elem_ty) {
             var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
             ms.a0 = ptr; ms.a1 = self.const_i64(0); ms.int_val = esz
@@ -1028,7 +993,7 @@ impl LowerCtx {
                                 } else {
                                     let (iv, ity) = self.lower_expr(cap.init_expr)
                                     let fty = self.cu.strip_ref(fl.type_id)
-                                    self.store_ty(dst, iv, ity, fty)
+                                    self.store_ty(IrAddrId.from(dst), iv, ity, fty)
                                 }
                             } else if cap.name == "__carve_outer_this" {
                                 let outer_tp = self.lower_effective_this_ptr(-1)
@@ -1043,7 +1008,7 @@ impl LowerCtx {
                                         } else if self.cu.is_ref(sl.type_id) {
                                             self.load_ty(sl.addr_val, self.cu.tys.ty_void_ptr)
                                         } else {
-                                            sl.addr_val
+                                            sl.addr_val.raw()
                                         }
                                         if cap.by_ref {
                                             var sr = IrInst.new(0, IrOp.Store, IrTy.Void)
@@ -1056,8 +1021,8 @@ impl LowerCtx {
                                                 mc.a0 = dst; mc.a1 = var_addr; mc.int_val = self.cu.type_of(val_ty).size
                                                 discard self.emit(mc)
                                             } else {
-                                                let v = self.load_ty(var_addr, val_ty)
-                                                self.store_ty(dst, v, val_ty, val_ty)
+                                                let v = self.load_ty(IrAddrId.from(var_addr), val_ty)
+                                                self.store_ty(IrAddrId.from(dst), v, val_ty, val_ty)
                                             }
                                         }
                                     }
@@ -1077,18 +1042,18 @@ impl LowerCtx {
 
     pure fn lower_push_slot_as_abi_arg(
         inout self,
-        slot_ptr Int,
+        slot_ptr IrAddrId,
         pty Int,
         ptr AbiTransfer,
         inout kir_args List[Int],
         inout kir_arg_tys List[IrTy]
     ) {
         if self.cu.is_ref(pty) {
-            kir_args.push(slot_ptr)
+            kir_args.push(slot_ptr.raw())
             kir_arg_tys.push(IrTy.Ptr)
         } else if ptr.kind.match(AbiPassKind.CabiDecl | AbiPassKind.IndirectPtr | AbiPassKind.ByValStack |
             AbiPassKind.SRet) {
-            self.push_abi_transfer_arg(slot_ptr, pty, pty, ptr, kir_args, kir_arg_tys)
+            self.push_abi_transfer_arg(slot_ptr.raw(), pty, pty, ptr, kir_args, kir_arg_tys)
         } else if ptr.kind == AbiPassKind.Scalar {
             let sv = self.load_ty(slot_ptr, pty)
             self.push_abi_transfer_arg(sv, pty, pty, ptr, kir_args, kir_arg_tys)
@@ -1117,8 +1082,8 @@ impl LowerCtx {
             let ne_fid = iter_ops[2]
             let cmp_mode = if len(iter_ops) >= 4 { iter_ops[3] } else { 1 }
             let obj_addr = self.lower_lval_addr(s.expr_a)
-            let (it_slot, _) = self.coro_call_method(begin_fid, obj_addr, [], [])
-            let (end_slot, _) = self.coro_call_method(end_fid, obj_addr, [], [])
+            let (it_slot, _) = self.coro_call_method(begin_fid, IrAddrId.from(obj_addr), [], [])
+            let (end_slot, _) = self.coro_call_method(end_fid, IrAddrId.from(obj_addr), [], [])
 
             let cond_bb = self.cur_f.add_block()
             let body_bb = self.cur_f.add_block()
@@ -1137,23 +1102,35 @@ impl LowerCtx {
                 var ne_tys List[IrTy] = []
                 if len(ne_sf.param_types) >= 2 && len(ne_abi.param_trs) >= 2 {
                     self.lower_push_slot_as_abi_arg(
-                        rhs_slot,
+                        IrAddrId.from(rhs_slot),
                         ne_sf.param_types[1],
                         ne_abi.param_trs[1],
                         ne_args,
                         ne_tys
                     )
                 }
-                let (cv0, _) = self.coro_call_method(ne_fid, lhs_slot, ne_args, ne_tys)
+                let (cv0, _) = self.coro_call_method(ne_fid, IrAddrId.from(lhs_slot), ne_args, ne_tys)
                 cond_v = cv0
             } else {
                 var fargs List[Int] = []
                 var ftys List[IrTy] = []
                 if len(ne_sf.param_types) >= 1 && len(ne_abi.param_trs) >= 1 {
-                    self.lower_push_slot_as_abi_arg(lhs_slot, ne_sf.param_types[0], ne_abi.param_trs[0], fargs, ftys)
+                    self.lower_push_slot_as_abi_arg(
+                        IrAddrId.from(lhs_slot),
+                        ne_sf.param_types[0],
+                        ne_abi.param_trs[0],
+                        fargs,
+                        ftys
+                    )
                 }
                 if len(ne_sf.param_types) >= 2 && len(ne_abi.param_trs) >= 2 {
-                    self.lower_push_slot_as_abi_arg(rhs_slot, ne_sf.param_types[1], ne_abi.param_trs[1], fargs, ftys)
+                    self.lower_push_slot_as_abi_arg(
+                        IrAddrId.from(rhs_slot),
+                        ne_sf.param_types[1],
+                        ne_abi.param_trs[1],
+                        fargs,
+                        ftys
+                    )
                 }
                 let rvals = self.emit_call_or_invoke_vals(
                     ne_sf.mangled_name,
@@ -1181,14 +1158,14 @@ impl LowerCtx {
             self.push_scope()
             if len(s.decls) > 0 {
                 let lv = s.decls[0]
-                let (dv, dty) = self.coro_call_method(deref_fid, it_slot, [], [])
+                let (dv, dty) = self.coro_call_method(deref_fid, IrAddrId.from(it_slot), [], [])
                 if self.cu.is_ref(vty) {
                     let rslot = self.alloca(8, 8)
                     var sr = IrInst.new(0, IrOp.Store, IrTy.Void)
                     sr.a0 = rslot; sr.a1 = dv; sr.aux = 8
                     discard self.emit(sr)
                     self.define_local(lv.name, LocalSlot {
-                            addr_val = rslot,
+                            addr_val = IrAddrId.from(rslot),
                             type_id = vty,
                             is_static = false,
                             is_vla = false,
@@ -1205,13 +1182,13 @@ impl LowerCtx {
                         mc.a0 = vslot; mc.a1 = dv; mc.int_val = vsz
                         discard self.emit(mc)
                     } else if self.cu.is_ref(dty) {
-                        let loaded = self.load_ty(dv, elem_ty)
-                        self.store_ty(vslot, loaded, elem_ty, vty)
+                        let loaded = self.load_ty(IrAddrId.from(dv), elem_ty)
+                        self.store_ty(IrAddrId.from(vslot), loaded, elem_ty, vty)
                     } else {
-                        self.store_ty(vslot, dv, elem_ty, vty)
+                        self.store_ty(IrAddrId.from(vslot), dv, elem_ty, vty)
                     }
                     self.define_local(lv.name, LocalSlot {
-                            addr_val = vslot,
+                            addr_val = IrAddrId.from(vslot),
                             type_id = vty,
                             is_static = false,
                             is_vla = false,
@@ -1230,7 +1207,7 @@ impl LowerCtx {
             discard self.cont_scope_depths.pop()
 
             self.cur_bb = step_bb
-            discard self.coro_call_method(inc_fid, it_slot, [], [])
+            discard self.coro_call_method(inc_fid, IrAddrId.from(it_slot), [], [])
             self.jmp(cond_bb)
 
             self.cur_bb = end_bb
@@ -1239,10 +1216,10 @@ impl LowerCtx {
         }
         let (begin_ptr, end_ptr) = if begin_fid >= 0 && end_fid >= 0 {
             let obj_addr = self.lower_lval_addr(s.expr_a)
-            let (b_v, _) = self.coro_call_method(begin_fid, obj_addr, [], [])
-            let (e_v, _) = self.coro_call_method(end_fid, obj_addr, [], [])
-            let b_p = if self.fn_abis[begin_fid].has_ret_slot() { self.load_ty(b_v, self.cu.tys.ty_void_ptr) } else { b_v }
-            let e_p = if self.fn_abis[end_fid].has_ret_slot() { self.load_ty(e_v, self.cu.tys.ty_void_ptr) } else { e_v }
+            let (b_v, _) = self.coro_call_method(begin_fid, IrAddrId.from(obj_addr), [], [])
+            let (e_v, _) = self.coro_call_method(end_fid, IrAddrId.from(obj_addr), [], [])
+            let b_p = if self.fn_abis[begin_fid].has_ret_slot() { self.load_ty(IrAddrId.from(b_v), self.cu.tys.ty_void_ptr) } else { b_v }
+            let e_p = if self.fn_abis[end_fid].has_ret_slot() { self.load_ty(IrAddrId.from(e_v), self.cu.tys.ty_void_ptr) } else { e_v }
             (b_p, e_p)
         } else {
             let rty = self.cu.strip_ref(self.cu.cxx.expr_types[s.expr_a])
@@ -1284,7 +1261,7 @@ impl LowerCtx {
                 sr.a0 = rslot; sr.a1 = cur_it; sr.aux = 8
                 discard self.emit(sr)
                 self.define_local(lv.name, LocalSlot {
-                        addr_val = rslot,
+                        addr_val = IrAddrId.from(rslot),
                         type_id = vty,
                         is_static = false,
                         is_vla = false,
@@ -1301,11 +1278,11 @@ impl LowerCtx {
                     mc.a0 = vslot; mc.a1 = cur_it; mc.int_val = vsz
                     discard self.emit(mc)
                 } else {
-                    let loaded = self.load_ty(cur_it, elem_ty)
-                    self.store_ty(vslot, loaded, elem_ty, vty)
+                    let loaded = self.load_ty(IrAddrId.from(cur_it), elem_ty)
+                    self.store_ty(IrAddrId.from(vslot), loaded, elem_ty, vty)
                 }
                 self.define_local(lv.name, LocalSlot {
-                        addr_val = vslot,
+                        addr_val = IrAddrId.from(vslot),
                         type_id = vty,
                         is_static = false,
                         is_vla = false,
@@ -1357,7 +1334,7 @@ impl LowerCtx {
             tmp
         }
 
-        self.lower_cxx26_struct_bind_pack_or_plain(stmt_id, s, base_addr, btys, boffs)
+        self.lower_cxx26_struct_bind_pack_or_plain(stmt_id, s, IrAddrId.from(base_addr), btys, boffs)
     }
 
     /// Registers an already-constructed base/member subobject in scope 0 for `[except.ctor]` unwind cleanup.
@@ -1383,7 +1360,7 @@ impl LowerCtx {
     /// Inside conditional branches (`&&`/`||`/`?:`), attaches a loop-safe conditional bool guard initialized
     /// to 0 before the outermost branch and set to 1 here, keeping the temporary alive until full-expression end!
     pub pure fn register_local_raii(inout self, slot Int, ty_id Int) {
-        if !self.cu.opts.is_cxx || len(self.raii_scopes) == 0 || self.is_live_raii_slot(slot) { return }
+        if !self.cu.opts.is_cxx || len(self.raii_scopes) == 0 || self.is_live_raii_slot(IrAddrId.from(slot)) { return }
         let dt = self.cu.resolve_cxx_dtor_target(ty_id)
         if dt.dtor_fid < 0 || self.cu.is_record_noop_complete_dtor(dt.rec_id) { return }
         if dt.is_array && !self.raii_array_meta.contains_key(slot) {
@@ -1440,9 +1417,9 @@ impl LowerCtx {
                 v
             }
             let args = if rhs_expr >= 0 { [rhs_expr] } else { [] }
-            return self.lower_direct_fn_call(fid, this_ptr, args)
+            return self.lower_direct_fn_call(fid, IrAddrId.from(this_ptr), args)
         }
         let args = if rhs_expr >= 0 { [lhs_expr, rhs_expr] } else { [lhs_expr] }
-        self.lower_direct_fn_call(fid, -1, args)
+        self.lower_direct_fn_call(fid, NO_IR_ADDR, args)
     }
 }

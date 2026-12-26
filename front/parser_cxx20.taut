@@ -405,6 +405,101 @@ impl Parser {
         self.unit.stmts[rf_id] = rf
         rf_id
     }
+
+    /// ISO C++17 `[stmt.ranged]/1`: parses `for ([const] auto [&|&&] [a, b, ...] : range) body`
+    /// by desugaring to `for ([const] auto [&] __carve_rf_sb_N : range) { [const] auto [&] [a, b, ...] = __carve_rf_sb_N; body }`.
+    pure fn parse_cxx_range_for_struct_bind(inout self, ft Token) Int {
+        let st = self.peek()
+        if !self.opts.cxx_structured_bindings {
+            self.diags.error(
+                "E_CXX17_STRUCT_BIND",
+                st.file,
+                st.line,
+                st.col,
+                "structured bindings `auto [a, b]` require C++17",
+            )
+        }
+        var is_c = false
+        var is_r = false
+        if self.match_tok(TokKind.KwConst) { is_c = true }
+        discard self.expect(TokKind.KwAuto, "`auto`")
+        if self.match_tok(TokKind.Amp) || self.match_tok(TokKind.AmpAmp) { is_r = true }
+        discard self.expect(TokKind.LBracket, "`[`")
+        var names List[Text] = []
+        var pack_idx = -1
+        while !self.check(TokKind.RBracket) && !self.check(TokKind.Eof) {
+            if self.check(TokKind.Ellipsis) {
+                let et = self.advance()
+                discard self.check_cxx26_gate("E_CXX26_BIND_PACK", et, "structured binding pack `[a, ...rest]`")
+                pack_idx = len(names)
+            }
+            if self.check(TokKind.Ident) {
+                names.push(self.advance().text)
+            } else {
+                discard self.advance()
+            }
+            if !self.match_tok(TokKind.Comma) { break }
+        }
+        discard self.expect(TokKind.RBracket, "`]`")
+        discard self.expect(TokKind.Colon, "`:` in range-based `for`")
+        let range_e = self.parse_expr()
+        discard self.expect(TokKind.RParen, "`)` closing range-based `for`")
+        let body = self.parse_stmt()
+        self.pop_scope()
+
+        let ac = self.anon_counter.raw()
+        let tmp_nm = f"__carve_rf_sb_{ac}"
+        self.anon_counter = AnonCounter.from(ac + 1)
+
+        var auto_ty = AstType.simple(AstTypeKind.Auto)
+        auto_ty.is_const = is_c
+        let auto_tid = self.unit.add_type(auto_ty)
+        let elem_tid = if is_r {
+            var rt = AstType.simple(AstTypeKind.Ref)
+            rt.inner = auto_tid
+            self.unit.add_type(rt)
+        } else {
+            auto_tid
+        }
+
+        var tmp_ref = ExprNode.empty(ExprKind.Ident, st.file, st.line, st.col)
+        tmp_ref.text_val = tmp_nm
+        let tmp_ref_id = self.unit.add_expr(tmp_ref)
+
+        var sb = StmtNode.empty(StmtKind.StructBind, st.file, st.line, st.col)
+        sb.bind_names = names
+        sb.is_ref_bind = is_r
+        sb.is_const_bind = is_c
+        sb.bind_pack_idx = pack_idx
+        sb.expr_a = tmp_ref_id
+        let sb_id = self.unit.add_stmt(sb)
+
+        var wrap = StmtNode.empty(StmtKind.Block, st.file, st.line, st.col)
+        wrap.stmts = [sb_id, body]
+        let wrap_id = self.unit.add_stmt(wrap)
+
+        var s = StmtNode.empty(StmtKind.RangeFor, ft.file, ft.line, ft.col)
+        s.expr_a = range_e
+        s.stmt_a = wrap_id
+        s.label_name = tmp_nm
+        s.decls = [
+            LocalVarItem {
+                name = tmp_nm,
+                type_id = elem_tid,
+                init_expr = -1,
+                is_static = false,
+                is_thread_local = false,
+                is_const = is_c,
+                is_constexpr = false,
+                is_constinit = false,
+                is_unused = true,
+                is_indeterminate = false,
+                is_typedef = false,
+                align_expr = -1,
+            }
+        ]
+        self.unit.add_stmt(s)
+    }
 }
 
 // =========================================================================
@@ -599,5 +694,44 @@ impl Parser {
             s.label_name = catches[0].var_name
         }
         self.unit.add_stmt(s)
+    }
+
+    /// Returns `true` iff current `<...>` template argument list is immediately followed by `(`
+    /// (e.g. `_CheckOptionalArgsCtor<_Up>::template __enable_implicit<_Up>()`), so `ScopedIdent`
+    /// leaves `<...>(...)` intact for `parse_postfix` to bind `Call.template_args`.
+    pure fn looks_like_template_fn_lparen(self) Bool {
+        if !self.check(TokKind.Lt) { return false }
+        var off = 1
+        var angle = 1
+        var paren = 0
+        var brack = 0
+        while off < 256 {
+            let tk = self.peek_at(off).kind
+            if tk == TokKind.Eof || tk == TokKind.Semi { return false }
+            if tk == TokKind.LParen {
+                paren += 1
+            } else if tk == TokKind.RParen {
+                if paren == 0 { return false }
+                paren -= 1
+            } else if tk == TokKind.LBracket {
+                brack += 1
+            } else if tk == TokKind.RBracket {
+                if brack == 0 { return false }
+                brack -= 1
+            } else if paren == 0 && brack == 0 {
+                if tk == TokKind.Lt {
+                    angle += 1
+                } else if tk == TokKind.Gt {
+                    angle -= 1
+                    if angle == 0 { return self.peek_at(off + 1).kind == TokKind.LParen }
+                } else if tk == TokKind.Shr {
+                    if angle < 2 { return false }
+                    angle -= 2
+                    if angle == 0 { return self.peek_at(off + 1).kind == TokKind.LParen }
+                }
+            }
+            off += 1
+        }
+        false
     }
 }

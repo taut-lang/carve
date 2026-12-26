@@ -347,6 +347,7 @@ impl CheckedUnit {
         }
         let n = len(r_tys)
         if n == 0 { return 0 }
+        self.complete_deferred_in_tys(r_tys)
         let t0_id = r_tys[0]
         let t0 = self.type_of(t0_id)
         let res = match e.op {
@@ -514,6 +515,7 @@ impl CheckedUnit {
         if !self.syms.inline_ns_seen.contains(key) {
             self.syms.inline_ns_seen.insert(key)
             self.syms.inline_ns_paths.push(full_ns)
+            self.rebuild_inline_ns_cache()
         }
     }
 
@@ -535,88 +537,18 @@ impl CheckedUnit {
         }
         let qk = join_scopes(d.scopes, d.name)
         self.syms.ns_alias_map.set(qk, target)
+        self.syms.ns_alias_paths.push(append_text(d.scopes, d.name))
+        self.rebuild_inline_ns_cache()
     }
 
-    /// Expands `base_scopes` via fixed-point BFS over both `inline namespace` splices (verified by
+    /// Expands `base_scopes` via cached fixed-point BFS over `inline namespace` splices (verified by
     /// `spec.inline_ns_splice_ok`) and scoped C++ namespace aliases (`namespace views = ranges::views;`).
     pub pure fn expand_inline_ns_candidates(self, base_scopes List[Text]) List[List[Text]] {
-        var out List[List[Text]] = [base_scopes]
-        if len(base_scopes) == 0 { return out }
-        var seen = collections.Set[Text].new()
-        seen.insert(join_scopes(base_scopes, ""))
-        var qi = 0
-        while qi < len(out) && len(out) < 32 {
-            let cur = out[qi]
-            let clen = len(cur)
-            // 1. Expand scoped namespace aliases matching any prefix `cur[0..k]`
-            var k = 1
-            while k <= clen && len(out) < 32 {
-                var pref List[Text] = []
-                var pi = 0
-                while pi + 1 < k {
-                    pref.push(cur[pi])
-                    pi += 1
-                }
-                let qk = join_scopes(pref, cur[k - 1])
-                match self.syms.ns_alias_map.get(qk) {
-                    Some(tgt) => {
-                        var cand List[Text] = []
-                        var ti = 0
-                        while ti < len(tgt) {
-                            cand.push(tgt[ti])
-                            ti += 1
-                        }
-                        var ri = k
-                        while ri < clen {
-                            cand.push(cur[ri])
-                            ri += 1
-                        }
-                        let ck = join_scopes(cand, "")
-                        if !seen.contains(ck) {
-                            seen.insert(ck)
-                            out.push(cand)
-                        }
-                    }
-                    None => {}
-                }
-                k += 1
-            }
-            // 2. Splice matching `inline namespace` children whose full parent prefix matches `cur`
-            var ui = 0
-            while ui < len(self.syms.inline_ns_paths) && len(out) < 32 {
-                let u = self.syms.inline_ns_paths[ui]
-                let ulen = len(u)
-                if ulen >= 2 && ulen <= 64 && clen >= 1 && clen <= 64 {
-                    let parent_len = ulen - 1
-                    var matched = 0
-                    while matched < parent_len && matched < clen && u[matched] == cur[matched] {
-                        matched += 1
-                    }
-                    let already = clen >= ulen && cur[parent_len] == u[parent_len]
-                    if !already && spec.inline_ns_splice_ok(ulen, clen, matched) == 1 {
-                        var cand List[Text] = []
-                        var ci = 0
-                        while ci < ulen {
-                            cand.push(u[ci])
-                            ci += 1
-                        }
-                        ci = parent_len
-                        while ci < clen {
-                            cand.push(cur[ci])
-                            ci += 1
-                        }
-                        let ck = join_scopes(cand, "")
-                        if !seen.contains(ck) {
-                            seen.insert(ck)
-                            out.push(cand)
-                        }
-                    }
-                }
-                ui += 1
-            }
-            qi += 1
+        if len(base_scopes) == 0 || (len(self.syms.inline_ns_paths) == 0 && self.syms.ns_alias_map.is_empty()) {
+            return [base_scopes]
         }
-        out
+        let key = join_scopes(base_scopes, "")
+        self.syms.inline_ns_cache.get(key) ?? self.expand_inline_ns_candidates_uncached(base_scopes)
     }
 
     /// Returns true if `AstType` contains a `TemplateSpec` or `DependentMemberType` (eligible for lazy `[temp.inst]/1` alias resolution).
@@ -1130,6 +1062,44 @@ impl CheckedUnit {
             }
             None => {}
         }
+    }
+
+    pure fn global_init_has_call_expr(self, expr_id Int, depth Int) Bool {
+        if depth > 12 || expr_id < 0 || expr_id >= len(self.unit.exprs) { return false }
+        let e = self.unit.exprs[expr_id]
+        if e.kind == front.ExprKind.Call { return true }
+        if e.kind == front.ExprKind.InitList {
+            var i = 0
+            while i < len(e.init_elems) {
+                if self.global_init_has_call_expr(e.init_elems[i].value, depth + 1) { return true }
+                i += 1
+            }
+            return false
+        }
+        if e.a >= 0 && self.global_init_has_call_expr(e.a, depth + 1) { return true }
+        if e.b >= 0 && self.global_init_has_call_expr(e.b, depth + 1) { return true }
+        false
+    }
+
+    /// ISO C++ `[temp.inst]/3`: when a class-template static data member global (`gid`) is ODR-used
+    /// inside a checked function body, type-check its dynamic-call initializer in its owning class scope
+    /// so `constexpr` factory calls (e.g. `__static_partial_sums::__result{__static_partial_sums_impl()}`)
+    /// get resolved and marked ODR-used.
+    pub pure fn mark_global_odr_used(inout self, gid Int) {
+        if !self.opts.is_cxx || gid < 0 || gid >= len(self.syms.globals) { return }
+        if self.syms.checked_dyn_globals.contains(gid) { return }
+        let g = self.syms.globals[gid]
+        if g.owner_rec_id < 0 || g.init_expr < 0 || g.has_const_val { return }
+        if !self.global_init_has_call_expr(g.init_expr, 0) { return }
+        self.syms.checked_dyn_globals.insert(gid)
+        let prev_own = self.state.cur_owner_rec_id
+        let prev_sc = self.state.cur_eval_scopes
+        self.state.cur_owner_rec_id = RecordId.from(g.owner_rec_id)
+        self.state.cur_eval_scopes = g.scopes
+        var gctx = CheckCtx.new(self.tys.ty_void, g.owner_rec_id, g.scopes, self.syms.using_namespaces)
+        discard self.check_expr(gctx, g.init_expr)
+        self.state.cur_owner_rec_id = prev_own
+        self.state.cur_eval_scopes = prev_sc
     }
 
     /// Phase-3 semantic checking pass over all concrete function bodies (including late-instantiated templates

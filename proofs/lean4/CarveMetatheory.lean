@@ -1878,6 +1878,318 @@ theorem constexpr_obj_handle_disjoint_from_scalars (handle objBase objCount : In
   simp only [decide_eq_false_iff_not]
   omega
 
+-- ============================================================================
+-- 23. Upstream LLVM `libc++` C++20/23 ABI, Template, Multi-Pack & CTAD Soundness
+-- ============================================================================
+
+/-- Itanium C++ ABI §5.2.3 own-member key-function ownership rule. -/
+def itaniumKeyFnOwnMemberOnly (isPure isOwnMember isDefinedInTu : Bool) : Bool :=
+  (!isPure) && isOwnMember && (!isDefinedInTu)
+
+theorem itanium_key_fn_own_member_only_iff (isPure isOwnMember isDefinedInTu : Bool) :
+    itaniumKeyFnOwnMemberOnly isPure isOwnMember isDefinedInTu = true ↔
+      (isPure = false ∧ isOwnMember = true ∧ isDefinedInTu = false) := by
+  cases isPure <;> cases isOwnMember <;> cases isDefinedInTu <;> simp [itaniumKeyFnOwnMemberOnly]
+
+/-- ISO C++ `[temp.param]/14` & `[class.static.mfct]/1`: out-of-line member function template
+    inherits metadata from matching bodyless in-class declaration. -/
+def oolMemberTplMerge (oolHasBody inclassHasBody sameArity : Bool) : Bool :=
+  oolHasBody && (!inclassHasBody) && sameArity
+
+theorem ool_member_tpl_merge_iff (oolHasBody inclassHasBody sameArity : Bool) :
+    oolMemberTplMerge oolHasBody inclassHasBody sameArity = true ↔
+      (oolHasBody = true ∧ inclassHasBody = false ∧ sameArity = true) := by
+  cases oolHasBody <;> cases inclassHasBody <;> cases sameArity <;> simp [oolMemberTplMerge]
+
+/-- ISO C++ `[temp.variadic]/5`: simultaneous multi-pack expansion length selector. -/
+def multiPackExpandLen (usesVal : Bool) (nVal : Nat) (usesVar : Bool) (nVar : Nat)
+    (usesTy : Bool) (nTy : Nat) : Nat :=
+  if usesVal then nVal
+  else if usesVar then nVar
+  else if usesTy then nTy
+  else 0
+
+theorem multi_pack_expand_len_bounds (usesVal : Bool) (nVal : Nat) (usesVar : Bool) (nVar : Nat)
+    (usesTy : Bool) (nTy : Nat) (hv : nVal ≤ 64) (hr : nVar ≤ 64) (ht : nTy ≤ 64) :
+    multiPackExpandLen usesVal nVal usesVar nVar usesTy nTy ≤ 64 ∧
+    (usesVal = true → multiPackExpandLen usesVal nVal usesVar nVar usesTy nTy = nVal) ∧
+    (usesVal = false ∧ usesVar = true → multiPackExpandLen usesVal nVal usesVar nVar usesTy nTy = nVar) ∧
+    (usesVal = false ∧ usesVar = false ∧ usesTy = true →
+      multiPackExpandLen usesVal nVal usesVar nVar usesTy nTy = nTy) ∧
+    (usesVal = false ∧ usesVar = false ∧ usesTy = false →
+      multiPackExpandLen usesVal nVal usesVar nVar usesTy nTy = 0) := by
+  cases usesVal <;> cases usesVar <;> cases usesTy <;> simp [multiPackExpandLen] <;> omega
+
+/-- ISO C++ `[basic.scope.block]`: block-local tag scopedness identity. -/
+def cxxBlockLocalTagScoped (inBlockScope : Bool) : Bool :=
+  inBlockScope
+
+theorem cxx_block_local_tag_scoped_iff (inBlockScope : Bool) :
+    cxxBlockLocalTagScoped inBlockScope = true ↔ inBlockScope = true := by
+  cases inBlockScope <;> simp [cxxBlockLocalTagScoped]
+
+/-- ISO C++ `[temp.inst]/2`: deferred class-template body completion during member typedef alias
+arg binding, strictly forbidden during SFINAE probes to prevent incomplete-base cache poisoning. -/
+def cxxMemberTypedefDefersTpl (inMtdPhase inAliasArg inSfinaeProbe : Bool) : Bool :=
+  inMtdPhase && inAliasArg && (!inSfinaeProbe)
+
+theorem cxx_member_typedef_defers_tpl_iff (inMtdPhase inAliasArg inSfinaeProbe : Bool) :
+    cxxMemberTypedefDefersTpl inMtdPhase inAliasArg inSfinaeProbe = true ↔
+      (inMtdPhase = true ∧ inAliasArg = true ∧ inSfinaeProbe = false) := by
+  cases inMtdPhase <;> cases inAliasArg <;> cases inSfinaeProbe <;> simp [cxxMemberTypedefDefersTpl]
+
+/-- A-08 (`--verify-c` QF_ABV pointer-slice merge): merging pointer provenance across a conditional
+assignment or branch join is sound iff both sides share the same base buffer and element type. -/
+def verifyCPtrMergeOk (sameBase sameElemTy : Bool) : Bool :=
+  sameBase && sameElemTy
+
+theorem verify_c_ptr_merge_ok_iff (sameBase sameElemTy : Bool) :
+    verifyCPtrMergeOk sameBase sameElemTy = true ↔ (sameBase = true ∧ sameElemTy = true) := by
+  cases sameBase <;> cases sameElemTy <;> simp [verifyCPtrMergeOk]
+
+/-- Itanium C++ ABI §5.1.5 template-id source-name split predicate (`<base>__I<targs>E`). -/
+def itaniumTplSourceNameSplit (sepIdx : Int) (endsWithE hasNestedAfterE : Bool) : Bool :=
+  decide (sepIdx > 0) && endsWithE && (!hasNestedAfterE)
+
+theorem itanium_tpl_source_name_split_iff (sepIdx : Int) (endsWithE hasNestedAfterE : Bool) :
+    itaniumTplSourceNameSplit sepIdx endsWithE hasNestedAfterE = true ↔
+      (sepIdx > 0 ∧ endsWithE = true ∧ hasNestedAfterE = false) := by
+  cases endsWithE <;> cases hasNestedAfterE <;> simp [itaniumTplSourceNameSplit]
+
+/-- ISO C++11 `[class.base.init]/6`: delegating constructor initializer predicate for class templates. -/
+def cxxCtorIsDelegating (matchesConcName matchesOrigTplName : Bool) : Bool :=
+  matchesConcName || matchesOrigTplName
+
+theorem cxx_ctor_is_delegating_iff (matchesConcName matchesOrigTplName : Bool) :
+    cxxCtorIsDelegating matchesConcName matchesOrigTplName = true ↔
+      (matchesConcName = true ∨ matchesOrigTplName = true) := by
+  cases matchesConcName <;> cases matchesOrigTplName <;> simp [cxxCtorIsDelegating]
+
+/-- ISO C++17 `[dcl.type.class.deduct]/1`: member/local typedef shadows namespace-scope CTAD. -/
+def cxxLocalVarCtadShadowed (isCtad hasScopedTypedef : Bool) : Bool :=
+  isCtad && hasScopedTypedef
+
+theorem cxx_local_var_ctad_shadowed_iff (isCtad hasScopedTypedef : Bool) :
+    cxxLocalVarCtadShadowed isCtad hasScopedTypedef = true ↔
+      (isCtad = true ∧ hasScopedTypedef = true) := by
+  cases isCtad <;> cases hasScopedTypedef <;> simp [cxxLocalVarCtadShadowed]
+
+/-- ISO C++ `[expr.sizeof]/1`: `sizeof` on an incomplete record triggers SFINAE failure. -/
+def sizeofIncompleteRecordSfinaeFails (isRecord isComplete : Bool) : Bool :=
+  isRecord && (!isComplete)
+
+theorem sizeof_incomplete_record_sfinae_fails_iff (isRecord isComplete : Bool) :
+    sizeofIncompleteRecordSfinaeFails isRecord isComplete = true ↔
+      (isRecord = true ∧ isComplete = false) := by
+  cases isRecord <;> cases isComplete <;> simp [sizeofIncompleteRecordSfinaeFails]
+
+/-- ISO C++ `[temp.deduct.call]/1`: variadic / C-ellipsis function template arity viability. -/
+def cxxVariadicTplArityOk (hasPack isCVariadic : Bool) (nArgs minReq fixedParams : Nat) : Bool :=
+  if hasPack || isCVariadic then decide (nArgs ≥ minReq)
+  else decide (nArgs ≥ minReq ∧ nArgs ≤ fixedParams)
+
+theorem cxx_variadic_tpl_arity_ok_iff (hasPack isCVariadic : Bool) (nArgs minReq fixedParams : Nat) :
+    cxxVariadicTplArityOk hasPack isCVariadic nArgs minReq fixedParams = true ↔
+      ((hasPack = true ∨ isCVariadic = true) ∧ nArgs ≥ minReq) ∨
+      (hasPack = false ∧ isCVariadic = false ∧ nArgs ≥ minReq ∧ nArgs ≤ fixedParams) := by
+  cases hasPack <;> cases isCVariadic <;> simp [cxxVariadicTplArityOk]
+
+/-- ISO C++ `[over.best.ics]/4`: copy/move ctor forbids self-UDC on parameter 0. -/
+def copyMoveCtorForbidsSelfUdc (isCopyOrMove : Bool) (argIdx : Nat) : Bool :=
+  isCopyOrMove && decide (argIdx = 0)
+
+theorem copy_move_ctor_forbids_self_udc_iff (isCopyOrMove : Bool) (argIdx : Nat) :
+    copyMoveCtorForbidsSelfUdc isCopyOrMove argIdx = true ↔ (isCopyOrMove = true ∧ argIdx = 0) := by
+  cases isCopyOrMove <;> simp [copyMoveCtorForbidsSelfUdc]
+
+-- ============================================================================
+-- 17. A-08/A-09 Lowering, FP Contraction, Inline Hints, Alias/Assume & Range/Bitmask Soundness
+-- ============================================================================
+
+/-- Strict IEEE-754 FMA contraction gate (`mode`: `0=Default, 1=Off, 2=On, 3=Fast`). -/
+def fpFastContractAllowed (fastMath : Bool) (fpContractMode : Nat) : Bool :=
+  if fpContractMode = 1 then false
+  else if fpContractMode = 3 || fastMath then true
+  else false
+
+theorem fp_fast_contract_default_strict :
+    fpFastContractAllowed false 0 = false ∧ fpFastContractAllowed false 2 = false := by
+  simp [fpFastContractAllowed]
+
+theorem fp_fast_contract_off_overrides (fastMath : Bool) :
+    fpFastContractAllowed fastMath 1 = false := by
+  cases fastMath <;> simp [fpFastContractAllowed]
+
+theorem fp_fast_contract_allowed_iff (fastMath : Bool) (mode : Nat) :
+    fpFastContractAllowed fastMath mode = true ↔
+      (mode = 3 ∨ (fastMath = true ∧ mode ≠ 1)) := by
+  cases fastMath <;> simp [fpFastContractAllowed] <;> omega
+
+/-- Fail-closed inline hint precedence (`0=Default, 1=AlwaysInline, 2=NoInline`). -/
+def fnInlineHintMode (isNoInline isAlwaysInline : Bool) : Nat :=
+  if isNoInline then 2 else if isAlwaysInline then 1 else 0
+
+theorem fn_inline_hint_noinline_overrides (isAlwaysInline : Bool) :
+    fnInlineHintMode true isAlwaysInline = 2 := by
+  cases isAlwaysInline <;> simp [fnInlineHintMode]
+
+theorem fn_inline_hint_partition (isNoInline isAlwaysInline : Bool) :
+    fnInlineHintMode isNoInline isAlwaysInline ≤ 2 ∧
+    (fnInlineHintMode isNoInline isAlwaysInline = 2 ↔ isNoInline = true) ∧
+    (fnInlineHintMode isNoInline isAlwaysInline = 1 ↔ (isNoInline = false ∧ isAlwaysInline = true)) ∧
+    (fnInlineHintMode isNoInline isAlwaysInline = 0 ↔ (isNoInline = false ∧ isAlwaysInline = false)) := by
+  cases isNoInline <;> cases isAlwaysInline <;> simp [fnInlineHintMode]
+
+/-- Soundness guard for dominating `[[assume]]` store-precedence (`sameBb` requires `stPos < assumePos`). -/
+def assumeStorePrecedesOk (sameBb : Bool) (stPos assumePos : Nat) (strictDom : Bool) : Bool :=
+  if sameBb then decide (stPos < assumePos) else strictDom
+
+theorem assume_store_precedes_ok_iff (sameBb : Bool) (stPos assumePos : Nat) (strictDom : Bool) :
+    assumeStorePrecedesOk sameBb stPos assumePos strictDom = true ↔
+      ((sameBb = true ∧ stPos < assumePos) ∨ (sameBb = false ∧ strictDom = true)) := by
+  cases sameBb <;> cases strictDom <;> simp [assumeStorePrecedesOk]
+
+theorem assume_store_after_assume_forbidden (stPos assumePos : Nat) (strictDom : Bool)
+    (hge : stPos ≥ assumePos) :
+    assumeStorePrecedesOk true stPos assumePos strictDom = false := by
+  simp [assumeStorePrecedesOk]
+  omega
+
+/-- Pointer load `readonly` soundness gate: plain non-`restrict` `const T*` is NEVER `readonly`. -/
+def ptrLoadReadonlyAllowed (isRodata isConstParam isRestrictParam paramMutated : Bool) : Bool :=
+  isRodata || (isConstParam && isRestrictParam && !paramMutated)
+
+theorem ptr_load_readonly_allowed_iff (isRodata isConstParam isRestrictParam paramMutated : Bool) :
+    ptrLoadReadonlyAllowed isRodata isConstParam isRestrictParam paramMutated = true ↔
+      (isRodata = true ∨ (isConstParam = true ∧ isRestrictParam = true ∧ paramMutated = false)) := by
+  cases isRodata <;> cases isConstParam <;> cases isRestrictParam <;> cases paramMutated <;>
+    simp [ptrLoadReadonlyAllowed]
+
+theorem ptr_load_plain_const_never_readonly (isConstParam paramMutated : Bool) :
+    ptrLoadReadonlyAllowed false isConstParam false paramMutated = false := by
+  cases isConstParam <;> cases paramMutated <;> simp [ptrLoadReadonlyAllowed]
+
+/-- Fail-closed static 64-bit data relocation elision gate (`ptrSize = 8 ∧ addend = 0 ∧ targetStaticOk`). -/
+def staticDataRelocElidable (ptrSize : Nat) (addend : Int) (targetStaticOk : Bool) : Bool :=
+  decide (ptrSize = 8) && decide (addend = 0) && targetStaticOk
+
+theorem static_data_reloc_elidable_iff (ptrSize : Nat) (addend : Int) (targetStaticOk : Bool) :
+    staticDataRelocElidable ptrSize addend targetStaticOk = true ↔
+      (ptrSize = 8 ∧ addend = 0 ∧ targetStaticOk = true) := by
+  cases targetStaticOk <;> simp [staticDataRelocElidable]
+
+theorem static_data_reloc_nonzero_addend_never_elided (ptrSize : Nat) (addend : Int)
+    (targetStaticOk : Bool) (hne : addend ≠ 0) :
+    staticDataRelocElidable ptrSize addend targetStaticOk = false := by
+  cases targetStaticOk <;> simp [staticDataRelocElidable, hne]
+
+/-- Bitmask folding span gate for pure `||`-of-`==` chains (`cnt ≥ 3 ∧ minC ≤ maxC ∧ maxC - minC ≤ 63`). -/
+def orEqBitmaskSpanOk (cnt : Nat) (minC maxC : Int) : Bool :=
+  decide (cnt ≥ 3) && decide (minC ≤ maxC) && decide (maxC - minC ≤ 63)
+
+theorem or_eq_bitmask_span_ok_iff (cnt : Nat) (minC maxC : Int) :
+    orEqBitmaskSpanOk cnt minC maxC = true ↔ (cnt ≥ 3 ∧ minC ≤ maxC ∧ maxC - minC ≤ 63) := by
+  simp [orEqBitmaskSpanOk, and_assoc]
+
+theorem or_eq_bitmask_shift_in_range (cnt : Nat) (minC maxC c : Int)
+    (hok : orEqBitmaskSpanOk cnt minC maxC = true) (hlo : minC ≤ c) (hhi : c ≤ maxC) :
+    0 ≤ c - minC ∧ c - minC ≤ 63 := by
+  have h := (or_eq_bitmask_span_ok_iff cnt minC maxC).mp hok
+  omega
+
+/-- Range folding span gate for pure `&&` interval checks (`lo ≤ x ≤ hi` / `lo ≤ x < hi`). -/
+def andRangeSpanOk (lo hi : Int) (isStrictHi : Bool) : Bool :=
+  if isStrictHi then decide (lo < hi) else decide (lo ≤ hi)
+
+theorem and_range_span_ok_iff (lo hi : Int) (isStrictHi : Bool) :
+    andRangeSpanOk lo hi isStrictHi = true ↔
+      ((isStrictHi = true ∧ lo < hi) ∨ (isStrictHi = false ∧ lo ≤ hi)) := by
+  cases isStrictHi <;> simp [andRangeSpanOk]
+
+/-- Modular 64-bit unsigned range-check exactness: for any bounded interval `[-1048576, 1048576]`
+    and any signed 64-bit integer `v`, `lo ≤ v ≤ hi` iff `((v - lo) mod 2^64) ≤ hi - lo`. -/
+theorem range_check_u64_exact (v lo hi : Int)
+    (hv_lo : -(2 ^ 63 : Int) ≤ v) (hv_hi : v < (2 ^ 63 : Int))
+    (hlo : -1048576 ≤ lo) (hhi : hi ≤ 1048576) (hle : lo ≤ hi) :
+    (lo ≤ v ∧ v ≤ hi) ↔ ((v - lo) % (2 ^ 64 : Int) ≤ hi - lo) := by
+  constructor
+  · intro ⟨h1, h2⟩
+    have hdiff_nonneg : 0 ≤ v - lo := by omega
+    have hdiff_lt : v - lo < (2 ^ 64 : Int) := by omega
+    rw [Int.emod_eq_of_lt hdiff_nonneg hdiff_lt]
+    omega
+  · intro hmod
+    have h1 : -(2 ^ 64 : Int) < v - lo := by omega
+    have h2 : v - lo < (2 ^ 64 : Int) := by omega
+    by_cases hneg : v - lo < 0
+    · have hadd : (v - lo) + (2 ^ 64 : Int) ≥ 0 := by omega
+      have hlt : (v - lo) + (2 ^ 64 : Int) < (2 ^ 64 : Int) := by omega
+      have heq : (v - lo) % (2 ^ 64 : Int) = (v - lo) + (2 ^ 64 : Int) := by
+        rw [← Int.add_emod_right (v - lo) (2 ^ 64 : Int)]
+        exact Int.emod_eq_of_lt hadd hlt
+      omega
+    · have hnonneg : 0 ≤ v - lo := by omega
+      rw [Int.emod_eq_of_lt hnonneg h2] at hmod
+      omega
+
+/-- Sibling tail-call lowering safety gate (`A-08`): escaping stack-frame alloca ALWAYS forbids tailcall. -/
+def tailcallLoweringSafe (noEscAlloca noEhSpecial calleeOk retSigMatch : Bool) (nArgs : Nat) : Bool :=
+  noEscAlloca && noEhSpecial && calleeOk && retSigMatch && decide (nArgs ≤ 4)
+
+theorem tailcall_lowering_safe_iff (noEscAlloca noEhSpecial calleeOk retSigMatch : Bool) (nArgs : Nat) :
+    tailcallLoweringSafe noEscAlloca noEhSpecial calleeOk retSigMatch nArgs = true ↔
+      (noEscAlloca = true ∧ noEhSpecial = true ∧ calleeOk = true ∧ retSigMatch = true ∧ nArgs ≤ 4) := by
+  cases noEscAlloca <;> cases noEhSpecial <;> cases calleeOk <;> cases retSigMatch <;>
+    simp [tailcallLoweringSafe]
+
+theorem tailcall_escaping_alloca_forbidden (noEhSpecial calleeOk retSigMatch : Bool) (nArgs : Nat) :
+    tailcallLoweringSafe false noEhSpecial calleeOk retSigMatch nArgs = false := by
+  cases noEhSpecial <;> cases calleeOk <;> cases retSigMatch <;> simp [tailcallLoweringSafe]
+
+/-- Half-open byte-span overlap gate for static global relocations (`A-09` designated initializer override soundness). -/
+def relocSpansOverlap (offA lenA offB lenB : Nat) : Bool :=
+  decide (0 < lenA ∧ 0 < lenB ∧ offA < offB + lenB ∧ offB < offA + lenA)
+
+theorem reloc_spans_overlap_iff (offA lenA offB lenB : Nat) :
+    relocSpansOverlap offA lenA offB lenB = true ↔
+      (0 < lenA ∧ 0 < lenB ∧ offA < offB + lenB ∧ offB < offA + lenA) := by
+  simp [relocSpansOverlap]
+
+theorem reloc_spans_overlap_sym (offA lenA offB lenB : Nat) :
+    relocSpansOverlap offA lenA offB lenB = relocSpansOverlap offB lenB offA lenA := by
+  unfold relocSpansOverlap
+  by_cases h : 0 < lenA ∧ 0 < lenB ∧ offA < offB + lenB ∧ offB < offA + lenA
+  · rcases h with ⟨h1, h2, h3, h4⟩
+    simp [h1, h2, h3, h4]
+  · simp [h]
+    omega
+
+/-- Completeness of O(N) equal-width bucket overlap detection in `ir/verify_ir.taut`:
+    if two width-`w` intervals `[a, a+w)` and `[b, b+w)` overlap (`w > 0`), their buckets
+    `a / w` and `b / w` differ by at most 1, so checking buckets `q-1, q, q+1` is exact. -/
+theorem reloc_bucket_check_complete (a b w : Nat) (hw : 0 < w)
+    (hov : relocSpansOverlap a w b w = true) :
+    a / w ≤ b / w + 1 ∧ b / w ≤ a / w + 1 := by
+  rw [reloc_spans_overlap_iff] at hov
+  rcases hov with ⟨_, _, h1, h2⟩
+  have ha : a = w * (a / w) + a % w := (Nat.div_add_mod a w).symm
+  have hb : b = w * (b / w) + b % w := (Nat.div_add_mod b w).symm
+  have hma : a % w < w := Nat.mod_lt a hw
+  have hmb : b % w < w := Nat.mod_lt b hw
+  constructor
+  · by_cases hle : a / w ≤ b / w + 1
+    · exact hle
+    · have hge : b / w + 2 ≤ a / w := by omega
+      have hmul : w * (b / w + 2) ≤ w * (a / w) := Nat.mul_le_mul_left w hge
+      rw [Nat.mul_add] at hmul
+      omega
+  · by_cases hle : b / w ≤ a / w + 1
+    · exact hle
+    · have hge : a / w + 2 ≤ b / w := by omega
+      have hmul : w * (a / w + 2) ≤ w * (b / w) := Nat.mul_le_mul_left w hge
+      rw [Nat.mul_add] at hmul
+      omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -2042,5 +2354,37 @@ theorem constexpr_obj_handle_disjoint_from_scalars (handle objBase objCount : In
 #print axioms cxx_overload_non_tpl_tiebreak
 #print axioms constexpr_obj_handle_valid_iff
 #print axioms constexpr_obj_handle_disjoint_from_scalars
+#print axioms itanium_key_fn_own_member_only_iff
+#print axioms ool_member_tpl_merge_iff
+#print axioms multi_pack_expand_len_bounds
+#print axioms cxx_block_local_tag_scoped_iff
+#print axioms cxx_member_typedef_defers_tpl_iff
+#print axioms verify_c_ptr_merge_ok_iff
+#print axioms itanium_tpl_source_name_split_iff
+#print axioms cxx_ctor_is_delegating_iff
+#print axioms cxx_local_var_ctad_shadowed_iff
+#print axioms sizeof_incomplete_record_sfinae_fails_iff
+#print axioms cxx_variadic_tpl_arity_ok_iff
+#print axioms copy_move_ctor_forbids_self_udc_iff
+#print axioms fp_fast_contract_default_strict
+#print axioms fp_fast_contract_off_overrides
+#print axioms fp_fast_contract_allowed_iff
+#print axioms fn_inline_hint_noinline_overrides
+#print axioms fn_inline_hint_partition
+#print axioms assume_store_precedes_ok_iff
+#print axioms assume_store_after_assume_forbidden
+#print axioms ptr_load_readonly_allowed_iff
+#print axioms ptr_load_plain_const_never_readonly
+#print axioms static_data_reloc_elidable_iff
+#print axioms static_data_reloc_nonzero_addend_never_elided
+#print axioms or_eq_bitmask_span_ok_iff
+#print axioms or_eq_bitmask_shift_in_range
+#print axioms and_range_span_ok_iff
+#print axioms range_check_u64_exact
+#print axioms tailcall_lowering_safe_iff
+#print axioms tailcall_escaping_alloca_forbidden
+#print axioms reloc_spans_overlap_iff
+#print axioms reloc_spans_overlap_sym
+#print axioms reloc_bucket_check_complete
 
 end CarveMetatheory

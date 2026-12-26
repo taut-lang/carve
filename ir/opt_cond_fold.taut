@@ -1,0 +1,365 @@
+// ir/opt_cond_fold.taut — Pure Repeated-Expression Condition Folding (`||`-of-`==` Bitmask & `&&` Interval Range)
+//
+// 100% target-agnostic, strict ISO C/C++ semantics:
+//   - Folds pure, non-volatile, non-atomic `||` chains of >= 3 equality tests on the same expression
+//     within a 64-bit constant span (`*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'`) into
+//     a single evaluation + unsigned range check + 64-bit bitmask test (`spec.or_eq_bitmask_span_ok`).
+//   - Folds pure, non-volatile, non-atomic `&&` interval checks (`*p >= '0' && *p <= '9'`, `x >= 0 && x < N`)
+//     into a single evaluation + wrapping subtract + single unsigned compare (`spec.and_range_span_ok`).
+//   - Zero closed-enum `_ =>` wildcards (`@deny(wildcard_match)`).
+
+import std.collections
+import front
+import sema
+import spec
+
+pure fn type_is_volatile_or_atomic_pointee(cu sema.CheckedUnit, ptr_ty_id Int) Bool {
+    let pt = cu.type_of(cu.strip_ref(ptr_ty_id))
+    if pt.is_volatile || pt.is_atomic { return true }
+    if pt.kind.match(sema.SemaTypeKind.Ptr | sema.SemaTypeKind.Array) && pt.inner >= 0 {
+        let it = cu.type_of(pt.inner)
+        if it.is_volatile || it.is_atomic { return true }
+    }
+    false
+}
+
+/// Returns `true` iff `expr_id` is a pure, side-effect-free, non-trapping, non-volatile, non-atomic
+/// expression that invokes no C++ calls/overloaded operators and is safe to evaluate once instead of
+/// repeatedly across an `||` / `&&` short-circuit chain.
+@deny(wildcard_match)
+pure fn cond_expr_is_pure_repeatable(cu sema.CheckedUnit, expr_id Int, depth Int) Bool {
+    if depth > 16 || expr_id < 0 || expr_id >= len(cu.unit.exprs) { return false }
+    if cu.cxx.call_target_fn.contains_key(expr_id) { return false }
+    if expr_id >= len(cu.cxx.expr_types) { return false }
+    let et_id = cu.strip_ref(cu.cxx.expr_types[expr_id])
+    let et = cu.type_of(et_id)
+    if et.is_volatile || et.is_atomic { return false }
+    let e = cu.unit.exprs[expr_id]
+    match e.kind {
+        front.ExprKind.IntLit | front.ExprKind.BoolLit | front.ExprKind.Ident
+            | front.ExprKind.ScopedIdent | front.ExprKind.This => true
+        front.ExprKind.Unary => {
+            if !e.op.match("*" | "+" | "-" | "~") { return false }
+            if e.op == "*" && e.a >= 0 && e.a < len(cu.cxx.expr_types)
+                && type_is_volatile_or_atomic_pointee(cu, cu.cxx.expr_types[e.a])
+            {
+                return false
+            }
+            cond_expr_is_pure_repeatable(cu, e.a, depth + 1)
+        }
+        front.ExprKind.Member => {
+            if e.op == "->" && e.a >= 0 && e.a < len(cu.cxx.expr_types)
+                && type_is_volatile_or_atomic_pointee(cu, cu.cxx.expr_types[e.a])
+            {
+                return false
+            }
+            cond_expr_is_pure_repeatable(cu, e.a, depth + 1)
+        }
+        front.ExprKind.Index => {
+            if e.a >= 0 && e.a < len(cu.cxx.expr_types)
+                && type_is_volatile_or_atomic_pointee(cu, cu.cxx.expr_types[e.a])
+            {
+                return false
+            }
+            cond_expr_is_pure_repeatable(cu, e.a, depth + 1)
+                && cond_expr_is_pure_repeatable(cu, e.b, depth + 1)
+        }
+        front.ExprKind.Cast => {
+            cu.is_integer(et_id) && cond_expr_is_pure_repeatable(cu, e.a, depth + 1)
+        }
+        front.ExprKind.Binary => {
+            if !e.op.match("+" | "-" | "*" | "&" | "|" | "^" | "<<" | ">>") { return false }
+            cu.is_integer(et_id)
+                && cond_expr_is_pure_repeatable(cu, e.a, depth + 1)
+                && cond_expr_is_pure_repeatable(cu, e.b, depth + 1)
+        }
+        front.ExprKind.FloatLit | front.ExprKind.StrLit | front.ExprKind.NullPtr
+            | front.ExprKind.SizeofType | front.ExprKind.SizeofExpr | front.ExprKind.AlignofType
+            | front.ExprKind.AlignofExpr | front.ExprKind.Offsetof | front.ExprKind.NoexceptExpr
+            | front.ExprKind.SizeofPack | front.ExprKind.TypeTrait | front.ExprKind.Comma
+            | front.ExprKind.Cond | front.ExprKind.Assign | front.ExprKind.Call
+            | front.ExprKind.InitList | front.ExprKind.CompoundLit | front.ExprKind.GenericSel
+            | front.ExprKind.StmtExpr | front.ExprKind.VaStart | front.ExprKind.VaArg
+            | front.ExprKind.VaEnd | front.ExprKind.VaCopy | front.ExprKind.Throw
+            | front.ExprKind.TypeidType | front.ExprKind.TypeidExpr | front.ExprKind.AddrOfLabel
+            | front.ExprKind.NewExpr | front.ExprKind.DeleteExpr | front.ExprKind.LambdaExpr
+            | front.ExprKind.FoldExpr | front.ExprKind.DynamicCast | front.ExprKind.PackExpand
+            | front.ExprKind.RequiresExpr | front.ExprKind.CoAwait | front.ExprKind.CoYield
+            | front.ExprKind.PackIndexExpr | front.ExprKind.Reflect | front.ExprKind.SpliceExpr
+            | front.ExprKind.MetaQuery | front.ExprKind.AutoDecayCopy => false
+    }
+}
+
+/// Structural AST equality check for pure repeatable expressions (bounded depth <= 16).
+pure fn ast_expr_struct_eq(unit front.AstUnit, a Int, b Int, depth Int) Bool {
+    if depth > 16 { return false }
+    if a == b { return true }
+    if a < 0 || b < 0 || a >= len(unit.exprs) || b >= len(unit.exprs) { return false }
+    let ea = unit.exprs[a]
+    let eb = unit.exprs[b]
+    if ea.kind != eb.kind || ea.op != eb.op || ea.text_val != eb.text_val
+        || ea.int_val != eb.int_val || ea.type_id != eb.type_id
+        || len(ea.scopes) != len(eb.scopes)
+    {
+        return false
+    }
+    var si = 0
+    while si < len(ea.scopes) {
+        if ea.scopes[si] != eb.scopes[si] { return false }
+        si += 1
+    }
+    if (ea.a < 0) != (eb.a < 0) || (ea.b < 0) != (eb.b < 0) || (ea.c < 0) != (eb.c < 0) {
+        return false
+    }
+    if ea.a >= 0 && !ast_expr_struct_eq(unit, ea.a, eb.a, depth + 1) { return false }
+    if ea.b >= 0 && !ast_expr_struct_eq(unit, ea.b, eb.b, depth + 1) { return false }
+    if ea.c >= 0 && !ast_expr_struct_eq(unit, ea.c, eb.c, depth + 1) { return false }
+    true
+}
+
+/// Extracts a bounded integer constant `[-1048576, 1048576]` from `expr_id`.
+pure fn try_extract_bounded_int_const(inout cu sema.CheckedUnit, expr_id Int) (Bool, Int) {
+    if expr_id < 0 || expr_id >= len(cu.unit.exprs) || expr_id >= len(cu.cxx.expr_types) {
+        return (false, 0)
+    }
+    let ty_id = cu.strip_ref(cu.cxx.expr_types[expr_id])
+    if !cu.is_integer(ty_id) { return (false, 0) }
+    match cu.eval_const_int(expr_id, collections.Map[Text, Int].new()) {
+        Some(v) => {
+            if v >= -1048576 && v <= 1048576 { (true, v) } else { (false, 0) }
+        }
+        None => (false, 0)
+    }
+}
+
+/// Flattens an `||` tree into leaf expression IDs (up to 64 leaves).
+pure fn collect_or_leaves(unit front.AstUnit, expr_id Int, inout out List[Int], depth Int) {
+    if depth > 64 || len(out) > 64 || expr_id < 0 || expr_id >= len(unit.exprs) { return }
+    let e = unit.exprs[expr_id]
+    if e.kind == front.ExprKind.Binary && e.op == "||" {
+        collect_or_leaves(unit, e.a, out, depth + 1)
+        collect_or_leaves(unit, e.b, out, depth + 1)
+        return
+    }
+    out.push(expr_id)
+}
+
+/// Extracts `(ok, base_expr_id, const_val, const_expr_id)` from `base == C` or `C == base`.
+pure fn extract_eq_const_leaf(inout cu sema.CheckedUnit, leaf_id Int) (Bool, Int, Int, Int) {
+    if leaf_id < 0 || leaf_id >= len(cu.unit.exprs) { return (false, -1, 0, -1) }
+    if cu.cxx.call_target_fn.contains_key(leaf_id) { return (false, -1, 0, -1) }
+    let e = cu.unit.exprs[leaf_id]
+    if e.kind != front.ExprKind.Binary || e.op != "==" { return (false, -1, 0, -1) }
+    let (ok_r, cv_r) = try_extract_bounded_int_const(cu, e.b)
+    if ok_r { return (true, e.a, cv_r, e.b) }
+    let (ok_l, cv_l) = try_extract_bounded_int_const(cu, e.a)
+    if ok_l { return (true, e.b, cv_l, e.a) }
+    (false, -1, 0, -1)
+}
+
+/// Extracts `(ok, base_expr_id, bound_val, bound_expr_id, is_lower, is_strict)` from a relational
+/// comparison between an integer expression and a bounded constant (`>=`, `>`, `<=`, `<`).
+pure fn extract_rel_bound_leaf(inout cu sema.CheckedUnit, leaf_id Int) (Bool, Int, Int, Int, Bool, Bool) {
+    if leaf_id < 0 || leaf_id >= len(cu.unit.exprs) { return (false, -1, 0, -1, false, false) }
+    if cu.cxx.call_target_fn.contains_key(leaf_id) { return (false, -1, 0, -1, false, false) }
+    let e = cu.unit.exprs[leaf_id]
+    if e.kind != front.ExprKind.Binary { return (false, -1, 0, -1, false, false) }
+    if !e.op.match(">=" | ">" | "<=" | "<") { return (false, -1, 0, -1, false, false) }
+    let (ok_r, cv_r) = try_extract_bounded_int_const(cu, e.b)
+    if ok_r {
+        if e.op == ">=" { return (true, e.a, cv_r, e.b, true, false) }
+        if e.op == ">" { return (true, e.a, cv_r, e.b, true, true) }
+        if e.op == "<=" { return (true, e.a, cv_r, e.b, false, false) }
+        return (true, e.a, cv_r, e.b, false, true)
+    }
+    let (ok_l, cv_l) = try_extract_bounded_int_const(cu, e.a)
+    if ok_l {
+        // Flip operator: `C <= x` <=> `x >= C`, `C < x` <=> `x > C`, `C >= x` <=> `x <= C`, `C > x` <=> `x < C`
+        if e.op == "<=" { return (true, e.b, cv_l, e.a, true, false) }
+        if e.op == "<" { return (true, e.b, cv_l, e.a, true, true) }
+        if e.op == ">=" { return (true, e.b, cv_l, e.a, false, false) }
+        return (true, e.b, cv_l, e.a, false, true)
+    }
+    (false, -1, 0, -1, false, false)
+}
+
+impl LowerCtx {
+    /// Attempts to fold a pure repeated-expression `||`-of-`==` chain (`>= 3` constants within a
+    /// 64-bit span) into a single evaluation + unsigned range check + 64-bit bitmask test.
+    pure fn try_lower_or_eq_bitmask(inout self, expr_id Int, true_bb Int, false_bb Int) Bool {
+        var leaves List[Int] = []
+        collect_or_leaves(self.cu.unit, expr_id, leaves, 0)
+        let cnt = len(leaves)
+        if cnt < 3 || cnt > 64 { return false }
+
+        let (ok0, base0, c0, c0_eid) = extract_eq_const_leaf(self.cu, leaves[0])
+        if !ok0 || !cond_expr_is_pure_repeatable(self.cu, base0, 0) { return false }
+        let base_ty_id = self.cu.strip_ref(self.cu.cxx.expr_types[base0])
+        if !self.cu.is_integer(base_ty_id) { return false }
+        let base_t = self.cu.type_of(base_ty_id)
+        if base_t.size < 1 || base_t.size > 8 || base_t.is_volatile || base_t.is_atomic { return false }
+        let base_uns = !base_t.is_signed
+
+        var vals List[Int] = [c0]
+        var min_c = c0
+        var max_c = c0
+        let c0_uns = !self.cu.type_of(self.cu.strip_ref(self.cu.cxx.expr_types[c0_eid])).is_signed
+        if !base_uns && c0_uns && (c0 < 0 || base_t.size >= 4) { return false }
+
+        var i = 1
+        while i < cnt {
+            let (oki, bi, ci, ci_eid) = extract_eq_const_leaf(self.cu, leaves[i])
+            if !oki || !ast_expr_struct_eq(self.cu.unit, base0, bi, 0) { return false }
+            let ci_uns = !self.cu.type_of(self.cu.strip_ref(self.cu.cxx.expr_types[ci_eid])).is_signed
+            if !base_uns && ci_uns && (ci < 0 || base_t.size >= 4) { return false }
+            vals.push(ci)
+            if ci < min_c { min_c = ci }
+            if ci > max_c { max_c = ci }
+            i += 1
+        }
+        if base_uns && min_c < 0 { return false }
+        if min_c < -1048576 || min_c > 1048576 || max_c < -1048576 || max_c > 1048576 {
+            return false
+        }
+        if spec.or_eq_bitmask_span_ok(cnt, min_c, max_c) != 1 { return false }
+
+        // Evaluate `base0` ONCE and test `((uint64_t)(v - base_off) <= span) && (((mask >> idx) & 1) != 0)`.
+        let (v_raw, _) = self.lower_expr(base0)
+        let use_zero_base = min_c >= 0 && max_c <= 63
+        let base_off = if use_zero_base { 0 } else { min_c }
+        let span = if use_zero_base { max_c } else { max_c - min_c }
+
+        var mask_u = 0u64
+        var vi = 0
+        while vi < len(vals) {
+            let sh = vals[vi] - base_off
+            if sh >= 0 && sh <= 63 {
+                mask_u = mask_u | (1u64 << sh.wrapping_as(UInt64))
+            }
+            vi += 1
+        }
+
+        let idx_v = if base_off == 0 {
+            v_raw
+        } else {
+            var sub = IrInst.new(0, IrOp.Sub, IrTy.I64)
+            sub.a0 = v_raw
+            sub.a1 = self.const_i64(base_off)
+            sub.aux = 0 // wrapping subtraction (exact in 64-bit modular arithmetic!)
+            self.emit(sub)
+        }
+        var in_rng = IrInst.new(0, IrOp.CmpUle, IrTy.I64)
+        in_rng.a0 = idx_v
+        in_rng.a1 = self.const_i64(span)
+        let in_rng_id = self.emit(in_rng)
+
+        let check_bb = self.cur_f.add_block()
+        self.br(in_rng_id, check_bb, false_bb)
+
+        self.cur_bb = check_bb
+        var shr = IrInst.new(0, IrOp.LShr, IrTy.I64)
+        shr.a0 = self.const_i64(mask_u.wrapping_as(Int))
+        shr.a1 = idx_v
+        let shifted = self.emit(shr)
+        var band = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+        band.a0 = shifted
+        band.a1 = self.const_i64(1)
+        let bit_id = self.emit(band)
+        self.br(bit_id, true_bb, false_bb)
+        true
+    }
+
+    /// Attempts to fold a pure repeated-expression `&&` interval check (`lo <= x && x <= hi`,
+    /// `lo <= x && x < hi`, etc.) into a single evaluation + wrapping subtract + unsigned compare.
+    pure fn try_lower_and_range(inout self, lhs_id Int, rhs_id Int, true_bb Int, false_bb Int) Bool {
+        let (ok1, b1, v1, e1, is_lo1, st1) = extract_rel_bound_leaf(self.cu, lhs_id)
+        if !ok1 { return false }
+        let (ok2, b2, v2, e2, is_lo2, st2) = extract_rel_bound_leaf(self.cu, rhs_id)
+        if !ok2 || is_lo1 == is_lo2 { return false }
+        if !cond_expr_is_pure_repeatable(self.cu, b1, 0) { return false }
+        if !ast_expr_struct_eq(self.cu.unit, b1, b2, 0) { return false }
+
+        let base_ty_id = self.cu.strip_ref(self.cu.cxx.expr_types[b1])
+        if !self.cu.is_integer(base_ty_id) { return false }
+        let base_t = self.cu.type_of(base_ty_id)
+        if base_t.size < 1 || base_t.size > 8 || base_t.is_volatile || base_t.is_atomic { return false }
+
+        let (lo_raw, lo_strict, lo_eid, hi_val, hi_strict, hi_eid) = if is_lo1 {
+            (v1, st1, e1, v2, st2, e2)
+        } else {
+            (v2, st2, e2, v1, st1, e1)
+        }
+        let lo_val = if lo_strict { lo_raw + 1 } else { lo_raw }
+        if lo_val < -1048576 || lo_val > 1048576 || hi_val < -1048576 || hi_val > 1048576 {
+            return false
+        }
+
+        let base_uns = !base_t.is_signed
+        let lo_uns = !self.cu.type_of(self.cu.strip_ref(self.cu.cxx.expr_types[lo_eid])).is_signed
+        let hi_uns = !self.cu.type_of(self.cu.strip_ref(self.cu.cxx.expr_types[hi_eid])).is_signed
+        if base_uns {
+            if lo_val < 0 { return false }
+        } else {
+            if lo_uns || hi_uns { return false }
+        }
+
+        if spec.and_range_span_ok(lo_val, hi_val, if hi_strict { 1 } else { 0 }) != 1 {
+            return false
+        }
+        let span = if hi_strict { hi_val - lo_val - 1 } else { hi_val - lo_val }
+
+        let (v_raw, _) = self.lower_expr(b1)
+        let diff = if lo_val == 0 {
+            v_raw
+        } else {
+            var sub = IrInst.new(0, IrOp.Sub, IrTy.I64)
+            sub.a0 = v_raw
+            sub.a1 = self.const_i64(lo_val)
+            sub.aux = 0 // wrapping subtraction (`CarveMetatheory.range_check_u64_exact`)
+            self.emit(sub)
+        }
+        var in_rng = IrInst.new(0, IrOp.CmpUle, IrTy.I64)
+        in_rng.a0 = diff
+        in_rng.a1 = self.const_i64(span)
+        let cond_id = self.emit(in_rng)
+        self.br(cond_id, true_bb, false_bb)
+        true
+    }
+
+    /// Lowers non-volatile, non-atomic, non-overloaded scalar dereference of post-increment/decrement
+    /// (`*p++` / `*p--`) by loading `*old_p` BEFORE storing `p = old_p ± step` (100% ISO C17 6.5p2 /
+    /// C++17 `[intro.execution]` conformant, eliminating redundant reloads across the pointer store).
+    pure fn try_lower_deref_post_incdec(inout self, inner_id Int, ty_id Int) Option[(Int, Int)] {
+        if inner_id < 0 || inner_id >= len(self.cu.unit.exprs) { return None }
+        if self.cu.cxx.call_target_fn.contains_key(inner_id) { return None }
+        let ie = self.cu.unit.exprs[inner_id]
+        if ie.kind != front.ExprKind.Unary || !(ie.op == "++post" || ie.op == "--post") {
+            return None
+        }
+        let t = self.cu.type_of(ty_id)
+        if t.is_volatile || t.is_atomic || self.cu.is_aggregate(ty_id)
+            || t.kind == sema.SemaTypeKind.Array || t.kind == sema.SemaTypeKind.Func
+        {
+            return None
+        }
+        let l_ty = self.cu.strip_ref(self.cu.cxx.expr_types[ie.a])
+        let lt = self.cu.type_of(l_ty)
+        if lt.kind != sema.SemaTypeKind.Ptr || lt.is_volatile || lt.is_atomic { return None }
+        if lt.inner >= 0 {
+            let it = self.cu.type_of(lt.inner)
+            if it.is_volatile || it.is_atomic { return None }
+        }
+        if self.try_lower_bitfield_lval(ie.a).is_some() { return None }
+
+        let esz = self.cu.type_of(lt.inner).size
+        let step_amt = if esz > 0 { esz } else { 1 }
+        let delta = if ie.op == "++post" { step_amt } else { 0 - step_amt }
+
+        let addr = self.lower_lval_addr(ie.a)
+        let old_p = self.load_ty(IrAddrId.from(addr), l_ty)
+        let val = self.load_ty(IrAddrId.from(old_p), ty_id)
+        let new_p = self.ptr_add_imm(old_p, delta)
+        self.store_ty(IrAddrId.from(addr), new_p, l_ty, l_ty)
+        Some((val, ty_id))
+    }
+}

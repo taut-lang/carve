@@ -196,7 +196,53 @@ impl CheckedUnit {
                 ctx.pop(self)
             }
             front.StmtKind.UsingDir => {
-                ctx.using_ns.push(s.bind_names)
+                if s.label_name.is_empty() {
+                    ctx.using_ns.push(s.bind_names)
+                } else {
+                    // Block-scope qualified using-declaration `using A::B::C;` (ISO C++ [namespace.udecl])
+                    var bound_ty = -1
+                    var cands = self.expand_inline_ns_candidates(s.bind_names)
+                    var plen = len(ctx.fn_scopes)
+                    while plen > 0 {
+                        var sc_cur List[Text] = []
+                        var ni = 0
+                        while ni < plen {
+                            sc_cur.push(ctx.fn_scopes[ni])
+                            ni += 1
+                        }
+                        ni = 0
+                        while ni < len(s.bind_names) {
+                            sc_cur.push(s.bind_names[ni])
+                            ni += 1
+                        }
+                        let exp_cur = self.expand_inline_ns_candidates(sc_cur)
+                        var ei = 0
+                        while ei < len(exp_cur) {
+                            cands.push(exp_cur[ei])
+                            ei += 1
+                        }
+                        plen -= 1
+                    }
+                    var ci = 0
+                    while ci < len(cands) && bound_ty < 0 {
+                        match self.resolve_scoped_record(cands[ci], s.label_name) {
+                            Some(rid) => { bound_ty = self.make_record_sema_type(rid) }
+                            None => match self.resolve_scoped_typedef(cands[ci], s.label_name) {
+                                Some(td_ty) => { bound_ty = td_ty }
+                                None => match self.resolve_scoped_enum(cands[ci], s.label_name) {
+                                    Some(eid) => { bound_ty = self.make_enum_sema_type(eid) }
+                                    None => {}
+                                }
+                            }
+                        }
+                        ci += 1
+                    }
+                    if bound_ty >= 0 {
+                        self.push_local_typedef(s.label_name, bound_ty)
+                    } else {
+                        ctx.using_ns.push(s.bind_names)
+                    }
+                }
             }
             front.StmtKind.UsingEnum => {
                 self.apply_using_enum_local(ctx, s)
@@ -214,6 +260,7 @@ impl CheckedUnit {
                         continue
                     }
                     // Resolve `decltype(expr)` in local scope so local variables are visible!
+                    var ctad_shadowed = false
                     var vty = if d.type_id >= 0 && d.type_id < len(self.unit.types)
                         && self.unit.types[d.type_id].kind == front.AstTypeKind.DecltypeExpr
                     {
@@ -221,7 +268,14 @@ impl CheckedUnit {
                     } else if d.type_id >= 0 && d.type_id < len(self.unit.types)
                         && self.unit.types[d.type_id].is_ctad
                     {
-                        self.deduce_ctad_record_type(ctx, d.type_id, d.init_expr)
+                        let cat = self.unit.types[d.type_id]
+                        let sh_ty = self.resolve_ctad_shadowed_typedef(cat)
+                        if sh_ty >= 0 {
+                            ctad_shadowed = true
+                            sh_ty
+                        } else {
+                            self.deduce_ctad_record_type(ctx, d.type_id, d.init_expr)
+                        }
                     } else {
                         self.resolve_ast_type(d.type_id)
                     }
@@ -256,7 +310,7 @@ impl CheckedUnit {
                     // immediately after its declarator (before its initializer, e.g. `T *p = malloc(sizeof(*p));`).
                     let is_auto_decl = d.type_id >= 0 && d.type_id < len(self.unit.types)
                         && (self.unit.types[d.type_id].kind == front.AstTypeKind.Auto
-                        || self.unit.types[d.type_id].is_ctad)
+                        || (self.unit.types[d.type_id].is_ctad && !ctad_shadowed))
                     if !is_auto_decl && !d.name.is_empty() && d.name != "_" && vt_check.kind != SemaTypeKind.Func {
                         ctx.define(d.name, LocalVarInfo {
                                 type_id = vty,
@@ -311,14 +365,33 @@ impl CheckedUnit {
                                         k += 1
                                     }
                                 } else if ie.kind == front.ExprKind.InitList {
-                                    // Brace aggregate init `{1, 2}`: only use ctor if one matches exact arg list
-                                    var k = 0
-                                    while k < len(ie.init_elems) {
-                                        let ev = ie.init_elems[k].value
-                                        catys.push(self.cxx.expr_types[ev])
-                                        calvs.push(self.is_lvalue_expr(ev))
-                                        caxvs.push(self.is_xvalue_expr(ev))
-                                        k += 1
+                                    // ISO C++11 `[over.match.list]/1`: non-empty non-designated brace-init prefers `std::initializer_list<T>` ctor!
+                                    var has_desig = false
+                                    var dk = 0
+                                    while dk < len(ie.init_elems) {
+                                        if len(ie.init_elems[dk].desigs) > 0 {
+                                            has_desig = true
+                                            break
+                                        }
+                                        dk += 1
+                                    }
+                                    let il_cfid = if !has_desig && len(ie.init_elems) > 0 {
+                                        self.find_initializer_list_ctor(vt_fin.rec_id)
+                                    } else { -1 }
+                                    if il_cfid >= 0 {
+                                        self.cxx.stmt_var_ctor.set(f"{stmt_id}:{di}", il_cfid)
+                                        self.mark_func_odr_used(il_cfid)
+                                        try_ctor = false
+                                    } else {
+                                        // Brace aggregate init `{1, 2}`: only use ctor if one matches exact arg list
+                                        var k = 0
+                                        while k < len(ie.init_elems) {
+                                            let ev = ie.init_elems[k].value
+                                            catys.push(self.cxx.expr_types[ev])
+                                            calvs.push(self.is_lvalue_expr(ev))
+                                            caxvs.push(self.is_xvalue_expr(ev))
+                                            k += 1
+                                        }
                                     }
                                 } else if (ie.kind == front.ExprKind.CompoundLit && ie.op == "ctor"
                                     && self.type_of(self.strip_ref(init_ty)).rec_id == vt_fin.rec_id)

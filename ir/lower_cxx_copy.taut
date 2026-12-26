@@ -11,11 +11,47 @@
 //     an exception mid-copy destroys all previously constructed destination subobjects in LIFO
 //     order, then disarms on full completion without double destruction.
 
+import std.collections
 import spec
 import front
 import sema
 
 impl LowerCtx {
+    /// Resolves and lowers a call to constructor `ctor_fid` on object address `obj_addr` with `arg_exprs`.
+    pub pure fn lower_call_ctor(inout self, obj_addr IrAddrId, ctor_fid Int, arg_exprs List[Int]) {
+        if ctor_fid < 0 || ctor_fid >= len(self.cu.syms.funcs) { return }
+        let cf = self.cu.syms.funcs[ctor_fid]
+        let cabi = self.fn_abis[ctor_fid]
+        var cargs List[Int] = [obj_addr.raw()]
+        var catys List[IrTy] = [IrTy.Ptr]
+
+        let n_user_params = len(cf.param_types) - 1
+        var ai = 0
+        while ai < n_user_params {
+            let pty = cf.param_types[ai + 1]
+            let pa = cabi.param_abis[ai + 1]
+            let ptr = cabi.param_trs[ai + 1]
+            if ai + 1 < len(cabi.param_reg_pads) {
+                self.push_abi_reg_pads(cabi.param_reg_pads[ai + 1], cargs, catys)
+            }
+            let expr_id = if ai < len(arg_exprs) {
+                arg_exprs[ai]
+            } else if ai < len(cf.param_defaults) {
+                cf.param_defaults[ai]
+            } else {
+                -1
+            }
+            if expr_id >= 0 {
+                self.lower_pass_single_arg_tr(expr_id, pty, pa, ptr, cargs, catys)
+            } else {
+                cargs.push(self.const_i64(0))
+                catys.push(IrTy.I64)
+            }
+            ai += 1
+        }
+        discard self.emit_call_or_invoke(cf.mangled_name, cargs, catys, [], false, cf.is_noexcept)
+    }
+
     /// Installs primary and secondary Itanium vptrs of `rec` into complete object `dst`.
     pure fn install_record_vptrs(inout self, dst Int, rec sema.SemaRecord) {
         if !rec.is_polymorphic || rec.vtable_sym.is_empty() { return }
@@ -174,7 +210,7 @@ impl LowerCtx {
                 let vb = rec.vbases[vi]
                 if vb.base_rec_id >= 0 && vb.base_rec_id < len(self.cu.syms.records) {
                     let vdst = self.ptr_add_imm(dst, vb.byte_offset)
-                    let vsrc = self.lower_adjust_derived_to_base_ptr(src, rec_id, vb.base_rec_id, false)
+                    let vsrc = self.lower_adjust_derived_to_base_ptr(IrAddrId.from(src), rec_id, vb.base_rec_id, false)
                     self.emit_cxx_memberwise_copy_record_inner(
                         vdst,
                         vsrc,
@@ -277,6 +313,156 @@ impl LowerCtx {
         self.emit_cxx_memberwise_copy_record_inner(dst, src, t.rec_id, is_complete_obj, depth, dst, t.rec_id, 0)
     }
 
+    /// Lowers a constructor member-initializer (`: mem{a, b}` / `: mem(x)`) for a scalar, bitfield,
+    /// or non-ctor aggregate record (including single-array wrappers like `__possibly_empty_array<T, N>`
+    /// and `std::array<T, N>`).
+    pub pure fn lower_nonctor_member_init(
+        inout self,
+        this_ptr IrAddrId,
+        f_addr IrAddrId,
+        fl sema.SemaField,
+        m_args List[Int]
+    ) {
+        let fa = f_addr.raw()
+        let ft = self.cu.type_of(fl.type_id)
+        if ft.rec_id >= 0 && ft.rec_id < len(self.cu.syms.records) {
+            if len(m_args) == 1 && m_args[0] >= 0 && m_args[0] < len(self.cu.unit.exprs) {
+                let a0 = m_args[0]
+                if self.cu.unit.exprs[a0].kind == front.ExprKind.InitList {
+                    self.lower_local_init(fa, fl.type_id, a0)
+                    return
+                }
+                let src_rid = self.cu.type_of(self.cu.strip_ref(self.cu.cxx.expr_types[a0])).rec_id
+                if src_rid == ft.rec_id || (src_rid >= 0 && self.cu.is_derived_from(src_rid, ft.rec_id).0) {
+                    let (v, vt) = self.lower_expr(a0)
+                    self.store_ty(f_addr, v, vt, fl.type_id)
+                    return
+                }
+            }
+            if ft.size > 0 && !self.cu.is_empty_cxx_record(ft.rec_id) {
+                var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
+                ms.a0 = fa; ms.a1 = self.const_i64(0); ms.int_val = ft.size
+                discard self.emit(ms)
+            }
+            let arec = self.cu.syms.records[ft.rec_id]
+            var own_f List[sema.SemaField] = []
+            var afi = 0
+            while afi < len(arec.fields) {
+                let af = arec.fields[afi]
+                if af.name != "__vptr" { own_f.push(af) }
+                afi += 1
+            }
+            if len(own_f) == 1 && self.cu.type_of(own_f[0].type_id).kind == sema.SemaTypeKind.Array {
+                let arr_t = self.cu.type_of(own_f[0].type_id)
+                let arr_base = self.ptr_add_imm(fa, own_f[0].byte_offset)
+                let esz = self.cu.type_of(arr_t.inner).size
+                var ai = 0
+                while ai < len(m_args) && ai < arr_t.array_len {
+                    let el_p = self.ptr_add_imm(arr_base, ai * esz)
+                    self.lower_local_init(el_p, arr_t.inner, m_args[ai])
+                    ai += 1
+                }
+                return
+            }
+            var ki = 0
+            while ki < len(m_args) && ki < len(own_f) {
+                let fp = self.ptr_add_imm(fa, own_f[ki].byte_offset)
+                self.lower_local_init(fp, own_f[ki].type_id, m_args[ki])
+                ki += 1
+            }
+            return
+        }
+        let (v, vt) = self.lower_expr(m_args[0])
+        if spec.ctor_bitfield_init_uses_rmw(if fl.is_bitfield { 1 } else { 0 }) == 1 {
+            discard self.write_bitfield(this_ptr, fl, v, self.cu.type_of(fl.type_id).is_volatile)
+        } else {
+            self.store_ty(f_addr, v, vt, fl.type_id)
+        }
+    }
+
+    /// Returns true if `expr_id` contains a function call that requires runtime global initialization
+    /// inside `@__carve_init_globals()` (e.g. `static constexpr array<size_t, N> __result{__impl()};`).
+    pure fn global_init_has_call(self, expr_id Int, depth Int) Bool {
+        if depth > 16 || expr_id < 0 || expr_id >= len(self.cu.unit.exprs) { return false }
+        let e = self.cu.unit.exprs[expr_id]
+        if e.kind == front.ExprKind.Call { return true }
+        if e.kind == front.ExprKind.InitList {
+            var i = 0
+            while i < len(e.init_elems) {
+                if self.global_init_has_call(e.init_elems[i].value, depth + 1) { return true }
+                i += 1
+            }
+            return false
+        }
+        if e.a >= 0 && self.global_init_has_call(e.a, depth + 1) { return true }
+        if e.b >= 0 && self.global_init_has_call(e.b, depth + 1) { return true }
+        false
+    }
+
+    /// Collects ODR-used C++ class-template static member globals whose initializers contain runtime calls.
+    pub pure fn collect_cxx_dyn_init_globals(self) List[Int] {
+        var out List[Int] = []
+        if !self.cu.opts.is_cxx || self.cu.syms.checked_dyn_globals.is_empty() { return out }
+        var ref_syms = collections.Set[Text].new()
+        var fi = 0
+        while fi < len(self.mod.funcs) {
+            let f = self.mod.funcs[fi]
+            var ii = 0
+            while ii < len(f.insts) {
+                let ins = f.insts[ii]
+                if ins.op == IrOp.SymAddr && !ins.sym_name.is_empty() {
+                    ref_syms.insert(ins.sym_name)
+                }
+                ii += 1
+            }
+            fi += 1
+        }
+        var gi = 0
+        while gi < len(self.cu.syms.globals) {
+            if self.cu.syms.checked_dyn_globals.contains(gi) {
+                let g = self.cu.syms.globals[gi]
+                if !g.is_extern && g.init_expr >= 0 && !g.has_const_val
+                    && ref_syms.contains(g.mangled_name)
+                    && self.global_init_has_call(g.init_expr, 0)
+                {
+                    out.push(gi)
+                }
+            }
+            gi += 1
+        }
+        out
+    }
+
+    /// Lowers dynamic initializers for ODR-used C++ static member globals directly into `init_f`.
+    pub pure fn emit_cxx_dyn_global_inits_into(inout self, inout init_f IrFunc, dyn_gids List[Int]) {
+        if len(dyn_gids) == 0 { return }
+        let saved_f = self.cur_f
+        let saved_bb = self.cur_bb
+        let saved_ret = self.cur_ret_ty
+        let saved_rec = self.cur_rec_id
+        let saved_sc = self.cur_fn_scopes
+        self.cur_f = init_f
+        self.cur_bb = 0
+        self.cur_ret_ty = self.cu.tys.ty_void
+        var di = 0
+        while di < len(dyn_gids) {
+            let g = self.cu.syms.globals[dyn_gids[di]]
+            self.cur_rec_id = g.owner_rec_id
+            self.cur_fn_scopes = g.scopes
+            var sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+            sa.sym_name = g.mangled_name
+            let g_addr = self.emit(sa)
+            self.lower_local_init(g_addr, g.type_id, g.init_expr)
+            di += 1
+        }
+        init_f = self.cur_f
+        self.cur_f = saved_f
+        self.cur_bb = saved_bb
+        self.cur_ret_ty = saved_ret
+        self.cur_rec_id = saved_rec
+        self.cur_fn_scopes = saved_sc
+    }
+
     /// Top-level entry point for recursive C++ implicit memberwise copy-construction (`dst <- src`).
     /// Pushes a dedicated partial-construction unwind scope so any exception thrown mid-copy destroys
     /// already-constructed destination subobjects in LIFO order, then pops/disarms on full success!
@@ -293,7 +479,7 @@ impl LowerCtx {
     pub pure fn lower_deref_scalar_ref(inout self, val Int, src_ty Int) (Int, Int) {
         let inner = self.cu.strip_ref(src_ty)
         if !self.cu.is_aggregate(inner) && self.cu.type_of(inner).kind != sema.SemaTypeKind.Array {
-            (self.load_ty(val, inner), inner)
+            (self.load_ty(IrAddrId.from(val), inner), inner)
         } else {
             (val, inner)
         }
@@ -314,7 +500,7 @@ impl LowerCtx {
             if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
                 let (up_ok, _) = self.cu.is_derived_from(arg_t.rec_id, inner_t.rec_id)
                 if up_ok {
-                    return (self.lower_adjust_derived_to_base_ptr(addr, arg_t.rec_id, inner_t.rec_id, false), ty_id)
+                    return (self.lower_adjust_derived_to_base_ptr(IrAddrId.from(addr), arg_t.rec_id, inner_t.rec_id, false), ty_id)
                 }
                 let (dn_ok, dn_off) = self.cu.is_derived_from(inner_t.rec_id, arg_t.rec_id)
                 if dn_ok && dn_off != 0 { return (self.ptr_add_imm(addr, 0 - dn_off), ty_id) }
@@ -324,7 +510,7 @@ impl LowerCtx {
         let (v, vt) = self.lower_expr(e.a)
         let conv_fid = self.cu.cxx.call_target_fn.get(expr_id).unwrap_or(-1)
         if conv_fid >= 0 && conv_fid < len(self.cu.syms.funcs) {
-            let (cv, ct) = self.lower_direct_fn_call(conv_fid, v, [])
+            let (cv, ct) = self.lower_direct_fn_call(conv_fid, IrAddrId.from(v), [])
             return (self.lower_coerce(cv, ct, ty_id), ty_id)
         }
         let st = self.cu.type_of(self.cu.strip_ref(vt))
@@ -333,7 +519,9 @@ impl LowerCtx {
             let s_in = self.cu.type_of(st.inner)
             if d_in.rec_id >= 0 && s_in.rec_id >= 0 && d_in.rec_id != s_in.rec_id {
                 let (up_ok, _) = self.cu.is_derived_from(s_in.rec_id, d_in.rec_id)
-                if up_ok { return (self.lower_adjust_derived_to_base_ptr(v, s_in.rec_id, d_in.rec_id, true), ty_id) }
+                if up_ok {
+                    return (self.lower_adjust_derived_to_base_ptr(IrAddrId.from(v), s_in.rec_id, d_in.rec_id, true), ty_id)
+                }
                 let (dn_ok, dn_off) = self.cu.is_derived_from(d_in.rec_id, s_in.rec_id)
                 if dn_ok && dn_off != 0 { return (self.adjust_nullable_ptr(v, 0 - dn_off), ty_id) }
             }
@@ -381,7 +569,7 @@ impl LowerCtx {
         let prev_sty = self.sret_target_ty
         self.sret_target_slot = slot
         self.sret_target_ty = vty
-        let (cv, ct) = self.lower_direct_fn_call(conv_fid, src_addr, [])
+        let (cv, ct) = self.lower_direct_fn_call(conv_fid, IrAddrId.from(src_addr), [])
         self.sret_target_slot = prev_sret
         self.sret_target_ty = prev_sty
         if self.cu.is_aggregate(vty) {
@@ -391,7 +579,7 @@ impl LowerCtx {
                 discard self.emit(mc)
             }
         } else {
-            self.store_ty(slot, cv, ct, vty)
+            self.store_ty(IrAddrId.from(slot), cv, ct, vty)
         }
     }
 
@@ -402,7 +590,7 @@ impl LowerCtx {
         inout self,
         rid Int,
         rec sema.SemaRecord,
-        this_ptr Int,
+        this_ptr IrAddrId,
         dinit front.MemberInit,
         catys List[Int]
     ) Bool {
@@ -415,21 +603,22 @@ impl LowerCtx {
         if spec.implicit_copy_move_beats_tpl_ctor(same_rec_1, has_user_cm) != 1 || len(dinit.args) != 1 {
             return false
         }
+        let tp = this_ptr.raw()
         let sz = if rec.size > 0 { rec.size } else { 1 }
         let prev_sret = self.sret_target_slot
         let prev_sty = self.sret_target_ty
-        self.sret_target_slot = this_ptr
+        self.sret_target_slot = tp
         self.sret_target_ty = self.cu.strip_ref(catys[0])
         let (src_addr, _) = self.lower_expr(dinit.args[0])
         self.sret_target_slot = prev_sret
         self.sret_target_ty = prev_sty
-        if src_addr != this_ptr {
+        if src_addr != tp {
             var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
-            mc.a0 = this_ptr; mc.a1 = src_addr; mc.int_val = sz
+            mc.a0 = tp; mc.a1 = src_addr; mc.int_val = sz
             discard self.emit(mc)
         }
         if self.cu.record_needs_dtor_call(rid) && spec.delegating_ctor_unwind_dtor_needed(1, 1) == 1 {
-            self.register_ctor_subobj_raii(this_ptr, rid, rec.dtor_fn_id)
+            self.register_ctor_subobj_raii(tp, rid, rec.dtor_fn_id)
         }
         true
     }
@@ -447,7 +636,7 @@ impl LowerCtx {
                 let inner = self.cu.strip_ref(ty_id)
                 let it = self.cu.type_of(inner)
                 let tmp = self.alloca(if it.size > 0 { it.size } else { 8 }, if it.align > 0 { it.align } else { 8 })
-                self.store_ty(tmp, v0, vt0, inner)
+                self.store_ty(IrAddrId.from(tmp), v0, vt0, inner)
                 tmp
             }
         }

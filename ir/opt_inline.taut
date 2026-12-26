@@ -8,13 +8,16 @@
 import std.collections
 
 pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool) Bool {
-    if f.name == "main" || f.is_ctor || !f.section_name.is_empty() || !f.personality_sym.is_empty() {
+    if f.name == "main" || f.is_noinline || f.is_ctor || !f.section_name.is_empty()
+        || !f.personality_sym.is_empty()
+    {
         return false
     }
     if !whole_prog && !f.is_local && !f.is_weak && !f.is_cxx_inline {
         return false
     }
-    if f.fixed_param_count >= 0 || len(f.blocks) == 0 || len(f.ret_tys) > 1 || f.has_abi_param_attrs() {
+    let nb = len(f.blocks)
+    if f.fixed_param_count >= 0 || nb == 0 || nb > 6 || len(f.ret_tys) > 1 || f.has_abi_param_attrs() {
         return false
     }
     var pi = 0
@@ -25,61 +28,81 @@ pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool) Bool {
         }
         pi += 1
     }
-    let blk = f.blocks[0]
-    let n_bi = len(blk.insts)
-    if n_bi == 0 { return false }
+    let is_multi = nb > 1
+    let max_live = if is_multi { 26 } else { 40 }
     var live_cnt = 0
     var alloca_cnt = 0
-    var saw_ret = false
-    var k = 0
-    while k < n_bi {
-        let iid = blk.insts[k]
-        if iid < 0 || iid >= len(f.insts) { return false }
-        let ins = f.insts[iid]
-        if ins.op == IrOp.Nop {
-            k += 1
-            continue
-        }
-        if saw_ret { return false }
-        live_cnt += 1
-        if live_cnt > 40 { return false }
-        match ins.op {
-            IrOp.Ret => {
-                saw_ret = true
+    var ret_cnt = 0
+    var bi = 0
+    while bi < nb {
+        let blk = f.blocks[bi]
+        if len(blk.param_ids) > 0 { return false }
+        let n_bi = len(blk.insts)
+        if n_bi == 0 { return false }
+        var saw_term = false
+        var k = 0
+        while k < n_bi {
+            let iid = blk.insts[k]
+            if iid < 0 || iid >= len(f.insts) { return false }
+            let ins = f.insts[iid]
+            if ins.op == IrOp.Nop {
+                k += 1
+                continue
             }
-            IrOp.Alloca => {
-                // Only allow small scalar stack slots (hoisted to `bb0` in KIR so zero loop growth!)
-                alloca_cnt += 1
-                if alloca_cnt > 4 || ins.int_val <= 0 || ins.int_val > 16 {
+            if saw_term { return false }
+            live_cnt += 1
+            if live_cnt > max_live { return false }
+            match ins.op {
+                IrOp.Ret => {
+                    ret_cnt += 1
+                    saw_term = true
+                }
+                IrOp.Jump | IrOp.Branch => {
+                    if !is_multi || len(ins.args) > 0 || len(ins.sw_vals) > 0 {
+                        return false
+                    }
+                    saw_term = true
+                }
+                IrOp.Alloca => {
+                    // Single-block allows up to 4 small scalar allocas; multi-block requires 0 allocas!
+                    alloca_cnt += 1
+                    if is_multi || alloca_cnt > 4 || ins.int_val <= 0 || ins.int_val > 16 {
+                        return false
+                    }
+                }
+                IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.RetVal
+                    | IrOp.Switch | IrOp.Trap | IrOp.Unreachable | IrOp.LandingPad
+                    | IrOp.LandingPadSel | IrOp.Resume | IrOp.IntrinMemcpyDyn
+                    | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
+                    | IrOp.BlockParam => {
                     return false
                 }
+                IrOp.Nop | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr | IrOp.Param
+                    | IrOp.PtrAdd | IrOp.PtrAddImm | IrOp.Load | IrOp.Store | IrOp.Memcpy
+                    | IrOp.Memset | IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.SDiv | IrOp.UDiv
+                    | IrOp.SRem | IrOp.URem | IrOp.Neg | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor
+                    | IrOp.Shl | IrOp.AShr | IrOp.LShr | IrOp.BitNot | IrOp.LogicNot
+                    | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle | IrOp.CmpSgt
+                    | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle | IrOp.CmpUgt | IrOp.CmpUge
+                    | IrOp.FAdd | IrOp.FSub | IrOp.FMul | IrOp.FDiv | IrOp.FNeg | IrOp.FCmpEq
+                    | IrOp.FCmpNe | IrOp.FCmpLt | IrOp.FCmpLe | IrOp.FCmpGt | IrOp.FCmpGe
+                    | IrOp.Sitofp | IrOp.Uitofp | IrOp.Fptosi | IrOp.Fptoui | IrOp.Fext
+                    | IrOp.Ftrunc | IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd
+                    | IrOp.AtomicXchg | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas
+                    | IrOp.AtomicFence | IrOp.IntrinClz | IrOp.IntrinCtz | IrOp.IntrinPopcnt
+                    | IrOp.IntrinBswap | IrOp.LoadExternSym | IrOp.Assume | IrOp.V128Load
+                    | IrOp.V128Store | IrOp.V128SplatF64 | IrOp.V128FmaF64
+                    | IrOp.V128MulF64 | IrOp.V128AddF64 => {}
             }
-            IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.RetVal
-                | IrOp.Jump | IrOp.Branch | IrOp.Switch | IrOp.Trap | IrOp.Unreachable
-                | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Resume
-                | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn
-                | IrOp.IntrinMemcmpDyn => {
-                return false
-            }
-            IrOp.Nop | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr | IrOp.Param
-                | IrOp.PtrAdd | IrOp.PtrAddImm | IrOp.Load | IrOp.Store | IrOp.Memcpy
-                | IrOp.Memset | IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.SDiv | IrOp.UDiv
-                | IrOp.SRem | IrOp.URem | IrOp.Neg | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor
-                | IrOp.Shl | IrOp.AShr | IrOp.LShr | IrOp.BitNot | IrOp.LogicNot
-                | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle | IrOp.CmpSgt
-                | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle | IrOp.CmpUgt | IrOp.CmpUge
-                | IrOp.FAdd | IrOp.FSub | IrOp.FMul | IrOp.FDiv | IrOp.FNeg | IrOp.FCmpEq
-                | IrOp.FCmpNe | IrOp.FCmpLt | IrOp.FCmpLe | IrOp.FCmpGt | IrOp.FCmpGe
-                | IrOp.Sitofp | IrOp.Uitofp | IrOp.Fptosi | IrOp.Fptoui | IrOp.Fext
-                | IrOp.Ftrunc | IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd
-                | IrOp.AtomicXchg | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas
-                | IrOp.AtomicFence | IrOp.IntrinClz | IrOp.IntrinCtz | IrOp.IntrinPopcnt
-                | IrOp.IntrinBswap | IrOp.LoadExternSym | IrOp.Assume | IrOp.V128Load
-                | IrOp.V128Store | IrOp.V128SplatF64 | IrOp.V128FmaF64 | IrOp.BlockParam => {}
+            k += 1
         }
-        k += 1
+        if !saw_term { return false }
+        bi += 1
     }
-    saw_ret
+    if is_multi && len(f.ret_tys) > 0 && ret_cnt != 1 {
+        return false
+    }
+    ret_cnt > 0
 }
 
 pure fn remap_id(old_id Int, id_map List[Int]) Int {
@@ -142,7 +165,163 @@ impl IrFunc {
                             if sig_ok && len(callee.ret_tys) == 1 && ins.ret_tys[0] != callee.ret_tys[0] {
                                 sig_ok = false
                             }
-                            if sig_ok {
+                            if sig_ok && len(callee.blocks) > 1 && self.personality_sym.is_empty()
+                                && len(self.blocks) + len(callee.blocks) + 1 <= 128
+                            {
+                                // Multi-block tiny leaf inlining (e.g. `skip_ws`, `clamp`, small loops):
+                                // split `bi` into `bi (prefix -> entry)` + cloned callee blocks + `after_bb (suffix)`.
+                                let n_cb = len(callee.blocks)
+                                var bb_map List[Int] = []
+                                var cbi = 0
+                                while cbi < n_cb {
+                                    bb_map.push(self.add_block())
+                                    cbi += 1
+                                }
+                                let after_bb = self.add_block()
+
+                                var id_map = List.filled(len(callee.insts), -1)
+                                // Pass 1: map Params (in `bi` prefix) & pre-allocate IDs for all non-Nop/Param/Ret ops
+                                cbi = 0
+                                while cbi < n_cb {
+                                    for _, old_iid in callee.blocks[cbi].insts {
+                                        let cins = callee.insts[old_iid]
+                                        if cins.op == IrOp.Nop || cins.op == IrOp.Ret {
+                                            continue
+                                        }
+                                        if cins.op == IrOp.Param {
+                                            let pidx = cins.int_val
+                                            let arg_id = ins.args[pidx]
+                                            if callee.param_tys[pidx] == IrTy.I32 {
+                                                var c32 = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+                                                c32.int_val = 32
+                                                let c32_id = self.append_inlined_inst(c32, new_ids)
+                                                var shl = IrInst.new(0, IrOp.Shl, IrTy.I64)
+                                                shl.a0 = arg_id; shl.a1 = c32_id
+                                                let shl_id = self.append_inlined_inst(shl, new_ids)
+                                                var ashr = IrInst.new(0, IrOp.AShr, IrTy.I64)
+                                                ashr.a0 = shl_id; ashr.a1 = c32_id
+                                                let ext_id = self.append_inlined_inst(ashr, new_ids)
+                                                id_map[old_iid] = ext_id
+                                                added_insts += 3
+                                            } else {
+                                                id_map[old_iid] = arg_id
+                                            }
+                                        } else {
+                                            let nid = len(self.insts)
+                                            self.insts.push(IrInst.new(nid, IrOp.Nop, IrTy.Void))
+                                            id_map[old_iid] = nid
+                                        }
+                                    }
+                                    cbi += 1
+                                }
+
+                                // Pass 2: populate cloned callee blocks with remapped SSA IDs & block targets
+                                var ret_val_id = -1
+                                cbi = 0
+                                while cbi < n_cb {
+                                    let dst_bb = bb_map[cbi]
+                                    var c_ids List[Int] = []
+                                    for _, old_iid in callee.blocks[cbi].insts {
+                                        let cins = callee.insts[old_iid]
+                                        if cins.op == IrOp.Nop || cins.op == IrOp.Param {
+                                            continue
+                                        }
+                                        if cins.op == IrOp.Ret {
+                                            if len(cins.args) == 1 && len(callee.ret_tys) == 1 {
+                                                let raw_ret = remap_id(cins.args[0], id_map)
+                                                let rty0 = callee.ret_tys[0]
+                                                if rty0.match(IrTy.I8 | IrTy.I16 | IrTy.I32) {
+                                                    let bits = if rty0 == IrTy.I8 { 8 } else if rty0 == IrTy.I16 { 16 } else { 32 }
+                                                    if ins.aux != 0 {
+                                                        var cs = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+                                                        cs.int_val = 64 - bits
+                                                        let cs_id = self.append_inlined_inst(cs, c_ids)
+                                                        var shl = IrInst.new(0, IrOp.Shl, IrTy.I64)
+                                                        shl.a0 = raw_ret; shl.a1 = cs_id
+                                                        let shl_id = self.append_inlined_inst(shl, c_ids)
+                                                        var ashr = IrInst.new(0, IrOp.AShr, IrTy.I64)
+                                                        ashr.a0 = shl_id; ashr.a1 = cs_id
+                                                        ret_val_id = self.append_inlined_inst(ashr, c_ids)
+                                                        added_insts += 3
+                                                    } else {
+                                                        let mask = if bits == 8 { 255 } else if bits == 16 { 65535 } else { 4294967295 }
+                                                        var cm = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+                                                        cm.int_val = mask
+                                                        let cm_id = self.append_inlined_inst(cm, c_ids)
+                                                        var ba = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+                                                        ba.a0 = raw_ret; ba.a1 = cm_id
+                                                        ret_val_id = self.append_inlined_inst(ba, c_ids)
+                                                        added_insts += 2
+                                                    }
+                                                } else {
+                                                    ret_val_id = raw_ret
+                                                }
+                                            }
+                                            var ja = IrInst.new(0, IrOp.Jump, IrTy.Void)
+                                            ja.a0 = after_bb
+                                            discard self.append_inlined_inst(ja, c_ids)
+                                            added_insts += 1
+                                            break
+                                        }
+                                        var ni = cins
+                                        let nid = id_map[old_iid]
+                                        ni.id = nid
+                                        // A-08: Strip callee-scoped memory qualifiers on inline!
+                                        ni.mem.is_readonly = false
+                                        ni.mem.is_noalias = false
+                                        ni.mem.is_invariant = false
+                                        if ni.op == IrOp.Jump {
+                                            ni.a0 = bb_map[ni.a0]
+                                        } else if ni.op == IrOp.Branch {
+                                            ni.a0 = remap_id(ni.a0, id_map)
+                                            ni.a1 = bb_map[ni.a1]
+                                            ni.aux = bb_map[ni.aux]
+                                        } else {
+                                            if ni.a0 >= 0 { ni.a0 = remap_id(ni.a0, id_map) }
+                                            if ni.a1 >= 0 && ni.op != IrOp.Load { ni.a1 = remap_id(ni.a1, id_map) }
+                                            var ak = 0
+                                            while ak < len(ni.args) {
+                                                ni.args[ak] = remap_id(ni.args[ak], id_map)
+                                                ak += 1
+                                            }
+                                        }
+                                        self.insts[nid] = ni
+                                        c_ids.push(nid)
+                                        added_insts += 1
+                                    }
+                                    var cb_upd = self.blocks[dst_bb]
+                                    cb_upd.insts = c_ids
+                                    self.blocks[dst_bb] = cb_upd
+                                    cbi += 1
+                                }
+
+                                // Terminate `bi` prefix with `Jump(bb_map[0])` and move suffix into `after_bb`
+                                var je = IrInst.new(0, IrOp.Jump, IrTy.Void)
+                                je.a0 = bb_map[0]
+                                discard self.append_inlined_inst(je, new_ids)
+                                var suffix_ids List[Int] = []
+                                var sk = k + 1
+                                while sk < len(old_ids) {
+                                    suffix_ids.push(old_ids[sk])
+                                    sk += 1
+                                }
+                                var ab_upd = self.blocks[after_bb]
+                                ab_upd.insts = suffix_ids
+                                self.blocks[after_bb] = ab_upd
+
+                                var dead = self.insts[cid]
+                                dead.op = IrOp.Nop
+                                dead.a0 = -1; dead.a1 = -1; dead.args = []; dead.sym_name = ""
+                                self.insts[cid] = dead
+                                if ret_val_id >= 0 {
+                                    repl_map.set(IrInstId.from(cid), IrInstId.from(ret_val_id))
+                                }
+                                did_inline = true
+                                blk_changed = true
+                                changed = true
+                                inlined_calls += 1
+                                break
+                            } else if sig_ok && len(callee.blocks) == 1 {
                                 // Build callee_id -> caller_id remap table
                                 var id_map List[Int] = []
                                 var mi = 0
@@ -216,6 +395,12 @@ impl IrFunc {
                                         break
                                     }
                                     var ni = cins
+                                    // A-08: Strip callee-scoped `is_readonly`/`is_noalias`/`is_invariant` when inlining
+                                    // into a caller that may alias or mutate the pointee (`.rodata` `is_invariant`
+                                    // is re-derived cleanly by `run_alias_and_assume_passes` after inlining).
+                                    ni.mem.is_readonly = false
+                                    ni.mem.is_noalias = false
+                                    ni.mem.is_invariant = false
                                     if ni.a0 >= 0 && ni.op != IrOp.Jump && ni.op != IrOp.Invoke
                                         && ni.op != IrOp.InvokeIndirect {
                                         ni.a0 = remap_id(ni.a0, id_map)

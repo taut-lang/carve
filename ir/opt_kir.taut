@@ -56,7 +56,8 @@ impl IrOp {
                 | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
                 | IrOp.Invoke | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Resume
                 | IrOp.LoadExternSym | IrOp.Assume | IrOp.InvokeIndirect | IrOp.V128Load
-                | IrOp.V128Store | IrOp.V128SplatF64 | IrOp.V128FmaF64 | IrOp.BlockParam => false
+                | IrOp.V128Store | IrOp.V128SplatF64 | IrOp.V128FmaF64 | IrOp.BlockParam
+                | IrOp.V128MulF64 | IrOp.V128AddF64 => false
         }
     }
 }
@@ -126,7 +127,7 @@ impl IrOp {
                 | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn | IrOp.Invoke | IrOp.LandingPad
                 | IrOp.LandingPadSel | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
                 | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
-                | IrOp.V128FmaF64 | IrOp.BlockParam => false
+                | IrOp.V128FmaF64 | IrOp.BlockParam | IrOp.V128MulF64 | IrOp.V128AddF64 => false
         }
     }
 }
@@ -299,7 +300,7 @@ impl IrFunc {
                     | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
                     | IrOp.Invoke | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
                     | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
-                    | IrOp.V128FmaF64 => {
+                    | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
                     if ins.a0 >= 0 && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect {
                         escaped.insert(IrInstId.from(ins.a0))
                     }
@@ -755,6 +756,127 @@ impl IrFunc {
             i += 1
         }
         self.dce_pure_insts()
+        self.simplify_jump_chains()
+    }
+
+    /// Threads empty parameter-free jump-only trampoline blocks (`jmp bb_mid -> jmp bb_dst` and
+    /// `jmp bb_ret` where `bb_ret` is a void `ret`) and compacts newly unreachable blocks.
+    pure fn simplify_jump_chains(inout self) {
+        let nb = len(self.blocks)
+        if nb <= 2 { return }
+
+        // Classify trivial blocks: `fwd_jmp[b] >= 0` for jump-only blocks, `is_void_ret[b]` for void-ret-only blocks.
+        var fwd_jmp = List.filled(nb, -1)
+        var is_void_ret = List.filled(nb, false)
+        var any_triv = false
+        var bi = 1
+        while bi < nb {
+            let blk = self.blocks[bi]
+            if len(blk.param_ids) == 0 {
+                var live_id = -1
+                var live_cnt = 0
+                for _, iid in blk.insts {
+                    if iid >= 0 && iid < len(self.insts) && self.insts[iid].op != IrOp.Nop {
+                        live_id = iid
+                        live_cnt += 1
+                        if live_cnt > 1 { break }
+                    }
+                }
+                if live_cnt == 1 && live_id >= 0 {
+                    let tins = self.insts[live_id]
+                    if tins.op == IrOp.Jump && len(tins.args) == 0 && tins.a0 >= 0 && tins.a0 < nb && tins.a0 != bi {
+                        fwd_jmp[bi] = tins.a0
+                        any_triv = true
+                    } else if tins.op == IrOp.Ret && len(tins.args) == 0 && len(self.ret_tys) == 0 {
+                        is_void_ret[bi] = true
+                        any_triv = true
+                    }
+                }
+            }
+            bi += 1
+        }
+        if !any_triv { return }
+
+        // Resolve transitive jump chains (bounded to 16 hops to handle any degenerate cycle safely).
+        var resolved = List.filled(nb, -1)
+        bi = 0
+        while bi < nb {
+            var cur = bi
+            var hops = 0
+            while cur >= 0 && cur < nb && fwd_jmp[cur] >= 0 && hops < 16 {
+                cur = fwd_jmp[cur]
+                hops += 1
+            }
+            resolved[bi] = cur
+            bi += 1
+        }
+
+        var changed = false
+        bi = 0
+        while bi < nb {
+            let ids = self.blocks[bi].insts
+            if len(ids) > 0 {
+                let tid = ids[len(ids) - 1]
+                if tid >= 0 && tid < len(self.insts) {
+                    let tins = self.insts[tid]
+                    if tins.op == IrOp.Jump && len(tins.args) == 0 && tins.a0 >= 0 && tins.a0 < nb {
+                        let dst = resolved[tins.a0]
+                        if dst >= 0 && dst < nb && is_void_ret[dst] && dst != bi {
+                            var rins = tins
+                            rins.op = IrOp.Ret
+                            rins.a0 = -1
+                            rins.args = []
+                            self.insts[tid] = rins
+                            changed = true
+                        } else if dst != tins.a0 && dst >= 0 && dst < nb {
+                            var jins = tins
+                            jins.a0 = dst
+                            self.insts[tid] = jins
+                            changed = true
+                        }
+                    } else if tins.op == IrOp.Branch && len(tins.args) == 0 && len(tins.sw_vals) == 0 {
+                        var bins = tins
+                        var bch = false
+                        if bins.a1 >= 0 && bins.a1 < nb && resolved[bins.a1] != bins.a1 {
+                            bins.a1 = resolved[bins.a1]
+                            bch = true
+                        }
+                        if bins.aux >= 0 && bins.aux < nb && resolved[bins.aux] != bins.aux {
+                            bins.aux = resolved[bins.aux]
+                            bch = true
+                        }
+                        if bch {
+                            self.insts[tid] = bins
+                            changed = true
+                        }
+                    } else if tins.op == IrOp.Switch {
+                        var sins = tins
+                        var sch = false
+                        if sins.a1 >= 0 && sins.a1 < nb && resolved[sins.a1] != sins.a1 {
+                            sins.a1 = resolved[sins.a1]
+                            sch = true
+                        }
+                        var si = 0
+                        while si < len(sins.sw_bbs) {
+                            let sb = sins.sw_bbs[si]
+                            if sb >= 0 && sb < nb && resolved[sb] != sb {
+                                sins.sw_bbs[si] = resolved[sb]
+                                sch = true
+                            }
+                            si += 1
+                        }
+                        if sch {
+                            self.insts[tid] = sins
+                            changed = true
+                        }
+                    }
+                }
+            }
+            bi += 1
+        }
+        if changed {
+            self.compact_reachable_blocks()
+        }
     }
 }
 
@@ -944,5 +1066,97 @@ impl IrModule {
             xi += 1
         }
         self.ext_data_syms = kept_xd
+        self.order_funcs_bottom_up()
+    }
+
+    /// Reorders `self.funcs` into iterative call-graph post-order (leaf callees BEFORE callers,
+    /// `main` last) so downstream inliners optimize callees before inlining them into callers.
+    pure fn order_funcs_bottom_up(inout self) {
+        let nf = len(self.funcs)
+        if nf <= 2 { return }
+        var fn_idx = collections.Map[Text, Int].new()
+        var main_idx = -1
+        var i = 0
+        while i < nf {
+            fn_idx.set(self.funcs[i].name, i)
+            if self.funcs[i].name == "main" { main_idx = i }
+            i += 1
+        }
+
+        // Build per-function deduplicated direct callee adjacency list
+        var adj List[List[Int]] = []
+        i = 0
+        while i < nf {
+            var callees List[Int] = []
+            var seen_c = collections.Set[Int].new()
+            for _, ins in self.funcs[i].insts {
+                if ins.op == IrOp.Call || ins.op == IrOp.Invoke {
+                    match fn_idx.get(ins.sym_name) {
+                        Some(ci) => {
+                            if ci != i && !seen_c.contains(ci) {
+                                seen_c.insert(ci)
+                                callees.push(ci)
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            adj.push(callees)
+            i += 1
+        }
+
+        // Iterative post-order DFS starting from `main` (if present), then remaining roots
+        var state = List.filled(nf, 0) // 0=unvisited, 1=visiting, 2=done
+        var order List[Int] = []
+        var roots List[Int] = []
+        if main_idx >= 0 { roots.push(main_idx) }
+        i = 0
+        while i < nf {
+            if i != main_idx { roots.push(i) }
+            i += 1
+        }
+
+        var ri = 0
+        while ri < len(roots) {
+            let root = roots[ri]
+            ri += 1
+            if state[root] != 0 { continue }
+            state[root] = 1
+            var stk_n List[Int] = [root]
+            var stk_ci List[Int] = [0]
+            while len(stk_n) > 0 {
+                let top = len(stk_n) - 1
+                let cur = stk_n[top]
+                let ci = stk_ci[top]
+                let cs = adj[cur]
+                if ci < len(cs) {
+                    stk_ci[top] = ci + 1
+                    let nxt = cs[ci]
+                    if state[nxt] == 0 {
+                        state[nxt] = 1
+                        stk_n.push(nxt)
+                        stk_ci.push(0)
+                    }
+                } else {
+                    discard stk_n.pop()
+                    discard stk_ci.pop()
+                    state[cur] = 2
+                    order.push(cur)
+                }
+            }
+        }
+
+        if len(order) != nf { return }
+        var reordered List[IrFunc] = []
+        i = 0
+        while i < nf {
+            let idx = order[i]
+            let f = self.funcs[idx]
+            self.funcs[idx] = IrFunc.new_def("", [], [])
+            reordered.push(f)
+            i += 1
+        }
+        self.funcs = reordered
     }
 }

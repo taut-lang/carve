@@ -33,9 +33,12 @@ pure fn is_str_for_char_array(cu sema.CheckedUnit, expr_id Int, ty_id Int) Bool 
 
 impl LowerCtx {
     /// Packs a single constant static bitfield initializer (with `_Bool` normalization) into `buf`.
-    pure fn serialize_static_bitfield(inout self, f sema.SemaField, base_off Int, val_expr Int, inout buf Bytes) {
+    pure fn serialize_static_bitfield(
+        inout self, f sema.SemaField, base_off Int, val_expr Int, inout buf Bytes, inout relocs List[IrGlobalReloc]
+    ) {
         match self.cu.eval_const_val(val_expr, collections.Map[Text, Int].new()) {
             Some(cv) => {
+                evict_relocs_in_range(relocs, base_off + f.byte_offset, f.storage_size, self.cu.opts.target.ptr_size)
                 let mask = if f.bit_width >= 64 { -1 } else { (1 << f.bit_width).wrapping_sub(1) }
                 var cur_u = 0
                 var bk = 0
@@ -106,7 +109,7 @@ impl LowerCtx {
                     continue
                 }
                 if f.is_bitfield && f.bit_width > 0 {
-                    self.serialize_static_bitfield(f, base_off, elems[idx].value, buf)
+                    self.serialize_static_bitfield(f, base_off, elems[idx].value, buf, relocs)
                     idx += 1
                 } else {
                     self.serialize_init_cursor(elems, idx, f.type_id, base_off + f.byte_offset, buf, relocs, depth + 1)
@@ -138,10 +141,12 @@ impl LowerCtx {
         if expr_id < 0 || expr_id >= len(self.cu.unit.exprs) { return }
         let e = self.cu.unit.exprs[expr_id]
         let t = self.cu.type_of(ty_id)
+        let psz = self.cu.opts.target.ptr_size
 
         // String literal into `char[N]` or `wchar_t[N]` array vs `const char *` pointer
         if e.kind == front.ExprKind.StrLit {
             if t.kind == sema.SemaTypeKind.Array {
+                clear_init_range(buf, relocs, base_off, if t.size > 0 { t.size } else { buf.len() - base_off }, psz)
                 let esz = self.cu.type_of(t.inner).size
                 if esz == 4 {
                     let cps = decode_utf8_codepoints(e.text_val)
@@ -192,18 +197,21 @@ impl LowerCtx {
                 return
             }
             let sym = self.intern_str_encoded(e.text_val, e.int_suf)
-            relocs.push(IrGlobalReloc { byte_off = IrRelocOffset.from(base_off), sym_name = sym, addend = 0 })
+            set_global_reloc(relocs, buf, base_off, sym, 0, psz)
             return
         }
 
         // Float literal or constexpr float variable template (`std::numbers::pi_v<double>`) into floating-point target
-        if self.cu.is_float(ty_id) && self.write_static_float_init(buf, base_off, t.kind, e, expr_id) { return }
+        if self.cu.is_float(ty_id) && self.write_static_float_init(buf, base_off, t.kind, e, expr_id) {
+            evict_relocs_in_range(relocs, base_off, if t.kind == sema.SemaTypeKind.Float { 4 } else { 8 }, psz)
+            return
+        }
 
         // GNU address-of-label `&&lbl` in static jump table initializers (`static void *jt[] = { &&L0, &&L1 };`)!
         if e.kind == front.ExprKind.AddrOfLabel {
             match self.label_tag_syms.get(e.text_val) {
                 Some(tsym) => {
-                    relocs.push(IrGlobalReloc { byte_off = IrRelocOffset.from(base_off), sym_name = tsym, addend = 0 })
+                    set_global_reloc(relocs, buf, base_off, tsym, 0, psz)
                     return
                 }
                 None => {}
@@ -215,7 +223,7 @@ impl LowerCtx {
             let cl_ty = self.cu.cxx.expr_types[expr_id]
             if t.kind == sema.SemaTypeKind.Ptr {
                 let sym = self.intern_static_compound_lit(cl_ty, e.a)
-                relocs.push(IrGlobalReloc { byte_off = IrRelocOffset.from(base_off), sym_name = sym, addend = 0 })
+                set_global_reloc(relocs, buf, base_off, sym, 0, psz)
                 return
             }
             self.serialize_init_into(e.a, ty_id, base_off, buf, relocs)
@@ -224,10 +232,10 @@ impl LowerCtx {
 
         // Address of global / function pointer / cast-wrapped pointer / address arithmetic
         // (`(PyCFunction)my_fn`, `(void*)&g`, `&arr[k]`, `&s.field`, `arr + 2`, `&(T){...}`, `(const char*)"str"`)
-        if t.kind == sema.SemaTypeKind.Ptr || (self.cu.is_integer(ty_id) && t.size == self.cu.opts.target.ptr_size) {
+        if t.kind == sema.SemaTypeKind.Ptr || (self.cu.is_integer(ty_id) && t.size == psz) {
             match self.try_extract_static_reloc(expr_id, 0) {
                 Some((sym, addend)) => {
-                    relocs.push(IrGlobalReloc { byte_off = IrRelocOffset.from(base_off), sym_name = sym, addend })
+                    set_global_reloc(relocs, buf, base_off, sym, addend, psz)
                     return
                 }
                 None => {}
@@ -236,6 +244,7 @@ impl LowerCtx {
 
         // Initializer list for arrays & structs/unions (with full nested designators & GNU `[lo ... hi]` ranges!)
         if e.kind == front.ExprKind.InitList {
+            if t.size > 0 && t.size <= buf.len() { clear_init_range(buf, relocs, base_off, t.size, psz) }
             if t.kind == sema.SemaTypeKind.Array {
                 let elem_ty = t.inner
                 let elem_sz = self.cu.type_of(elem_ty).size
@@ -320,7 +329,7 @@ impl LowerCtx {
                             )
                             i += 1
                         } else if f.is_bitfield && f.bit_width > 0 {
-                            self.serialize_static_bitfield(f, base_off, ie.value, buf)
+                            self.serialize_static_bitfield(f, base_off, ie.value, buf, relocs)
                             i += 1
                         } else if !self.cu.is_aggregate(f.type_id)
                             && self.cu.type_of(f.type_id).kind != sema.SemaTypeKind.Array
@@ -409,23 +418,26 @@ impl LowerCtx {
             Some(cv_raw) => {
                 let cv = cv_raw.cast_to(t)
                 if t.kind == sema.SemaTypeKind.Float {
-                    let fbits = cv.flt_val.as!(Float32).to_bits().as(Int)
-                    write_le_bytes(buf, base_off, fbits, 4)
+                    evict_relocs_in_range(relocs, base_off, 4, psz)
+                    write_le_bytes(buf, base_off, cv.flt_val.as!(Float32).to_bits().as(Int), 4)
                 } else if t.kind == sema.SemaTypeKind.Double || t.kind == sema.SemaTypeKind.LDouble {
-                    let dbits = cv.flt_val.to_bits()
-                    write_le_bytes(buf, base_off, dbits, 8)
+                    evict_relocs_in_range(relocs, base_off, 8, psz)
+                    write_le_bytes(buf, base_off, cv.flt_val.to_bits(), 8)
                 } else if t.kind == sema.SemaTypeKind.ComplexFloat {
+                    evict_relocs_in_range(relocs, base_off, 8, psz)
                     write_le_bytes(buf, base_off, cv.flt_val.as!(Float32).to_bits().as(Int), 4)
                     write_le_bytes(buf, base_off + 4, cv.imag_val.as!(Float32).to_bits().as(Int), 4)
                 } else if t.kind == sema.SemaTypeKind.ComplexDouble {
+                    evict_relocs_in_range(relocs, base_off, 16, psz)
                     write_le_bytes(buf, base_off, cv.flt_val.to_bits(), 8)
                     write_le_bytes(buf, base_off + 8, cv.imag_val.to_bits(), 8)
                 } else if t.kind == sema.SemaTypeKind.BitInt && t.bit_width > 64 {
+                    evict_relocs_in_range(relocs, base_off, 16, psz)
                     write_le_bytes(buf, base_off, cv.int_val, 8)
-                    let hi = if t.is_signed && cv.int_val < 0 { -1 } else { 0 }
-                    write_le_bytes(buf, base_off + 8, hi, 8)
+                    write_le_bytes(buf, base_off + 8, if t.is_signed && cv.int_val < 0 { -1 } else { 0 }, 8)
                 } else {
                     let w = if t.size > 0 && t.size <= 8 { t.size } else { 4 }
+                    evict_relocs_in_range(relocs, base_off, w, psz)
                     write_le_bytes(buf, base_off, cv.int_val, w)
                 }
             }
@@ -701,7 +713,7 @@ impl LowerCtx {
             match self.cu.find_field(t.rec_id, dg.field) {
                 Some(f) => {
                     if d_idx + 1 >= len(desigs) && f.is_bitfield && f.bit_width > 0 {
-                        self.serialize_static_bitfield(f, base_off, val_expr, buf)
+                        self.serialize_static_bitfield(f, base_off, val_expr, buf, relocs)
                     } else {
                         self.serialize_desig_tail_into(
                             f.type_id,
@@ -754,7 +766,7 @@ impl LowerCtx {
                     if d_idx + 1 >= len(desigs) && f.is_bitfield && f.bit_width > 0 {
                         let (vv, vt) = self.lower_expr(val_expr)
                         let cv = self.lower_coerce(vv, vt, f.type_id)
-                        discard self.write_bitfield(slot, f, cv, t.is_volatile)
+                        discard self.write_bitfield(IrAddrId.from(slot), f, cv, t.is_volatile)
                     } else {
                         let dst = self.ptr_add_imm(slot, f.byte_offset)
                         self.lower_desig_tail_local(dst, f.type_id, desigs, d_idx + 1, val_expr)
@@ -793,32 +805,33 @@ pure fn is_all_zero(b Bytes) Bool {
 
 impl LowerCtx {
     pure fn emit_global_reloc_init_fn(inout self) {
-        // Check if any global has pointer relocations OR C++ vtable/RTTI needs runtime initialization
-        var total_relocs = 0
-        var gi = 0
-        while gi < len(self.mod.globals) {
-            total_relocs += len(self.mod.globals[gi].relocs)
-            gi += 1
-        }
+        let psz = self.cu.opts.target.ptr_size
+        let static_targets = self.mod.static_reloc_targets()
         var init_f = IrFunc.new_def("__carve_init_globals", [], [])
         init_f.is_local = true
         init_f.is_ctor = self.mod.emit_data_reloc // `.init_array` / `__mod_init_func` for `-c` objects!
-        let has_cxx_init = self.emit_cxx_vtable_rtti_init_into(init_f)
-        if total_relocs == 0 && !has_cxx_init {
-            self.has_glob_init = false
-            return
-        }
-        self.has_glob_init = true
-        gi = 0
+        let has_cxx_init = self.emit_cxx_vtable_rtti_init_into(init_f, static_targets)
+        let dyn_gids = self.collect_cxx_dyn_init_globals()
+        var has_rt_reloc = false
+        var gi = 0
         while gi < len(self.mod.globals) {
             let g = self.mod.globals[gi]
             if len(g.relocs) > 0 {
-                var base_ins = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                base_ins.sym_name = g.name
-                let base_id = init_f.emit_in(0, base_ins)
+                let g_static_ok = g.kind == IrGlobalKind.Data
+                var base_id = -1
                 var ri = 0
                 while ri < len(g.relocs) {
                     let r = g.relocs[ri]
+                    if g_static_ok && reloc_is_static_elidable(psz, r.addend, r.sym_name, static_targets) {
+                        ri += 1
+                        continue
+                    }
+                    has_rt_reloc = true
+                    if base_id < 0 {
+                        var base_ins = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+                        base_ins.sym_name = g.name
+                        base_id = init_f.emit_in(0, base_ins)
+                    }
                     let slot_id = if r.byte_off.raw() == 0 {
                         base_id
                     } else {
@@ -848,14 +861,21 @@ impl LowerCtx {
                     var st = IrInst.new(0, IrOp.Store, IrTy.Void)
                     st.a0 = slot_id
                     st.a1 = val_id
-                    st.aux = self.cu.opts.target.ptr_size
+                    st.aux = psz
                     discard init_f.emit_in(0, st)
                     ri += 1
                 }
             }
             gi += 1
         }
-        discard init_f.emit_in(0, IrInst.new(0, IrOp.Ret, IrTy.Void))
+        if !has_rt_reloc && !has_cxx_init && len(dyn_gids) == 0 {
+            self.has_glob_init = false
+            return
+        }
+        self.has_glob_init = true
+        self.emit_cxx_dyn_global_inits_into(init_f, dyn_gids)
+        let last_bb = if len(init_f.blocks) > 0 { len(init_f.blocks) - 1 } else { 0 }
+        discard init_f.emit_in(last_bb, IrInst.new(0, IrOp.Ret, IrTy.Void))
         self.mod.funcs.push(init_f)
     }
 
@@ -910,7 +930,7 @@ impl LowerCtx {
                 if f.is_bitfield && f.bit_width > 0 {
                     let (vv, vt) = self.lower_expr(elems[idx].value)
                     let cv = self.lower_coerce(vv, vt, f.type_id)
-                    discard self.write_bitfield(slot, f, cv, t.is_volatile)
+                    discard self.write_bitfield(IrAddrId.from(slot), f, cv, t.is_volatile)
                     idx += 1
                 } else {
                     let dst = self.ptr_add_imm(slot, f.byte_offset)
@@ -949,8 +969,8 @@ impl LowerCtx {
                 cargs.push(e.init_elems[ci].value)
                 ci += 1
             }
-            self.maybe_zero_value_init_defaulted_ctor(slot, ty_id, il_ctor_fid, len(cargs))
-            self.lower_call_ctor(slot, il_ctor_fid, cargs)
+            self.maybe_zero_value_init_defaulted_ctor(IrAddrId.from(slot), ty_id, il_ctor_fid, len(cargs))
+            self.lower_call_ctor(IrAddrId.from(slot), il_ctor_fid, cargs)
             return
         }
         if e.kind == front.ExprKind.InitList && self.try_lower_single_rec_init_list(slot, ty_id, e) { return }
@@ -963,7 +983,7 @@ impl LowerCtx {
                     cargs.push(e.init_elems[ci].value)
                     ci += 1
                 }
-                discard self.lower_direct_fn_call(rec.ctor_fn_id, slot, cargs)
+                discard self.lower_direct_fn_call(rec.ctor_fn_id, IrAddrId.from(slot), cargs)
                 return
             }
         }
@@ -981,8 +1001,8 @@ impl LowerCtx {
                     cargs.push(il.init_elems[k].value)
                     k += 1
                 }
-                self.maybe_zero_value_init_defaulted_ctor(slot, ty_id, cfid, len(cargs))
-                self.lower_call_ctor(slot, cfid, cargs)
+                self.maybe_zero_value_init_defaulted_ctor(IrAddrId.from(slot), ty_id, cfid, len(cargs))
+                self.lower_call_ctor(IrAddrId.from(slot), cfid, cargs)
             } else {
                 self.lower_local_init(slot, ty_id, e.a)
             }
@@ -1126,7 +1146,7 @@ impl LowerCtx {
                         } else if f.is_bitfield && f.bit_width > 0 {
                             let (vv, vt) = self.lower_expr(ie.value)
                             let cv = self.lower_coerce(vv, vt, f.type_id)
-                            discard self.write_bitfield(slot, f, cv, t.is_volatile)
+                            discard self.write_bitfield(IrAddrId.from(slot), f, cv, t.is_volatile)
                             i += 1
                         } else if !self.cu.is_aggregate(f.type_id)
                             && self.cu.type_of(f.type_id).kind != sema.SemaTypeKind.Array
@@ -1177,7 +1197,7 @@ impl LowerCtx {
             // Scalar brace-init `int x = { 42 };`
             if len(e.init_elems) > 0 {
                 let (vv, vt) = self.lower_expr(e.init_elems[0].value)
-                self.store_ty(slot, vv, vt, ty_id)
+                self.store_ty(IrAddrId.from(slot), vv, vt, ty_id)
             }
             return
         }
@@ -1206,7 +1226,7 @@ impl LowerCtx {
             let fsym = self.cu.syms.funcs[fp_fid].mangled_name
             v = self.sym_addr(fsym)
         }
-        self.store_ty(slot, v, raw_vt, ty_id)
+        self.store_ty(IrAddrId.from(slot), v, raw_vt, ty_id)
     }
 
     /// Pure metadata lookup: checks if an expression targets a bitfield WITHOUT emitting any IR (fixes P0-01!).
@@ -1274,7 +1294,7 @@ impl LowerCtx {
         Some((base_addr, f))
     }
 
-    pure fn read_bitfield(inout self, base_addr Int, f sema.SemaField, is_vol Bool) Int {
+    pure fn read_bitfield(inout self, base_addr IrAddrId, f sema.SemaField, is_vol Bool) Int {
         let fty = self.cu.type_of(f.type_id)
         let fv = is_vol || fty.is_volatile
         let max_val_bits = if fty.kind == sema.SemaTypeKind.Bool {
@@ -1345,7 +1365,7 @@ impl LowerCtx {
         self.emit(an)
     }
 
-    pure fn write_bitfield(inout self, base_addr Int, f sema.SemaField, new_val Int, is_vol Bool) Int {
+    pure fn write_bitfield(inout self, base_addr IrAddrId, f sema.SemaField, new_val Int, is_vol Bool) Int {
         let fty = self.cu.type_of(f.type_id)
         let fv = is_vol || fty.is_volatile
         let max_val_bits = if fty.kind == sema.SemaTypeKind.Bool {

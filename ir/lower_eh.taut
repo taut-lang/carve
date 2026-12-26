@@ -124,14 +124,15 @@ pure fn is_user_defined_rtti_sym(cu sema.CheckedUnit, sym Text) Bool {
 impl LowerCtx {
     /// Disarms a conditional temporary's guard slot (or removes an unguarded entry from the top temp scope)
     /// when ownership was moved by value into an aggregate `?:` result slot.
-    pub pure fn disarm_raii_temp(inout self, addr_val Int) {
-        if addr_val < 0 || len(self.raii_scopes) == 0 { return }
+    pub pure fn disarm_raii_temp(inout self, addr_val IrAddrId) {
+        let av = addr_val.raw()
+        if av < 0 || len(self.raii_scopes) == 0 { return }
         let top = len(self.raii_scopes) - 1
         let entries = self.raii_scopes[top]
         var ei = len(entries) - 1
         while ei >= 0 {
             let ent = entries[ei]
-            if ent.addr_val.raw() == addr_val {
+            if ent.addr_val.raw() == av {
                 if ent.guard_slot >= 0 {
                     var z = IrInst.new(0, IrOp.Store, IrTy.Void)
                     z.a0 = ent.guard_slot; z.a1 = self.const_i64(0); z.aux = 1
@@ -183,7 +184,12 @@ impl LowerCtx {
                     } else {
                         self.const_i64(am.total_count)
                     }
-                    self.emit_cxx_array_dtor_loop(ent.addr_val.raw(), df.mangled_name, am.elem_size, cnt_v)
+                    self.emit_cxx_array_dtor_loop(
+                        IrAddrId.from(ent.addr_val.raw()),
+                        df.mangled_name,
+                        am.elem_size,
+                        cnt_v
+                    )
                 }
             }
             None => {}
@@ -239,14 +245,15 @@ impl LowerCtx {
 
     /// Finishes a full-expression temporary scope, optionally skipping or promoting `keep_addr`
     /// to the enclosing lexical scope (for reference lifetime extension or guaranteed copy elision, P1-08).
-    pub pure fn pop_full_expr_temps_promote(inout self, prev_depth Int, keep_addr Int, promote_to_enclosing Bool) {
+    pub pure fn pop_full_expr_temps_promote(inout self, prev_depth Int, keep_addr IrAddrId, promote_to_enclosing Bool) {
         if len(self.raii_scopes) <= prev_depth { return }
+        let ka = keep_addr.raw()
         let entries = self.raii_scopes[len(self.raii_scopes) - 1]
         discard self.raii_scopes.pop()
         var ei = len(entries) - 1
         while ei >= 0 {
             let ent = entries[ei]
-            if keep_addr >= 0 && ent.addr_val.raw() == keep_addr {
+            if ka >= 0 && ent.addr_val.raw() == ka {
                 if promote_to_enclosing && len(self.raii_scopes) > 0 {
                     let top = len(self.raii_scopes) - 1
                     var outer = self.raii_scopes[top]
@@ -348,18 +355,19 @@ impl LowerCtx {
     /// Emits LIFO RAII destructors for scopes from top down to `target_depth` (exclusive of `target_depth`).
     /// All destructor calls during cleanup are non-throwing (`noexcept`).
     pub pure fn emit_raii_dtors_down_to(inout self, target_depth Int) {
-        self.emit_raii_dtors_down_to_except(target_depth, -1)
+        self.emit_raii_dtors_down_to_except(target_depth, NO_IR_ADDR)
     }
 
     /// Checks whether `addr_val` is a live local RAII variable slot (eligible for NRVO ownership transfer).
-    pub pure fn is_live_raii_slot(self, addr_val Int) Bool {
-        if addr_val < 0 { return false }
+    pub pure fn is_live_raii_slot(self, addr_val IrAddrId) Bool {
+        let av = addr_val.raw()
+        if av < 0 { return false }
         var si = len(self.raii_scopes) - 1
         while si >= 0 {
             let entries = self.raii_scopes[si]
             var ei = len(entries) - 1
             while ei >= 0 {
-                if entries[ei].addr_val.raw() == addr_val { return true }
+                if entries[ei].addr_val.raw() == av { return true }
                 ei -= 1
             }
             si -= 1
@@ -368,7 +376,7 @@ impl LowerCtx {
     }
 
     /// Emits reverse LIFO destructor loop for a C++ array of objects (`X a[2]`, `X m[2][3]`, P0-12).
-    pub pure fn emit_cxx_array_dtor_loop(inout self, base_addr Int, dtor_sym Text, elem_size Int, count_val Int) {
+    pub pure fn emit_cxx_array_dtor_loop(inout self, base_addr IrAddrId, dtor_sym Text, elem_size Int, count_val Int) {
         let idx_slot = self.alloca(8, 8)
         var st0 = IrInst.new(0, IrOp.Store, IrTy.Void)
         st0.a0 = idx_slot; st0.a1 = count_val; st0.aux = 8
@@ -398,7 +406,7 @@ impl LowerCtx {
         var mul = IrInst.new(0, IrOp.Mul, IrTy.I64)
         mul.a0 = next_n; mul.a1 = self.const_i64(elem_size)
         var eaddr = IrInst.new(0, IrOp.PtrAdd, IrTy.I64)
-        eaddr.a0 = base_addr; eaddr.a1 = self.emit(mul)
+        eaddr.a0 = base_addr.raw(); eaddr.a1 = self.emit(mul)
         var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
         dc.sym_name = dtor_sym
         dc.args = [self.emit(eaddr)]
@@ -411,20 +419,21 @@ impl LowerCtx {
     }
 
     /// Emits LIFO RAII destructors down to `target_depth`, optionally skipping `skip_addr` (NRVO returned local).
-    pub pure fn emit_raii_dtors_down_to_except(inout self, target_depth Int, skip_addr Int) {
+    pub pure fn emit_raii_dtors_down_to_except(inout self, target_depth Int, skip_addr IrAddrId) {
+        let sa = skip_addr.raw()
         var si = len(self.raii_scopes) - 1
         while si >= target_depth && si >= 0 {
             let entries = self.raii_scopes[si]
             var ei = len(entries) - 1
             while ei >= 0 {
                 let ent = entries[ei]
-                if skip_addr >= 0 && ent.addr_val.raw() == skip_addr {
+                if sa >= 0 && ent.addr_val.raw() == sa {
                     ei -= 1
                     continue
                 }
                 if ent.coro_flag_off.raw() >= 0 && self.coro.active {
                     var clr = IrInst.new(0, IrOp.Store, IrTy.Void)
-                    clr.a0 = self.ptr_add_imm(self.coro.frame_ptr, ent.coro_flag_off.raw())
+                    clr.a0 = self.ptr_add_imm(self.coro.frame_ptr.raw(), ent.coro_flag_off.raw())
                     clr.a1 = self.const_i64(0)
                     clr.aux = 1
                     discard self.emit(clr)
@@ -439,7 +448,8 @@ impl LowerCtx {
     /// Emits LIFO RAII destructors for a normal function/constructor return across ALL scopes (`top .. 0`),
     /// preserving construction-only subobject entries (`is_ctor_subobj == true`) when `skip_ctor_subobjs`
     /// is true while still destroying callee-owned Win64 by-value parameters!
-    pub pure fn emit_raii_dtors_for_normal_return(inout self, skip_ctor_subobjs Bool, skip_addr Int) {
+    pub pure fn emit_raii_dtors_for_normal_return(inout self, skip_ctor_subobjs Bool, skip_addr IrAddrId) {
+        let sa = skip_addr.raw()
         var si = len(self.raii_scopes) - 1
         while si >= 0 {
             let entries = self.raii_scopes[si]
@@ -447,14 +457,14 @@ impl LowerCtx {
             while ei >= 0 {
                 let ent = entries[ei]
                 if (skip_ctor_subobjs && ent.is_ctor_subobj)
-                    || (skip_addr >= 0 && ent.addr_val.raw() == skip_addr)
+                    || (sa >= 0 && ent.addr_val.raw() == sa)
                 {
                     ei -= 1
                     continue
                 }
                 if ent.coro_flag_off.raw() >= 0 && self.coro.active {
                     var clr = IrInst.new(0, IrOp.Store, IrTy.Void)
-                    clr.a0 = self.ptr_add_imm(self.coro.frame_ptr, ent.coro_flag_off.raw())
+                    clr.a0 = self.ptr_add_imm(self.coro.frame_ptr.raw(), ent.coro_flag_off.raw())
                     clr.a1 = self.const_i64(0)
                     clr.aux = 1
                     discard self.emit(clr)
@@ -624,7 +634,7 @@ impl LowerCtx {
     /// Emits an indirect call (plain `IrCallAbi.Default`); delegates to `emit_indirect_call_or_invoke_abi`.
     pub pure fn emit_indirect_call_or_invoke(
         inout self,
-        fn_ptr_val Int,
+        fn_ptr_val IrAddrId,
         args List[Int],
         arg_tys List[IrTy],
         ret_tys List[IrTy],
@@ -686,7 +696,7 @@ pure fn find_default_ctor_fid(cu sema.CheckedUnit, rec_id Int) Int {
 impl LowerCtx {
     pure fn emit_cxx_array_default_run(
         inout self,
-        start_addr Int,
+        start_addr IrAddrId,
         elem_sz Int,
         def_ctor Int,
         run_count Int,
@@ -725,9 +735,9 @@ impl LowerCtx {
         var mul = IrInst.new(0, IrOp.Mul, IrTy.I64)
         mul.a0 = cur_i; mul.a1 = self.const_i64(elem_sz)
         var eaddr = IrInst.new(0, IrOp.PtrAdd, IrTy.I64)
-        eaddr.a0 = start_addr; eaddr.a1 = self.emit(mul)
+        eaddr.a0 = start_addr.raw(); eaddr.a1 = self.emit(mul)
         let eaddr_v = self.emit(eaddr)
-        self.lower_call_ctor(eaddr_v, def_ctor, [])
+        self.lower_call_ctor(IrAddrId.from(eaddr_v), def_ctor, [])
         var next_i = IrInst.new(0, IrOp.Add, IrTy.I64)
         next_i.a0 = cur_i; next_i.a1 = self.const_i64(1)
         let ni_v = self.emit(next_i)
@@ -747,13 +757,14 @@ impl LowerCtx {
 
     pure fn construct_one_cxx_array_elem(
         inout self,
-        eaddr Int,
+        eaddr IrAddrId,
         elem_ty Int,
         def_ctor Int,
         ie_id Int,
         count_slot Int,
         inout constructed Int
     ) {
+        let ea = eaddr.raw()
         let et = self.cu.type_of(elem_ty)
         let rec = self.cu.syms.records[et.rec_id]
         if ie_id < 0 {
@@ -763,14 +774,14 @@ impl LowerCtx {
         } else {
             let conv_c = find_cxx_converting_ctor(self.cu, elem_ty, ie_id)
             if conv_c >= 0 {
-                self.emit_cxx_converting_ctor(eaddr, elem_ty, conv_c, ie_id)
+                self.emit_cxx_converting_ctor(ea, elem_ty, conv_c, ie_id)
             } else {
                 let ie_node = self.cu.unit.exprs[ie_id]
                 if ie_node.kind == front.ExprKind.InitList {
                     if len(ie_node.init_elems) == 0 && def_ctor >= 0 {
                         self.lower_call_ctor(eaddr, def_ctor, [])
                     } else {
-                        self.lower_local_init(eaddr, elem_ty, ie_id)
+                        self.lower_local_init(ea, elem_ty, ie_id)
                     }
                 } else {
                     let (ev, evt) = self.lower_expr(ie_id)
@@ -781,7 +792,7 @@ impl LowerCtx {
                         let cf = self.cu.syms.funcs[rec.copy_ctor_id]
                         discard self.emit_call_or_invoke(
                             cf.mangled_name,
-                            [eaddr, ev],
+                            [ea, ev],
                             [IrTy.Ptr, IrTy.Ptr],
                             [],
                             false,
@@ -806,7 +817,7 @@ impl LowerCtx {
     /// shared `cursor`, supporting arbitrary N-D brace elision (`a{1, 2, 3, 4}`) AND nested braces (`a{{1}, 2}`).
     pure fn lower_cxx_array_init_from_list(
         inout self,
-        base_addr Int,
+        base_addr IrAddrId,
         cur_ty Int,
         elem_ty Int,
         elem_sz Int,
@@ -832,7 +843,7 @@ impl LowerCtx {
 
         var row = 0
         while row < n && cursor < len(args) {
-            let row_addr = self.ptr_add_imm(base_addr, row * inner_bytes)
+            let row_addr = IrAddrId.from(self.ptr_add_imm(base_addr.raw(), row * inner_bytes))
             let v = args[cursor]
             if inner_is_arr && v >= 0 && v < len(self.cu.unit.exprs)
                 && self.cu.unit.exprs[v].kind == front.ExprKind.InitList
@@ -869,7 +880,7 @@ impl LowerCtx {
             row += 1
         }
         if row < n {
-            let rem_addr = self.ptr_add_imm(base_addr, row * inner_bytes)
+            let rem_addr = IrAddrId.from(self.ptr_add_imm(base_addr.raw(), row * inner_bytes))
             let rem_leaves = (n - row) * inner_leaves
             self.emit_cxx_array_default_run(rem_addr, elem_sz, def_ctor, rem_leaves, count_slot, constructed)
             constructed += rem_leaves
@@ -878,7 +889,7 @@ impl LowerCtx {
 
     pure fn lower_cxx_array_init_rec(
         inout self,
-        base_addr Int,
+        base_addr IrAddrId,
         cur_ty Int,
         elem_ty Int,
         elem_sz Int,
@@ -929,13 +940,14 @@ impl LowerCtx {
     /// `raii_mode`: `0` = no RAII registration, `1` = local lexical scope, `2` = ctor scope-0 partial unwind!
     pub pure fn lower_cxx_array_construct_in_mode(
         inout self,
-        base_addr Int,
+        base_addr IrAddrId,
         arr_ty Int,
         init_expr Int,
         raii_mode Int
     ) Bool {
         let (total, elem_ty, elem_sz) = unwrap_cxx_object_array(self.cu, arr_ty)
         if total <= 0 { return false }
+        let ba = base_addr.raw()
         let et = self.cu.type_of(elem_ty)
         let rec = self.cu.syms.records[et.rec_id]
         let def_ctor = find_default_ctor_fid(self.cu, et.rec_id)
@@ -948,13 +960,13 @@ impl LowerCtx {
             st0.a0 = count_slot; st0.a1 = self.const_i64(0); st0.aux = 8
             discard self.emit(st0)
             self.raii_array_meta.set(
-                base_addr,
+                ba,
                 RaiiArrayMeta { elem_rec_id = et.rec_id, total_count = total, elem_size = elem_sz, count_slot }
             )
             if raii_mode == 2 {
-                self.register_ctor_subobj_raii(base_addr, et.rec_id, rec.dtor_fn_id)
+                self.register_ctor_subobj_raii(ba, et.rec_id, rec.dtor_fn_id)
             } else {
-                self.register_local_raii(base_addr, elem_ty)
+                self.register_local_raii(ba, elem_ty)
             }
         }
 
@@ -978,7 +990,7 @@ impl LowerCtx {
     /// multidimensional brace elision and partial-unwind tracking (`raii_mode = 2`).
     pub pure fn lower_cxx_array_construct_from_args(
         inout self,
-        base_addr Int,
+        base_addr IrAddrId,
         arr_ty Int,
         arg_exprs List[Int],
         raii_mode Int
@@ -993,6 +1005,7 @@ impl LowerCtx {
         }
         let (total, elem_ty, elem_sz) = unwrap_cxx_object_array(self.cu, arr_ty)
         if total <= 0 { return false }
+        let ba = base_addr.raw()
         let et = self.cu.type_of(elem_ty)
         let rec = self.cu.syms.records[et.rec_id]
         let def_ctor = find_default_ctor_fid(self.cu, et.rec_id)
@@ -1005,13 +1018,13 @@ impl LowerCtx {
             st0.a0 = count_slot; st0.a1 = self.const_i64(0); st0.aux = 8
             discard self.emit(st0)
             self.raii_array_meta.set(
-                base_addr,
+                ba,
                 RaiiArrayMeta { elem_rec_id = et.rec_id, total_count = total, elem_size = elem_sz, count_slot }
             )
             if raii_mode == 2 {
-                self.register_ctor_subobj_raii(base_addr, et.rec_id, rec.dtor_fn_id)
+                self.register_ctor_subobj_raii(ba, et.rec_id, rec.dtor_fn_id)
             } else {
-                self.register_local_raii(base_addr, elem_ty)
+                self.register_local_raii(ba, elem_ty)
             }
         }
 
@@ -1034,7 +1047,7 @@ impl LowerCtx {
 
     pub pure fn lower_cxx_array_construct_and_register(
         inout self,
-        base_addr Int,
+        base_addr IrAddrId,
         arr_ty Int,
         init_expr Int,
         register_raii Bool
@@ -1088,7 +1101,7 @@ impl LowerCtx {
             mc.int_val = sz
             discard self.emit(mc)
         } else {
-            self.store_ty(exc_mem, val, raw_ty, thrown_ty)
+            self.store_ty(IrAddrId.from(exc_mem), val, raw_ty, thrown_ty)
         }
 
         let ti_sym = cxx_typeinfo_sym_for_sema_ty(self.cu, thrown_ty)
@@ -1229,7 +1242,7 @@ impl LowerCtx {
                     rs.a0 = rslot; rs.a1 = caught_ptr; rs.aux = 8
                     discard self.emit(rs)
                     self.define_local(c_vars[ci], LocalSlot {
-                            addr_val = rslot,
+                            addr_val = IrAddrId.from(rslot),
                             type_id = cty,
                             is_static = false,
                             is_vla = false,
@@ -1246,11 +1259,11 @@ impl LowerCtx {
                         mc.a0 = vslot; mc.a1 = caught_ptr; mc.int_val = sz
                         discard self.emit(mc)
                     } else {
-                        let loaded = self.load_ty(caught_ptr, inner_ty)
-                        self.store_ty(vslot, loaded, inner_ty, inner_ty)
+                        let loaded = self.load_ty(IrAddrId.from(caught_ptr), inner_ty)
+                        self.store_ty(IrAddrId.from(vslot), loaded, inner_ty, inner_ty)
                     }
                     self.define_local(c_vars[ci], LocalSlot {
-                            addr_val = vslot,
+                            addr_val = IrAddrId.from(vslot),
                             type_id = inner_ty,
                             is_static = false,
                             is_vla = false,
