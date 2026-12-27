@@ -90,97 +90,9 @@ impl SubstMap {
 }
 
 // =========================================================================
-// 1. AST Cloning & Substitution
+// 1. AST Cloning & Substitution (`subst_ast_type` lives in `cxx_fast_cache.taut`)
 // =========================================================================
 impl CheckedUnit {
-    pure fn subst_ast_type(inout self, tid Int, sm SubstMap) Int {
-        if tid < 0 || tid >= self.unit.types.len() { return tid }
-        let t = self.unit.types[tid]
-        if t.kind == front.AstTypeKind.PackIndex {
-            let sub_idx_e = self.subst_ast_expr(t.expr_id, sm)
-            let idx = self.eval_const_int(sub_idx_e, collections.Map[Text, Int].new()) ?? -1
-            let fnm = self.unit.filename
-            if self.verify_cxx26_pack_index(idx, sm.pack_ast_tys.len(), fnm, 1, 1)
-                && idx >= 0 && idx < sm.pack_ast_tys.len()
-            {
-                return sm.pack_ast_tys[idx]
-            }
-            return tid
-        }
-        if t.kind == front.AstTypeKind.TemplateParamRef || t.kind == front.AstTypeKind.TypedefRef
-            || (t.kind == front.AstTypeKind.TemplateSpec && t.is_ctad)
-        {
-            match sm.type_map.get(t.tag_name) {
-                Some(rep_id) => {
-                    if t.is_const || t.is_volatile || t.is_atomic {
-                        var cp = self.unit.types[rep_id]
-                        if t.is_const { cp.is_const = true }
-                        if t.is_volatile { cp.is_volatile = true }
-                        if t.is_atomic { cp.is_atomic = true }
-                        return self.unit.add_type(cp)
-                    }
-                    return rep_id
-                }
-                None => {}
-            }
-            match sm.ttp_map.get(t.tag_name) {
-                Some(rep_id) => { return rep_id }
-                None => {}
-            }
-        }
-        var nt = t
-        if t.kind == front.AstTypeKind.TemplateSpec && !t.tag_name.is_empty() {
-            match sm.ttp_map.get(t.tag_name) {
-                Some(rep_id) if rep_id >= 0 && rep_id < self.unit.types.len() => {
-                    let rt = self.unit.types[rep_id]
-                    if !rt.tag_name.is_empty() {
-                        nt.tag_name = rt.tag_name
-                        nt.scopes = rt.scopes
-                    }
-                }
-                _ => {}
-            }
-        }
-        if t.kind == front.AstTypeKind.MemberPtr && !t.tag_name.is_empty() {
-            match sm.type_map.get(t.tag_name) {
-                Some(rep_id) if rep_id >= 0 && rep_id < self.unit.types.len() => {
-                    let rt = self.unit.types[rep_id]
-                    if !rt.tag_name.is_empty() {
-                        nt.tag_name = rt.tag_name
-                        nt.scopes = rt.scopes
-                    }
-                }
-                _ => {}
-            }
-        }
-        if t.inner >= 0 {
-            nt.inner = self.subst_ast_type(t.inner, sm)
-        }
-        if t.expr_id >= 0 {
-            nt.expr_id = self.subst_ast_expr(t.expr_id, sm)
-        }
-        var nparams List[Int] = []
-        var pi = 0
-        while pi < t.params.len() {
-            nparams.push(self.subst_ast_type(t.params[pi], sm))
-            pi += 1
-        }
-        nt.params = nparams
-        var ntargs List[front.TemplateArg] = []
-        var ti = 0
-        while ti < t.template_args.len() {
-            let ta = t.template_args[ti]
-            if ta.is_type {
-                self.subst_type_template_arg_into(ta.type_id, sm, ntargs)
-            } else {
-                self.subst_nontype_template_arg_into(ta.expr_id, sm, ntargs)
-            }
-            ti += 1
-        }
-        nt.template_args = ntargs
-        self.unit.add_type(nt)
-    }
-
     pure fn subst_ast_expr(inout self, eid Int, sm SubstMap) Int {
         if eid < 0 || eid >= self.unit.exprs.len() { return eid }
         let e = self.unit.exprs[eid]
@@ -577,7 +489,9 @@ impl CheckedUnit {
         self.unit.add_stmt(ns)
     }
 
-    pure fn subst_func_decl(inout self, d front.DeclNode, sm_in SubstMap) front.DeclNode {
+    /// Substitutes ONLY a function declaration's signature (`params`, `type_id`, `requires_expr`),
+    /// leaving `member_inits` empty and `body_stmt = -1` for ISO C++ `[temp.inst]/2` lazy body cloning.
+    pure fn subst_func_decl_sig_only(inout self, d front.DeclNode, sm_in SubstMap) (front.DeclNode, SubstMap) {
         var sm = sm_in
         var nparams List[front.ParamItem] = []
         var pi = 0
@@ -637,10 +551,18 @@ impl CheckedUnit {
         nd.is_template_spec = false
         nd.type_id = self.subst_ast_type(d.type_id, sm)
         nd.params = nparams
-        nd.member_inits = self.subst_member_inits(d.member_inits, sm)
+        nd.member_inits = []
+        nd.body_stmt = -1
         if d.requires_expr >= 0 {
             nd.requires_expr = self.subst_ast_expr(d.requires_expr, sm)
         }
+        (nd, sm)
+    }
+
+    pure fn subst_func_decl(inout self, d front.DeclNode, sm_in SubstMap) front.DeclNode {
+        let (nd0, sm) = self.subst_func_decl_sig_only(d, sm_in)
+        var nd = nd0
+        nd.member_inits = self.subst_member_inits(d.member_inits, sm)
         if d.has_body && d.body_stmt >= 0 {
             nd.body_stmt = self.subst_ast_stmt(d.body_stmt, sm)
         }
@@ -704,6 +626,16 @@ impl CheckedUnit {
         if has_dep_arg {
             return self.tys.ty_int
         }
+        let canon_tpl_key = join_scopes(prim.scopes, prim.name)
+        let defer_cls = spec.cxx_member_typedef_defers_ptr_tpl(
+            if self.tpl.in_member_typedef_phase > 0 { 1 } else { 0 },
+            if self.tpl.in_alias_arg_bind > 0 { 1 } else { 0 },
+            if self.tpl.in_sfinae_probe { 1 } else { 0 }
+        ) == 1 || self.tpl.in_ptr_ref_pass2 > 0
+        match self.try_class_tpl_fast_cache_hit(canon_tpl_key, prim_tparams, targs, defer_cls) {
+            Some(cached_ty) => { return cached_ty }
+            None => {}
+        }
         let (
             sm,
             key_codes,
@@ -712,14 +644,8 @@ impl CheckedUnit {
             arg_vals,
             arg_ttp_asts
         ) = self.bind_explicit_template_args_rich(prim_tparams, targs, prim.scopes)
-        let canon_tpl_key = join_scopes(prim.scopes, prim.name)
         let inst_key = f"{canon_tpl_key}::{abi.mangle_template_args(key_codes)}"
 
-        let defer_cls = spec.cxx_member_typedef_defers_ptr_tpl(
-            if self.tpl.in_member_typedef_phase > 0 { 1 } else { 0 },
-            if self.tpl.in_alias_arg_bind > 0 { 1 } else { 0 },
-            if self.tpl.in_sfinae_probe { 1 } else { 0 }
-        ) == 1 || self.tpl.in_ptr_ref_pass2 > 0
         match self.tpl.instantiated_records.get(inst_key) {
             Some(rid) => {
                 if !defer_cls && self.tpl.deferred_class_rids.contains(rid) {
@@ -763,31 +689,33 @@ impl CheckedUnit {
         var use_sm = sm
         var found_full_spec = false
         var full_has_def = false
-        var di = 0
-        while di < decl_ids.len() {
-            let cand = self.unit.decls[decl_ids[di]]
-            if self.explicit_spec_matches_key_codes(cand, prim_tparams, key_codes) {
-                let cdef = record_decl_has_def(cand)
-                if !found_full_spec || (cdef && !full_has_def) {
-                    chosen_id = decl_ids[di]
-                    use_sm = SubstMap.empty()
-                    found_full_spec = true
-                    full_has_def = cdef
+        if decl_ids.len() > 1 || self.unit.decls[decl_ids[0]].is_template_spec {
+            var di = 0
+            while di < decl_ids.len() {
+                let cand = self.unit.decls[decl_ids[di]]
+                if self.explicit_spec_matches_key_codes(cand, prim_tparams, key_codes) {
+                    let cdef = record_decl_has_def(cand)
+                    if !found_full_spec || (cdef && !full_has_def) {
+                        chosen_id = decl_ids[di]
+                        use_sm = SubstMap.empty()
+                        found_full_spec = true
+                        full_has_def = cdef
+                    }
+                    if full_has_def { break }
                 }
-                if full_has_def { break }
+                di += 1
             }
-            di += 1
-        }
-        // 2. Check partial specializations `template<typename T> struct Box<T*>`, picking highest-specificity constrained match!
-        if !found_full_spec {
-            let (
-                ps_ok,
-                ps_id,
-                ps_sm
-            ) = self.select_class_partial_spec(decl_ids, arg_is_ty, arg_sema_tys, arg_vals, arg_ttp_asts)
-            if ps_ok {
-                chosen_id = ps_id
-                use_sm = ps_sm
+            // 2. Check partial specializations `template<typename T> struct Box<T*>`, picking highest-specificity constrained match!
+            if !found_full_spec {
+                let (
+                    ps_ok,
+                    ps_id,
+                    ps_sm
+                ) = self.select_class_partial_spec(decl_ids, arg_is_ty, arg_sema_tys, arg_vals, arg_ttp_asts)
+                if ps_ok {
+                    chosen_id = ps_id
+                    use_sm = ps_sm
+                }
             }
         }
         self.merge_nested_outer_packs(name, use_sm)
@@ -1035,9 +963,25 @@ impl CheckedUnit {
             return -1
         }
 
-        let use_call_cache = explicit_targs.len() == 0 && !self.tpl.in_sfinae_probe
+        let prev_entry_sf = self.tpl.sfinae_failed
+        var can_cache_exp = !prev_entry_sf && explicit_targs.len() <= 2
+        var exp_suf = ""
+        if can_cache_exp && explicit_targs.len() > 0 {
+            var ei = 0
+            while ei < explicit_targs.len() {
+                if !explicit_targs[ei].is_type {
+                    can_cache_exp = false
+                    break
+                }
+                let est = self.resolve_ast_type(explicit_targs[ei].type_id)
+                exp_suf = f"{exp_suf}#{est}"
+                ei += 1
+            }
+            if self.tpl.sfinae_failed { can_cache_exp = false }
+        }
+        let use_call_cache = can_cache_exp
         let call_cache_key = if use_call_cache {
-            build_func_tpl_resolve_key(
+            let base_k = build_func_tpl_resolve_key(
                 self.tpl.concept_cache_epoch,
                 owner_rec_id,
                 this_is_const,
@@ -1046,12 +990,19 @@ impl CheckedUnit {
                 arg_lvals,
                 arg_xvals
             )
+            if exp_suf.is_empty() { base_k } else { f"{base_k}|e{exp_suf}" }
         } else {
             ""
         }
         if use_call_cache {
             match self.tpl.func_tpl_resolve_cache.get(call_cache_key) {
-                Some(cached_fid) => { return cached_fid }
+                Some(cached_fid) => {
+                    if cached_fid >= 0 && self.tpl.in_sfinae_probe && self.syms.funcs[cached_fid].is_deleted {
+                        self.tpl.sfinae_failed = true
+                        return -1
+                    }
+                    return cached_fid
+                }
                 None => {}
             }
         }
@@ -1068,6 +1019,12 @@ impl CheckedUnit {
             let cand = self.unit.decls[decl_ids[di]]
             let cv_ok = owner_rec_id < 0 || cand.is_static || !this_is_const || cand.is_const_meth
             if !cand.is_template_spec && cv_ok {
+                let (pre_ok, _, _) = self.fn_tpl_probe_precheck_ok(cand, explicit_targs, arg_tys)
+                if !pre_ok {
+                    di += 1
+                    continue
+                }
+                self.state.prof_fn_tpl_probes += 1
                 let (
                     ok,
                     sc_raw,
@@ -1088,7 +1045,12 @@ impl CheckedUnit {
             di += 1
         }
         self.state.cur_owner_rec_id = prev_probe_orid
-        if best_did < 0 { return -1 }
+        if best_did < 0 {
+            if use_call_cache && !self.tpl.sfinae_failed && self.tpl.template_depth.raw() < MAX_TEMPLATE_DEPTH - 8 {
+                self.tpl.func_tpl_resolve_cache.set(call_cache_key, -1)
+            }
+            return -1
+        }
 
         let prim = self.unit.decls[best_did]
         if prim.is_deleted && self.tpl.in_sfinae_probe {
@@ -1124,7 +1086,26 @@ impl CheckedUnit {
         self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() + 1)
         let chosen = self.unit.decls[chosen_id]
         self.merge_nested_fn_outer_packs(chosen_id, use_sm)
-        var conc_d = self.subst_func_decl(chosen, use_sm)
+        let chosen_ret_auto = chosen.type_id >= 0 && chosen.type_id < self.unit.types.len()
+            && (self.unit.types[chosen.type_id].kind == front.AstTypeKind.Auto
+            || (self.unit.types[chosen.type_id].kind == front.AstTypeKind.Ref
+                && self.unit.types[chosen.type_id].inner >= 0
+                && self.unit.types[chosen.type_id].inner < self.unit.types.len()
+                && self.unit.types[self.unit.types[chosen.type_id].inner].kind == front.AstTypeKind.Auto))
+        let defer_fn_body = !chosen_ret_auto
+            && spec.lazy_tpl_method_body_ok(
+            if chosen.has_body && (chosen.body_stmt >= 0 || chosen.member_inits.len() > 0) { 1 } else { 0 },
+            if chosen.is_dtor { 1 } else { 0 }
+        ) == 1
+        var conc_d = chosen
+        var bound_fn_sm = use_sm
+        if defer_fn_body {
+            let (sd, ssm) = self.subst_func_decl_sig_only(chosen, use_sm)
+            conc_d = sd
+            bound_fn_sm = ssm
+        } else {
+            conc_d = self.subst_func_decl(chosen, use_sm)
+        }
         let conc_did = self.unit.add_decl(conc_d)
 
         // Register concrete function with template-mangled Itanium name!
@@ -1234,6 +1215,20 @@ impl CheckedUnit {
 
         let fid = self.push_sema_func(sf)
         self.tpl.instantiated_funcs.set(inst_key, fid)
+        if defer_fn_body {
+            self.tpl.deferred_method_bodies.set(
+                fid,
+                DeferredMethodBody { orig_decl_id = chosen_id, sm = bound_fn_sm }
+            )
+            self.tpl.lazy_class_tpl_methods.insert(fid)
+        } else if (!ret_is_auto
+            || spec.odr_use_is_evaluated(
+                if self.tpl.in_sfinae_probe { 1 } else { 0 },
+                if self.tpl.in_unevaluated_expr > 0 { 1 } else { 0 }
+            ) == 0) && !sf.is_virtual && !sf.name.starts_with("operator ")
+        {
+            self.tpl.lazy_class_tpl_methods.insert(fid)
+        }
         if conc_d.is_ctor && eff_owner_rec_id >= 0 && eff_owner_rec_id < self.syms.records.len() {
             var crec = self.syms.records[eff_owner_rec_id]
             crec.ctor_ids.push(fid)
@@ -1282,6 +1277,12 @@ impl CheckedUnit {
                     self.make_ref(fctx.deduced_ret_ty, false)
                 } else {
                     fctx.deduced_ret_ty
+                }
+                if spec.odr_use_is_evaluated(
+                    if self.tpl.in_sfinae_probe { 1 } else { 0 },
+                    if self.tpl.in_unevaluated_expr > 0 { 1 } else { 0 }
+                ) == 1 {
+                    sf2.auto_ret_deduced = true
                 }
                 self.syms.funcs[fid] = sf2
             }

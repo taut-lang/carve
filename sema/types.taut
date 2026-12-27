@@ -393,15 +393,72 @@ impl CheckedUnit {
         }
     }
 
+    /// Marks the destructor of a value-typed record (peeling array dimensions) ODR-used.
+    pub pure fn mark_type_dtor_odr_used(inout self, ty_id Int) {
+        if !self.opts.is_cxx || ty_id < 0 || ty_id >= self.tys.types.len() { return }
+        var t = self.type_of(ty_id)
+        if t.kind == SemaTypeKind.Ref || t.kind == SemaTypeKind.RValueRef { return }
+        var ad = 0
+        while t.kind == SemaTypeKind.Array && t.inner >= 0 && ad < 8 {
+            t = self.type_of(t.inner)
+            ad += 1
+        }
+        if t.rec_id >= 0 && t.rec_id < self.syms.records.len() {
+            let dfid = self.syms.records[t.rec_id].dtor_fn_id
+            if dfid >= 0 {
+                self.mark_func_odr_used(dfid)
+            }
+        }
+    }
+
     pub pure fn mark_func_odr_used(inout self, fid Int) {
         if fid < 0 || fid >= self.syms.funcs.len() { return }
+        if spec.odr_use_is_evaluated(
+            if self.tpl.in_sfinae_probe { 1 } else { 0 },
+            if self.tpl.in_unevaluated_expr > 0 { 1 } else { 0 }
+        ) == 0 {
+            return
+        }
         let newly_used = self.tpl.lazy_class_tpl_methods.contains(fid) && !self.tpl.odr_used_tpl_methods.contains(fid)
         if newly_used {
             self.tpl.odr_used_tpl_methods.insert(fid)
+            self.tpl.odr_worklist.push(fid)
+        }
+        if self.syms.funcs[fid].is_ctor && self.tpl.deferred_method_bodies.contains_key(fid) {
+            self.materialize_deferred_method_body(fid)
         }
         // ISO C++ [basic.def.odr]/8: ODR-using a constructor ODR-uses its vtable slots, class dtor,
-        // and (for copy/move ctors) base/member copy/move constructors.
+        // and (for copy/move ctors) base/member copy/move constructors; ODR-using a dtor marks subobject dtors!
         let sf = self.syms.funcs[fid]
+        if newly_used && sf.is_dtor && sf.owner_rec_id >= 0 && sf.owner_rec_id < self.syms.records.len() {
+            let dr = self.syms.records[sf.owner_rec_id]
+            var dbi = 0
+            while dbi < dr.bases.len() {
+                let brid = dr.bases[dbi].base_rec_id
+                if brid >= 0 && brid < self.syms.records.len() && brid != sf.owner_rec_id {
+                    let bdf = self.syms.records[brid].dtor_fn_id
+                    if bdf >= 0 { self.mark_func_odr_used(bdf) }
+                }
+                dbi += 1
+            }
+            var dvbi = 0
+            while dvbi < dr.vbases.len() {
+                let vrid = dr.vbases[dvbi].base_rec_id
+                if vrid >= 0 && vrid < self.syms.records.len() && vrid != sf.owner_rec_id {
+                    let vdf = self.syms.records[vrid].dtor_fn_id
+                    if vdf >= 0 { self.mark_func_odr_used(vdf) }
+                }
+                dvbi += 1
+            }
+            var dfi = 0
+            while dfi < dr.fields.len() {
+                let fld = dr.fields[dfi]
+                if fld.owner_rec_id == sf.owner_rec_id && !fld.in_union && fld.name != "__vptr" {
+                    self.mark_type_dtor_odr_used(fld.type_id)
+                }
+                dfi += 1
+            }
+        }
         if sf.is_ctor && sf.owner_rec_id >= 0 && sf.owner_rec_id < self.syms.records.len() {
             let r = self.syms.records[sf.owner_rec_id]
             let is_copy = fid == r.copy_ctor_id
@@ -492,6 +549,7 @@ impl CheckedUnit {
                         && !self.tpl.odr_used_tpl_methods.contains(vfid)
                     {
                         self.tpl.odr_used_tpl_methods.insert(vfid)
+                        self.tpl.odr_worklist.push(vfid)
                     }
                     si += 1
                 }
@@ -527,6 +585,9 @@ impl CheckedUnit {
         self.cxx.call_target_fn.set(expr_id, fid)
         self.mark_func_odr_used(fid)
         self.ensure_auto_ret_deduced(fid)
+        if fid >= 0 && fid < self.syms.funcs.len() {
+            self.mark_type_dtor_odr_used(self.syms.funcs[fid].ret_type)
+        }
     }
 
     pub pure fn add_type(inout self, ty SemaType) Int {

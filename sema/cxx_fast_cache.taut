@@ -1,0 +1,643 @@
+// sema/cxx_fast_cache.taut — Cohesive Fast-Cache, Inline-NS Pre-Expansion & SFINAE Pre-Filter Helpers
+//
+// Extracted from yellow-line `sema` modules to keep every file well under the 1,300–1,450 LOC budget
+// while preserving 100% identical ISO C++20/23/26 semantics:
+//   - Pre-expanded inline-namespace & namespace-alias BFS cache (`rebuild_inline_ns_cache`, `expand_inline_ns_candidates_uncached`)
+//   - Zero-allocation leaf-preserving AST type substitution (`subst_ast_type`)
+//   - Zero-SubstMap class-template & concept/variable-template fast cache probes
+//   - Compiler-builtin `std::move` / `std::forward` fast-path (`try_check_std_move_or_forward_call`)
+//   - Non-polymorphic class vtable/specials fast-path (`try_finish_nonpoly_vtable_and_specials`)
+//   - SFINAE deduction completeness pre-check (`fn_tpl_deduction_complete_ok`)
+
+import std.collections
+import spec
+import abi
+import front
+
+impl CheckedUnit {
+    /// Rebuilds the pre-expanded `inline_ns_cache` for all prefixes of registered `inline namespace`
+    /// paths and namespace aliases so hot lookups (`std`, `std::__1`, `std::__1::ranges`) hit in O(1).
+    pub pure fn rebuild_inline_ns_cache(inout self) {
+        self.syms.inline_ns_cache = collections.Map[Text, List[List[Text]]].new()
+        self.syms.inline_ns_roots = collections.Set[Text].new()
+        self.syms.inline_ns_parent_keys = collections.Set[Text].new()
+        self.syms.inline_ns_seg_names = collections.Set[Text].new()
+        var paths List[List[Text]] = []
+        var i = 0
+        while i < self.syms.inline_ns_paths.len() {
+            let p = self.syms.inline_ns_paths[i]
+            if p.len() > 0 { self.syms.inline_ns_roots.insert(p[0]) }
+            var sj = 0
+            while sj < p.len() {
+                self.syms.inline_ns_seg_names.insert(p[sj])
+                sj += 1
+            }
+            if p.len() >= 2 {
+                var par List[Text] = []
+                var pj = 0
+                while pj + 1 < p.len() {
+                    par.push(p[pj])
+                    pj += 1
+                }
+                self.syms.inline_ns_parent_keys.insert(join_scopes(par, ""))
+            }
+            paths.push(p)
+            i += 1
+        }
+        i = 0
+        while i < self.syms.ns_alias_paths.len() {
+            let p = self.syms.ns_alias_paths[i]
+            if p.len() > 0 { self.syms.inline_ns_roots.insert(p[0]) }
+            var sj2 = 0
+            while sj2 < p.len() {
+                self.syms.inline_ns_seg_names.insert(p[sj2])
+                sj2 += 1
+            }
+            paths.push(p)
+            i += 1
+        }
+        i = 0
+        while i < paths.len() {
+            let p = paths[i]
+            var pref List[Text] = []
+            var k = 0
+            while k < p.len() {
+                pref.push(p[k])
+                let pk = join_scopes(pref, "")
+                if !self.syms.inline_ns_cache.contains_key(pk) {
+                    let exp = self.expand_inline_ns_candidates_uncached(pref)
+                    self.syms.inline_ns_cache.set(pk, exp)
+                }
+                k += 1
+            }
+            // Also pre-cache collapsed prefix omitting any single inline-ns segment (e.g. `std::ranges` from `std::__1::ranges`)
+            if p.len() >= 3 && self.syms.inline_ns_seen.contains(f"{p[0]}::{p[1]}::") {
+                var col_p List[Text] = [p[0]]
+                var ck = 2
+                while ck < p.len() {
+                    col_p.push(p[ck])
+                    let cpk = join_scopes(col_p, "")
+                    if !self.syms.inline_ns_cache.contains_key(cpk) {
+                        let exp_c = self.expand_inline_ns_candidates_uncached(col_p)
+                        self.syms.inline_ns_cache.set(cpk, exp_c)
+                    }
+                    ck += 1
+                }
+            }
+            i += 1
+        }
+    }
+
+    pure fn scope_list_eq(a List[Text], b List[Text]) Bool {
+        if a.len() != b.len() { return false }
+        var i = 0
+        while i < a.len() {
+            if a[i] != b[i] { return false }
+            i += 1
+        }
+        true
+    }
+
+    pure fn scope_list_present(self, xs List[List[Text]], cand List[Text]) Bool {
+        var i = 0
+        while i < xs.len() {
+            if CheckedUnit.scope_list_eq(xs[i], cand) { return true }
+            i += 1
+        }
+        false
+    }
+
+    /// Uncached fixed-point BFS expansion over `inline namespace` splices (without permuting
+    /// sibling inline namespaces onto each other) and scoped C++ namespace aliases.
+    pub pure fn expand_inline_ns_candidates_uncached(self, base_scopes List[Text]) List[List[Text]] {
+        var out List[List[Text]] = [base_scopes]
+        if base_scopes.len() == 0 { return out }
+        let has_aliases = !self.syms.ns_alias_map.is_empty()
+        var qi = 0
+        while qi < out.len() && out.len() < 32 {
+            let cur = out[qi]
+            let clen = cur.len()
+            if has_aliases {
+                var k = 1
+                while k <= clen && out.len() < 32 {
+                    var pref List[Text] = []
+                    var pi = 0
+                    while pi + 1 < k {
+                        pref.push(cur[pi])
+                        pi += 1
+                    }
+                    let qk = join_scopes(pref, cur[k - 1])
+                    match self.syms.ns_alias_map.get(qk) {
+                        Some(tgt) => {
+                            var cand List[Text] = []
+                            var ti = 0
+                            while ti < tgt.len() {
+                                cand.push(tgt[ti])
+                                ti += 1
+                            }
+                            var ri = k
+                            while ri < clen {
+                                cand.push(cur[ri])
+                                ri += 1
+                            }
+                            if !self.scope_list_present(out, cand) {
+                                out.push(cand)
+                            }
+                        }
+                        None => {}
+                    }
+                    k += 1
+                }
+            }
+            var ui = 0
+            while ui < self.syms.inline_ns_paths.len() && out.len() < 32 {
+                let u = self.syms.inline_ns_paths[ui]
+                let ulen = u.len()
+                if ulen >= 2 && ulen <= 64 && clen >= 1 && clen <= 64 {
+                    let parent_len = ulen - 1
+                    var matched = 0
+                    while matched < parent_len && matched < clen && u[matched] == cur[matched] {
+                        matched += 1
+                    }
+                    var already = clen >= ulen && cur[parent_len] == u[parent_len]
+                    if !already && clen >= ulen && matched == parent_len {
+                        var sib List[Text] = []
+                        var si = 0
+                        while si < ulen {
+                            sib.push(cur[si])
+                            si += 1
+                        }
+                        if self.syms.inline_ns_seen.contains(join_scopes(sib, "")) {
+                            already = true
+                        }
+                    }
+                    if !already && spec.inline_ns_splice_ok(ulen, clen, matched) == 1 {
+                        var cand List[Text] = []
+                        var ci = 0
+                        while ci < ulen {
+                            cand.push(u[ci])
+                            ci += 1
+                        }
+                        ci = parent_len
+                        while ci < clen {
+                            cand.push(cur[ci])
+                            ci += 1
+                        }
+                        if !self.scope_list_present(out, cand) {
+                            out.push(cand)
+                        }
+                    }
+                }
+                ui += 1
+            }
+            qi += 1
+        }
+        out
+    }
+
+    /// Zero-allocation identity-preserving AST type substitution (leaf primitives & unchanged subtrees reuse `tid`).
+    pub pure fn subst_ast_type(inout self, tid Int, sm SubstMap) Int {
+        if tid < 0 || tid >= self.unit.types.len() { return tid }
+        let t = self.unit.types[tid]
+        if t.inner < 0 && t.expr_id < 0 && t.params.len() == 0 && t.template_args.len() == 0
+            && !t.kind.match(
+            front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef
+            | front.AstTypeKind.TemplateSpec | front.AstTypeKind.PackIndex
+            | front.AstTypeKind.MemberPtr
+        )
+        {
+            return tid
+        }
+        if t.kind == front.AstTypeKind.PackIndex {
+            let sub_idx_e = self.subst_ast_expr(t.expr_id, sm)
+            let idx = self.eval_const_int(sub_idx_e, collections.Map[Text, Int].new()) ?? -1
+            let fnm = self.unit.filename
+            if self.verify_cxx26_pack_index(idx, sm.pack_ast_tys.len(), fnm, 1, 1)
+                && idx >= 0 && idx < sm.pack_ast_tys.len()
+            {
+                return sm.pack_ast_tys[idx]
+            }
+            return tid
+        }
+        if t.kind == front.AstTypeKind.TemplateParamRef || t.kind == front.AstTypeKind.TypedefRef
+            || (t.kind == front.AstTypeKind.TemplateSpec && t.is_ctad)
+        {
+            match sm.type_map.get(t.tag_name) {
+                Some(rep_id) => {
+                    if t.is_const || t.is_volatile || t.is_atomic {
+                        var cp = self.unit.types[rep_id]
+                        if t.is_const { cp.is_const = true }
+                        if t.is_volatile { cp.is_volatile = true }
+                        if t.is_atomic { cp.is_atomic = true }
+                        return self.unit.add_type(cp)
+                    }
+                    return rep_id
+                }
+                None => {}
+            }
+            match sm.ttp_map.get(t.tag_name) {
+                Some(rep_id) => { return rep_id }
+                None => {}
+            }
+            if t.inner < 0 && t.expr_id < 0 && t.params.len() == 0 && t.template_args.len() == 0 {
+                return tid
+            }
+        }
+        var changed = false
+        var nt = t
+        if t.kind == front.AstTypeKind.TemplateSpec && !t.tag_name.is_empty() {
+            match sm.ttp_map.get(t.tag_name) {
+                Some(rep_id) if rep_id >= 0 && rep_id < self.unit.types.len() => {
+                    let rt = self.unit.types[rep_id]
+                    if !rt.tag_name.is_empty() {
+                        nt.tag_name = rt.tag_name
+                        nt.scopes = rt.scopes
+                        changed = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        if t.kind == front.AstTypeKind.MemberPtr && !t.tag_name.is_empty() {
+            match sm.type_map.get(t.tag_name) {
+                Some(rep_id) if rep_id >= 0 && rep_id < self.unit.types.len() => {
+                    let rt = self.unit.types[rep_id]
+                    if !rt.tag_name.is_empty() {
+                        nt.tag_name = rt.tag_name
+                        nt.scopes = rt.scopes
+                        changed = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        if t.inner >= 0 {
+            let ni = self.subst_ast_type(t.inner, sm)
+            if ni != t.inner { changed = true }
+            nt.inner = ni
+        }
+        if t.expr_id >= 0 {
+            let ne = self.subst_ast_expr(t.expr_id, sm)
+            if ne != t.expr_id { changed = true }
+            nt.expr_id = ne
+        }
+        if t.params.len() > 0 {
+            var nparams List[Int] = []
+            var pi = 0
+            while pi < t.params.len() {
+                let np = self.subst_ast_type(t.params[pi], sm)
+                if np != t.params[pi] { changed = true }
+                nparams.push(np)
+                pi += 1
+            }
+            nt.params = nparams
+        }
+        if t.template_args.len() > 0 {
+            var ntargs List[front.TemplateArg] = []
+            var ti = 0
+            while ti < t.template_args.len() {
+                let ta = t.template_args[ti]
+                if ta.is_type {
+                    self.subst_type_template_arg_into(ta.type_id, sm, ntargs)
+                } else {
+                    self.subst_nontype_template_arg_into(ta.expr_id, sm, ntargs)
+                }
+                ti += 1
+            }
+            if ntargs.len() != t.template_args.len() {
+                changed = true
+            } else {
+                var chk = 0
+                while chk < ntargs.len() {
+                    if ntargs[chk].is_type != t.template_args[chk].is_type
+                        || ntargs[chk].type_id != t.template_args[chk].type_id
+                        || ntargs[chk].expr_id != t.template_args[chk].expr_id
+                    {
+                        changed = true
+                        break
+                    }
+                    chk += 1
+                }
+            }
+            nt.template_args = ntargs
+        }
+        if !changed { return tid }
+        self.unit.add_type(nt)
+    }
+
+    /// Zero-SubstMap fast cache probe for simple type-parameter class template hits.
+    pub pure fn try_class_tpl_fast_cache_hit(
+        inout self,
+        canon_tpl_key Text,
+        prim_tparams List[front.TemplateParam],
+        targs List[front.TemplateArg],
+        defer_cls Bool
+    ) Option[Int] {
+        if targs.len() != prim_tparams.len() || targs.len() == 0 { return None }
+        var fti = 0
+        while fti < prim_tparams.len() {
+            let ftp = prim_tparams[fti]
+            if !ftp.is_type || ftp.is_pack || ftp.is_tpl_tpl || !targs[fti].is_type {
+                return None
+            }
+            fti += 1
+        }
+        var fast_codes List[Text] = []
+        fti = 0
+        while fti < targs.len() {
+            let fst = self.resolve_ast_type(targs[fti].type_id)
+            fast_codes.push(self.mangle_tpl_type_arg(fst))
+            fti += 1
+        }
+        let fast_key = f"{canon_tpl_key}::{abi.mangle_template_args(fast_codes)}"
+        match self.tpl.instantiated_records.get(fast_key) {
+            Some(rid) => {
+                if !defer_cls && self.tpl.deferred_class_rids.contains(rid) {
+                    self.complete_deferred_class_inst(rid)
+                }
+                Some(self.make_record_sema_type(rid))
+            }
+            None => None
+        }
+    }
+
+    /// Zero-SubstMap fast cache probe for simple type-arg concept & variable-template hits.
+    pub pure fn try_concept_fast_cache_hit(
+        inout self,
+        di Int,
+        ep_c Int where 0 <= self && self <= 4,
+        cd front.DeclNode,
+        targs List[front.TemplateArg],
+        prev_arg_sf Bool
+    ) Option[Int] {
+        if prev_arg_sf || targs.len() != cd.template_params.len() || targs.len() == 0 { return None }
+        var fti = 0
+        while fti < cd.template_params.len() {
+            let ftp = cd.template_params[fti]
+            if !ftp.is_type || ftp.is_pack || ftp.is_tpl_tpl || !targs[fti].is_type {
+                return None
+            }
+            fti += 1
+        }
+        var fast_cc List[Text] = []
+        fti = 0
+        while fti < targs.len() {
+            let fst = self.resolve_ast_type(targs[fti].type_id)
+            fast_cc.push(self.mangle_tpl_type_arg(fst))
+            fti += 1
+        }
+        if self.tpl.sfinae_failed { return None }
+        let fast_ck = f"{ep_c}:{di}:{abi.mangle_template_args(fast_cc)}"
+        if spec.concept_cache_key_valid(0, if !fast_ck.is_empty() { 1 } else { 0 }) == 1
+            && spec.concept_cache_epoch_valid(ep_c, ep_c) == 1
+        {
+            match self.tpl.concept_eval_cache.get(fast_ck) {
+                Some(cached_v) => {
+                    self.state.last_var_tpl_f64_bits = self.tpl.var_tpl_f64_cache.get(fast_ck)
+                    return Some(cached_v)
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    /// Special compiler-builtin fast paths for `std::move(x)` & `std::forward<T>(x)` (ISO C++ `[utility.syn]`).
+    pub pure fn try_check_std_move_or_forward_call(
+        inout self,
+        expr_id Int,
+        ce front.ExprNode,
+        e front.ExprNode,
+        arg_tys List[Int],
+        arg_lvals List[Bool]
+    ) Option[Int] {
+        if arg_tys.len() != 1 { return None }
+        let is_std_ns = (ce.scopes.len() == 1 && ce.scopes[0] == "std")
+            || (ce.scopes.len() == 2 && ce.scopes[0] == "std" && ce.scopes[1] == "__1")
+        if !is_std_ns { return None }
+        if ce.text_val == "move" && e.template_args.len() == 0 {
+            let rref_ty = self.make_ref(self.strip_ref(arg_tys[0]), true)
+            discard self.cxx.call_target_fn.remove(expr_id)
+            self.cxx.expr_is_xvalue.set(expr_id, true)
+            self.cxx.expr_types[expr_id] = rref_ty
+            return Some(rref_ty)
+        }
+        if ce.text_val == "forward" && e.template_args.len() == 1 && e.template_args[0].is_type
+            && !self.tpl.in_sfinae_probe
+        {
+            let fwd_t = self.resolve_ast_type(e.template_args[0].type_id)
+            let fwd_base = self.strip_ref(fwd_t)
+            let arg_base = self.strip_ref(arg_tys[0])
+            if self.types_equal_unqual(fwd_base, arg_base)
+                && (arg_lvals[0] || self.is_ref(arg_tys[0]) || self.is_aggregate(arg_tys[0]))
+            {
+                let res_ty = if self.type_of(fwd_t).kind == SemaTypeKind.Ref {
+                    fwd_t
+                } else {
+                    self.cxx.expr_is_xvalue.set(expr_id, true)
+                    self.make_ref(fwd_base, true)
+                }
+                discard self.cxx.call_target_fn.remove(expr_id)
+                self.cxx.expr_types[expr_id] = res_ty
+                return Some(res_ty)
+            }
+        }
+        None
+    }
+
+    /// Zero-allocation fast path for non-polymorphic classes in `build_class_vtable_and_specials`.
+    pub pure fn try_finish_nonpoly_vtable_and_specials(
+        inout self,
+        rid Int,
+        rec SemaRecord,
+        rec_mids List[Int]
+    ) Bool {
+        if rec.is_polymorphic { return false }
+        var fbi = 0
+        while fbi < rec.bases.len() {
+            let brid = rec.bases[fbi].base_rec_id
+            if brid >= 0 && brid < self.syms.records.len() && self.syms.records[brid].is_polymorphic {
+                return false
+            }
+            fbi += 1
+        }
+        var fvbi = 0
+        while fvbi < rec.vbases.len() {
+            let vbrid = rec.vbases[fvbi].base_rec_id
+            if vbrid >= 0 && vbrid < self.syms.records.len() && self.syms.records[vbrid].is_polymorphic {
+                return false
+            }
+            fvbi += 1
+        }
+        var fmi = 0
+        while fmi < rec_mids.len() {
+            let mf = self.syms.funcs[rec_mids[fmi]]
+            if mf.is_method && !mf.is_ctor && (mf.is_virtual || mf.is_pure_virtual || mf.is_override) {
+                return false
+            }
+            fmi += 1
+        }
+        if self.syms.records[rid].ctor_ids.len() == 0 && self.class_needs_implicit_ctor(rid) {
+            let rec_ty = self.make_record_sema_type(rid)
+            let this_ty = self.make_ptr(rec_ty)
+            let c_scopes = append_text(self.syms.records[rid].scopes, rec.name)
+            let mangled = abi.mangle_itanium_fn(c_scopes, "<ctor>", [], false, false)
+            var cf = SemaFunc.empty(-1, "<ctor>", mangled)
+            cf.scopes = c_scopes
+            cf.owner_rec_id = rid
+            cf.is_method = true
+            cf.is_ctor = true
+            cf.ret_type = self.tys.ty_void
+            cf.param_types = [this_ty]
+            cf.param_names = ["this"]
+            cf.has_body = true
+            cf.is_inline = true
+            cf.is_synthesized = true
+            let cfid = self.push_sema_func(cf)
+            self.register_method_overload(rid, "<ctor>", cfid)
+            var r4 = self.syms.records[rid]
+            r4.ctor_fn_id = cfid
+            r4.ctor_ids.push(cfid)
+            self.syms.records[rid] = r4
+        }
+        self.finalize_cxx20_defaulted_cmp(rid)
+        true
+    }
+
+    /// Fast deduction completeness pre-check for `probe_func_template_sfinae` when no explicit template args are given.
+    pub pure fn fn_tpl_deduction_complete_ok(
+        self,
+        prim front.DeclNode,
+        deduced_tys collections.Map[Text, Int],
+        deduced_vals collections.Map[Text, Int]
+    ) Bool {
+        var chk_i = 0
+        while chk_i < prim.template_params.len() {
+            let ctp = prim.template_params[chk_i]
+            if !ctp.is_pack {
+                if ctp.is_type {
+                    if !((!ctp.name.is_empty() && deduced_tys.contains_key(ctp.name)) || ctp.default_ty >= 0) {
+                        return false
+                    }
+                } else if !((!ctp.name.is_empty() && deduced_vals.contains_key(ctp.name)) || ctp.default_expr >= 0) {
+                    return false
+                }
+            }
+            chk_i += 1
+        }
+        true
+    }
+
+    /// Resolves C++20 `<=>` and rewritten `!=`, `<`, `<=`, `>`, `>=` on records and scalars.
+    /// Returns resolved result `SemaType` ID, or `-1` if no C++20 rewrite applies.
+    pub pure fn try_resolve_cxx20_cmp_op(inout self, expr_id Int, e front.ExprNode, lt_raw Int, rt_raw Int) Int {
+        if !self.opts.cxx_spaceship { return -1 }
+        let lt = self.strip_ref(lt_raw)
+        let rt = self.strip_ref(rt_raw)
+        let lrec = self.type_of(lt).rec_id
+        let rrec = self.type_of(rt).rec_id
+
+        // 1. Built-in scalar three-way comparison `a <=> b`
+        if e.op == "<=>" && lrec < 0 && rrec < 0 {
+            self.cxx.expr_spaceship_rewrite.set(expr_id, 4)
+            let rty = self.find_strong_ordering_type()
+            self.cxx.expr_types[expr_id] = rty
+            return rty
+        }
+
+        // 2. Class-type operator rewriting (C++20 §12.2.2.2)
+        if lrec >= 0 || rrec >= 0 {
+            if e.op == "!=" || e.op == "==" {
+                let lhs_lv = self.is_lvalue_expr(e.a)
+                let rhs_lv = self.is_lvalue_expr(e.b)
+                let lhs_xv = self.is_xvalue_expr(e.a)
+                let rhs_xv = self.is_xvalue_expr(e.b)
+                if e.op == "!=" {
+                    let (eq0, mem0) = self.resolve_operator_overload("operator==", lt_raw, rt_raw, lhs_lv, rhs_lv, rhs_xv, false)
+                    let (eq_fid, is_mem) = if eq0 >= 0 {
+                        (eq0, mem0)
+                    } else {
+                        self.try_resolve_template_binary_op(
+                            "operator==",
+                            lt_raw,
+                            rt_raw,
+                            lhs_lv,
+                            rhs_lv,
+                            rhs_xv,
+                            e.file,
+                            e.line,
+                            e.col
+                        )
+                    }
+                    if spec.cxx20_cmp_rewrite_tries_tpl(if eq0 >= 0 { 1 } else { 0 }, if eq_fid >= 0 { 1 } else { 0 }) == 1 {
+                        self.set_call_target(expr_id, eq_fid)
+                        self.ensure_binary_op_arg_converting_ctors(
+                            eq_fid, is_mem, lt_raw, rt_raw, lhs_lv, lhs_xv, rhs_lv, rhs_xv, e.file, e.line, e.col
+                        )
+                        self.cxx.expr_is_member_op.set(expr_id, is_mem)
+                        self.cxx.expr_spaceship_rewrite.set(expr_id, 1)
+                        self.cxx.expr_types[expr_id] = self.tys.ty_bool
+                        return self.tys.ty_bool
+                    }
+                }
+                // Reversed candidate: `(b == a)` / `!(b == a)` — skip duplicate probe when operand types/cats match!
+                if !(lt_raw == rt_raw && lhs_lv == rhs_lv && lhs_xv == rhs_xv) {
+                    let (req0, rmem0) = self.resolve_operator_overload("operator==", rt_raw, lt_raw, rhs_lv, lhs_lv, lhs_xv, false)
+                    let (req_fid, ris_mem) = if req0 >= 0 {
+                        (req0, rmem0)
+                    } else {
+                        self.try_resolve_template_binary_op(
+                            "operator==",
+                            rt_raw,
+                            lt_raw,
+                            rhs_lv,
+                            lhs_lv,
+                            lhs_xv,
+                            e.file,
+                            e.line,
+                            e.col
+                        )
+                    }
+                    let rw_rev = spec.cxx20_reversed_eq_rewrite(
+                        if e.op == "==" { 1 } else { 0 },
+                        if e.op == "!=" { 1 } else { 0 },
+                        if req_fid >= 0 { 1 } else { 0 }
+                    )
+                    if rw_rev != 0 {
+                        self.set_call_target(expr_id, req_fid)
+                        self.ensure_binary_op_arg_converting_ctors(
+                            req_fid, ris_mem, rt_raw, lt_raw, rhs_lv, rhs_xv, lhs_lv, lhs_xv, e.file, e.line, e.col
+                        )
+                        self.cxx.expr_is_member_op.set(expr_id, ris_mem)
+                        self.cxx.expr_spaceship_rewrite.set(expr_id, rw_rev)
+                        self.cxx.expr_types[expr_id] = self.tys.ty_bool
+                        return self.tys.ty_bool
+                    }
+                }
+            }
+            // Rewrite `<`, `<=`, `>`, `>=` (and fallback `==`/`!=`) -> `(a <=> b) op 0` (non-template or template!)
+            if e.op.match("<" | "<=" | ">" | ">=" | "==" | "!=") {
+                let lhs_lv = self.is_lvalue_expr(e.a)
+                let rhs_lv = self.is_lvalue_expr(e.b)
+                let rhs_xv = self.is_xvalue_expr(e.b)
+                let (sp0, mem0) = self.resolve_operator_overload("operator<=>", lt_raw, rt_raw, lhs_lv, rhs_lv, rhs_xv, false)
+                let (sp_fid, is_mem) = if sp0 >= 0 {
+                    (sp0, mem0)
+                } else {
+                    self.try_resolve_template_binary_op("operator<=>", lt_raw, rt_raw, lhs_lv, rhs_lv, rhs_xv, e.file, e.line, e.col)
+                }
+                if spec.cxx20_cmp_rewrite_tries_tpl(if sp0 >= 0 { 1 } else { 0 }, if sp_fid >= 0 { 1 } else { 0 }) == 1 {
+                    self.set_call_target(expr_id, sp_fid)
+                    self.ensure_binary_op_arg_converting_ctors(
+                        sp_fid, is_mem, lt_raw, rt_raw, lhs_lv, self.is_xvalue_expr(e.a), rhs_lv, rhs_xv, e.file, e.line, e.col
+                    )
+                    self.cxx.expr_is_member_op.set(expr_id, is_mem)
+                    self.cxx.expr_spaceship_rewrite.set(expr_id, if e.op == "==" || e.op == "!=" { 3 } else { 2 })
+                    self.cxx.expr_types[expr_id] = self.tys.ty_bool
+                    return self.tys.ty_bool
+                }
+            }
+        }
+        -1
+    }
+}

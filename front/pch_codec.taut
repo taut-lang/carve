@@ -45,6 +45,7 @@ record PchReader {
     buf  Bytes
     pos  Int
     end  Int
+    err  Text
 }
 
 impl PchWriter {
@@ -150,16 +151,13 @@ impl PchWriter {
     }
 }
 
-pure fn sign_extend_i32(u Int) Int {
-    if u >= 2147483648 { u - 4294967296 } else { u }
-}
-
 impl PchReader {
     pure fn open(buf Bytes, inout pos Int) Result[PchReader, Text] {
         let total = buf.len()
         if pos < 0 || pos + 4 > total { return Err("truncated PCH string table count") }
         let nstr = buf.read_u32_le(pos).as(Int)
         pos += 4
+        if nstr < 0 || nstr > total { return Err("invalid PCH string table count") }
         var strs List[Text] = []
         var i = 0
         while i < nstr {
@@ -183,130 +181,166 @@ impl PchReader {
         if blen < 0 || pos + blen > total { return Err("truncated PCH AST body") }
         let bstart = pos
         pos += blen
-        Ok(PchReader { strs, buf, pos = bstart, end = bstart + blen })
+        Ok(PchReader { strs, buf, pos = bstart, end = bstart + blen, err = "" })
     }
 
-    pure fn get_u8(inout self) Result[Int, Text] {
-        if self.pos >= self.end { return Err("truncated PCH u8") }
+    pure fn fail(inout self, msg Text) {
+        if self.err.is_empty() { self.err = msg }
+    }
+
+    pure fn r_u8(inout self) Int {
+        if self.pos >= self.end {
+            self.fail("truncated PCH u8")
+            return 0
+        }
         let v = self.buf.get(self.pos).as(Int)
         self.pos += 1
-        Ok(v)
+        v
     }
 
-    pure fn get_u32(inout self) Result[Int, Text] {
-        if self.pos + 4 > self.end { return Err("truncated PCH u32") }
+    pure fn r_u32(inout self) Int {
+        if self.pos + 4 > self.end {
+            self.fail("truncated PCH u32")
+            return 0
+        }
         let v = self.buf.read_u32_le(self.pos).as(Int)
         self.pos += 4
-        Ok(v)
+        v
     }
 
-    pure fn get_i32(inout self) Result[Int, Text] {
-        let u = self.get_u32()?
-        Ok(sign_extend_i32(u))
+    pure fn r_i32(inout self) Int {
+        if self.pos + 4 > self.end {
+            self.fail("truncated PCH i32")
+            return 0
+        }
+        let u = self.buf.read_u32_le(self.pos).as(Int)
+        self.pos += 4
+        if u >= 2147483648 { u - 4294967296 } else { u }
     }
 
-    pure fn get_i64(inout self) Result[Int, Text] {
-        if self.pos + 8 > self.end { return Err("truncated PCH i64") }
+    pure fn r_i64(inout self) Int {
+        if self.pos + 8 > self.end {
+            self.fail("truncated PCH i64")
+            return 0
+        }
         let v = self.buf.read_u64_le(self.pos).wrapping_as(Int)
         self.pos += 8
-        Ok(v)
+        v
     }
 
-    pure fn get_str(inout self) Result[Text, Text] {
-        let id = self.get_u32()?
-        if id < 0 || id >= self.strs.len() { return Err("invalid PCH string ID") }
-        Ok(self.strs[id])
+    pure fn r_str(inout self) Text {
+        let id = self.r_u32()
+        if id < 0 || id >= self.strs.len() {
+            self.fail("invalid PCH string ID")
+            return ""
+        }
+        self.strs[id]
     }
 
-    pure fn get_str_list(inout self) Result[List[Text], Text] {
-        let n = self.get_u32()?
+    pure fn r_str_list(inout self) List[Text] {
+        let n = self.r_u32()
+        if n <= 0 { return [] }
+        if n > self.end - self.pos {
+            self.fail("truncated PCH string list")
+            return []
+        }
         var out List[Text] = []
         var i = 0
         while i < n {
-            out.push(self.get_str()?)
+            out.push(self.r_str())
             i += 1
         }
-        Ok(out)
+        out
     }
 
-    pure fn get_int_list(inout self) Result[List[Int], Text] {
-        let n = self.get_u32()?
+    pure fn r_int_list(inout self) List[Int] {
+        let n = self.r_u32()
+        if n <= 0 { return [] }
+        if n > self.end - self.pos {
+            self.fail("truncated PCH int list")
+            return []
+        }
         var out List[Int] = []
         var i = 0
         while i < n {
-            out.push(self.get_i32()?)
+            out.push(self.r_i32())
             i += 1
         }
-        Ok(out)
+        out
     }
 
-    pure fn get_str_list_map(inout self) Result[(List[Text], List[List[Text]]), Text] {
-        let n = self.get_u32()?
+    pure fn r_str_list_map(inout self) (List[Text], List[List[Text]]) {
+        let n = self.r_u32()
+        if n <= 0 { return ([], []) }
+        if n > self.end - self.pos {
+            self.fail("truncated PCH string list map")
+            return ([], [])
+        }
         var ks List[Text] = []
         var vs List[List[Text]] = []
         var i = 0
         while i < n {
-            ks.push(self.get_str()?)
-            vs.push(self.get_str_list()?)
+            ks.push(self.r_str())
+            vs.push(self.r_str_list())
             i += 1
         }
-        Ok((ks, vs))
+        (ks, vs)
     }
 
-    pure fn read_parser_snapshot(inout self) Result[ParserSnapshot, Text] {
-        let typedef_set = self.get_str_list()?
-        let tag_keys = self.get_str_list()?
-        let tag_vals = self.get_str_list()?
-        let cxx_tags = self.get_str_list()?
-        let template_classes = self.get_str_list()?
-        let template_fns = self.get_str_list()?
-        let qualified_member_tpl_cls = self.get_str_list()?
-        let qualified_member_cxx_tags = self.get_str_list()?
-        let (owner_tpl_cls_keys, owner_tpl_cls_vals) = self.get_str_list_map()?
-        let (owner_tpl_fns_keys, owner_tpl_fns_vals) = self.get_str_list_map()?
-        let (owner_cxx_tags_keys, owner_cxx_tags_vals) = self.get_str_list_map()?
-        let known_record_owners = self.get_str_list()?
-        let concept_names = self.get_str_list()?
-        let (ns_alias_keys, ns_alias_vals) = self.get_str_list_map()?
-        let nf = self.get_u32()?
+    pure fn read_parser_snapshot(inout self) ParserSnapshot {
+        let typedef_set = self.r_str_list()
+        let tag_keys = self.r_str_list()
+        let tag_vals = self.r_str_list()
+        let cxx_tags = self.r_str_list()
+        let template_classes = self.r_str_list()
+        let template_fns = self.r_str_list()
+        let qualified_member_tpl_cls = self.r_str_list()
+        let qualified_member_cxx_tags = self.r_str_list()
+        let (owner_tpl_cls_keys, owner_tpl_cls_vals) = self.r_str_list_map()
+        let (owner_tpl_fns_keys, owner_tpl_fns_vals) = self.r_str_list_map()
+        let (owner_cxx_tags_keys, owner_cxx_tags_vals) = self.r_str_list_map()
+        let known_record_owners = self.r_str_list()
+        let concept_names = self.r_str_list()
+        let (ns_alias_keys, ns_alias_vals) = self.r_str_list_map()
+        let nf = self.r_u32()
         var fwd_tpl_def_keys List[Text] = []
         var fwd_tpl_def_vals List[List[TemplateParam]] = []
         var i = 0
-        while i < nf {
-            fwd_tpl_def_keys.push(self.get_str()?)
-            fwd_tpl_def_vals.push(self.get_tpl_params()?)
+        while i < nf && self.err.is_empty() {
+            fwd_tpl_def_keys.push(self.r_str())
+            fwd_tpl_def_vals.push(self.r_tpl_params())
             i += 1
         }
-        let typedef_base_keys = self.get_str_list()?
-        let typedef_base_vals = self.get_str_list()?
-        let anon_counter = AnonCounter.from(self.get_i32()?)
-        let cur_pack = PackAlign.from(self.get_i32()?)
-        Ok(ParserSnapshot {
-                typedef_set,
-                tag_keys,
-                tag_vals,
-                cxx_tags,
-                template_classes,
-                template_fns,
-                qualified_member_tpl_cls,
-                qualified_member_cxx_tags,
-                owner_tpl_cls_keys,
-                owner_tpl_cls_vals,
-                owner_tpl_fns_keys,
-                owner_tpl_fns_vals,
-                owner_cxx_tags_keys,
-                owner_cxx_tags_vals,
-                known_record_owners,
-                concept_names,
-                ns_alias_keys,
-                ns_alias_vals,
-                fwd_tpl_def_keys,
-                fwd_tpl_def_vals,
-                typedef_base_keys,
-                typedef_base_vals,
-                anon_counter,
-                cur_pack,
-        })
+        let typedef_base_keys = self.r_str_list()
+        let typedef_base_vals = self.r_str_list()
+        let anon_counter = AnonCounter.from(self.r_i32())
+        let cur_pack = PackAlign.from(self.r_i32())
+        ParserSnapshot {
+            typedef_set,
+            tag_keys,
+            tag_vals,
+            cxx_tags,
+            template_classes,
+            template_fns,
+            qualified_member_tpl_cls,
+            qualified_member_cxx_tags,
+            owner_tpl_cls_keys,
+            owner_tpl_cls_vals,
+            owner_tpl_fns_keys,
+            owner_tpl_fns_vals,
+            owner_cxx_tags_keys,
+            owner_cxx_tags_vals,
+            known_record_owners,
+            concept_names,
+            ns_alias_keys,
+            ns_alias_vals,
+            fwd_tpl_def_keys,
+            fwd_tpl_def_vals,
+            typedef_base_keys,
+            typedef_base_vals,
+            anon_counter,
+            cur_pack,
+        }
     }
 }
 
@@ -321,8 +355,10 @@ pub pure fn encode_pch_ast_and_parser(ps ParserSnapshot, unit AstUnit, inout out
 /// Decodes `(ParserSnapshot, AstUnit)` from `buf` starting at `pos`.
 pub pure fn decode_pch_ast_and_parser(buf Bytes, inout pos Int) Result[(ParserSnapshot, AstUnit), Text] {
     var r = PchReader.open(buf, pos)?
-    let ps = r.read_parser_snapshot()?
-    let unit = r.read_ast_unit()?
+    let ps = r.read_parser_snapshot()
+    if !r.err.is_empty() { return Err(r.err) }
+    let unit = r.read_ast_unit()
+    if !r.err.is_empty() { return Err(r.err) }
     Ok((ps, unit))
 }
 

@@ -125,7 +125,7 @@ impl CheckedUnit {
         -1
     }
 
-    /// Finds a method `mname` on record `rec_id` (optionally with a single arg type `arg_ty`, or 0 args if `arg_ty < 0`).
+    /// Finds a method `mname` on record `rec_id` (immutable query for post-sema IR lowering).
     pub pure fn find_coro_method(self, rec_id Int, mname Text, arg_ty Int) Int {
         if rec_id < 0 || rec_id >= self.syms.records.len() { return -1 }
         let cands = self.collect_method_candidates(rec_id, mname)
@@ -141,22 +141,28 @@ impl CheckedUnit {
         cands[0].0
     }
 
+    /// Materializes lazy class-template methods matching `mname` on `rec_id`, then resolves the coroutine method.
+    pub pure fn find_coro_method_mut(inout self, rec_id Int, mname Text, arg_ty Int) Int {
+        self.ensure_lazy_class_methods(rec_id, mname)
+        self.find_coro_method(rec_id, mname, arg_ty)
+    }
+
     /// Resolves awaiter methods (`operator co_await`, `await_ready`, `await_suspend`, `await_resume`) on `awaitable_ty`.
-    pure fn resolve_awaiter_info(self, awaitable_ty Int, is_yield Bool, yield_fid Int) CoAwaitSemaInfo {
+    pure fn resolve_awaiter_info(inout self, awaitable_ty Int, is_yield Bool, yield_fid Int) CoAwaitSemaInfo {
         var aw_ty = self.strip_ref(awaitable_ty)
         var op_co_await_id = -1
         let at0 = self.type_of(aw_ty)
         if at0.rec_id >= 0 {
-            let oca = self.find_coro_method(at0.rec_id, "operator co_await", -1)
+            let oca = self.find_coro_method_mut(at0.rec_id, "operator co_await", -1)
             if oca >= 0 {
                 op_co_await_id = oca
                 aw_ty = self.strip_ref(self.syms.funcs[oca].ret_type)
             }
         }
         let aw_rec = self.type_of(aw_ty).rec_id
-        let ready_fid = self.find_coro_method(aw_rec, "await_ready", -1)
-        let suspend_fid = self.find_coro_method(aw_rec, "await_suspend", self.tys.ty_void_ptr)
-        let resume_fid = self.find_coro_method(aw_rec, "await_resume", -1)
+        let ready_fid = self.find_coro_method_mut(aw_rec, "await_ready", -1)
+        let suspend_fid = self.find_coro_method_mut(aw_rec, "await_suspend", self.tys.ty_void_ptr)
+        let resume_fid = self.find_coro_method_mut(aw_rec, "await_resume", -1)
         let resume_ret_ty = if resume_fid >= 0 { self.syms.funcs[resume_fid].ret_type } else { self.tys.ty_void }
         CoAwaitSemaInfo {
             is_yield,
@@ -189,7 +195,7 @@ impl CheckedUnit {
         if is_yield {
             let p_ty = self.cxx.coro_promise_by_fid.get(self.state.cur_check_fid.raw()) ?? -1
             let p_rec = if p_ty >= 0 { self.type_of(p_ty).rec_id } else { -1 }
-            yield_fid = self.find_coro_method(p_rec, "yield_value", sub_ty)
+            yield_fid = self.find_coro_method_mut(p_rec, "yield_value", sub_ty)
             if yield_fid >= 0 {
                 awaitable_ty = self.syms.funcs[yield_fid].ret_type
             } else {
@@ -242,6 +248,36 @@ impl CheckedUnit {
             return
         }
         self.cxx.coro_promise_by_fid.set(fid, p_ty)
+        let p_rec = self.type_of(p_ty).rec_id
+        if p_rec >= 0 {
+            self.mark_type_dtor_odr_used(p_ty)
+            let gro = self.find_coro_method_mut(p_rec, "get_return_object", -1)
+            self.mark_func_odr_used(gro)
+            let is_f = self.find_coro_method_mut(p_rec, "initial_suspend", -1)
+            self.mark_func_odr_used(is_f)
+            if is_f >= 0 {
+                let is_aw = self.resolve_awaiter_info(self.syms.funcs[is_f].ret_type, false, -1)
+                self.mark_func_odr_used(is_aw.ready_fid)
+                self.mark_func_odr_used(is_aw.suspend_fid)
+                self.mark_func_odr_used(is_aw.resume_fid)
+            }
+            let fs_f = self.find_coro_method_mut(p_rec, "final_suspend", -1)
+            self.mark_func_odr_used(fs_f)
+            if fs_f >= 0 {
+                let fs_aw = self.resolve_awaiter_info(self.syms.funcs[fs_f].ret_type, false, -1)
+                self.mark_func_odr_used(fs_aw.ready_fid)
+                self.mark_func_odr_used(fs_aw.suspend_fid)
+                self.mark_func_odr_used(fs_aw.resume_fid)
+            }
+            let rv_f = self.find_coro_method_mut(p_rec, "return_void", -1)
+            self.mark_func_odr_used(rv_f)
+            self.ensure_lazy_class_methods(p_rec, "return_value")
+            for _, rcand in self.collect_method_candidates(p_rec, "return_value") {
+                self.mark_func_odr_used(rcand.0)
+            }
+            let ue_f = self.find_coro_method_mut(p_rec, "unhandled_exception", -1)
+            self.mark_func_odr_used(ue_f)
+        }
     }
 }
 
@@ -601,8 +637,12 @@ impl CheckedUnit {
     /// Resolves a scoped or unqualified `TypedefRef` across inline namespaces, namespace aliases, and `cur_eval_scopes`.
     pub pure fn resolve_scoped_typedef(inout self, scopes List[Text], tag_name Text) Option[Int] {
         if scopes.len() > 0 {
+            match self.resolve_typedef_by_key(join_scopes(scopes, tag_name)) {
+                Some(tid) => { return Some(tid) }
+                None => {}
+            }
             let cands = self.expand_inline_ns_candidates(scopes)
-            var ci = 0
+            var ci = 1
             while ci < cands.len() {
                 match self.resolve_typedef_by_key(join_scopes(cands[ci], tag_name)) {
                     Some(tid) => { return Some(tid) }
@@ -753,8 +793,12 @@ impl CheckedUnit {
     /// `cur_eval_scopes`, and `using namespace` directives before falling back to bare `name`.
     pub pure fn resolve_scoped_record(self, scopes List[Text], name Text) Option[Int] {
         if scopes.len() > 0 {
+            match self.syms.rec_by_name.get(join_scopes(scopes, name)) {
+                Some(rid) => { return Some(rid) }
+                None => {}
+            }
             let cands = self.expand_inline_ns_candidates(scopes)
-            var ci = 0
+            var ci = 1
             while ci < cands.len() {
                 match self.syms.rec_by_name.get(join_scopes(cands[ci], name)) {
                     Some(rid) => { return Some(rid) }
@@ -861,10 +905,15 @@ impl CheckedUnit {
     ///   - 1a': all template aliases (after all class templates so sub-namespace aliases like `pmr::basic_string` never shadow `std::basic_string`!)
     ///   - 1b: declaration-order concrete records, enums, scoped/lazy typedefs & constexpr globals
     pub pure fn run_pass1_types(inout self) {
+        self.run_pass1_types_range(0)
+    }
+
+    /// Incremental Pass 1 starting at declaration index `start_di`.
+    pub pure fn run_pass1_types_range(inout self, start_di Int) {
         let empty_c = collections.Map[Text, Int].new()
         var in_class_mids = collections.Set[Int].new()
         let n_init = self.unit.decls.len()
-        var di = 0
+        var di = start_di
         while di < n_init {
             let d = self.unit.decls[di]
             match d.kind {
@@ -911,6 +960,11 @@ impl CheckedUnit {
                             var ql = self.tpl.out_of_line_tpl_methods.get(oqn) ?? []
                             ql.push(di)
                             self.tpl.out_of_line_tpl_methods.set(oqn, ql)
+                            if self.tpl.template_records.contains_key(oqn) {
+                                self.state.tpl_record_mids.insert(di)
+                            }
+                        } else if self.tpl.template_records.contains_key(d.owner_record) {
+                            self.state.tpl_record_mids.insert(di)
                         }
                         var bl = self.tpl.out_of_line_tpl_methods.get(d.owner_record) ?? []
                         bl.push(di)
@@ -955,7 +1009,7 @@ impl CheckedUnit {
             }
             di += 1
         }
-        di = 0
+        di = start_di
         while di < n_init {
             let d = self.unit.decls[di]
             if d.kind == front.DeclKind.UsingAlias && d.template_params.len() > 0 && !d.is_template_spec {
@@ -969,7 +1023,7 @@ impl CheckedUnit {
             }
             di += 1
         }
-        di = 0
+        di = start_di
         while di < n_init {
             let d = self.unit.decls[di]
             match d.kind {
@@ -1106,144 +1160,164 @@ impl CheckedUnit {
     /// and ISO C++ `[temp.inst]/2` lazily checked class-template member functions once odr-used).
     pub pure fn check_all_function_bodies(inout self) {
         var checked = collections.Set[Int].new()
-        var progress = true
-        while progress {
-            progress = false
-            var fi = 0
-            while fi < self.syms.funcs.len() {
-                if checked.contains(fi) {
-                    fi += 1
-                    continue
+        var scan_cursor = 0
+        var work_idx = 0
+        var done = false
+        while !done {
+            var next_fi = -1
+            while work_idx < self.tpl.odr_worklist.len() {
+                let cand = self.tpl.odr_worklist[work_idx]
+                work_idx += 1
+                if cand >= 0 && cand < self.syms.funcs.len() && !checked.contains(cand) {
+                    next_fi = cand
+                    break
                 }
-                if self.tpl.lazy_class_tpl_methods.contains(fi) && !self.tpl.odr_used_tpl_methods.contains(fi) {
-                    fi += 1
-                    continue
+            }
+            if next_fi < 0 {
+                while scan_cursor < self.syms.funcs.len() {
+                    let cand = scan_cursor
+                    scan_cursor += 1
+                    if checked.contains(cand) { continue }
+                    if self.tpl.lazy_class_tpl_methods.contains(cand)
+                        && !self.tpl.odr_used_tpl_methods.contains(cand)
+                    {
+                        continue
+                    }
+                    next_fi = cand
+                    break
                 }
+            }
+            if next_fi < 0 {
+                done = true
+                continue
+            }
+            let fi = next_fi
+            self.materialize_deferred_method_body(fi)
+            if self.syms.funcs[fi].ret_is_auto && !self.syms.funcs[fi].auto_ret_deduced {
+                self.ensure_auto_ret_deduced(fi)
+            }
+            let f = self.syms.funcs[fi]
+            if f.auto_ret_deduced {
                 checked.insert(fi)
-                progress = true
-                if self.syms.funcs[fi].ret_is_auto && !self.syms.funcs[fi].auto_ret_deduced {
-                    self.ensure_auto_ret_deduced(fi)
-                }
-                let f = self.syms.funcs[fi]
-                if f.auto_ret_deduced {
-                    fi += 1
-                    continue
-                }
-                if f.has_body && !f.is_synthesized && f.name != "declval"
-                    && (f.body_stmt >= 0 || f.member_inits.len() > 0) {
-                    var ctx = CheckCtx.new(f.ret_type, f.owner_rec_id, f.scopes, self.syms.using_namespaces)
-                    ctx.cur_is_const_meth = f.is_const_method
-                    ctx.cur_is_volatile_meth = f.is_volatile_method
-                    ctx.push()
-                    var pi = 0
-                    while pi < f.param_names.len() {
-                        let pn = f.param_names[pi]
-                        if !pn.is_empty() {
-                            ctx.define(pn, LocalVarInfo {
-                                    type_id = f.param_types[pi],
-                                    is_const = false,
-                                    has_cval = false,
-                                    cval = 0,
-                                    used = true,
-                                    name = pn,
-                                    file = self.unit.filename,
-                                    line = 1,
-                                    col = 1,
-                            })
-                        }
-                        pi += 1
+                continue
+            }
+            if f.has_body && !f.is_synthesized && f.name != "declval"
+                && (f.body_stmt >= 0 || f.member_inits.len() > 0) {
+                checked.insert(fi)
+                self.state.prof_bodies_checked += 1
+                var ctx = CheckCtx.new(f.ret_type, f.owner_rec_id, f.scopes, self.syms.using_namespaces)
+                ctx.cur_is_const_meth = f.is_const_method
+                ctx.cur_is_volatile_meth = f.is_volatile_method
+                ctx.push()
+                var pi = 0
+                while pi < f.param_names.len() {
+                    let pn = f.param_names[pi]
+                    let pty_i = f.param_types[pi]
+                    self.mark_type_dtor_odr_used(pty_i)
+                    if !pn.is_empty() {
+                        ctx.define(pn, LocalVarInfo {
+                                type_id = pty_i,
+                                is_const = false,
+                                has_cval = false,
+                                cval = 0,
+                                used = true,
+                                name = pn,
+                                file = self.unit.filename,
+                                line = 1,
+                                col = 1,
+                        })
                     }
-                    let prev_m_owner = self.state.cur_owner_rec_id
-                    let prev_m_sc = self.state.cur_eval_scopes
-                    let prev_m_ltys = self.state.cur_local_tys
-                    let prev_m_lcvals = self.state.cur_local_cvals
-                    let prev_m_lcinits = self.state.local_constexpr_inits
-                    self.state.cur_local_tys = collections.Map[Text, Int].new()
-                    self.state.cur_local_cvals = collections.Map[Text, Int].new()
-                    self.state.local_constexpr_inits = collections.Map[Text, Int].new()
-                    var lpi = 0
-                    while lpi < f.param_names.len() {
-                        if !f.param_names[lpi].is_empty() {
-                            self.state.cur_local_tys.set(f.param_names[lpi], f.param_types[lpi])
-                        }
-                        lpi += 1
+                    pi += 1
+                }
+                let prev_m_owner = self.state.cur_owner_rec_id
+                let prev_m_sc = self.state.cur_eval_scopes
+                let prev_m_ltys = self.state.cur_local_tys
+                let prev_m_lcvals = self.state.cur_local_cvals
+                let prev_m_lcinits = self.state.local_constexpr_inits
+                self.state.cur_local_tys = collections.Map[Text, Int].new()
+                self.state.cur_local_cvals = collections.Map[Text, Int].new()
+                self.state.local_constexpr_inits = collections.Map[Text, Int].new()
+                var lpi = 0
+                while lpi < f.param_names.len() {
+                    if !f.param_names[lpi].is_empty() {
+                        self.state.cur_local_tys.set(f.param_names[lpi], f.param_types[lpi])
                     }
+                    lpi += 1
+                }
+                if f.owner_rec_id >= 0 { self.state.cur_owner_rec_id = RecordId.from(f.owner_rec_id) }
+                if f.scopes.len() > 0 { self.state.cur_eval_scopes = f.scopes }
+                // Type-check parameter default argument expressions (ISO C++ [dcl.fct.default])
+                let fname_def = self.unit.filename
+                var pdi = 0
+                while pdi < f.param_defaults.len() {
+                    let def_e = f.param_defaults[pdi]
+                    if def_e >= 0 && def_e < self.unit.exprs.len() {
+                        discard self.check_expr(ctx, def_e)
+                        self.ensure_default_arg_converting_ctor(fi, pdi, fname_def, 1, 1)
+                    }
+                    pdi += 1
+                }
+                // Type-check constructor member initializer list expressions & resolve field/base template ctors
+                self.check_ctor_member_inits(ctx, fi)
+                // Check in-class default member initializers when checking a constructor
+                if f.is_ctor && f.owner_rec_id >= 0 && f.owner_rec_id < self.syms.records.len() {
+                    let rfs = self.syms.records[f.owner_rec_id].fields
+                    var rfi = 0
+                    while rfi < rfs.len() {
+                        if rfs[rfi].owner_rec_id == f.owner_rec_id && rfs[rfi].init_expr >= 0 {
+                            discard self.check_expr(ctx, rfs[rfi].init_expr)
+                        }
+                        rfi += 1
+                    }
+                }
+                if f.body_stmt >= 0 {
+                    self.state.cur_check_fid = FuncId.from(fi)
+                    if f.contracts.len() > 0 {
+                        self.check_cxx26_fn_contracts(ctx, f.contracts, f.ret_type)
+                    }
+                    self.prepare_coroutine_func(fi, f.body_stmt)
+                    self.tpl.in_consteval_fn = self.tpl.consteval_fns.contains(FuncId.from(fi))
+                    self.check_stmt(ctx, f.body_stmt)
+                    self.tpl.in_consteval_fn = false
+                    self.state.cur_check_fid = NO_FUNC
+                }
+                self.state.cur_owner_rec_id = prev_m_owner
+                self.state.cur_eval_scopes = prev_m_sc
+                self.state.cur_local_tys = prev_m_ltys
+                self.state.cur_local_cvals = prev_m_lcvals
+                self.state.local_constexpr_inits = prev_m_lcinits
+                ctx.pop(self)
+            } else if f.param_defaults.len() > 0 {
+                var has_any_def = false
+                var pdi = 0
+                while pdi < f.param_defaults.len() {
+                    if f.param_defaults[pdi] >= 0 {
+                        has_any_def = true
+                        break
+                    }
+                    pdi += 1
+                }
+                if has_any_def {
+                    var dctx = CheckCtx.new(f.ret_type, f.owner_rec_id, f.scopes, self.syms.using_namespaces)
+                    dctx.cur_is_const_meth = f.is_const_method
+                    dctx.cur_is_volatile_meth = f.is_volatile_method
+                    let prev_do = self.state.cur_owner_rec_id
+                    let prev_ds = self.state.cur_eval_scopes
                     if f.owner_rec_id >= 0 { self.state.cur_owner_rec_id = RecordId.from(f.owner_rec_id) }
                     if f.scopes.len() > 0 { self.state.cur_eval_scopes = f.scopes }
-                    // Type-check parameter default argument expressions (ISO C++ [dcl.fct.default])
-                    let fname_def = self.unit.filename
-                    var pdi = 0
+                    let fname_def2 = self.unit.filename
+                    pdi = 0
                     while pdi < f.param_defaults.len() {
                         let def_e = f.param_defaults[pdi]
                         if def_e >= 0 && def_e < self.unit.exprs.len() {
-                            discard self.check_expr(ctx, def_e)
-                            self.ensure_default_arg_converting_ctor(fi, pdi, fname_def, 1, 1)
+                            discard self.check_expr(dctx, def_e)
+                            self.ensure_default_arg_converting_ctor(fi, pdi, fname_def2, 1, 1)
                         }
                         pdi += 1
                     }
-                    // Type-check constructor member initializer list expressions & resolve field/base template ctors
-                    self.check_ctor_member_inits(ctx, fi)
-                    // Check in-class default member initializers when checking a constructor
-                    if f.is_ctor && f.owner_rec_id >= 0 && f.owner_rec_id < self.syms.records.len() {
-                        let rfs = self.syms.records[f.owner_rec_id].fields
-                        var rfi = 0
-                        while rfi < rfs.len() {
-                            if rfs[rfi].owner_rec_id == f.owner_rec_id && rfs[rfi].init_expr >= 0 {
-                                discard self.check_expr(ctx, rfs[rfi].init_expr)
-                            }
-                            rfi += 1
-                        }
-                    }
-                    if f.body_stmt >= 0 {
-                        self.state.cur_check_fid = FuncId.from(fi)
-                        if f.contracts.len() > 0 {
-                            self.check_cxx26_fn_contracts(ctx, f.contracts, f.ret_type)
-                        }
-                        self.prepare_coroutine_func(fi, f.body_stmt)
-                        self.tpl.in_consteval_fn = self.tpl.consteval_fns.contains(FuncId.from(fi))
-                        self.check_stmt(ctx, f.body_stmt)
-                        self.tpl.in_consteval_fn = false
-                        self.state.cur_check_fid = NO_FUNC
-                    }
-                    self.state.cur_owner_rec_id = prev_m_owner
-                    self.state.cur_eval_scopes = prev_m_sc
-                    self.state.cur_local_tys = prev_m_ltys
-                    self.state.cur_local_cvals = prev_m_lcvals
-                    self.state.local_constexpr_inits = prev_m_lcinits
-                    ctx.pop(self)
-                } else if f.param_defaults.len() > 0 {
-                    var has_any_def = false
-                    var pdi = 0
-                    while pdi < f.param_defaults.len() {
-                        if f.param_defaults[pdi] >= 0 {
-                            has_any_def = true
-                            break
-                        }
-                        pdi += 1
-                    }
-                    if has_any_def {
-                        var dctx = CheckCtx.new(f.ret_type, f.owner_rec_id, f.scopes, self.syms.using_namespaces)
-                        dctx.cur_is_const_meth = f.is_const_method
-                        dctx.cur_is_volatile_meth = f.is_volatile_method
-                        let prev_do = self.state.cur_owner_rec_id
-                        let prev_ds = self.state.cur_eval_scopes
-                        if f.owner_rec_id >= 0 { self.state.cur_owner_rec_id = RecordId.from(f.owner_rec_id) }
-                        if f.scopes.len() > 0 { self.state.cur_eval_scopes = f.scopes }
-                        let fname_def2 = self.unit.filename
-                        pdi = 0
-                        while pdi < f.param_defaults.len() {
-                            let def_e = f.param_defaults[pdi]
-                            if def_e >= 0 && def_e < self.unit.exprs.len() {
-                                discard self.check_expr(dctx, def_e)
-                                self.ensure_default_arg_converting_ctor(fi, pdi, fname_def2, 1, 1)
-                            }
-                            pdi += 1
-                        }
-                        self.state.cur_owner_rec_id = prev_do
-                        self.state.cur_eval_scopes = prev_ds
-                    }
+                    self.state.cur_owner_rec_id = prev_do
+                    self.state.cur_eval_scopes = prev_ds
                 }
-                fi += 1
             }
         }
     }

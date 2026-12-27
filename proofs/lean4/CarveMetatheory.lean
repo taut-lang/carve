@@ -2347,6 +2347,108 @@ theorem diff_opt_drift_always_rejects (e0 e2 : Int) (outEq errEq : Bool)
   · simp
   · simp
 
+/-- ISO C++ `[temp.inst]/2` lazy class-template member registration gate:
+    virtuals, ctors/dtors, special operators, friends, and `static constexpr` members
+    MUST register eagerly (`false`). -/
+def lazyClassTplMethodRegOk (isVirt isCtor isDtor isSpecOp isFriend isStaticConstexpr : Bool) : Bool :=
+  !isVirt && !isCtor && !isDtor && !isSpecOp && !isFriend && !isStaticConstexpr
+
+theorem lazy_class_tpl_method_reg_ok_iff (v c d s f sc : Bool) :
+    lazyClassTplMethodRegOk v c d s f sc = true ↔
+      (v = false ∧ c = false ∧ d = false ∧ s = false ∧ f = false ∧ sc = false) := by
+  cases v <;> cases c <;> cases d <;> cases s <;> cases f <;> cases sc <;> decide
+
+theorem lazy_class_tpl_method_specials_never_deferred (v c d s f sc : Bool) :
+    lazyClassTplMethodRegOk true c d s f sc = false ∧
+    lazyClassTplMethodRegOk v true d s f sc = false ∧
+    lazyClassTplMethodRegOk v c true s f sc = false ∧
+    lazyClassTplMethodRegOk v c d true f sc = false ∧
+    lazyClassTplMethodRegOk v c d s true sc = false ∧
+    lazyClassTplMethodRegOk v c d s f true = false := by
+  cases v <;> cases c <;> cases d <;> cases s <;> cases f <;> cases sc <;> decide
+
+/-- ISO C++ `[temp.inst]/2` lazy template method body AST substitution gate. -/
+def lazyTplMethodBodyOk (hasBody isDtor : Bool) : Bool :=
+  hasBody && !isDtor
+
+theorem lazy_tpl_method_body_ok_iff (hb dt : Bool) :
+    lazyTplMethodBodyOk hb dt = true ↔ (hb = true ∧ dt = false) := by
+  cases hb <;> cases dt <;> decide
+
+theorem lazy_tpl_method_dtor_never_deferred (hb : Bool) :
+    lazyTplMethodBodyOk hb true = false ∧ lazyTplMethodBodyOk false false = false := by
+  cases hb <;> decide
+
+/-- ISO C++ `[basic.def.odr]/10` multi-TU `linkonce_odr` dead-function pruning gate:
+    strong external functions, global ctors, and custom-section entries are ALWAYS preserved. -/
+def linkonceOdrPruneEligible (isLocal isCxxInline isCtor hasSection : Bool) : Bool :=
+  !isCtor && !hasSection && (isLocal || isCxxInline)
+
+theorem linkonce_odr_prune_eligible_iff (loc inl ctor sec : Bool) :
+    linkonceOdrPruneEligible loc inl ctor sec = true ↔
+      (ctor = false ∧ sec = false ∧ (loc = true ∨ inl = true)) := by
+  cases loc <;> cases inl <;> cases ctor <;> cases sec <;> decide
+
+theorem linkonce_odr_strong_or_root_always_preserved (loc inl ctor sec : Bool) :
+    linkonceOdrPruneEligible false false ctor sec = false ∧
+    linkonceOdrPruneEligible loc inl true sec = false ∧
+    linkonceOdrPruneEligible loc inl ctor true = false := by
+  cases loc <;> cases inl <;> cases ctor <;> cases sec <;> decide
+
+/-- Pass-2 lazy bodyless `extern "C"` system-header declaration deferral gate. -/
+def lazyHeaderExternCDeclOk (fromHdr isNonMem isExternC hasBody isTpl isMainOrSec : Bool) : Bool :=
+  fromHdr && isNonMem && isExternC && !hasBody && !isTpl && !isMainOrSec
+
+theorem lazy_header_extern_c_decl_ok_iff (fh nm ec hb tp ms : Bool) :
+    lazyHeaderExternCDeclOk fh nm ec hb tp ms = true ↔
+      (fh = true ∧ nm = true ∧ ec = true ∧ hb = false ∧ tp = false ∧ ms = false) := by
+  cases fh <;> cases nm <;> cases ec <;> cases hb <;> cases tp <;> cases ms <;> decide
+
+theorem lazy_header_extern_c_defined_or_tu_never_deferred (fh nm ec hb tp ms : Bool) :
+    lazyHeaderExternCDeclOk false nm ec hb tp ms = false ∧
+    lazyHeaderExternCDeclOk fh nm ec true tp ms = false ∧
+    lazyHeaderExternCDeclOk fh nm ec hb true ms = false := by
+  cases fh <;> cases nm <;> cases ec <;> cases hb <;> cases tp <;> cases ms <;> decide
+
+/-- Pass-2 lazy header `using [ns::]sym;` alias deferral gate. -/
+def lazyHeaderUsingSymOk (fromHdr hasName targetAlreadyReg : Bool) : Bool :=
+  fromHdr && hasName && !targetAlreadyReg
+
+theorem lazy_header_using_sym_ok_iff (fh hn reg : Bool) :
+    lazyHeaderUsingSymOk fh hn reg = true ↔ (fh = true ∧ hn = true ∧ reg = false) := by
+  cases fh <;> cases hn <;> cases reg <;> decide
+
+/-- ISO C++ `[basic.def.odr]/5` evaluated-context gate for ODR-use marking. -/
+def odrUseIsEvaluated (inSfinae inUneval : Bool) : Bool :=
+  !inSfinae && !inUneval
+
+theorem odr_use_is_evaluated_iff (sf ue : Bool) :
+    odrUseIsEvaluated sf ue = true ↔ (sf = false ∧ ue = false) := by
+  cases sf <;> cases ue <;> decide
+
+theorem odr_use_unevaluated_or_sfinae_never_marks (sf ue : Bool) :
+    odrUseIsEvaluated true ue = false ∧ odrUseIsEvaluated sf true = false := by
+  cases sf <;> cases ue <;> decide
+
+/-- Pre-Kova IR forwarding-wrapper & single-callsite inline eligibility gate. -/
+def irInlineWrapperEligible (blkCnt liveCnt callCnt : Nat) (hasForb isSelfRec isSingleCs : Bool) : Bool :=
+  decide (1 ≤ blkCnt) && decide (1 ≤ callCnt ∧ callCnt ≤ 2) && !hasForb && !isSelfRec &&
+    ((decide (blkCnt ≤ 4 ∧ liveCnt ≤ 24)) || (isSingleCs && decide (blkCnt ≤ 6 ∧ liveCnt ≤ 56)))
+
+theorem ir_inline_wrapper_eligible_iff (nb lc cc : Nat) (forb srec scs : Bool) :
+    irInlineWrapperEligible nb lc cc forb srec scs = true ↔
+      (1 ≤ nb ∧ 1 ≤ cc ∧ cc ≤ 2 ∧ forb = false ∧ srec = false ∧
+        ((nb ≤ 4 ∧ lc ≤ 24) ∨ (scs = true ∧ nb ≤ 6 ∧ lc ≤ 56))) := by
+  unfold irInlineWrapperEligible
+  cases forb <;> cases srec <;> cases scs <;> simp <;> omega
+
+theorem ir_inline_wrapper_forbidden_or_selfrec_rejects (nb lc cc : Nat) (forb srec scs : Bool) :
+    irInlineWrapperEligible nb lc cc true srec scs = false ∧
+    irInlineWrapperEligible nb lc cc forb true scs = false ∧
+    irInlineWrapperEligible 0 lc cc forb srec scs = false := by
+  unfold irInlineWrapperEligible
+  cases forb <;> cases srec <;> cases scs <;> simp
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -2562,5 +2664,18 @@ theorem diff_opt_drift_always_rejects (e0 e2 : Int) (outEq errEq : Bool)
 #print axioms run_cache_stale_dep_or_missing_exe_rejects
 #print axioms diff_opt_verdict_ok_iff
 #print axioms diff_opt_drift_always_rejects
+#print axioms lazy_class_tpl_method_reg_ok_iff
+#print axioms lazy_class_tpl_method_specials_never_deferred
+#print axioms lazy_tpl_method_body_ok_iff
+#print axioms lazy_tpl_method_dtor_never_deferred
+#print axioms linkonce_odr_prune_eligible_iff
+#print axioms linkonce_odr_strong_or_root_always_preserved
+#print axioms lazy_header_extern_c_decl_ok_iff
+#print axioms lazy_header_extern_c_defined_or_tu_never_deferred
+#print axioms lazy_header_using_sym_ok_iff
+#print axioms odr_use_is_evaluated_iff
+#print axioms odr_use_unevaluated_or_sfinae_never_marks
+#print axioms ir_inline_wrapper_eligible_iff
+#print axioms ir_inline_wrapper_forbidden_or_selfrec_rejects
 
 end CarveMetatheory

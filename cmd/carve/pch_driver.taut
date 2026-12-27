@@ -32,10 +32,13 @@ const PCH_SCHEMA_VER Int = 2
 const PCH_HEADER_LEN Int = 48 // 12B magic + 4B schema + 32B 128-bit payload digest
 
 record LoadedPch {
-    pp_snap        preproc.PpSnapshot
-    parser_snap    front.ParserSnapshot
-    ast_unit       front.AstUnit
-    pch_decl_count Int
+    pp_snap          preproc.PpSnapshot
+    parser_snap      front.ParserSnapshot
+    ast_unit         front.AstUnit
+    pch_decl_count   Int
+    sema_snap        Option[sema.CheckedUnit]
+    sema_base_decl_n Int
+    sema_base_rec_n  Int
 }
 
 /// Process-local in-memory PCH cache shared across all translation units in a single
@@ -192,7 +195,15 @@ fn load_and_validate_pch(
     }
     if prof.enabled { prof.pch_decode_ns += time.monotonic_ns() - t_dec1 }
     let decl_count = ast_unit.decls.len()
-    Ok(LoadedPch { pp_snap, parser_snap, ast_unit, pch_decl_count = decl_count })
+    Ok(LoadedPch {
+            pp_snap,
+            parser_snap,
+            ast_unit,
+            pch_decl_count = decl_count,
+            sema_snap = None,
+            sema_base_decl_n = 0,
+            sema_base_rec_n = 0,
+    })
 }
 
 /// Explicitly compiles a header (`-x c++-header` / `-x c-header` / `--emit-pch`) with FULL
@@ -242,6 +253,24 @@ pure fn rest_may_use_cxx20_modules(rest Text) Bool {
         || rest.starts_with("module ") || rest.starts_with("import ")
 }
 
+fn maybe_attach_sema_snap(
+    loaded LoadedPch,
+    opts options.LangOptions,
+    is_multi_tu Bool,
+    inout prof PhaseProfile
+) LoadedPch {
+    if !is_multi_tu || loaded.sema_snap.is_some() { return loaded }
+    match build_sema_preamble_snapshot(loaded.ast_unit, opts, prof) {
+        Some((scu, base_d, base_r)) => LoadedPch {
+            ..loaded,
+            sema_snap = Some(scu),
+            sema_base_decl_n = base_d,
+            sema_base_rec_n = base_r,
+        }
+        None => loaded
+    }
+}
+
 fn run_from_loaded_pch(
     in_path Text,
     src Text,
@@ -259,6 +288,21 @@ fn run_from_loaded_pch(
     let toks = front.lex_c_tokens(pp.output, in_path, opts, diags)
     if prof.enabled { prof.lex_ns += time.monotonic_ns() - t_lx }
     if diags.has_errors() { return Err(diags.format_all()) }
+    match loaded.sema_snap {
+        Some(snap_cu) => {
+            let t_pa = if prof.enabled { time.monotonic_ns() } else { 0 }
+            let (ast_u, p_diags) = front.parse_translation_unit_from_snapshot(
+                in_path, toks, opts, diags, snap_cu.unit, loaded.parser_snap
+            )
+            if prof.enabled { prof.parse_ns += time.monotonic_ns() - t_pa }
+            if p_diags.has_errors() { return Err(p_diags.format_all()) }
+            let checked = run_sema_from_preamble_snap_profiled(
+                snap_cu, ast_u, p_diags, loaded.sema_base_decl_n, loaded.sema_base_rec_n, prof
+            )
+            return Ok((checked, pp.deps))
+        }
+        None => {}
+    }
     let t_pa = if prof.enabled { time.monotonic_ns() } else { 0 }
     let (ast_u, p_diags) = front.parse_translation_unit_from_snapshot(
         in_path, toks, opts, diags, loaded.ast_unit, loaded.parser_snap
@@ -274,6 +318,7 @@ fn run_from_loaded_pch(
 fn stage_parse_and_check_with_pch(
     in_path Text,
     opts options.LangOptions,
+    is_multi_tu Bool,
     inout pcm_map collections.Map[Text, Text],
     inout mem_pch PchMemCache,
     inout prof PhaseProfile
@@ -294,10 +339,11 @@ fn stage_parse_and_check_with_pch(
                 v
             }
             None => {
-                let lv = match load_and_validate_pch(opts.include_pch, flags_h, prof) {
+                let lv0 = match load_and_validate_pch(opts.include_pch, flags_h, prof) {
                     Ok(v) => v
                     Err(msg) => { return Err(f"carve: error: {msg}\n") }
                 }
+                let lv = maybe_attach_sema_snap(lv0, opts, is_multi_tu, prof)
                 mem_pch.entries.set(mem_k, lv)
                 prof.pch_hits += 1
                 lv
@@ -316,7 +362,7 @@ fn stage_parse_and_check_with_pch(
             let flags_h = pch_flags_sha256(opts)
             let cache_key = crypto.crypto_sha256_hex(f"{flags_h}|{preamble}")
 
-            // 2a. Multi-TU in-memory PCH hit (zero disk I/O, zero dep re-hash, zero AST decode!)
+            // 2a. Multi-TU in-memory PCH hit (zero disk I/O, zero dep re-hash, zero AST decode, zero Pass 1/2!)
             match mem_pch.entries.get(cache_key) {
                 Some(loaded) => {
                     prof.mem_pch_hits += 1
@@ -331,7 +377,8 @@ fn stage_parse_and_check_with_pch(
 
             // 2b. Warm disk cache hit (cryptographically validated against EVERY live header on disk!)
             match load_and_validate_pch(cache_path, flags_h, prof) {
-                Ok(loaded) => {
+                Ok(loaded0) => {
+                    let loaded = maybe_attach_sema_snap(loaded0, opts, is_multi_tu, prof)
                     mem_pch.entries.set(cache_key, loaded)
                     prof.pch_hits += 1
                     return run_from_loaded_pch(in_path, rest, rest_line, opts, loaded, prof)
@@ -357,12 +404,16 @@ fn stage_parse_and_check_with_pch(
                     if prof.enabled { prof.parse_ns += time.monotonic_ns() - t_pa1 }
                     if !p_diags.has_errors() {
                         let pre_decl_n = pre_ast.decls.len()
-                        let loaded = LoadedPch {
+                        let loaded0 = LoadedPch {
                             pp_snap,
                             parser_snap = p_snap,
                             ast_unit = pre_ast,
                             pch_decl_count = pre_decl_n,
+                            sema_snap = None,
+                            sema_base_decl_n = 0,
+                            sema_base_rec_n = 0,
                         }
+                        let loaded = maybe_attach_sema_snap(loaded0, opts, is_multi_tu, prof)
                         let (checked, deps) = run_from_loaded_pch(in_path, rest, rest_line, opts, loaded, prof)?
                         if !checked.diags.has_errors() {
                             mem_pch.entries.set(cache_key, loaded)

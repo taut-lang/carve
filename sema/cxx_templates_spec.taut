@@ -19,6 +19,10 @@ impl CheckedUnit {
     /// Reconstructs an `AstType` ID representing a resolved concrete `SemaType` ID.
     @deny(wildcard_match)
     pub pure fn sema_type_to_ast_type(inout self, sema_tid Int) Int {
+        match self.tpl.sema_to_ast_cache.get(sema_tid) {
+            Some(cached_ast) => { return cached_ast }
+            None => {}
+        }
         let st = self.type_of(sema_tid)
         var at = match st.kind {
             SemaTypeKind.Void => front.AstType.simple(front.AstTypeKind.Void)
@@ -124,7 +128,9 @@ impl CheckedUnit {
         at.is_volatile = st.is_volatile
         at.is_atomic = st.is_atomic
         self.sync_expr_arrays()
-        self.unit.add_type(at)
+        let out_ast = self.unit.add_type(at)
+        self.tpl.sema_to_ast_cache.set(sema_tid, out_ast)
+        out_ast
     }
 
     /// Returns true iff explicit specialization `cand` matches the primary template instantiation `(prim, sm, key_codes)`.
@@ -201,6 +207,11 @@ impl CheckedUnit {
             if did >= 0 && did < self.unit.decls.len() {
                 let cand = self.unit.decls[did]
                 if !cand.is_template_spec {
+                    let (pre_ok, _, _) = self.fn_tpl_probe_precheck_ok(cand, explicit_targs, arg_tys)
+                    if !pre_ok {
+                        di += 1
+                        continue
+                    }
                     let (
                         ok,
                         _,
@@ -249,6 +260,10 @@ impl CheckedUnit {
     /// using `spec.tpl_spec_select_rank(0, has_def)` so definitions ALWAYS outrank forward decls,
     /// while merging any default template arguments declared on earlier forward declarations!
     pub pure fn select_primary_class_tpl(self, decl_ids List[Int]) (Int, List[front.TemplateParam]) {
+        if decl_ids.len() == 1 {
+            let d0 = decl_ids[0]
+            return (d0, self.unit.decls[d0].template_params)
+        }
         var prim_id = decl_ids[0]
         var best_rank = -1
         var di = 0
@@ -420,7 +435,7 @@ impl CheckedUnit {
                 {
                     let lv = if ai < arg_lvals.len() { arg_lvals[ai] } else { false }
                     let xv = if ai < arg_xvals.len() { arg_xvals[ai] } else { false }
-                    self.mark_implicit_copy_move_subobjs_used(pt.rec_id, xv || !lv, 0)
+                    self.mark_record_copy_move_ctor_used(pt.rec_id, xv || !lv)
                 }
                 if has_ctor_cands && !same_or_der && at.rec_id >= 0 {
                     let clst = self.syms.conv_op_methods.get(at.rec_id) ?? []
@@ -445,6 +460,36 @@ impl CheckedUnit {
                 self.ensure_default_arg_converting_ctor(fid, ai, file, line, col)
             }
             ai += 1
+        }
+    }
+
+    /// Marks converting/copy/move constructors ODR-used for arguments of a resolved binary/assign/cmp operator.
+    pub pure fn ensure_binary_op_arg_converting_ctors(
+        inout self,
+        op_fid Int,
+        is_mem Bool,
+        lt_raw Int,
+        rt_raw Int,
+        lhs_lv Bool,
+        lhs_xv Bool,
+        rhs_lv Bool,
+        rhs_xv Bool,
+        file Text,
+        line Int,
+        col Int
+    ) {
+        if is_mem {
+            self.ensure_call_arg_converting_ctors(op_fid, [rt_raw], [rhs_lv], [rhs_xv], file, line, col)
+        } else {
+            self.ensure_call_arg_converting_ctors(
+                op_fid,
+                [lt_raw, rt_raw],
+                [lhs_lv, rhs_lv],
+                [lhs_xv, rhs_xv],
+                file,
+                line,
+                col
+            )
         }
     }
 
@@ -814,6 +859,7 @@ impl CheckedUnit {
         lookup_name Text,
         dci DeferredClassInst
     ) {
+        self.state.prof_cls_cloned += 1
         let prev_prp = self.tpl.in_ptr_ref_pass2
         self.tpl.in_ptr_ref_pass2 = 0
         let chosen = self.unit.decls[dci.chosen_id]
@@ -880,12 +926,35 @@ impl CheckedUnit {
             conc_name
         )
 
+        let ool_qkey_pre = join_scopes(chosen.scopes, chosen.name)
+        let has_ool_pre = self.tpl.out_of_line_tpl_methods.contains_key(ool_qkey_pre)
+            || self.tpl.out_of_line_tpl_methods.contains_key(chosen.name)
+        let owner_may_be_poly = if chosen.method_decls.len() > 0 || has_ool_pre {
+            self.bases_may_be_polymorphic(nr.bases)
+        } else {
+            false
+        }
         var conc_mdecl_ids List[Int] = []
         var mi = 0
         while mi < chosen.method_decls.len() {
-            let orig_md = self.unit.decls[chosen.method_decls[mi]]
+            let orig_did = chosen.method_decls[mi]
+            let orig_md = self.unit.decls[orig_did]
             let n_cls_tp = chosen.template_params.len()
-            if orig_md.template_params.len() > n_cls_tp {
+            let is_mtpl = orig_md.template_params.len() > n_cls_tp
+            if decl_lazy_class_tpl_reg_ok(orig_md, if is_mtpl { false } else { owner_may_be_poly }) {
+                let lkey = f"{rid}:{orig_md.name}"
+                var llst = self.tpl.lazy_class_methods.get(lkey) ?? []
+                llst.push(LazyClassMethodRecipe {
+                        orig_decl_id = orig_did,
+                        sm = use_sm,
+                        is_member_tpl = is_mtpl,
+                        n_cls_tp,
+                        conc_name,
+                        scopes = chosen.scopes,
+                        is_ool = false,
+                })
+                self.tpl.lazy_class_methods.set(lkey, llst)
+            } else if is_mtpl {
                 var own_tps List[front.TemplateParam] = []
                 var k = n_cls_tp
                 while k < orig_md.template_params.len() {
@@ -921,10 +990,29 @@ impl CheckedUnit {
                     self.tpl.template_methods.set(mkey, mlst)
                 }
             } else {
-                var msub = self.subst_func_decl(orig_md, use_sm)
+                self.state.prof_cls_methods_cloned += 1
+                let defer_b = spec.lazy_tpl_method_body_ok(
+                    if orig_md.has_body && (orig_md.body_stmt >= 0 || orig_md.member_inits.len() > 0) { 1 } else { 0 },
+                    if orig_md.is_dtor { 1 } else { 0 }
+                ) == 1
+                var msub = orig_md
+                var b_sm = use_sm
+                if defer_b {
+                    let (sd, ssm) = self.subst_func_decl_sig_only(orig_md, use_sm)
+                    msub = sd
+                    b_sm = ssm
+                } else {
+                    msub = self.subst_func_decl(orig_md, use_sm)
+                }
                 msub.owner_record = conc_name
                 msub.scopes = if orig_md.is_friend { chosen.scopes } else { append_text(chosen.scopes, conc_name) }
                 let mid = self.unit.add_decl(msub)
+                if defer_b {
+                    self.tpl.deferred_decl_bodies.set(
+                        mid,
+                        DeferredMethodBody { orig_decl_id = orig_did, sm = b_sm }
+                    )
+                }
                 conc_mdecl_ids.push(mid)
             }
             mi += 1
@@ -937,6 +1025,7 @@ impl CheckedUnit {
             dci.arg_sema_tys,
             dci.arg_vals,
             dci.arg_ttp_asts,
+            owner_may_be_poly,
             conc_mdecl_ids
         )
         nr.method_decls = conc_mdecl_ids

@@ -220,6 +220,14 @@ impl CheckedUnit {
                 let cd = self.unit.decls[di]
                 self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() + 1)
                 let prev_arg_sf = self.tpl.sfinae_failed
+                let ep_c = if self.tpl.concept_cache_epoch < 0 { 0 } else if self.tpl.concept_cache_epoch > 4 { 4 } else { self.tpl.concept_cache_epoch }
+                match self.try_concept_fast_cache_hit(di, ep_c, cd, targs, prev_arg_sf) {
+                    Some(cached_v) => {
+                        self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() - 1)
+                        return cached_v
+                    }
+                    None => {}
+                }
                 let (
                     sm_prim,
                     key_codes,
@@ -229,7 +237,6 @@ impl CheckedUnit {
                     arg_ttp_asts
                 ) = self.bind_explicit_template_args_rich(cd.template_params, targs, cd.scopes)
                 let arg_sf_tripped = if !prev_arg_sf && self.tpl.sfinae_failed { 1 } else { 0 }
-                let ep_c = if self.tpl.concept_cache_epoch < 0 { 0 } else if self.tpl.concept_cache_epoch > 4 { 4 } else { self.tpl.concept_cache_epoch }
                 let cache_k = f"{ep_c}:{di}:{abi.mangle_template_args(key_codes)}"
                 let can_cache = spec.concept_cache_key_valid(arg_sf_tripped, if !cache_k.is_empty() { 1 } else { 0 }) == 1
                     && spec.concept_cache_epoch_valid(ep_c, ep_c) == 1
@@ -492,17 +499,19 @@ impl CheckedUnit {
             self.syms.using_namespaces
         )
         trial.push()
-        let outer_keys = saved_ltys.keys()
-        var oki = 0
-        while oki < outer_keys.len() {
-            let kn = outer_keys[oki]
-            let kt = saved_ltys.get(kn) ?? self.tys.ty_int
-            self.state.cur_local_tys.set(kn, kt)
-            trial.define(kn, LocalVarInfo {
-                    type_id = kt, is_const = false, has_cval = false, cval = 0, used = true,
-                    name = kn, file = "", line = 0, col = 0,
-            })
-            oki += 1
+        if !saved_ltys.is_empty() {
+            let outer_keys = saved_ltys.keys()
+            var oki = 0
+            while oki < outer_keys.len() {
+                let kn = outer_keys[oki]
+                let kt = saved_ltys.get(kn) ?? self.tys.ty_int
+                self.state.cur_local_tys.set(kn, kt)
+                trial.define(kn, LocalVarInfo {
+                        type_id = kt, is_const = false, has_cval = false, cval = 0, used = true,
+                        name = kn, file = "", line = 0, col = 0,
+                })
+                oki += 1
+            }
         }
 
         var ok = true
@@ -923,109 +932,6 @@ impl CheckedUnit {
             ov.push(eq_id)
             self.syms.method_overloads.set(mk, ov)
         }
-    }
-
-    /// Resolves C++20 `<=>` and rewritten `!=`, `<`, `<=`, `>`, `>=` on records and scalars.
-    /// Returns resolved result `SemaType` ID, or `-1` if no C++20 rewrite applies.
-    pub pure fn try_resolve_cxx20_cmp_op(inout self, expr_id Int, e front.ExprNode, lt_raw Int, rt_raw Int) Int {
-        if !self.opts.cxx_spaceship { return -1 }
-        let lt = self.strip_ref(lt_raw)
-        let rt = self.strip_ref(rt_raw)
-        let lrec = self.type_of(lt).rec_id
-        let rrec = self.type_of(rt).rec_id
-
-        // 1. Built-in scalar three-way comparison `a <=> b`
-        if e.op == "<=>" && lrec < 0 && rrec < 0 {
-            self.cxx.expr_spaceship_rewrite.set(expr_id, 4)
-            let rty = self.find_strong_ordering_type()
-            self.cxx.expr_types[expr_id] = rty
-            return rty
-        }
-
-        // 2. Class-type operator rewriting (C++20 §12.2.2.2)
-        if lrec >= 0 || rrec >= 0 {
-            // Rewrite `a != b` -> `!(a == b)` and C++20 `[over.match.oper]/3.4` reversed `b == a` / `!(b == a)`
-            if e.op == "!=" || e.op == "==" {
-                let lhs_lv = self.is_lvalue_expr(e.a)
-                let rhs_lv = self.is_lvalue_expr(e.b)
-                let lhs_xv = self.is_xvalue_expr(e.a)
-                let rhs_xv = self.is_xvalue_expr(e.b)
-                if e.op == "!=" {
-                    let (eq0, mem0) = self.resolve_operator_overload("operator==", lt_raw, rt_raw, lhs_lv, rhs_lv, rhs_xv, false)
-                    let (eq_fid, is_mem) = if eq0 >= 0 {
-                        (eq0, mem0)
-                    } else {
-                        self.try_resolve_template_binary_op(
-                            "operator==",
-                            lt_raw,
-                            rt_raw,
-                            lhs_lv,
-                            rhs_lv,
-                            rhs_xv,
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                    }
-                    if spec.cxx20_cmp_rewrite_tries_tpl(if eq0 >= 0 { 1 } else { 0 }, if eq_fid >= 0 { 1 } else { 0 }) == 1 {
-                        self.set_call_target(expr_id, eq_fid)
-                        self.cxx.expr_is_member_op.set(expr_id, is_mem)
-                        self.cxx.expr_spaceship_rewrite.set(expr_id, 1)
-                        self.cxx.expr_types[expr_id] = self.tys.ty_bool
-                        return self.tys.ty_bool
-                    }
-                }
-                // Reversed candidate: `(b == a)` for `a == b` (mode 5) or `!(b == a)` for `a != b` (mode 6)
-                let (req0, rmem0) = self.resolve_operator_overload("operator==", rt_raw, lt_raw, rhs_lv, lhs_lv, lhs_xv, false)
-                let (req_fid, ris_mem) = if req0 >= 0 {
-                    (req0, rmem0)
-                } else {
-                    self.try_resolve_template_binary_op(
-                        "operator==",
-                        rt_raw,
-                        lt_raw,
-                        rhs_lv,
-                        lhs_lv,
-                        lhs_xv,
-                        e.file,
-                        e.line,
-                        e.col
-                    )
-                }
-                let rw_rev = spec.cxx20_reversed_eq_rewrite(
-                    if e.op == "==" { 1 } else { 0 },
-                    if e.op == "!=" { 1 } else { 0 },
-                    if req_fid >= 0 { 1 } else { 0 }
-                )
-                if rw_rev != 0 {
-                    self.set_call_target(expr_id, req_fid)
-                    self.cxx.expr_is_member_op.set(expr_id, ris_mem)
-                    self.cxx.expr_spaceship_rewrite.set(expr_id, rw_rev)
-                    self.cxx.expr_types[expr_id] = self.tys.ty_bool
-                    return self.tys.ty_bool
-                }
-            }
-            // Rewrite `<`, `<=`, `>`, `>=` (and fallback `==`/`!=`) -> `(a <=> b) op 0` (non-template or template!)
-            if e.op.match("<" | "<=" | ">" | ">=" | "==" | "!=") {
-                let lhs_lv = self.is_lvalue_expr(e.a)
-                let rhs_lv = self.is_lvalue_expr(e.b)
-                let rhs_xv = self.is_xvalue_expr(e.b)
-                let (sp0, mem0) = self.resolve_operator_overload("operator<=>", lt_raw, rt_raw, lhs_lv, rhs_lv, rhs_xv, false)
-                let (sp_fid, is_mem) = if sp0 >= 0 {
-                    (sp0, mem0)
-                } else {
-                    self.try_resolve_template_binary_op("operator<=>", lt_raw, rt_raw, lhs_lv, rhs_lv, rhs_xv, e.file, e.line, e.col)
-                }
-                if spec.cxx20_cmp_rewrite_tries_tpl(if sp0 >= 0 { 1 } else { 0 }, if sp_fid >= 0 { 1 } else { 0 }) == 1 {
-                    self.set_call_target(expr_id, sp_fid)
-                    self.cxx.expr_is_member_op.set(expr_id, is_mem)
-                    self.cxx.expr_spaceship_rewrite.set(expr_id, if e.op == "==" || e.op == "!=" { 3 } else { 2 })
-                    self.cxx.expr_types[expr_id] = self.tys.ty_bool
-                    return self.tys.ty_bool
-                }
-            }
-        }
-        -1
     }
 }
 

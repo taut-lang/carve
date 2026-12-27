@@ -298,7 +298,10 @@ impl CheckedUnit {
             }
             front.AstTypeKind.TemplateSpec => self.resolve_template_spec_ast_type(at)
             front.AstTypeKind.DecltypeExpr => {
-                self.infer_expr_type_quick(at.expr_id)
+                self.tpl.in_unevaluated_expr += 1
+                let dt_ty = self.infer_expr_type_quick(at.expr_id)
+                self.tpl.in_unevaluated_expr -= 1
+                dt_ty
             }
             front.AstTypeKind.TemplateParamRef | front.AstTypeKind.PackExpansion | front.AstTypeKind.PackIndex => self.tys.ty_int
             front.AstTypeKind.SpliceType => self.resolve_cxx26_splice_type(at.expr_id)
@@ -1004,8 +1007,13 @@ impl CheckedUnit {
 
     /// Registers a concrete `DeclKind.Func` (or stores a template function/method in template tables).
     pub pure fn register_func_decl(inout self, d front.DeclNode, di Int) {
+        discard self.register_func_decl_ret_fid(d, di)
+    }
+
+    /// Registers a concrete `DeclKind.Func` and returns its concrete `SemaFunc` ID (`-1` for templates/guides).
+    pub pure fn register_func_decl_ret_fid(inout self, d front.DeclNode, di Int) Int {
         // C++23 P0847R7: desugar `this auto&& self` member functions into template methods
-        if self.try_desugar_explicit_this_method(d, di) { return }
+        if self.try_desugar_explicit_this_method(d, di) { return -1 }
         if d.is_deduction_guide {
             let gqn = join_scopes(d.scopes, d.name)
             var gl = self.tpl.deduction_guides.get(gqn) ?? []
@@ -1016,7 +1024,7 @@ impl CheckedUnit {
                 gb.push(di)
                 self.tpl.deduction_guides.set(d.name, gb)
             }
-            return
+            return -1
         }
         // Store template functions & specializations in template tables (instantiated on demand!)
         if d.template_params.len() > 0 || d.is_template_spec {
@@ -1026,7 +1034,7 @@ impl CheckedUnit {
                 // shadowed by an unrelated class template named `__fn` in another namespace!
                 let owner_ns = self.owner_ns_scopes(d.scopes, d.owner_record)
                 let owner_qkey = if owner_ns.len() > 0 { join_scopes(owner_ns, d.owner_record) } else { d.owner_record }
-                if self.tpl.template_records.contains_key(owner_qkey) { return }
+                if self.tpl.template_records.contains_key(owner_qkey) { return -1 }
                 let orid = self.ensure_scoped_record_slot(owner_ns, d.owner_record, false)
                 let mkey = f"{orid}:{d.name}"
                 var lst = self.tpl.template_methods.get(mkey) ?? []
@@ -1064,7 +1072,20 @@ impl CheckedUnit {
             } else {
                 let qn = join_scopes(d.scopes, d.name)
                 var lst = self.tpl.template_funcs.get(qn) ?? []
-                self.merge_func_tpl_defaults(di, lst)
+                if self.tpl.tpl_fns_with_defaults.contains(qn) {
+                    self.merge_func_tpl_defaults(di, lst)
+                }
+                if !d.has_body {
+                    var tpi = 0
+                    while tpi < d.template_params.len() {
+                        let tp = d.template_params[tpi]
+                        if tp.default_ty >= 0 || tp.default_expr >= 0 {
+                            self.tpl.tpl_fns_with_defaults.insert(qn)
+                            break
+                        }
+                        tpi += 1
+                    }
+                }
                 lst.push(di)
                 self.tpl.template_funcs.set(qn, lst)
                 if d.scopes.len() == 0 && qn != d.name {
@@ -1073,7 +1094,7 @@ impl CheckedUnit {
                     self.tpl.template_funcs.set(d.name, lst2)
                 }
             }
-            return
+            return -1
         }
 
         var owner_rid = -1
@@ -1124,6 +1145,8 @@ impl CheckedUnit {
 
         // Match existing forward declaration by exact mangled name in O(1) (supports C++ function overloading!)
         let existing = self.syms.fn_by_mangled.get(mangled) ?? -1
+        var out_fid = existing
+        var took_body = existing < 0
 
         if existing >= 0 {
             var ef = self.syms.funcs[existing]
@@ -1142,6 +1165,7 @@ impl CheckedUnit {
             let new_cspec = if d.requires_expr >= 0 { self.count_constraint_atoms(d.requires_expr, 0) } else { 0 }
             let more_con = new_cspec > ef.constraint_spec
             if (!ef.has_body || more_con) && (d.has_body || d.is_defaulted || d.is_deleted) {
+                took_body = true
                 ef.decl_id = di
                 if more_con {
                     ef.ret_type = ret_ty
@@ -1234,6 +1258,7 @@ impl CheckedUnit {
             self.mark_func_auto_ret(sf, d.type_id)
 
             let fid = self.push_sema_func(sf)
+            out_fid = fid
             if d.is_consteval {
                 self.tpl.consteval_fns.insert(FuncId.from(fid))
             }
@@ -1268,8 +1293,18 @@ impl CheckedUnit {
                 }
             }
         }
+        if took_body && out_fid >= 0 {
+            match self.tpl.deferred_decl_bodies.get(di) {
+                Some(dmb) => {
+                    discard self.tpl.deferred_decl_bodies.remove(di)
+                    self.tpl.deferred_method_bodies.set(out_fid, dmb)
+                }
+                None => {}
+            }
+        }
         self.state.cur_owner_rec_id = prev_owner_rid
         self.state.cur_eval_scopes = prev_fn_eval_sc
+        out_fid
     }
 }
 

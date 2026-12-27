@@ -392,10 +392,14 @@ impl CheckedUnit {
     /// base and member subobject default constructors (keeping lazy `[temp.inst]/2` ctors sound).
     pub pure fn mark_defaulted_ctor_subobjs_used(inout self, rec_id Int, ctor_fid Int) {
         if ctor_fid < 0 || ctor_fid >= self.syms.funcs.len() { return }
+        self.materialize_deferred_method_body(ctor_fid)
         let bf = self.syms.funcs[ctor_fid]
         let is_def_or_syn = if bf.is_synthesized || bf.body_stmt < 0 { 1 } else { 0 }
         if spec.defaulted_ctor_marks_subobjs(if bf.is_ctor { 1 } else { 0 }, is_def_or_syn) == 1 {
-            self.tpl.odr_used_tpl_methods.insert(ctor_fid)
+            if !self.tpl.odr_used_tpl_methods.contains(ctor_fid) {
+                self.tpl.odr_used_tpl_methods.insert(ctor_fid)
+                self.tpl.odr_worklist.push(ctor_fid)
+            }
             if bf.param_types.len() == 2 && self.type_of(self.strip_ref(bf.param_types[1])).rec_id == rec_id {
                 let is_mv = self.type_of(bf.param_types[1]).kind == SemaTypeKind.RValueRef
                 self.mark_implicit_copy_move_subobjs_used(rec_id, is_mv, 0)
@@ -621,12 +625,47 @@ impl CheckedUnit {
         let prev_d = self.tpl.template_depth
         let prev_a_orid = self.state.cur_owner_rec_id
         self.tpl.template_depth = TemplateDepth.from(prev_d.raw() + 1)
+        let key_orid = if ad.is_template_spec { prev_a_orid.raw() } else { -1 }
+        // Zero-SubstMap fast cache probe for common simple type-parameter alias hits (`remove_cv_t`, `decay_t`, etc.)!
+        if !a_has_dep && !prev_a_sf && !self.tpl.sfinae_failed && targs.len() == ad.template_params.len()
+            && targs.len() > 0
+        {
+            var all_simple_at = true
+            var fti = 0
+            while fti < ad.template_params.len() {
+                let ftp = ad.template_params[fti]
+                if !ftp.is_type || ftp.is_pack || ftp.is_tpl_tpl || !targs[fti].is_type {
+                    all_simple_at = false
+                    break
+                }
+                fti += 1
+            }
+            if all_simple_at {
+                self.tpl.in_alias_arg_bind += 1
+                var fast_ac List[Text] = []
+                fti = 0
+                while fti < targs.len() {
+                    let fst = self.resolve_ast_type(targs[fti].type_id)
+                    fast_ac.push(self.mangle_tpl_type_arg(fst))
+                    fti += 1
+                }
+                self.tpl.in_alias_arg_bind -= 1
+                let fast_ak = f"{self.tpl.concept_cache_epoch}:{key_orid}:{ad_id}:{abi.mangle_template_args(fast_ac)}"
+                let fast_ca = self.tpl.instantiated_aliases.get(fast_ak)
+                if spec.tpl_alias_cache_hit_valid(
+                    if fast_ca.is_some() && !self.tpl.sfinae_failed { 1 } else { 0 },
+                    0
+                ) == 1 {
+                    self.tpl.template_depth = prev_d
+                    return fast_ca ?? self.tys.ty_int
+                }
+            }
+        }
         self.tpl.in_alias_arg_bind += 1
         let (sm, a_codes) = self.bind_explicit_template_args(ad.template_params, targs, ad.scopes)
         self.tpl.in_alias_arg_bind -= 1
         // ISO C++ [temp.res]: namespace-scope alias templates (`!ad.is_template_spec`) never depend
         // on the caller's enclosing class `cur_owner_rec_id` — isolating it prevents O(2^N) cache misses!
-        let key_orid = if ad.is_template_spec { prev_a_orid.raw() } else { -1 }
         if !ad.is_template_spec { self.state.cur_owner_rec_id = NO_RECORD }
         let a_key = f"{self.tpl.concept_cache_epoch}:{key_orid}:{ad_id}:{abi.mangle_template_args(a_codes)}"
         let cached_a = self.tpl.instantiated_aliases.get(a_key)
@@ -988,7 +1027,7 @@ impl CheckedUnit {
             }
             plen -= 1
         }
-        self.ensure_lazy_free_fns(name)
+        self.ensure_lazy_using_and_free_fns(name)
         let q_local = join_scopes(fn_scopes, name)
         match self.syms.fn_by_name.get(q_local) {
             Some(fid) => {

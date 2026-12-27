@@ -328,6 +328,7 @@ impl CheckedUnit {
                     }
                     vty = self.deduce_array_or_auto_type(d.type_id, vty, d.init_expr, init_ty)
                     self.ensure_record_complete(vty)
+                    self.mark_type_dtor_odr_used(vty)
                     self.cxx.local_var_types.set(f"{stmt_id}:{di}", vty)
 
                     // C++ abstract class check + constructor overload resolution!
@@ -534,6 +535,7 @@ impl CheckedUnit {
                 let range_raw = self.check_expr(ctx, s.expr_a)
                 let range_ty = self.strip_ref(range_raw)
                 self.ensure_record_complete(range_ty)
+                self.mark_type_dtor_odr_used(range_raw)
                 let rt = self.type_of(range_ty)
                 var elem_ty = self.tys.ty_int
                 var begin_fid = -1
@@ -541,8 +543,8 @@ impl CheckedUnit {
                 if rt.kind == SemaTypeKind.Array && rt.inner >= 0 {
                     elem_ty = rt.inner
                 } else if rt.rec_id >= 0 {
-                    let bcands = self.collect_method_candidates(rt.rec_id, "begin")
-                    let ecands = self.collect_method_candidates(rt.rec_id, "end")
+                    let bcands = self.collect_method_candidates_mut(rt.rec_id, "begin")
+                    let ecands = self.collect_method_candidates_mut(rt.rec_id, "end")
                     let (bf, _) = self.resolve_overload(bcands, [], [], [], rt.is_const)
                     let (ef, _) = self.resolve_overload(ecands, [], [], [], rt.is_const)
                     begin_fid = bf
@@ -551,13 +553,15 @@ impl CheckedUnit {
                         self.ensure_auto_ret_deduced(bf)
                         if ef >= 0 { self.ensure_auto_ret_deduced(ef) }
                         let b_ret_ty = self.syms.funcs[bf].ret_type
+                        self.mark_type_dtor_odr_used(b_ret_ty)
                         let b_ret = self.type_of(b_ret_ty)
                         if b_ret.kind == SemaTypeKind.Ptr && b_ret.inner >= 0 {
                             elem_ty = b_ret.inner
                         } else if b_ret.rec_id >= 0 {
                             let e_ret_ty = if ef >= 0 { self.syms.funcs[ef].ret_type } else { b_ret_ty }
-                            let dcands = self.collect_method_candidates(b_ret.rec_id, "operator*")
-                            let icands = self.collect_method_candidates(b_ret.rec_id, "operator++")
+                            self.mark_type_dtor_odr_used(e_ret_ty)
+                            let dcands = self.collect_method_candidates_mut(b_ret.rec_id, "operator*")
+                            let icands = self.collect_method_candidates_mut(b_ret.rec_id, "operator++")
                             let (df, _) = self.resolve_overload(dcands, [], [], [], b_ret.is_const)
                             let (incf, _) = self.resolve_overload(icands, [], [], [], false)
                             if df >= 0 { self.ensure_auto_ret_deduced(df) }
@@ -664,6 +668,7 @@ impl CheckedUnit {
             }
             front.StmtKind.StructBind => {
                 let init_raw = self.check_expr(ctx, s.expr_a)
+                self.mark_type_dtor_odr_used(init_raw)
                 let init_ty = self.strip_ref(init_raw)
                 let it = self.type_of(init_ty)
                 var all_tys List[Int] = []
@@ -869,8 +874,10 @@ impl CheckedUnit {
                             } else if has_ret_rec == 1 && not_ref == 1 && same_or_der == 1
                                 && !self.is_trivially_copyable_type(ctx.cur_ret_ty)
                             {
-                                let is_mv_ret = self.is_xvalue_expr(s.expr_a) || !self.is_lvalue_expr(s.expr_a)
-                                self.mark_implicit_copy_move_subobjs_used(ret_t.rec_id, is_mv_ret, 0)
+                                let is_local_id = re.kind == front.ExprKind.Ident && ctx.vars.contains_key(re.text_val)
+                                let is_mv_ret = is_local_id || self.is_xvalue_expr(s.expr_a)
+                                    || !self.is_lvalue_expr(s.expr_a)
+                                self.mark_record_copy_move_ctor_used(ret_t.rec_id, is_mv_ret)
                             }
                         }
                     }
@@ -1077,6 +1084,30 @@ impl CheckedUnit {
 
     /// Recursively marks base & non-static field copy/move constructors (and destructors for unwind)
     /// ODR-used when an implicit memberwise copy/move construction of `rec_id` is invoked.
+    /// Marks a record's own selected copy/move constructor (or implicit memberwise subobject ctors) ODR-used.
+    pub pure fn mark_record_copy_move_ctor_used(inout self, rec_id Int, is_move Bool) {
+        if !self.opts.is_cxx || self.tpl.in_sfinae_probe || rec_id < 0 || rec_id >= self.syms.records.len() {
+            return
+        }
+        let rec = self.syms.records[rec_id]
+        let cfid = if is_move && rec.move_ctor_id >= 0 && !self.syms.funcs[rec.move_ctor_id].is_deleted {
+            rec.move_ctor_id
+        } else if rec.copy_ctor_id >= 0 && !self.syms.funcs[rec.copy_ctor_id].is_deleted {
+            rec.copy_ctor_id
+        } else {
+            -1
+        }
+        if cfid >= 0 {
+            let was_used = self.tpl.odr_used_tpl_methods.contains(cfid)
+            self.mark_func_odr_used(cfid)
+            if !was_used {
+                self.mark_defaulted_ctor_subobjs_used(rec_id, cfid)
+            }
+        } else if self.is_cxx_record_nontrivial_for_abi(rec_id) {
+            self.mark_implicit_copy_move_subobjs_used(rec_id, is_move, 0)
+        }
+    }
+
     pub pure fn mark_implicit_copy_move_subobjs_used(inout self, rec_id Int, is_move Bool, depth Int) {
         if !self.opts.is_cxx || self.tpl.in_sfinae_probe || depth > 16
             || rec_id < 0 || rec_id >= self.syms.records.len()

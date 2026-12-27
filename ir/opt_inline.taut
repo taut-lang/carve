@@ -6,6 +6,7 @@
 // into registers and Kova Stage-1 inlining sees compact callers!
 
 import std.collections
+import spec
 
 /// Returns `true` iff `f` has any ABI parameter attribute that blocks direct SSA inlining.
 /// Unused `CabiVal` parameters (e.g. empty C++ tag structs like `std::index_sequence<0, 1>` or
@@ -61,7 +62,7 @@ pure fn callee_has_blocking_abi_attrs(f IrFunc) Bool {
     false
 }
 
-pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool) Bool {
+pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool, single_callsite Bool) Bool {
     // Note: body scan below already forbids all calls & EH ops (`Invoke`/`LandingPad`/`Resume`),
     // so a stale pre-`opt_alias` `personality_sym` on a pure leaf cannot throw or unwind.
     if f.name == "main" || f.is_noinline || f.is_ctor || !f.section_name.is_empty() {
@@ -71,7 +72,8 @@ pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool) Bool {
         return false
     }
     let nb = f.blocks.len()
-    if f.fixed_param_count >= 0 || nb == 0 || nb > 6 || f.ret_tys.len() > 1 || callee_has_blocking_abi_attrs(f) {
+    let max_nb = if single_callsite { 10 } else { 6 }
+    if f.fixed_param_count >= 0 || nb == 0 || nb > max_nb || f.ret_tys.len() > 1 || callee_has_blocking_abi_attrs(f) {
         return false
     }
     var pi = 0
@@ -83,12 +85,15 @@ pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool) Bool {
         pi += 1
     }
     let is_multi = nb > 1
-    let max_live = if is_multi { 32 } else { 120 }
-    let max_allocas = if is_multi { 2 } else { 8 }
-    let max_alloca_sz = if is_multi { 16 } else { 64 }
+    let max_live = if !is_multi { 120 } else if single_callsite { 96 } else { 32 }
+    let max_allocas = if !is_multi { 8 } else if single_callsite { 4 } else { 2 }
+    let max_alloca_sz = if !is_multi { 64 } else if single_callsite { 32 } else { 16 }
     var live_cnt = 0
     var alloca_cnt = 0
     var ret_cnt = 0
+    var call_cnt = 0
+    var has_self_rec = false
+    var has_forb_call = false
     var bi = 0
     while bi < nb {
         let blk = f.blocks[bi]
@@ -120,14 +125,22 @@ pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool) Bool {
                     saw_term = true
                 }
                 IrOp.Alloca => {
-                    // Single-block allows up to 8 small allocas (<=64B); multi-block allows up to 2 entry-block allocas (<=16B).
+                    // Single-block allows up to 8 small allocas (<=64B); multi-block allows entry-block allocas only.
                     alloca_cnt += 1
                     if (is_multi && bi > 0) || alloca_cnt > max_allocas || ins.int_val <= 0
                         || ins.int_val > max_alloca_sz {
                         return false
                     }
                 }
-                IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.RetVal
+                IrOp.Call => {
+                    call_cnt += 1
+                    if ins.sym_name == f.name { has_self_rec = true }
+                    if ins.sym_name.match("setjmp" | "_setjmp" | "__sigsetjmp" | "sigsetjmp" | "_setjmpex") {
+                        has_forb_call = true
+                    }
+                    if call_cnt > 2 { return false }
+                }
+                IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.RetVal
                     | IrOp.Switch | IrOp.Trap | IrOp.Unreachable | IrOp.LandingPad
                     | IrOp.LandingPadSel | IrOp.Resume | IrOp.IntrinMemcpyDyn
                     | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
@@ -157,6 +170,21 @@ pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool) Bool {
         }
         if !saw_term { return false }
         bi += 1
+    }
+    if call_cnt > 0 {
+        let clamped_nb = if nb > 1024 { 1024 } else { nb }
+        let clamped_live = if live_cnt > 4096 { 4096 } else { live_cnt }
+        let clamped_calls = if call_cnt > 1024 { 1024 } else { call_cnt }
+        if spec.ir_inline_wrapper_eligible(
+            clamped_nb,
+            clamped_live,
+            clamped_calls,
+            if has_forb_call { 1 } else { 0 },
+            if has_self_rec { 1 } else { 0 },
+            if single_callsite { 1 } else { 0 }
+        ) != 1 {
+            return false
+        }
     }
     if is_multi && f.ret_tys.len() > 0 && ret_cnt != 1 {
         return false
@@ -197,7 +225,7 @@ impl IrFunc {
         var repl_map = collections.Map[IrInstId, IrInstId].new()
 
         var bi = 0
-        while bi < self.blocks.len() && inlined_calls < 256 && added_insts < 2400 {
+        while bi < self.blocks.len() && inlined_calls < 256 && added_insts < 3200 {
             let old_ids = self.blocks[bi].insts
             var blk_changed = false
             var new_ids List[Int] = []
@@ -206,7 +234,7 @@ impl IrFunc {
                 let cid = old_ids[k]
                 let ins = self.insts[cid]
                 var did_inline = false
-                if ins.op == IrOp.Call && ins.sym_name != self.name && inlined_calls < 256 && added_insts < 2400 {
+                if ins.op == IrOp.Call && ins.sym_name != self.name && inlined_calls < 256 && added_insts < 3200 {
                     match callee_idx.get(ins.sym_name) {
                         Some(ci) => {
                             let callee = callees[ci]
@@ -226,9 +254,8 @@ impl IrFunc {
                             if sig_ok && callee.ret_tys.len() == 1 && ins.ret_tys[0] != callee.ret_tys[0] {
                                 sig_ok = false
                             }
-                            if sig_ok && callee.blocks.len() > 1 && multi_inlined < 48
-                                && self.personality_sym.is_empty()
-                                && self.blocks.len() + callee.blocks.len() + 1 <= 160
+                            if sig_ok && callee.blocks.len() > 1 && multi_inlined < 96
+                                && self.blocks.len() + callee.blocks.len() + 1 <= 240
                             {
                                 // Multi-block tiny leaf inlining (e.g. `skip_ws`, `clamp`, small loops):
                                 // split `bi` into `bi (prefix -> entry)` + cloned callee blocks + `after_bb (suffix)`.
@@ -812,23 +839,59 @@ impl IrModule {
         }
     }
 
-    /// Runs up to 10 fixed-point rounds of immutable-global load folding and tiny leaf inlining
-    /// (exiting early as soon as no calls inline) before Kova KIR emission.
+    /// Runs up to 6 fixed-point rounds of immutable-global load folding and tiny leaf/wrapper/single-callsite
+    /// inlining (pruning newly-dead callees between rounds and exiting early as soon as no calls inline).
     pub pure fn inline_tiny_leaf_funcs(inout self, whole_prog Bool) {
+        var any_ever_changed = false
         var round = 0
-        while round < 10 {
-            self.fold_readonly_global_loads(whole_prog)
-            var callees List[IrFunc] = []
-            var callee_idx = collections.Map[Text, Int].new()
+        while round < 6 {
+            if round <= 1 && self.globals.len() > 0 {
+                self.fold_readonly_global_loads(whole_prog)
+            }
+            var call_counts = collections.Map[Text, Int].new()
+            var addr_taken = collections.Set[Text].new()
+            var gi = 0
+            while gi < self.globals.len() {
+                for _, rl in self.globals[gi].relocs {
+                    addr_taken.insert(rl.sym_name)
+                }
+                gi += 1
+            }
             var fi = 0
             while fi < self.funcs.len() {
-                if is_inlinable_leaf_callee(self.funcs[fi], whole_prog) {
-                    callee_idx.set(self.funcs[fi].name, callees.len())
-                    callees.push(self.funcs[fi])
+                let f = self.funcs[fi]
+                var ii = 0
+                while ii < f.insts.len() {
+                    let ins = f.insts[ii]
+                    if ins.op == IrOp.Call {
+                        let prev_c = call_counts.get(ins.sym_name) ?? 0
+                        call_counts.set(ins.sym_name, prev_c + 1)
+                    } else if ins.op.match(IrOp.SymAddr | IrOp.Invoke) {
+                        addr_taken.insert(ins.sym_name)
+                    }
+                    ii += 1
                 }
                 fi += 1
             }
-            if callees.len() == 0 { return }
+            var callees List[IrFunc] = []
+            var callee_idx = collections.Map[Text, Int].new()
+            fi = 0
+            while fi < self.funcs.len() {
+                let f = self.funcs[fi]
+                let prune_ok = whole_prog || spec.linkonce_odr_prune_eligible(
+                    if f.is_local { 1 } else { 0 },
+                    if f.is_cxx_inline { 1 } else { 0 },
+                    if f.is_ctor { 1 } else { 0 },
+                    if !f.section_name.is_empty() { 1 } else { 0 }
+                ) == 1
+                let single_cs = prune_ok && !addr_taken.contains(f.name) && (call_counts.get(f.name) ?? 0) == 1
+                if is_inlinable_leaf_callee(f, whole_prog, single_cs) {
+                    callee_idx.set(f.name, callees.len())
+                    callees.push(f)
+                }
+                fi += 1
+            }
+            if callees.len() == 0 { break }
             var any_changed = false
             fi = 0
             while fi < self.funcs.len() {
@@ -836,14 +899,20 @@ impl IrModule {
                 self.funcs[fi] = IrFunc.new_def("", [], [])
                 if f.inline_leaf_calls_from(callees, callee_idx) {
                     f.peephole_func(self.target.ptr_size)
-                    f.peephole_func(self.target.ptr_size)
                     any_changed = true
+                    any_ever_changed = true
                 }
                 self.funcs[fi] = f
                 fi += 1
             }
-            if !any_changed { return }
+            if !any_changed { break }
+            if round.match(0 | 2 | 4) {
+                self.prune_dead_after_inline(whole_prog)
+            }
             round += 1
+        }
+        if any_ever_changed {
+            self.prune_dead_after_inline(whole_prog)
         }
     }
 }
