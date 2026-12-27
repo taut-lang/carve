@@ -585,3 +585,426 @@ pub pure fn ptr_provenance_access_ok(
         if offset_a >= 0 && offset_a <= obj_len && offset_b >= 0 && offset_b <= obj_len { 1 } else { 0 }
     }
 }
+
+// =========================================================================
+// 4. Extended `OPT-10` `.kbc` v2 `FACT`, Scalar/LICM Opt, TBAA & `DEF-267/271/298/299` Kernels
+// =========================================================================
+
+/// Strict ISO C99 §6.7.3.1 pairwise `DisjointRegion` emission gate:
+///   Region provenance kinds (`0..=4`):
+///     - `0 = NonEscapingAlloca`: disjoint from every other region (`0..=4`) when `same_id == 0`
+///     - `1 = EscapingAlloca`: disjoint from other `Alloca` (`0 | 1`) and `CabiValParam` (`2`) when `same_id == 0`;
+///       MAY alias `RestrictParam` / `PlainParam` (`3 | 4`) -> fails closed (`0`)
+///     - `2 = CabiValParam` (by-value struct param): disjoint from every other region (`0..=4`) when `same_id == 0`
+///     - `3 = RestrictParam` (`restrict` / `param_noalias`): disjoint from distinct `RestrictParam` (`3`)
+///       iff at least one side writes (`has_write_a == 1 || has_write_b == 1`, ISO C99 §6.7.3.1p4);
+///       NEVER assumes disjointness against a plain non-`restrict` param (`4`)!
+///     - `4 = PlainParam`: NEVER disjoint from another `PlainParam` (`4`), `RestrictParam` (`3`), or `EscapingAlloca` (`1`).
+///   Reflexive pairs (`same_id == 1`) ALWAYS fail closed (`0`).
+@verify.checkfree
+pub pure fn kbc_v2_disjoint_region_pair_ok(
+    kind_a Int where 0 <= self && self <= 4,
+    kind_b Int where 0 <= self && self <= 4,
+    has_write_a Int where 0 <= self && self <= 1,
+    has_write_b Int where 0 <= self && self <= 1,
+    same_id Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(same_id == 1) || result == 0
+    ensures !(kind_a == 4 && kind_b == 4) || result == 0
+    ensures !(kind_a == 3 && kind_b == 4) || result == 0
+    ensures !(kind_a == 4 && kind_b == 3) || result == 0
+    ensures !(kind_a == 1 && (kind_b == 3 || kind_b == 4)) || result == 0
+    ensures !(kind_b == 1 && (kind_a == 3 || kind_a == 4)) || result == 0
+    ensures !(same_id == 0 && (kind_a == 0 || kind_b == 0 || kind_a == 2 || kind_b == 2)) || result == 1 // lint_style:allow(S011)
+    ensures !(same_id == 0 && kind_a == 1 && kind_b == 1) || result == 1
+    ensures !(same_id == 0 && kind_a == 3 && kind_b == 3 && (has_write_a == 1 || has_write_b == 1)) || result == 1
+    ensures !(kind_a == 3 && kind_b == 3 && has_write_a == 0 && has_write_b == 0) || result == 0
+{
+    if same_id == 1 {
+        0
+    } else if kind_a == 0 || kind_b == 0 || kind_a == 2 || kind_b == 2 { // lint_style:allow(S011)
+        1
+    } else if kind_a == 1 && kind_b == 1 {
+        1
+    } else if kind_a == 3 && kind_b == 3 && (has_write_a == 1 || has_write_b == 1) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Fail-closed pointer non-null provenance gate (`OPT-10`):
+///   - `prov_kind == 0` (`Alloca`): non-null iff `alloc_size > 0`
+///   - `prov_kind == 1` (`SymAddr` non-weak static/local object): non-null iff `is_weak == 0`
+///   - `prov_kind == 2` (checked `p != NULL` branch/assume guard): non-null iff `guarded_ne_zero == 1`
+///   - `prov_kind == 3` (unguarded `Param` / `Load` / `ConstInt 0`): ALWAYS fails closed (`0`).
+@verify.checkfree
+pub pure fn kbc_v2_ptr_nonnull_ok(
+    prov_kind Int where 0 <= self && self <= 3,
+    alloc_size Int where 0 <= self && self <= 1048576,
+    is_weak Int where 0 <= self && self <= 1,
+    guarded_ne_zero Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(prov_kind == 3) || result == 0
+    ensures !(prov_kind == 0 && alloc_size > 0) || result == 1
+    ensures !(prov_kind == 0 && alloc_size == 0) || result == 0
+    ensures !(prov_kind == 1 && is_weak == 0) || result == 1
+    ensures !(prov_kind == 1 && is_weak == 1) || result == 0
+    ensures !(prov_kind == 2 && guarded_ne_zero == 1) || result == 1
+    ensures !(prov_kind == 2 && guarded_ne_zero == 0) || result == 0
+{
+    if prov_kind == 0 {
+        if alloc_size > 0 { 1 } else { 0 }
+    } else if prov_kind == 1 {
+        if is_weak == 0 { 1 } else { 0 }
+    } else if prov_kind == 2 {
+        if guarded_ne_zero == 1 { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Fail-closed `.rodata` immutable integer table `MemIntRange` emission gate (`OPT-10`):
+/// strictly requires `.rodata` (`is_rodata == 1`), zero relocations (`has_relocs == 0`),
+/// aligned non-empty byte slice (`elem_w in {1, 2, 4, 8}`, `byte_len > 0`, `byte_len <= 4096`),
+/// valid base pointer (`base_is_ptr == 1`), and non-inverted element interval (`min_v <= max_v`).
+@verify.checkfree
+pub pure fn kbc_v2_rodata_mem_range_ok(
+    is_rodata Int where 0 <= self && self <= 1,
+    has_relocs Int where 0 <= self && self <= 1,
+    elem_w Int where 0 <= self && self <= 8,
+    byte_len Int where 0 <= self && self <= 8192,
+    base_is_ptr Int where 0 <= self && self <= 1,
+    min_v Int,
+    max_v Int
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_rodata == 0 || has_relocs == 1 || base_is_ptr == 0) || result == 0
+    ensures !(byte_len == 0 || byte_len > 4096 || min_v > max_v) || result == 0
+    ensures !(elem_w != 1 && elem_w != 2 && elem_w != 4 && elem_w != 8) || result == 0
+    ensures !(is_rodata == 1 && has_relocs == 0 && base_is_ptr == 1 && byte_len > 0 && byte_len <= 4096
+    && min_v <= max_v && (elem_w == 1 || elem_w == 2 || elem_w == 4 || elem_w == 8)) || result == 1 // lint_style:allow(S011)
+{
+    if is_rodata == 1 && has_relocs == 0 && base_is_ptr == 1 && byte_len > 0 && byte_len <= 4096
+        && min_v <= max_v && (elem_w == 1 || elem_w == 2 || elem_w == 4 || elem_w == 8) // lint_style:allow(S011)
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Fail-closed `IrOp.Assume` range-fact extraction gate (`OPT-10`):
+/// requires `Assume` instruction (`is_assume == 1`), dominating definition (`def_dom_assume == 1`),
+/// integer target width (`bw > 0`), and non-inverted interval (`lo <= hi`).
+@verify.checkfree
+pub pure fn kbc_v2_assume_int_range_ok(
+    is_assume Int where 0 <= self && self <= 1,
+    def_dom_assume Int where 0 <= self && self <= 1,
+    bw Int where 0 <= self && self <= 64,
+    lo Int,
+    hi Int
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_assume == 0 || def_dom_assume == 0 || bw == 0 || lo > hi) || result == 0
+    ensures !(is_assume == 1 && def_dom_assume == 1 && bw > 0 && lo <= hi) || result == 1
+{
+    if is_assume == 1 && def_dom_assume == 1 && bw > 0 && lo <= hi { 1 } else { 0 }
+}
+
+/// Narrow-width (`1/2/4`-byte) intra-block store-to-load forwarding soundness gate:
+/// forwarding raw `i64` SSA value `v` across a `store_w`-byte store and `load_w`-byte load
+/// without inserting an explicit mask/sext is bit-exact iff `store_w == load_w`,
+/// `store_w in {1, 2, 4}`, `may_opt_elide == 1`, AND:
+///   - unsigned load (`load_signed == 0`) requires `val_known_u == 1` (`v in [0, 2^(8w)-1]`),
+///   - signed load (`load_signed == 1`) requires `val_known_s == 1` (`v in [-2^(8w-1), 2^(8w-1)-1]`).
+@verify.checkfree
+pub pure fn narrow_store_fwd_ok(
+    store_w Int where 0 <= self && self <= 8,
+    load_w Int where 0 <= self && self <= 8,
+    load_signed Int where 0 <= self && self <= 1,
+    val_known_u Int where 0 <= self && self <= 1,
+    val_known_s Int where 0 <= self && self <= 1,
+    may_opt_elide Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(may_opt_elide == 0 || store_w != load_w) || result == 0
+    ensures !(store_w != 1 && store_w != 2 && store_w != 4) || result == 0
+    ensures !(load_signed == 0 && val_known_u == 0) || result == 0
+    ensures !(load_signed == 1 && val_known_s == 0) || result == 0
+    ensures !(may_opt_elide == 1 && store_w == load_w && (store_w == 1 || store_w == 2 || store_w == 4)
+    && ((load_signed == 0 && val_known_u == 1) || (load_signed == 1 && val_known_s == 1))) || result == 1 // lint_style:allow(S011)
+{
+    if may_opt_elide == 0 || store_w != load_w {
+        0
+    } else if store_w != 1 && store_w != 2 && store_w != 4 {
+        0
+    } else if load_signed == 0 {
+        val_known_u
+    } else {
+        val_known_s
+    }
+}
+
+/// Canonical 32-bit / 64-bit bit-rotate peephole soundness gate:
+/// `(x >> shift_r) | ((x << shift_l) & mask)` folds to exact `IntrinRotr(bw, x, shift_r)` iff:
+///   - `bw == 32`: `1 <= shift_r <= 31`, `shift_r + shift_l == 32`, `x_known_u32 == 1`, `shl_masked_u32 == 1`
+///   - `bw == 64`: `1 <= shift_r <= 63`, `shift_r + shift_l == 64`.
+@verify.checkfree
+pub pure fn bit_rotate_fold_ok(
+    bw Int where 0 <= self && self <= 64,
+    shift_r Int where 0 <= self && self <= 64,
+    shift_l Int where 0 <= self && self <= 64,
+    x_known_u32 Int where 0 <= self && self <= 1,
+    shl_masked_u32 Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(bw != 32 && bw != 64) || result == 0
+    ensures !(shift_r == 0 || shift_l == 0 || shift_r + shift_l != bw) || result == 0
+    ensures !(bw == 32 && (x_known_u32 == 0 || shl_masked_u32 == 0)) || result == 0
+    ensures !(bw == 32 && shift_r >= 1 && shift_l >= 1 && shift_r + shift_l == 32
+    && x_known_u32 == 1 && shl_masked_u32 == 1) || result == 1
+ensures !(bw == 64 && shift_r >= 1 && shift_l >= 1 && shift_r + shift_l == 64) || result == 1
+{
+    if bw == 32 {
+        if shift_r >= 1 && shift_l >= 1 && shift_r + shift_l == 32 && x_known_u32 == 1 && shl_masked_u32 == 1 {
+            1
+        } else {
+            0
+        }
+    } else if bw == 64 {
+        if shift_r >= 1 && shift_l >= 1 && shift_r + shift_l == 64 { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// `DEF-270` read-only `cabi(@S)` parameter load-hoisting gate across `PtrAdd`/`PtrAddImm`:
+/// allows hoisting constant-offset `Load(cabi_param + off)` to `bb0` (`is_readonly = true`,
+/// NEVER `is_invariant = true`!) iff zero writes/escapes/volatile/atomic touch the `cabi` param
+/// and `0 <= off && w > 0 && off + w <= cabi_sz`. Dynamic `PtrAdd` feeds only reads -> non-tainting!
+@verify.checkfree
+pub pure fn ro_cabi_load_hoist_ok(
+    param_tainted Int where 0 <= self && self <= 1,
+    has_const_off Int where 0 <= self && self <= 1,
+    off Int where -1 <= self && self <= 1048576,
+    w Int where 0 <= self && self <= 64,
+    cabi_sz Int where 0 <= self && self <= 1048576,
+    may_opt_elide Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(param_tainted == 1 || has_const_off == 0 || may_opt_elide == 0) || result == 0
+    ensures !(off < 0 || w == 0 || off + w > cabi_sz) || result == 0
+    ensures !(param_tainted == 0 && has_const_off == 1 && may_opt_elide == 1
+    && off >= 0 && w > 0 && off + w <= cabi_sz) || result == 1
+{
+    if param_tainted == 0 && has_const_off == 1 && may_opt_elide == 1
+        && off >= 0 && w > 0 && off + w <= cabi_sz
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Non-escaped `local` global loop-invariant load hoisting gate:
+/// hoisting `Load(SymAddr @g + off)` into an unguarded loop preheader is 100% fault-free &
+/// alias-sound iff `@g` is `is_local`, non-TLS, never escapes in the module, is never written
+/// in the loop (including transitive callees), `may_opt_elide == 1`, and `0 <= off && w > 0 && off + w <= g_sz`.
+@verify.checkfree
+pub pure fn local_global_licm_safe(
+    is_local Int where 0 <= self && self <= 1,
+    is_tls Int where 0 <= self && self <= 1,
+    mod_escaped Int where 0 <= self && self <= 1,
+    written_in_loop Int where 0 <= self && self <= 1,
+    may_opt_elide Int where 0 <= self && self <= 1,
+    off Int where -1 <= self && self <= 1048576,
+    w Int where 0 <= self && self <= 64,
+    g_sz Int where 0 <= self && self <= 1048576
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_local == 0 || is_tls == 1 || mod_escaped == 1 || written_in_loop == 1 || may_opt_elide == 0)
+    || result == 0
+    ensures !(off < 0 || w == 0 || off + w > g_sz) || result == 0
+    ensures !(is_local == 1 && is_tls == 0 && mod_escaped == 0 && written_in_loop == 0
+    && may_opt_elide == 1 && off >= 0 && w > 0 && off + w <= g_sz) || result == 1
+{
+    if is_local == 1 && is_tls == 0 && mod_escaped == 0 && written_in_loop == 0
+        && may_opt_elide == 1 && off >= 0 && w > 0 && off + w <= g_sz
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Guarded loop-entry preheader read-only load hoisting soundness gate:
+/// hoisting an invariant `Load(ptr)` from a loop body into a guarded preheader executed iff the
+/// loop header's pure condition succeeds (`hdr_is_pure == 1`) is 100% non-speculative & sound iff:
+///   - `exec_uncond_on_entry == 1` (executes unconditionally in the loop body before any exit/side-effect),
+///   - `addr_is_loop_inv == 1` (all address operands dominate `hdr` outside the loop),
+///   - `no_aliasing_write_in_loop == 1` (provably disjoint from every store/call in the loop),
+///   - `may_opt_elide == 1` (non-volatile, non-atomic).
+@verify.checkfree
+pub pure fn guarded_ro_licm_safe(
+    hdr_is_pure Int where 0 <= self && self <= 1,
+    exec_uncond_on_entry Int where 0 <= self && self <= 1,
+    addr_is_loop_inv Int where 0 <= self && self <= 1,
+    no_aliasing_write_in_loop Int where 0 <= self && self <= 1,
+    may_opt_elide Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(hdr_is_pure == 0 || exec_uncond_on_entry == 0 || addr_is_loop_inv == 0
+    || no_aliasing_write_in_loop == 0 || may_opt_elide == 0) || result == 0
+ensures !(hdr_is_pure == 1 && exec_uncond_on_entry == 1 && addr_is_loop_inv == 1
+    && no_aliasing_write_in_loop == 1 && may_opt_elide == 1) || result == 1
+{
+    if hdr_is_pure == 1 && exec_uncond_on_entry == 1 && addr_is_loop_inv == 1
+        && no_aliasing_write_in_loop == 1 && may_opt_elide == 1
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Dominating read-only load CSE soundness gate:
+/// replacing `load2` with `load1` requires `load1` strictly dominating `load2`, exact same
+/// `(base, offset, width, res_ty, signedness)`, `may_opt_elide == 1`, and zero writes to the
+/// read-only provenance (`provenance_readonly == 1`).
+@verify.checkfree
+pub pure fn dom_ro_load_cse_ok(
+    strict_dom Int where 0 <= self && self <= 1,
+    same_key Int where 0 <= self && self <= 1,
+    provenance_readonly Int where 0 <= self && self <= 1,
+    may_opt_elide Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(strict_dom == 0 || same_key == 0 || provenance_readonly == 0 || may_opt_elide == 0) || result == 0
+    ensures !(strict_dom == 1 && same_key == 1 && provenance_readonly == 1 && may_opt_elide == 1) || result == 1
+{
+    if strict_dom == 1 && same_key == 1 && provenance_readonly == 1 && may_opt_elide == 1 { 1 } else { 0 }
+}
+
+/// ISO C11 §6.5p7 / C++23 `[basic.lval]/11` strict aliasing (TBAA) compatibility predicate:
+///   Type class tags (`0..=6`):
+///     - `0 = CharOrByte` (`char`, `unsigned char`, `std::byte`): MAY alias any type (`1`)
+///     - `1 = Int16` (`short`/`unsigned short`), `2 = Int32` (`int`/`unsigned int`),
+///       `3 = Int64` (`long long`/`unsigned long long`), `4 = Float32`, `5 = Float64`, `6 = Pointer`
+///   Signed/unsigned variants share the same class tag (`1..=3`), so `int` and `unsigned int` may alias;
+///   distinct non-character scalar classes (`e.g. Int32` vs `Float64`) may NOT alias (`0`).
+@verify.checkfree
+pub pure fn strict_aliasing_tbaa_may_alias(
+    cls_a Int where 0 <= self && self <= 6,
+    cls_b Int where 0 <= self && self <= 6,
+    is_union_or_memcpy Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_union_or_memcpy == 1 || cls_a == 0 || cls_b == 0 || cls_a == cls_b) || result == 1
+    ensures !(is_union_or_memcpy == 0 && cls_a > 0 && cls_b > 0 && cls_a != cls_b) || result == 0
+{
+    if is_union_or_memcpy == 1 || cls_a == 0 || cls_b == 0 || cls_a == cls_b { 1 } else { 0 }
+}
+
+/// `DEF-271` ISO C99 §6.7.8p19 designated-initializer & union override relocation eviction gate:
+/// returns `1` iff an existing relocation span `[old_off, old_off + old_len)` MUST be evicted
+/// when a subsequent initializer writes `[new_off, new_off + new_len)` (scalar, NULL, or pointer).
+@verify.checkfree
+pub pure fn def271_designated_init_reloc_evict(
+    old_off Int where 0 <= self && self <= 1048576,
+    old_len Int where 0 <= self && self <= 1048576,
+    new_off Int where 0 <= self && self <= 1048576,
+    new_len Int where 0 <= self && self <= 1048576
+) Int
+    ensures result == 0 || result == 1
+    ensures !(old_len == 0 || new_len == 0) || result == 0
+    ensures !(old_len > 0 && new_len > 0 && old_off < new_off + new_len && new_off < old_off + old_len)
+    || result == 1
+    ensures !(old_len > 0 && new_len > 0 && (old_off >= new_off + new_len || new_off >= old_off + old_len))
+    || result == 0
+{
+    if old_len > 0 && new_len > 0 && old_off < new_off + new_len && new_off < old_off + old_len { 1 } else { 0 }
+}
+
+/// `DEF-267` strict IEEE-754 FMA contraction CLI gate:
+///   - `explicit_contract_off == 1` (`-ffp-contract=off`): ALWAYS forbids contraction (`0`), even with `-ffast-math`!
+///   - `explicit_contract_fast == 1 || fast_math == 1`: allows contraction iff `has_hw_fma == 1`.
+///   - Default (`explicit_contract_fast == 0 && fast_math == 0`): ALWAYS strict 2-rounding (`0`)!
+@verify.checkfree
+pub pure fn def267_fma_contract_gate(
+    explicit_contract_off Int where 0 <= self && self <= 1,
+    explicit_contract_fast Int where 0 <= self && self <= 1,
+    fast_math Int where 0 <= self && self <= 1,
+    has_hw_fma Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(explicit_contract_off == 1 || has_hw_fma == 0) || result == 0
+    ensures !(explicit_contract_fast == 0 && fast_math == 0) || result == 0
+    ensures !(explicit_contract_off == 0 && has_hw_fma == 1 && (explicit_contract_fast == 1 || fast_math == 1))
+    || result == 1
+{
+    if explicit_contract_off == 1 || has_hw_fma == 0 {
+        0
+    } else if explicit_contract_fast == 1 || fast_math == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Combined `DEF-298` (`Alloca` rescue) + `DEF-299` (folded memory alignment clamping) safety invariant:
+/// returns `1` iff a post-opt non-atomic scalar memory access on a (possibly rescued) `Alloca`
+/// satisfies BOTH entry dominance (`dom_ok == 1`) AND effective alignment divisibility (`eff_align_ok == 1`).
+@verify.checkfree
+pub pure fn def298_def299_cfg_mem_sound(
+    was_unreachable_alloca Int where 0 <= self && self <= 1,
+    rescued_to_bb0 Int where 0 <= self && self <= 1,
+    req_align SpecPow2Align,
+    base_align SpecPow2Align,
+    offset_mod_req Int where 0 <= self && self <= 128,
+    reclamped_to_1 Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(was_unreachable_alloca == 1 && rescued_to_bb0 == 0) || result == 0
+    ensures !(reclamped_to_1 == 0 && req_align > 1 && (base_align < req_align || offset_mod_req != 0))
+    || result == 0
+    ensures !((was_unreachable_alloca == 0 || rescued_to_bb0 == 1)
+    && (reclamped_to_1 == 1 || req_align == 1 || (base_align >= req_align && offset_mod_req == 0)))
+    || result == 1
+{
+    let dom_ok = was_unreachable_alloca == 0 || rescued_to_bb0 == 1
+    let align_ok = reclamped_to_1 == 1 || req_align <= 1 || (base_align >= req_align && offset_mod_req == 0)
+    if dom_ok && align_ok { 1 } else { 0 }
+}
+
+/// ISO C++23 `[dcl.constexpr]` + `[dcl.type.cv]/4` immutable `.rodata` placement gate:
+/// returns `1` iff a C++ `constexpr` global (even `inline`/`weak` class-template static member)
+/// is provably immutable `.rodata` (non-volatile, non-TLS, non-tentative, zero relocations,
+/// zero runtime dynamic init, zero `mutable` subobject fields).
+@verify.checkfree
+pub pure fn cxx_constexpr_rodata_ok(
+    is_cxx Int where 0 <= self && self <= 1,
+    is_constexpr Int where 0 <= self && self <= 1,
+    is_volatile Int where 0 <= self && self <= 1,
+    is_tls Int where 0 <= self && self <= 1,
+    is_tentative Int where 0 <= self && self <= 1,
+    has_relocs Int where 0 <= self && self <= 1,
+    has_dyn_init Int where 0 <= self && self <= 1,
+    has_mutable_field Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_cxx == 0 || is_constexpr == 0 || is_volatile == 1 || is_tls == 1 || is_tentative == 1
+    || has_relocs == 1 || has_dyn_init == 1 || has_mutable_field == 1) || result == 0
+ensures !(is_cxx == 1 && is_constexpr == 1 && is_volatile == 0 && is_tls == 0 && is_tentative == 0
+    && has_relocs == 0 && has_dyn_init == 0 && has_mutable_field == 0) || result == 1
+{
+    if is_cxx == 1 && is_constexpr == 1 && is_volatile == 0 && is_tls == 0 && is_tentative == 0
+        && has_relocs == 0 && has_dyn_init == 0 && has_mutable_field == 0
+    {
+        1
+    } else {
+        0
+    }
+}

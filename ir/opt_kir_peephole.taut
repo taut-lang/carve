@@ -464,7 +464,9 @@ impl IrFunc {
         }
         self.reassociate_and_cse_ptr_adds()
         if self.forward_local_alloca_stores(ptr_size) {
+            self.fold_const_arith_only()
             discard self.forward_local_alloca_stores(ptr_size)
+            self.fold_const_arith_only()
         }
         self.dce_pure_insts()
         if self.blocks.len() > 1 {
@@ -509,7 +511,7 @@ impl IrFunc {
         if nb <= 1 || nb > 512 { return }
         var any_merged = false
         var pass = 0
-        while pass < 8 {
+        while pass < 64 {
             let cur_nb = self.blocks.len()
             if cur_nb <= 1 { break }
             var pred_cnt = self.compute_block_pred_counts(cur_nb)
@@ -613,7 +615,7 @@ impl IrFunc {
 
         var store_cnt = collections.Map[Int, Int].new()
         var store_id = collections.Map[Int, Int].new()
-        var escaped = collections.Set[Int].new()
+        var escaped = collect_assume_target_slots(self)
         var loads_by_slot = collections.Map[Int, List[Int]].new()
 
         bi = 0
@@ -652,6 +654,7 @@ impl IrFunc {
                     IrOp.Jump | IrOp.Nop | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat
                         | IrOp.SymAddr | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Trap
                         | IrOp.Unreachable | IrOp.AtomicFence | IrOp.BlockParam => {}
+                    IrOp.Assume => {}
                     IrOp.PtrAdd | IrOp.PtrAddImm | IrOp.Memcpy | IrOp.Memset | IrOp.Add | IrOp.Sub
                         | IrOp.Mul | IrOp.SDiv | IrOp.UDiv | IrOp.SRem | IrOp.URem | IrOp.Neg
                         | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr | IrOp.LShr
@@ -666,7 +669,7 @@ impl IrFunc {
                         | IrOp.AtomicOr | IrOp.AtomicCas | IrOp.IntrinClz | IrOp.IntrinCtz
                         | IrOp.IntrinPopcnt | IrOp.IntrinBswap | IrOp.IntrinMemcpyDyn
                         | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
-                        | IrOp.Invoke | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
+                        | IrOp.Invoke | IrOp.Resume | IrOp.LoadExternSym
                         | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
                         | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 | IrOp.IntrinRotl
                         | IrOp.IntrinRotr | IrOp.IntrinFsqrt | IrOp.IntrinFabs | IrOp.IntrinFfloor
@@ -745,6 +748,8 @@ impl IrFunc {
                     || (val_ins.res_ty == IrTy.I64 && ld.res_ty == IrTy.I64 && st.aux == 8 && ld.aux == 8)
                     || (val_ins.res_ty == IrTy.Ptr && ld.res_ty == IrTy.Ptr && st.aux == ptr_size
                     && ld.aux == ptr_size)
+                    || (val_ins.res_ty == IrTy.I64 && ld.res_ty == IrTy.I64
+                    && self.narrow_store_fwd_allowed(val_id, st.aux, ld.aux, ld.int_val != 0, ld.mem.may_opt_elide()))
                 if !dom_ok || !ty_ok {
                     all_ok = false
                     break
@@ -869,6 +874,7 @@ impl IrFunc {
         if n == 0 || self.blocks.len() == 0 || self.blocks.len() > 512 { return false }
         let (aoff, escaped) = self.collect_alloca_offsets_and_escapes()
         if aoff.is_empty() { return false }
+        let assume_slots = collect_assume_target_slots(self)
 
         var repl = List.filled(n, -1)
         var dead_ids = collections.Set[Int].new()
@@ -913,6 +919,8 @@ impl IrFunc {
                 } else if ins.op == IrOp.Load && ins.mem.may_opt_elide() {
                     match aoff.get(ins.a0) {
                         Some((rt, off)) => {
+                            if assume_slots.contains(rt) { continue }
+                            var matched = false
                             for _, ent in active.get(rt) ?? [] {
                                 let (eo, ew, ev, et) = ent
                                 if eo == off && ew == ins.aux && ev != iid {
@@ -922,17 +930,29 @@ impl IrFunc {
                                         || (et == IrTy.F32 && ins.res_ty == IrTy.F32 && ew == 4)
                                         || (et == IrTy.Ptr && ins.res_ty == IrTy.I64 && ew == ptr_size)
                                         || (et == IrTy.I64 && ins.res_ty == IrTy.Ptr && ew == ptr_size)
+                                        || (et == IrTy.I64 && ins.res_ty == IrTy.I64
+                                        && self.narrow_store_fwd_allowed(ev, ew, ins.aux, ins.int_val != 0, true))
                                     if ty_ok {
                                         repl[iid] = ev
                                         dead_ids.insert(iid)
                                         any_fwd = true
+                                        matched = true
                                         break
                                     }
                                 }
                             }
+                            if !matched && ins.aux.match(1 | 2 | 4 | 8) {
+                                var prev_ent = active.get(rt) ?? []
+                                if prev_ent.len() == 0 { active_roots.push(rt) }
+                                prev_ent.push((off, ins.aux, iid, ins.res_ty))
+                                active.set(rt, prev_ent)
+                            }
                         }
                         None => {}
                     }
+                } else if ins.op == IrOp.Assume {
+                    active = collections.Map[Int, List[(Int, Int, Int, IrTy)]].new()
+                    active_roots = []
                 } else if ins.op.match(
                     IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect
                     | IrOp.Memcpy | IrOp.Memset | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn

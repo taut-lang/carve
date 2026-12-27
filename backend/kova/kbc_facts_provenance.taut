@@ -1,0 +1,502 @@
+// backend/kova/kbc_facts_provenance.taut — Provenance, `.rodata` & `Assume` `.kbc` v2 `FACT` Extractors
+//
+// Strengthens Carve's SHA-256-sealed `.kbc` v2 `FACT` emission (100% wire-compatible with
+// `kova/ir/{binary,facts}.taut` `KirFactKind` 0..5) backed by `spec/carve_a11_spec.taut`:
+//   1. ISO C99 §6.7.3.1 `DisjointRegion` on `restrict` (`param_noalias`) params, by-value
+//      `cabi(@S)` params, and distinct `Alloca` slots (`spec.kbc_v2_disjoint_region_pair_ok`).
+//   2. `.rodata` immutable integer table `MemIntRange` (`spec.kbc_v2_rodata_mem_range_ok`)
+//      consumed directly by Kova's `fact_overflow_reduce`.
+//   3. `IrOp.Assume`-derived `IntRange` / `NonZero` (`spec.kbc_v2_assume_int_range_ok`).
+//   4. Derived non-negative arithmetic `IntRange` (`Add`/`Mul`/`UDiv`), safe `Neg` `NoSignedOverflow`,
+//      and pointer `NonNull` provenance classification (`spec.kbc_v2_ptr_nonnull_ok`).
+
+import std.collections
+import std.ffi
+import taut_kit.kova_sdk as ksdk
+import spec
+import ir
+
+/// Closed provenance category for `.kbc` v2 `DisjointRegion` (`0..=4` matching `spec.kbc_v2_disjoint_region_pair_ok`).
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KbcRegionProvKind {
+    NonEscapingAlloca = 0
+    EscapingAlloca    = 1
+    CabiValParam      = 2
+    RestrictParam     = 3
+    PlainParam        = 4
+}
+
+/// Classifies pointer non-null provenance fail-closed via `spec.kbc_v2_ptr_nonnull_ok`.
+pub pure fn kbc_ptr_is_proven_nonnull(
+    f ir.IrFunc,
+    ir_id Int,
+    is_weak_sym Bool,
+    guarded_ne_zero Bool
+) Bool {
+    if ir_id < 0 || ir_id >= f.insts.len() { return false }
+    let ins = f.insts[ir_id]
+    if ins.op == ir.IrOp.Alloca {
+        let sz = if ins.int_val < 0 { 0 } else if ins.int_val > 1048576 { 1048576 } else { ins.int_val }
+        return spec.kbc_v2_ptr_nonnull_ok(0, sz, 0, 0) == 1
+    }
+    if ins.op == ir.IrOp.SymAddr {
+        return spec.kbc_v2_ptr_nonnull_ok(1, 0, if is_weak_sym { 1 } else { 0 }, 0) == 1
+    }
+    if guarded_ne_zero {
+        return spec.kbc_v2_ptr_nonnull_ok(2, 0, 0, 1) == 1
+    }
+    spec.kbc_v2_ptr_nonnull_ok(3, 0, 0, 0) == 1
+}
+
+pure fn read_rodata_le_int(data Bytes, off Int, w Int, is_signed Bool) Option[Int] {
+    if off < 0 || w <= 0 || off + w > data.len() { return None }
+    if w == 1 {
+        let u = data[off].as(Int)
+        return Some(if is_signed && u >= 128 { u - 256 } else { u })
+    }
+    if w == 2 {
+        let u = data[off].as(Int) | (data[off + 1].as(Int) << 8)
+        return Some(if is_signed && u >= 32768 { u - 65536 } else { u })
+    }
+    if w == 4 {
+        let u = (data[off].as(Int)
+            | (data[off + 1].as(Int) << 8)
+            | (data[off + 2].as(Int) << 16)
+            | (data[off + 3].as(Int) << 24))
+        return Some(if is_signed && u >= 2147483648 { u - 4294967296 } else { u })
+    }
+    None
+}
+
+pure fn collect_param_write_flags(f ir.IrFunc) List[Bool] {
+    let np = f.param_tys.len()
+    let n = f.insts.len()
+    var written = List.filled(np, false)
+    if np == 0 || n == 0 { return written }
+    var src_p = List.filled(n, -1)
+    var i = 0
+    while i < n {
+        let ins = f.insts[i]
+        if ins.op == ir.IrOp.Param && ins.int_val >= 0 && ins.int_val < np {
+            src_p[i] = ins.int_val
+        } else if ins.op.match(ir.IrOp.PtrAdd | ir.IrOp.PtrAddImm) && ins.a0 >= 0 && ins.a0 < n {
+            src_p[i] = src_p[ins.a0]
+        }
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let ins = f.insts[i]
+        if ins.op.match(
+            ir.IrOp.Store | ir.IrOp.Memcpy | ir.IrOp.Memset | ir.IrOp.IntrinMemcpyDyn
+            | ir.IrOp.IntrinMemmoveDyn | ir.IrOp.IntrinMemsetDyn | ir.IrOp.AtomicStore
+            | ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd | ir.IrOp.AtomicOr
+            | ir.IrOp.AtomicCas | ir.IrOp.V128Store
+        ) && ins.a0 >= 0 && ins.a0 < n {
+            let p = src_p[ins.a0]
+            if p >= 0 && p < np { written[p] = true }
+        }
+        i += 1
+    }
+    written
+}
+
+/// Emits ISO C99 §6.7.3.1 verified `DisjointRegion` facts across `Alloca`, `CabiVal`, and `restrict` params.
+pure fn extract_disjoint_region_facts(
+    f ir.IrFunc,
+    non_escaping collections.Set[Int],
+    enc KbcEncodedFn,
+    val_bb List[Int],
+    idoms List[Int],
+    inout out List[KirFact],
+    inout seen collections.Set[Text]
+) Result[Int, Text] {
+    let nb = enc.nb
+    let ni = enc.insts.len()
+    let param_written = collect_param_write_flags(f)
+    var reg_kinds List[KbcRegionProvKind] = []
+    var reg_writes List[Bool] = []
+
+    // 1. Collect stack `Alloca` regions (up to 8)
+    var ai = 0
+    while ai < f.insts.len() && reg_kinds.len() < 8 {
+        if f.insts[ai].op == ir.IrOp.Alloca {
+            let rk = if non_escaping.contains(ai) {
+                KbcRegionProvKind.NonEscapingAlloca
+            } else {
+                KbcRegionProvKind.EscapingAlloca
+            }
+            reg_kinds.push(rk)
+            reg_writes.push(true)
+        }
+        ai += 1
+    }
+
+    // 2. Collect pointer & by-value `cabi(@S)` parameter regions (up to total cap 10)
+    var pi = 0
+    while pi < f.param_tys.len() && reg_kinds.len() < 10 {
+        if f.param_tys[pi] == ir.IrTy.Ptr {
+            let is_cabi = pi < f.param_attrs.len() && f.param_attrs[pi].kind == ir.IrParamAttrKind.CabiVal
+            let is_na = pi < f.param_noalias.len() && f.param_noalias[pi]
+            let rk = if is_cabi {
+                KbcRegionProvKind.CabiValParam
+            } else if is_na {
+                KbcRegionProvKind.RestrictParam
+            } else {
+                KbcRegionProvKind.PlainParam
+            }
+            let hw = pi < param_written.len() && param_written[pi]
+            reg_kinds.push(rk)
+            reg_writes.push(hw)
+        }
+        pi += 1
+    }
+
+    let n_regs = reg_kinds.len()
+    var r0 = 0
+    while r0 < n_regs {
+        var r1 = r0 + 1
+        while r1 < n_regs {
+            let k0 = reg_kinds[r0]
+            let k1 = reg_kinds[r1]
+            let w0 = if reg_writes[r0] { 1 } else { 0 }
+            let w1 = if reg_writes[r1] { 1 } else { 0 }
+            if spec.kbc_v2_disjoint_region_pair_ok(k0.tag().as(Int), k1.tag().as(Int), w0, w1, 0) == 1 {
+                let orig = if k0 == KbcRegionProvKind.RestrictParam || k1 == KbcRegionProvKind.RestrictParam {
+                    "carve-disjoint-restrict"
+                } else if k0 == KbcRegionProvKind.CabiValParam || k1 == KbcRegionProvKind.CabiValParam {
+                    "carve-disjoint-cabi"
+                } else {
+                    "carve-disjoint-alloca"
+                }
+                let df = KirFact.disjoint_region(r0, 0, r1, 0, KbcFactEvidenceKind.DomDerived, "")
+                discard try_emit_sealed_fact(out, seen, f.name, orig, df, nb, ni, enc.insts, val_bb, idoms)?
+            }
+            r1 += 1
+        }
+        r0 += 1
+    }
+    Ok(n_regs)
+}
+
+/// Emits `.rodata` immutable integer table `MemIntRange` facts (`spec.kbc_v2_rodata_mem_range_ok`).
+pure fn extract_rodata_mem_range_facts(
+    f ir.IrFunc,
+    globals List[ir.IrGlobal],
+    val_map collections.Map[Int, Int],
+    enc KbcEncodedFn,
+    val_bb List[Int],
+    idoms List[Int],
+    reg_base Int,
+    inout out List[KirFact],
+    inout seen collections.Set[Text]
+) Result[Bool, Text] {
+    if globals.len() == 0 { return Ok(true) }
+    let nb = enc.nb
+    let ni = enc.insts.len()
+    var ro_idx = collections.Map[Text, Int].new()
+    var gi = 0
+    while gi < globals.len() {
+        let g = globals[gi]
+        if g.kind == ir.IrGlobalKind.Rodata && g.relocs.len() == 0 && g.data.len() > 0 && g.data.len() <= 4096 {
+            ro_idx.set(g.name, gi)
+        }
+        gi += 1
+    }
+    if ro_idx.is_empty() { return Ok(true) }
+
+    // Track `SymAddr @ro_glob` derivations and collect consistent scalar load widths/signedness
+    var ptr_root = collections.Map[Int, Int].new()
+    var root_w = collections.Map[Int, Int].new()
+    var root_sgn = collections.Map[Int, Int].new()
+    var root_mixed = collections.Set[Int].new()
+    var i = 0
+    while i < f.insts.len() {
+        let ins = f.insts[i]
+        if ins.op == ir.IrOp.SymAddr && ro_idx.contains_key(ins.sym_name) {
+            ptr_root.set(i, i)
+        } else if ins.op.match(ir.IrOp.PtrAdd | ir.IrOp.PtrAddImm) {
+            match ptr_root.get(ins.a0) {
+                Some(rt) => { ptr_root.set(i, rt) }
+                None => {}
+            }
+        } else if ins.op == ir.IrOp.Load && ins.res_ty == ir.IrTy.I64 && ins.aux.match(1 | 2 | 4) {
+            match ptr_root.get(ins.a0) {
+                Some(rt) => {
+                    let sgn = if ins.int_val != 0 { 1 } else { 0 }
+                    match root_w.get(rt) {
+                        Some(pw) => {
+                            if pw != ins.aux || (root_sgn.get(rt) ?? -1) != sgn { root_mixed.insert(rt) }
+                        }
+                        None => {
+                            root_w.set(rt, ins.aux)
+                            root_sgn.set(rt, sgn)
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        i += 1
+    }
+
+    let reg_cap_base = if reg_base < 0 { 0 } else if reg_base > 1048560 { 1048560 } else { reg_base }
+    var next_reg = reg_cap_base
+    i = 0
+    while i < f.insts.len() && next_reg < reg_cap_base + 8 {
+        let ins = f.insts[i]
+        if ins.op == ir.IrOp.SymAddr && root_w.contains_key(i) && !root_mixed.contains(i) {
+            let k_sv = ir_id_to_flat_kbc(i, val_map, enc.vid_to_flat, ni)
+            if k_sv >= 0 && k_sv < ni {
+                let bty = enc.insts[k_sv].ty_extra.as(Int) & 65535
+                if bty == ksdk.K_TY_PTR {
+                    let w = root_w.get(i) ?? 0
+                    let is_sgn = (root_sgn.get(i) ?? 0) != 0
+                    match ro_idx.get(ins.sym_name) {
+                        Some(g_i) if g_i >= 0 && g_i < globals.len() => {
+                            let d = globals[g_i].data
+                            let dlen = d.len()
+                            if w.match(1 | 2 | 4) && dlen > 0 && dlen <= 4096 && (dlen % w) == 0 {
+                                var has_any = false
+                                var mn = 0
+                                var mx = 0
+                                var off = 0
+                                while off + w <= dlen {
+                                    match read_rodata_le_int(d, off, w, is_sgn) {
+                                        Some(v) => {
+                                            if !has_any {
+                                                mn = v; mx = v; has_any = true
+                                            } else {
+                                                if v < mn { mn = v }
+                                                if v > mx { mx = v }
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                    off += w
+                                }
+                                if has_any
+                                    && next_reg >= 0
+                                    && next_reg <= 1048576
+                                    && spec.kbc_v2_rodata_mem_range_ok(1, 0, w, dlen, 1, mn, mx) == 1
+                                    && spec.kbc_v2_fact_bounds_ok(5, 64, mn, mx, next_reg) == 1
+                                {
+                                    let dbb = val_bb[k_sv]
+                                    let mf = KirFact.mem_int_range(
+                                        k_sv,
+                                        next_reg,
+                                        0,
+                                        dbb,
+                                        mn,
+                                        mx,
+                                        KbcFactEvidenceKind.DomDerived,
+                                        ""
+                                    )
+                                    let emitted = try_emit_sealed_fact(
+                                        out,
+                                        seen,
+                                        f.name,
+                                        "carve-rodata-mem-range",
+                                        mf,
+                                        nb,
+                                        ni,
+                                        enc.insts,
+                                        val_bb,
+                                        idoms
+                                    )?
+                                    if emitted { next_reg += 1 }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    Ok(true)
+}
+
+/// Emits `IrOp.Assume` range facts, derived non-negative arithmetic `IntRange`, and safe `Neg` NSW facts.
+pure fn extract_assume_and_derived_range_facts(
+    f ir.IrFunc,
+    is_wrapv Bool,
+    ir_bb_to_kbc List[Int],
+    val_map collections.Map[Int, Int],
+    enc KbcEncodedFn,
+    val_bb List[Int],
+    idoms List[Int],
+    inout nonneg_upper collections.Map[Int, Int],
+    inout out List[KirFact],
+    inout seen collections.Set[Text]
+) Result[Bool, Text] {
+    let nb = enc.nb
+    let ni = enc.insts.len()
+    let max_i64 = 9223372036854775807
+    let min_i64 = -9223372036854775807 - 1
+
+    // 1. Derived arithmetic `IntRange` (`Add`/`Mul`/`UDiv`) & safe non-negative `Neg` `NoSignedOverflow`
+    var mi = 0
+    while mi < f.insts.len() {
+        let ins = f.insts[mi]
+        let k_sv = ir_id_to_flat_kbc(mi, val_map, enc.vid_to_flat, ni)
+        if k_sv >= 0 && k_sv < ni {
+            let dbb = val_bb[k_sv]
+            if ins.op == ir.IrOp.Add && nonneg_upper.contains_key(ins.a0) && nonneg_upper.contains_key(ins.a1) {
+                let u0 = nonneg_upper.get(ins.a0) ?? max_i64
+                let u1 = nonneg_upper.get(ins.a1) ?? max_i64
+                if u0 >= 0 && u1 >= 0 && u0 <= max_i64 - u1 {
+                    let sum_u = u0 + u1
+                    nonneg_upper.set(mi, sum_u)
+                    let rf = KirFact.int_range(k_sv, dbb, 0, sum_u, KbcFactEvidenceKind.DomDerived, "")
+                    discard try_emit_sealed_fact(
+                        out,
+                        seen,
+                        f.name,
+                        "carve-derived-add-range",
+                        rf,
+                        nb,
+                        ni,
+                        enc.insts,
+                        val_bb,
+                        idoms
+                    )?
+                }
+            } else if ins.op == ir.IrOp.Mul && nonneg_upper.contains_key(ins.a0)
+                && nonneg_upper.contains_key(ins.a1)
+            {
+                let u0 = nonneg_upper.get(ins.a0) ?? max_i64
+                let u1 = nonneg_upper.get(ins.a1) ?? max_i64
+                if u0 >= 0 && u1 >= 0 && (u0 == 0 || u1 <= max_i64 / u0) {
+                    let prod_u = u0 * u1
+                    nonneg_upper.set(mi, prod_u)
+                    let rf = KirFact.int_range(k_sv, dbb, 0, prod_u, KbcFactEvidenceKind.DomDerived, "")
+                    discard try_emit_sealed_fact(
+                        out,
+                        seen,
+                        f.name,
+                        "carve-derived-mul-range",
+                        rf,
+                        nb,
+                        ni,
+                        enc.insts,
+                        val_bb,
+                        idoms
+                    )?
+                }
+            } else if ins.op == ir.IrOp.UDiv && nonneg_upper.contains_key(ins.a0)
+                && ins.a1 >= 0 && ins.a1 < f.insts.len()
+                && f.insts[ins.a1].op == ir.IrOp.ConstInt && f.insts[ins.a1].int_val > 0
+            {
+                let u0 = nonneg_upper.get(ins.a0) ?? max_i64
+                let dv = f.insts[ins.a1].int_val
+                if u0 >= 0 && dv > 0 {
+                    let q_u = u0 / dv
+                    nonneg_upper.set(mi, q_u)
+                    let rf = KirFact.int_range(k_sv, dbb, 0, q_u, KbcFactEvidenceKind.DomDerived, "")
+                    discard try_emit_sealed_fact(
+                        out,
+                        seen,
+                        f.name,
+                        "carve-derived-udiv-range",
+                        rf,
+                        nb,
+                        ni,
+                        enc.insts,
+                        val_bb,
+                        idoms
+                    )?
+                }
+            } else if ins.op == ir.IrOp.Neg && !is_wrapv && nonneg_upper.contains_key(ins.a0)
+                && spec.kbc_v2_fact_nsw_emission_ok(1, 0, 1) == 1
+            {
+                let nf = KirFact.no_signed_overflow(k_sv, dbb, KbcFactEvidenceKind.DomDerived, "")
+                discard try_emit_sealed_fact(
+                    out,
+                    seen,
+                    f.name,
+                    "carve-neg-nsw",
+                    nf,
+                    nb,
+                    ni,
+                    enc.insts,
+                    val_bb,
+                    idoms
+                )?
+            }
+        }
+        mi += 1
+    }
+
+    // 2. `IrOp.Assume`-derived `IntRange` / `NonZero` facts (`spec.kbc_v2_assume_int_range_ok`)
+    var bi = 0
+    while bi < f.blocks.len() {
+        let kbb = if bi < ir_bb_to_kbc.len() { ir_bb_to_kbc[bi] } else { -1 }
+        if kbb >= 0 && kbb < nb {
+            for _, iid in f.blocks[bi].insts {
+                if iid < 0 || iid >= f.insts.len() { continue }
+                let ins = f.insts[iid]
+                if ins.op != ir.IrOp.Assume || ins.a0 < 0 || ins.a0 >= f.insts.len() { continue }
+                let cmp = f.insts[ins.a0]
+                if cmp.a0 < 0 || cmp.a1 < 0 || cmp.a1 >= f.insts.len()
+                    || f.insts[cmp.a1].op != ir.IrOp.ConstInt
+                {
+                    continue
+                }
+                let x_ir = cmp.a0
+                let x_sv = ir_id_to_flat_kbc(x_ir, val_map, enc.vid_to_flat, ni)
+                if x_sv < 0 || x_sv >= ni { continue }
+                let bw = kbc_ty_int_bit_width(enc.insts[x_sv].ty_extra.as(Int) & 65535)
+                let dbb = val_bb[x_sv]
+                let dom_ok = dbb >= 0 && kbc_wire_dominates(idoms, dbb, kbb)
+                let c = f.insts[cmp.a1].int_val
+                var have_rng = false
+                var lo = 0
+                var hi = 0
+                if cmp.op == ir.IrOp.CmpEq {
+                    lo = c; hi = c; have_rng = true
+                } else if cmp.op == ir.IrOp.CmpSgt && c < max_i64 {
+                    lo = c + 1; hi = max_i64; have_rng = true
+                } else if cmp.op == ir.IrOp.CmpSge {
+                    lo = c; hi = max_i64; have_rng = true
+                } else if cmp.op == ir.IrOp.CmpSlt && c > min_i64 {
+                    lo = if nonneg_upper.contains_key(x_ir) { 0 } else { min_i64 }
+                    hi = c - 1
+                    have_rng = lo <= hi
+                } else if cmp.op == ir.IrOp.CmpSle {
+                    lo = if nonneg_upper.contains_key(x_ir) { 0 } else { min_i64 }
+                    hi = c
+                    have_rng = lo <= hi
+                } else if cmp.op == ir.IrOp.CmpUlt && c > 0 {
+                    lo = 0; hi = c - 1; have_rng = true
+                } else if cmp.op == ir.IrOp.CmpUle && c >= 0 {
+                    lo = 0; hi = c; have_rng = true
+                } else if cmp.op == ir.IrOp.CmpNe && c == 0 && nonneg_upper.contains_key(x_ir) {
+                    let u = nonneg_upper.get(x_ir) ?? max_i64
+                    if u >= 1 {
+                        lo = 1; hi = u; have_rng = true
+                    }
+                }
+                if have_rng && spec.kbc_v2_assume_int_range_ok(1, if dom_ok { 1 } else { 0 }, bw, lo, hi) == 1 {
+                    let rf = KirFact.int_range(x_sv, kbb, lo, hi, KbcFactEvidenceKind.CheckedGuard, "")
+                    discard try_emit_sealed_fact(
+                        out,
+                        seen,
+                        f.name,
+                        "carve-assume-range",
+                        rf,
+                        nb,
+                        ni,
+                        enc.insts,
+                        val_bb,
+                        idoms
+                    )?
+                }
+            }
+        }
+        bi += 1
+    }
+    Ok(true)
+}

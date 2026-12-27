@@ -1,0 +1,299 @@
+// ir/opt_scalar_fwd.taut — Narrow-Width Store-to-Load Forwarding, Post-Forward Const Fold & Bit-Rotate Idiom Pass
+//
+// 100% general-purpose, target-aware, fail-closed Carve IR scalar peepholes backed by `spec/carve_a11_spec.taut`:
+//   1. `narrow_store_fwd_allowed`: formally sound 1/2/4-byte store-to-load forwarding (`spec.narrow_store_fwd_ok`)
+//      requiring exact width match and proven unsigned/signed value-range containment (zero extra ops).
+//   2. `fold_const_arith_only`: lightweight constant-folding sweep after store forwarding exposes constant operands
+//      (e.g. `32 - n` -> `26` after inlining `rotr32(x, 6u)`).
+//   3. `fold_bit_rotate_idioms`: target-gated (`TargetCaps.query_intrin(Rotr, bw).is_native()`) 32/64-bit
+//      `(x >> c1) | ((x << c2) & mask)` -> `IrOp.IntrinRotr` folding (`spec.bit_rotate_fold_ok`).
+
+import std.collections
+import layout
+import spec
+
+/// Collects local `Alloca` slots referenced inside `IrOp.Assume` conditions (up to 2 AST/IR levels)
+/// so early local store-forwarding/promotion does not erase `[[assume(x == K)]]` before `-O2`
+/// `propagate_dominating_assumes` runs.
+pure fn collect_assume_target_slots(f IrFunc) collections.Set[Int] {
+    var out = collections.Set[Int].new()
+    let n = f.insts.len()
+    var i = 0
+    while i < n {
+        let ins = f.insts[i]
+        if ins.op == IrOp.Assume && ins.a0 >= 0 && ins.a0 < n {
+            let c0 = f.insts[ins.a0]
+            if c0.op == IrOp.Load && c0.a0 >= 0 && c0.a0 < n && f.insts[c0.a0].op == IrOp.Alloca {
+                out.insert(c0.a0)
+            }
+            if c0.a0 >= 0 && c0.a0 < n {
+                let l0 = f.insts[c0.a0]
+                if l0.op == IrOp.Load && l0.a0 >= 0 && l0.a0 < n && f.insts[l0.a0].op == IrOp.Alloca {
+                    out.insert(l0.a0)
+                } else {
+                    if l0.a0 >= 0 && l0.a0 < n && f.insts[l0.a0].op == IrOp.Load {
+                        let s0 = f.insts[l0.a0].a0
+                        if s0 >= 0 && s0 < n && f.insts[s0].op == IrOp.Alloca { out.insert(s0) }
+                    }
+                    if l0.a1 >= 0 && l0.a1 < n && f.insts[l0.a1].op == IrOp.Load {
+                        let s1 = f.insts[l0.a1].a0
+                        if s1 >= 0 && s1 < n && f.insts[s1].op == IrOp.Alloca { out.insert(s1) }
+                    }
+                }
+            }
+            if c0.a1 >= 0 && c0.a1 < n {
+                let r0 = f.insts[c0.a1]
+                if r0.op == IrOp.Load && r0.a0 >= 0 && r0.a0 < n && f.insts[r0.a0].op == IrOp.Alloca {
+                    out.insert(r0.a0)
+                }
+            }
+        }
+        i = wrapping { i + 1 }
+    }
+    out
+}
+
+impl IrFunc {
+    pure fn is_known_u16_val(self, id Int) Bool {
+        if id < 0 || id >= self.insts.len() { return false }
+        let ins = self.insts[id]
+        if ins.op == IrOp.ConstInt {
+            ins.int_val >= 0 && ins.int_val <= 65535
+        } else if ins.op == IrOp.Load {
+            ins.res_ty == IrTy.I64 && ins.aux.match(1 | 2) && ins.int_val == 0
+        } else if ins.op == IrOp.BitAnd {
+            let (ok0, c0) = self.is_const_int(ins.a0)
+            let (ok1, c1) = self.is_const_int(ins.a1)
+            (ok0 && c0 >= 0 && c0 <= 65535) || (ok1 && c1 >= 0 && c1 <= 65535)
+        } else {
+            ins.op.is_bool_producing_op()
+        }
+    }
+
+    pure fn is_known_i16_val(self, id Int) Bool {
+        if id < 0 || id >= self.insts.len() { return false }
+        let ins = self.insts[id]
+        if ins.op == IrOp.ConstInt {
+            ins.int_val >= -32768 && ins.int_val <= 32767
+        } else if ins.op == IrOp.Load {
+            ins.res_ty == IrTy.I64
+                && ((ins.aux.match(1 | 2) && ins.int_val != 0)
+                || (ins.aux == 1 && ins.int_val == 0))
+        } else if ins.op == IrOp.BitAnd {
+            let (ok0, c0) = self.is_const_int(ins.a0)
+            let (ok1, c1) = self.is_const_int(ins.a1)
+            (ok0 && c0 >= 0 && c0 <= 32767) || (ok1 && c1 >= 0 && c1 <= 32767)
+        } else {
+            ins.op.is_bool_producing_op()
+        }
+    }
+
+    /// Returns `true` iff raw `I64` SSA value `val_id` stored at width `store_w` (`1 | 2 | 4`)
+    /// is bit-exact for a same-width `Load` with signedness `load_signed` (`spec.narrow_store_fwd_ok`).
+    pub pure fn narrow_store_fwd_allowed(
+        self,
+        val_id Int,
+        store_w Int,
+        load_w Int,
+        load_signed Bool,
+        may_elide Bool
+    ) Bool {
+        if store_w < 0 || store_w > 8 || load_w < 0 || load_w > 8 { return false }
+        let known_u = if store_w == 4 {
+            self.is_known_u32_val(val_id, 0)
+        } else if store_w == 2 {
+            self.is_known_u16_val(val_id)
+        } else if store_w == 1 {
+            self.is_known_u8_val(val_id)
+        } else {
+            false
+        }
+        let known_s = if store_w == 4 {
+            self.is_known_i32_val(val_id, 0)
+        } else if store_w == 2 {
+            self.is_known_i16_val(val_id)
+        } else if store_w == 1 {
+            self.is_known_i8_val(val_id)
+        } else {
+            false
+        }
+        spec.narrow_store_fwd_ok(
+            store_w,
+            load_w,
+            if load_signed { 1 } else { 0 },
+            if known_u { 1 } else { 0 },
+            if known_s { 1 } else { 0 },
+            if may_elide { 1 } else { 0 }
+        ) == 1
+    }
+
+    /// Lightweight constant-folding pass run after store-to-load forwarding exposes constant operands
+    /// (e.g. `sub(32, 6) -> 26`, `and(26, 0xFFFFFFFF) -> 26`, `icmp(const, const)`).
+    pure fn fold_const_arith_only(inout self) {
+        let n = self.insts.len()
+        var i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if ins.op.match(
+                IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr
+                | IrOp.LShr | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle | IrOp.CmpSgt | IrOp.CmpSge
+            ) {
+                let (ok0, v0) = self.is_const_int(ins.a0)
+                let (ok1, v1) = self.is_const_int(ins.a1)
+                if ok0 && ok1 {
+                    var folded = false
+                    var res = 0
+                    if ins.op == IrOp.Add {
+                        if v0 >= -1073741824 && v0 <= 1073741824 && v1 >= -1073741824 && v1 <= 1073741824 {
+                            res = v0 + v1; folded = true
+                        }
+                    } else if ins.op == IrOp.Sub {
+                        if v0 >= -1073741824 && v0 <= 1073741824 && v1 >= -1073741824 && v1 <= 1073741824 {
+                            res = v0 - v1; folded = true
+                        }
+                    } else if ins.op == IrOp.Mul {
+                        if v0 >= -65536 && v0 <= 65536 && v1 >= -65536 && v1 <= 65536 {
+                            res = v0 * v1; folded = true
+                        }
+                    } else if ins.op == IrOp.BitAnd {
+                        res = v0 & v1; folded = true
+                    } else if ins.op == IrOp.BitOr {
+                        res = v0 | v1; folded = true
+                    } else if ins.op == IrOp.BitXor {
+                        res = v0 ^ v1; folded = true
+                    } else if ins.op == IrOp.Shl {
+                        if v1 >= 0 && v1 <= 32 && v0 >= -2147483648 && v0 <= 2147483647 {
+                            res = v0 << v1; folded = true
+                        }
+                    } else if ins.op == IrOp.AShr {
+                        if v1 >= 0 && v1 < 63 {
+                            res = v0 >> v1; folded = true
+                        }
+                    } else if ins.op == IrOp.LShr {
+                        if v1 >= 0 && v1 < 64 {
+                            res = (v0.wrapping_as(UInt64) >> v1.as(UInt64)).wrapping_as(Int)
+                            folded = true
+                        }
+                    } else if ins.op == IrOp.CmpEq {
+                        res = if v0 == v1 { 1 } else { 0 }; folded = true
+                    } else if ins.op == IrOp.CmpNe {
+                        res = if v0 != v1 { 1 } else { 0 }; folded = true
+                    } else if ins.op == IrOp.CmpSlt {
+                        res = if v0 < v1 { 1 } else { 0 }; folded = true
+                    } else if ins.op == IrOp.CmpSle {
+                        res = if v0 <= v1 { 1 } else { 0 }; folded = true
+                    } else if ins.op == IrOp.CmpSgt {
+                        res = if v0 > v1 { 1 } else { 0 }; folded = true
+                    } else if ins.op == IrOp.CmpSge {
+                        res = if v0 >= v1 { 1 } else { 0 }; folded = true
+                    }
+                    if folded {
+                        var ni = ins
+                        ni.op = IrOp.ConstInt
+                        ni.res_ty = IrTy.I64
+                        ni.int_val = res
+                        ni.a0 = -1
+                        ni.a1 = -1
+                        self.insts[i] = ni
+                    }
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+    }
+
+    /// Extracts `(ok, x_id, shift_l, is_masked_u32)` from `Shl(x, c)` or `BitAnd(Shl(x, c), 0xFFFFFFFF)`.
+    pure fn match_shl_for_rotate(self, id Int) (Bool, Int, Int, Bool) {
+        if id < 0 || id >= self.insts.len() { return (false, -1, 0, false) }
+        let ins = self.insts[id]
+        if ins.op == IrOp.BitAnd {
+            let (ok1, m1) = self.is_const_int(ins.a1)
+            let (ok0, m0) = self.is_const_int(ins.a0)
+            let shl_id = if ok1 && m1 == 4294967295 {
+                ins.a0
+            } else if ok0 && m0 == 4294967295 {
+                ins.a1
+            } else {
+                -1
+            }
+            if shl_id >= 0 && shl_id < self.insts.len() && self.insts[shl_id].op == IrOp.Shl {
+                let shl = self.insts[shl_id]
+                let (ok_c, cv) = self.is_const_int(shl.a1)
+                if ok_c && shl.a0 >= 0 && cv >= 1 && cv <= 31 {
+                    return (true, shl.a0, cv, true)
+                }
+            }
+            return (false, -1, 0, false)
+        }
+        if ins.op == IrOp.Shl {
+            let (ok_c, cv) = self.is_const_int(ins.a1)
+            if ok_c && ins.a0 >= 0 && cv >= 1 && cv <= 63 {
+                return (true, ins.a0, cv, false)
+            }
+        }
+        (false, -1, 0, false)
+    }
+
+    /// Folds canonical 32-bit and 64-bit bit-rotate idioms `(x >> c1) | ((x << c2) & mask)`
+    /// directly into native `IrOp.IntrinRotr` (`spec.bit_rotate_fold_ok`) on targets with native rotate support.
+    pub pure fn fold_bit_rotate_idioms(inout self, caps layout.TargetCaps) {
+        let native32 = caps.query_intrin(layout.CapIntrinKind.Rotr, 32).is_native()
+        let native64 = caps.query_intrin(layout.CapIntrinKind.Rotr, 64).is_native()
+        if !native32 && !native64 { return }
+        let n = self.insts.len()
+        var changed = false
+        var i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if ins.op == IrOp.BitOr && ins.res_ty == IrTy.I64
+                && ins.a0 >= 0 && ins.a0 < n && ins.a1 >= 0 && ins.a1 < n
+            {
+                let i0 = self.insts[ins.a0]
+                let i1 = self.insts[ins.a1]
+                var lshr_id = -1
+                var other_id = -1
+                if i0.op == IrOp.LShr {
+                    lshr_id = ins.a0; other_id = ins.a1
+                } else if i1.op == IrOp.LShr {
+                    lshr_id = ins.a1; other_id = ins.a0
+                }
+                if lshr_id >= 0 && other_id >= 0 {
+                    let lshr = self.insts[lshr_id]
+                    let (ok_r, cr) = self.is_const_int(lshr.a1)
+                    if ok_r && cr >= 1 && cr <= 63 && lshr.a0 >= 0 {
+                        let (ok_l, x_l, cl, masked32) = self.match_shl_for_rotate(other_id)
+                        if ok_l && x_l == lshr.a0 {
+                            let x_id = lshr.a0
+                            if native32 && masked32 && cr >= 1 && cr <= 31 && cl >= 1 && cl <= 31
+                                && cr + cl == 32 && self.is_known_u32_val(x_id, 0)
+                                && spec.bit_rotate_fold_ok(32, cr, cl, 1, 1) == 1
+                            {
+                                var nr = ins
+                                nr.op = IrOp.IntrinRotr
+                                nr.a0 = x_id
+                                nr.a1 = lshr.a1
+                                nr.aux = 32
+                                self.insts[i] = nr
+                                changed = true
+                            } else if native64 && !masked32 && cr >= 1 && cr <= 63 && cl >= 1 && cl <= 63
+                                && cr + cl == 64 && spec.bit_rotate_fold_ok(64, cr, cl, 0, 0) == 1
+                            {
+                                var nr = ins
+                                nr.op = IrOp.IntrinRotr
+                                nr.a0 = x_id
+                                nr.a1 = lshr.a1
+                                nr.aux = 64
+                                self.insts[i] = nr
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+        if changed {
+            self.dce_pure_insts()
+        }
+    }
+}

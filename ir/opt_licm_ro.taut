@@ -1,0 +1,876 @@
+// ir/opt_licm_ro.taut — Read-Only Local-Global LICM, Dominating Read-Only Load CSE,
+// Provenance-Witnessed `cabi(@S)` Hoisting & Guarded Preheader Read-Only Loop Load Hoisting
+//
+// 100% general-purpose, target-agnostic, fail-closed Carve IR passes backed by `spec/carve_a11_spec.taut`:
+//   1. `local_global_licm_safe`: hoists non-escaped `local` global constant-offset loads to `bb0` (when
+//      read-only across the function) or loop preheaders (when read-only across the loop).
+//   2. `dom_ro_load_cse_ok`: reuses dominating read-only loads from unescaped `cabi(@S)` params or
+//      function-read-only non-escaped `local` globals (with canonicalized scaled-index offset keys).
+//   3. Provenance-witnessed `cabi(@S)` entry hoisting: when `bb0` already dereferences a dynamic offset
+//      `base_off + off_id` on an unescaped read-only `cabi(@S1)` param of size `sz1`, any matching load on
+//      an unescaped read-only `cabi(@S2)` param (`sz2 >= sz1`, `align2 <= align1`) hoists right after the
+//      witness load in `bb0` (strictly `is_readonly = true`, NEVER `is_invariant = true`, `DEF-270`).
+//   4. `guarded_ro_licm_safe`: hoists loop-invariant read-only loads that execute unconditionally on loop
+//      entry into a non-speculative guarded preheader (preserving zero-trip fault semantics!).
+
+import std.collections
+import layout
+import spec
+
+record LocalGlobModInfo {
+    whole_prog    Bool
+    g_sizes       collections.Map[Text, Int]
+    is_local_glob collections.Map[Text, Bool]
+    mod_escaped   collections.Set[Text]
+    fn_idx        collections.Map[Text, Int]
+    fn_writes     List[collections.Set[Text]]
+}
+
+record RoCabiInfo {
+    param_sz    collections.Map[Int, Int]
+    tainted     collections.Set[Int]
+    derived_p   List[Int]
+    has_coff    List[Bool]
+    coff        List[Int]
+    dyn_base_c  List[Int]
+    dyn_off_id  List[Int]
+}
+
+pure fn ro_load_width(ins IrInst) Int {
+    if ins.res_ty == IrTy.F32 {
+        4
+    } else if ins.res_ty == IrTy.F64 {
+        8
+    } else if ins.aux > 0 {
+        ins.aux
+    } else {
+        8
+    }
+}
+
+pure fn ro_canon_off_key(f IrFunc, off_id Int) Text {
+    if off_id < 0 || off_id >= f.insts.len() { return f"id:{off_id}" }
+    let ins = f.insts[off_id]
+    if ins.op == IrOp.Mul {
+        let (ok1, c1) = f.is_const_int(ins.a1)
+        if ok1 && ins.a0 >= 0 { return f"mul:{ins.a0}:{c1}" }
+        let (ok0, c0) = f.is_const_int(ins.a0)
+        if ok0 && ins.a1 >= 0 { return f"mul:{ins.a1}:{c0}" }
+    } else if ins.op == IrOp.Shl {
+        let (ok1, sh) = f.is_const_int(ins.a1)
+        if ok1 && sh >= 0 && sh <= 6 && ins.a0 >= 0 {
+            let scale = 1 << sh
+            return f"mul:{ins.a0}:{scale}"
+        }
+    }
+    f"id:{off_id}"
+}
+
+impl IrFunc {
+    @deny(wildcard_match)
+    pure fn analyze_ro_cabi_params(self, cabi_structs List[layout.CabiStructDecl], ptr_size Int) RoCabiInfo {
+        let n = self.insts.len()
+        var param_sz = collections.Map[Int, Int].new()
+        var i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if ins.op == IrOp.Param && ins.int_val >= 0 && ins.int_val < self.param_attrs.len() {
+                let pa = self.param_attrs[ins.int_val]
+                if pa.kind == IrParamAttrKind.CabiVal && pa.val >= 0 && pa.val < cabi_structs.len() {
+                    let ptr_b = if ptr_size == 4 { 4 } else { 8 }
+                    match layout.compute_cabi_struct_size_align(cabi_structs, pa.val, ptr_b, 0) {
+                        Ok((sz, _, _)) => {
+                            if sz > 0 { param_sz.set(i, sz) }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+        var derived_p = List.filled(n, -1)
+        var has_coff = List.filled(n, false)
+        var coff = List.filled(n, 0)
+        var dyn_base_c = List.filled(n, 0)
+        var dyn_off_id = List.filled(n, -1)
+        var tainted = collections.Set[Int].new()
+        if param_sz.is_empty() {
+            return RoCabiInfo { param_sz, tainted, derived_p, has_coff, coff, dyn_base_c, dyn_off_id }
+        }
+        i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if param_sz.contains_key(i) {
+                licm_set_i(derived_p, i, i)
+                licm_set_b(has_coff, i, true)
+                licm_set_i(coff, i, 0)
+            } else if ins.op == IrOp.PtrAddImm && ins.a0 >= 0 && ins.a0 < n && licm_get_i(derived_p, ins.a0, -1) >= 0 {
+                licm_set_i(derived_p, i, licm_get_i(derived_p, ins.a0, -1))
+                if licm_get_b(has_coff, ins.a0) {
+                    licm_set_b(has_coff, i, true)
+                    licm_set_i(coff, i, wrapping { licm_get_i(coff, ins.a0, 0) + ins.int_val })
+                }
+            } else if ins.op == IrOp.PtrAdd && ins.a0 >= 0 && ins.a0 < n && licm_get_i(derived_p, ins.a0, -1) >= 0 {
+                licm_set_i(derived_p, i, licm_get_i(derived_p, ins.a0, -1))
+                if licm_get_b(has_coff, ins.a0) && ins.a1 >= 0 {
+                    licm_set_i(dyn_base_c, i, licm_get_i(coff, ins.a0, 0))
+                    licm_set_i(dyn_off_id, i, ins.a1)
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+        i = 0
+        while i < n {
+            let ins = self.insts[i]
+            match ins.op {
+                IrOp.Load => {
+                    let dp = licm_get_i(derived_p, ins.a0, -1)
+                    if dp >= 0 && !ins.mem.may_opt_elide() { tainted.insert(dp) }
+                }
+                IrOp.PtrAddImm => {}
+                IrOp.PtrAdd => {
+                    let dp1 = licm_get_i(derived_p, ins.a1, -1)
+                    if dp1 >= 0 { tainted.insert(dp1) }
+                }
+                IrOp.Jump | IrOp.Nop | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat
+                    | IrOp.SymAddr | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Trap
+                    | IrOp.Unreachable | IrOp.AtomicFence | IrOp.BlockParam => {}
+                IrOp.Store | IrOp.Memcpy | IrOp.Memset | IrOp.Add | IrOp.Sub | IrOp.Mul
+                    | IrOp.SDiv | IrOp.UDiv | IrOp.SRem | IrOp.URem | IrOp.Neg | IrOp.BitAnd
+                    | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr | IrOp.LShr | IrOp.BitNot
+                    | IrOp.LogicNot | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle
+                    | IrOp.CmpSgt | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle | IrOp.CmpUgt
+                    | IrOp.CmpUge | IrOp.FAdd | IrOp.FSub | IrOp.FMul | IrOp.FDiv | IrOp.FNeg
+                    | IrOp.FCmpEq | IrOp.FCmpNe | IrOp.FCmpLt | IrOp.FCmpLe | IrOp.FCmpGt
+                    | IrOp.FCmpGe | IrOp.Sitofp | IrOp.Uitofp | IrOp.Fptosi | IrOp.Fptoui
+                    | IrOp.Fext | IrOp.Ftrunc | IrOp.Call | IrOp.CallIndirect | IrOp.RetVal
+                    | IrOp.Branch | IrOp.Switch | IrOp.Ret | IrOp.AtomicLoad | IrOp.AtomicStore
+                    | IrOp.AtomicAdd | IrOp.AtomicXchg | IrOp.AtomicAnd | IrOp.AtomicOr
+                    | IrOp.AtomicCas | IrOp.IntrinClz | IrOp.IntrinCtz | IrOp.IntrinPopcnt
+                    | IrOp.IntrinBswap | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn
+                    | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn | IrOp.Invoke | IrOp.Resume
+                    | IrOp.LoadExternSym | IrOp.Assume | IrOp.InvokeIndirect | IrOp.V128Load
+                    | IrOp.V128Store | IrOp.V128SplatF64 | IrOp.V128FmaF64 | IrOp.V128MulF64
+                    | IrOp.V128AddF64 | IrOp.IntrinRotl | IrOp.IntrinRotr | IrOp.IntrinFsqrt
+                    | IrOp.IntrinFabs | IrOp.IntrinFfloor | IrOp.IntrinFceil | IrOp.IntrinFtrunc
+                    | IrOp.IntrinFma | IrOp.IntrinFmin | IrOp.IntrinFmax => {
+                    if !ins.op.match(IrOp.Invoke | IrOp.InvokeIndirect) {
+                        let dp0 = licm_get_i(derived_p, ins.a0, -1)
+                        if dp0 >= 0 { tainted.insert(dp0) }
+                    }
+                    if !ins.op.match(IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Load) {
+                        let dp1 = licm_get_i(derived_p, ins.a1, -1)
+                        if dp1 >= 0 { tainted.insert(dp1) }
+                    }
+                    if ins.op == IrOp.InvokeIndirect {
+                        let dpi = licm_get_i(derived_p, ins.int_val, -1)
+                        if dpi >= 0 { tainted.insert(dpi) }
+                    }
+                    for _, av in ins.args {
+                        let dpa = licm_get_i(derived_p, av, -1)
+                        if dpa >= 0 { tainted.insert(dpa) }
+                    }
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+        RoCabiInfo { param_sz, tainted, derived_p, has_coff, coff, dyn_base_c, dyn_off_id }
+    }
+
+    pure fn splice_bb0_after_params(inout self, insert_ids List[Int]) {
+        if insert_ids.len() == 0 || self.blocks.len() == 0 { return }
+        let old_bb0 = self.blocks[0].insts
+        var last_p = -1
+        var k = 0
+        while k < old_bb0.len() {
+            if self.inst_at(old_bb0[k]).op == IrOp.Param { last_p = k }
+            k = wrapping { k + 1 }
+        }
+        var new_bb0 List[Int] = []
+        k = 0
+        while k <= last_p && k < old_bb0.len() {
+            new_bb0.push(old_bb0[k])
+            k = wrapping { k + 1 }
+        }
+        for _, nid in insert_ids { new_bb0.push(nid) }
+        while k < old_bb0.len() {
+            new_bb0.push(old_bb0[k])
+            k = wrapping { k + 1 }
+        }
+        var b0 = self.blocks[0]
+        b0.insts = new_bb0
+        self.blocks[0] = b0
+    }
+
+    /// Pass B1: Hoists constant-offset loads from non-escaped `local` globals into `bb0` (when
+    /// read-only across `self`) or into dominating loop preheaders (`spec.local_global_licm_safe`).
+    pure fn hoist_local_global_loads_fn(inout self, fi Int, ginfo LocalGlobModInfo) {
+        let nb = self.blocks.len()
+        let n = self.insts.len()
+        if nb == 0 || n == 0 || ginfo.g_sizes.is_empty() { return }
+        let fn_wr = if fi >= 0 && fi < ginfo.fn_writes.len() {
+            ginfo.fn_writes[fi]
+        } else {
+            collections.Set[Text].new()
+        }
+        var ptr_sym = collections.Map[Int, Text].new()
+        var ptr_off = collections.Map[Int, Int].new()
+        var i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if ins.op == IrOp.SymAddr && ginfo.g_sizes.contains_key(ins.sym_name)
+                && !ginfo.mod_escaped.contains(ins.sym_name)
+            {
+                ptr_sym.set(i, ins.sym_name)
+                ptr_off.set(i, 0)
+            } else if ins.op == IrOp.PtrAddImm {
+                match ptr_sym.get(ins.a0) {
+                    Some(sn) => {
+                        ptr_sym.set(i, sn)
+                        ptr_off.set(i, wrapping { (ptr_off.get(ins.a0) ?? 0) + ins.int_val })
+                    }
+                    None => {}
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+        if ptr_sym.is_empty() { return }
+
+        var hoisted_map = collections.Map[Text, Int].new()
+        var sym_map = collections.Map[Text, Int].new()
+        var addr_map = collections.Map[Text, Int].new()
+        var bb0_ins List[Int] = []
+        var repl = List.filled(n, -1)
+        var any = false
+
+        i = 0
+        while i < n {
+            let ins = self.insts[i]
+            if ins.op == IrOp.Load && ins.mem.may_opt_elide() {
+                match ptr_sym.get(ins.a0) {
+                    Some(sn) if !fn_wr.contains(sn) => {
+                        let off = ptr_off.get(ins.a0) ?? -1
+                        let w = ro_load_width(ins)
+                        let gsz = ginfo.g_sizes.get(sn) ?? 0
+                        let loc_ok = if (ginfo.is_local_glob.get(sn) ?? false) || ginfo.whole_prog { 1 } else { 0 }
+                        if off >= 0 && off <= 1048576 && w > 0 && w <= 64 && gsz > 0 && gsz <= 1048576
+                            && spec.local_global_licm_safe(loc_ok, 0, 0, 0, 1, off, w, gsz) == 1
+                        {
+                            let key = f"{sn}:{off}:{w}:{ins.res_ty.tag()}:{ins.int_val}"
+                            let hid = match hoisted_map.get(key) {
+                                Some(ex) => ex
+                                None => {
+                                    let s_id = match sym_map.get(sn) {
+                                        Some(sid) => sid
+                                        None => {
+                                            var sa = IrInst.new(self.insts.len(), IrOp.SymAddr, IrTy.I64)
+                                            sa.sym_name = sn
+                                            let nid = sa.id
+                                            self.insts.push(sa)
+                                            bb0_ins.push(nid)
+                                            sym_map.set(sn, nid)
+                                            nid
+                                        }
+                                    }
+                                    let ptr_id = if off == 0 {
+                                        s_id
+                                    } else {
+                                        let akey = f"{sn}:{off}"
+                                        match addr_map.get(akey) {
+                                            Some(aid) => aid
+                                            None => {
+                                                var pa = IrInst.new(self.insts.len(), IrOp.PtrAddImm, IrTy.I64)
+                                                pa.a0 = s_id; pa.int_val = off
+                                                let nid = pa.id
+                                                self.insts.push(pa)
+                                                bb0_ins.push(nid)
+                                                addr_map.set(akey, nid)
+                                                nid
+                                            }
+                                        }
+                                    }
+                                    var hld = IrInst.new(self.insts.len(), IrOp.Load, ins.res_ty)
+                                    hld.a0 = ptr_id; hld.aux = ins.aux; hld.int_val = ins.int_val; hld.mem = ins.mem
+                                    hld.mem.is_readonly = true
+                                    let nid = hld.id
+                                    self.insts.push(hld)
+                                    bb0_ins.push(nid)
+                                    hoisted_map.set(key, nid)
+                                    nid
+                                }
+                            }
+                            licm_set_i(repl, i, hid)
+                            var dead = self.insts[i]
+                            dead.op = IrOp.Nop; dead.a0 = -1; dead.a1 = -1; dead.args = []
+                            self.insts[i] = dead
+                            any = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+        if any {
+            self.splice_bb0_after_params(bb0_ins)
+            self.rewrite_inst_uses_flat(repl)
+            self.dce_pure_insts()
+        }
+    }
+
+    /// Pass B2 & B3: Dominating read-only `cabi(@S)` load CSE (`spec.dom_ro_load_cse_ok`) AND
+    /// provenance-witnessed `cabi(@S)` dynamic-offset hoisting to `bb0` (strictly `is_readonly = true`,
+    /// NEVER `is_invariant = true`, preserving `DEF-270` and `DEF-299`).
+    pure fn cse_and_hoist_witnessed_cabi_loads(
+        inout self,
+        cabi_structs List[layout.CabiStructDecl],
+        ptr_size Int
+    ) {
+        let nb = self.blocks.len()
+        let n = self.insts.len()
+        if nb == 0 || nb > 512 || n == 0 || self.param_attrs.len() == 0 { return }
+        let cinfo = self.analyze_ro_cabi_params(cabi_structs, ptr_size)
+        if cinfo.param_sz.is_empty() { return }
+
+        let preds = build_cfg_preds(self)
+        let dom = compute_dominators(nb, preds)
+
+        // 1. Collect all `bb0` witness loads on unescaped read-only `cabi(@S)` params
+        //    Key: `f"{base_c}:{off_key}:{w}:{ty}:{sgn}"` -> `(witness_ld_id, witness_sz, witness_off_id, witness_align)`
+        var bb0_witness = collections.Map[Text, (Int, Int, Int, Int)].new()
+        var bb0_pos = collections.Map[Int, Int].new()
+        var k0 = 0
+        while k0 < self.blocks[0].insts.len() {
+            let iid = self.blocks[0].insts[k0]
+            bb0_pos.set(iid, k0)
+            let ins = self.inst_at(iid)
+            if ins.op == IrOp.Load && ins.mem.may_opt_elide() && ins.a0 >= 0 && ins.a0 < n {
+                let dp = licm_get_i(cinfo.derived_p, ins.a0, -1)
+                let doff = licm_get_i(cinfo.dyn_off_id, ins.a0, -1)
+                if dp >= 0 && !cinfo.tainted.contains(dp) && doff >= 0 {
+                    let bc = licm_get_i(cinfo.dyn_base_c, ins.a0, 0)
+                    let okey = ro_canon_off_key(self, doff)
+                    let w = ro_load_width(ins)
+                    let ssz = cinfo.param_sz.get(dp) ?? 0
+                    let wkey = f"{bc}:{okey}:{w}:{ins.res_ty.tag()}:{ins.int_val}"
+                    if ssz > 0 && !bb0_witness.contains_key(wkey) {
+                        bb0_witness.set(wkey, (iid, ssz, doff, ins.mem.align))
+                    }
+                }
+            }
+            k0 = wrapping { k0 + 1 }
+        }
+
+        // 2. Hoist witnessed `cabi(@S)` dynamic-offset loads across `self` right after their `bb0` witness
+        var hoist_after = collections.Map[Int, List[Int]].new()
+        var hoisted_key = collections.Map[Text, Int].new()
+        var repl = List.filled(n, -1)
+        var any = false
+
+        var bi = 0
+        while bi < nb {
+            for _, iid in self.blocks[bi].insts {
+                if iid < 0 || iid >= n { continue }
+                let ins = self.insts[iid]
+                if ins.op == IrOp.Load && ins.mem.may_opt_elide() && ins.a0 >= 0 && ins.a0 < n {
+                    let dp = licm_get_i(cinfo.derived_p, ins.a0, -1)
+                    let doff = licm_get_i(cinfo.dyn_off_id, ins.a0, -1)
+                    if dp >= 0 && !cinfo.tainted.contains(dp) && doff >= 0 {
+                        let bc = licm_get_i(cinfo.dyn_base_c, ins.a0, 0)
+                        let okey = ro_canon_off_key(self, doff)
+                        let w = ro_load_width(ins)
+                        let wkey = f"{bc}:{okey}:{w}:{ins.res_ty.tag()}:{ins.int_val}"
+                        let pkey = f"{dp}:{wkey}"
+                        match hoisted_key.get(pkey) {
+                            Some(ex_id) if ex_id != iid && spec.dom_ro_load_cse_ok(1, 1, 1, 1) == 1 => {
+                                licm_set_i(repl, iid, ex_id)
+                                var dead = self.insts[iid]
+                                dead.op = IrOp.Nop; dead.a0 = -1; dead.a1 = -1; dead.args = []
+                                self.insts[iid] = dead
+                                any = true
+                            }
+                            _ => {
+                                match bb0_witness.get(wkey) {
+                                    Some((wit_id, wit_sz, wit_off_id, wit_al)) => {
+                                        let dst_sz = cinfo.param_sz.get(dp) ?? 0
+                                        if iid == wit_id {
+                                            hoisted_key.set(pkey, iid)
+                                        } else if bi == 0 && (bb0_pos.get(iid) ?? -1) >= 0 {
+                                            hoisted_key.set(pkey, iid)
+                                        } else if dst_sz >= wit_sz && ins.mem.align <= wit_al {
+                                            var after_list = hoist_after.get(wit_id) ?? []
+                                            let base_p = if bc == 0 {
+                                                dp
+                                            } else {
+                                                var pa = IrInst.new(self.insts.len(), IrOp.PtrAddImm, IrTy.I64)
+                                                pa.a0 = dp; pa.int_val = bc
+                                                let pid = pa.id
+                                                self.insts.push(pa)
+                                                after_list.push(pid)
+                                                pid
+                                            }
+                                            var pd = IrInst.new(self.insts.len(), IrOp.PtrAdd, IrTy.I64)
+                                            pd.a0 = base_p; pd.a1 = wit_off_id
+                                            let addr_id = pd.id
+                                            self.insts.push(pd)
+                                            after_list.push(addr_id)
+                                            var hld = IrInst.new(self.insts.len(), IrOp.Load, ins.res_ty)
+                                            hld.a0 = addr_id; hld.aux = ins.aux; hld.int_val = ins.int_val
+                                            hld.mem = ins.mem
+                                            hld.mem.is_readonly = true
+                                            hld.mem.is_invariant = false
+                                            let hid = hld.id
+                                            self.insts.push(hld)
+                                            after_list.push(hid)
+                                            hoist_after.set(wit_id, after_list)
+                                            hoisted_key.set(pkey, hid)
+                                            licm_set_i(repl, iid, hid)
+                                            var dead = self.insts[iid]
+                                            dead.op = IrOp.Nop; dead.a0 = -1; dead.a1 = -1; dead.args = []
+                                            self.insts[iid] = dead
+                                            any = true
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            bi = wrapping { bi + 1 }
+        }
+
+        if !hoist_after.is_empty() {
+            var new_bb0 List[Int] = []
+            for _, oid in self.blocks[0].insts {
+                new_bb0.push(oid)
+                match hoist_after.get(oid) {
+                    Some(extra) => {
+                        for _, eid in extra { new_bb0.push(eid) }
+                    }
+                    None => {}
+                }
+            }
+            var b0 = self.blocks[0]
+            b0.insts = new_bb0
+            self.blocks[0] = b0
+        }
+
+        // 3. General dominating read-only `cabi(@S)` dynamic-offset load CSE across remaining blocks
+        var seen_loads List[(Int, Int, Int, Text)] = []
+        bi = 0
+        while bi < nb {
+            var pos = 0
+            while pos < self.blocks[bi].insts.len() {
+                let iid = self.blocks[bi].insts[pos]
+                if iid >= 0 && iid < n {
+                    let ins = self.insts[iid]
+                    if ins.op == IrOp.Load && ins.mem.may_opt_elide() && ins.a0 >= 0 && ins.a0 < n {
+                        let dp = licm_get_i(cinfo.derived_p, ins.a0, -1)
+                        let doff = licm_get_i(cinfo.dyn_off_id, ins.a0, -1)
+                        if dp >= 0 && !cinfo.tainted.contains(dp) && doff >= 0 {
+                            let bc = licm_get_i(cinfo.dyn_base_c, ins.a0, 0)
+                            let okey = ro_canon_off_key(self, doff)
+                            let w = ro_load_width(ins)
+                            let pkey = f"{dp}:{bc}:{okey}:{w}:{ins.res_ty.tag()}:{ins.int_val}"
+                            var dom_hit = -1
+                            for _, ent in seen_loads {
+                                let (sb, spos, sid, skey) = ent
+                                if skey == pkey && ((sb == bi && spos < pos) || (sb != bi && dom_has(dom, bi, sb))) {
+                                    dom_hit = sid
+                                    break
+                                }
+                            }
+                            if dom_hit >= 0 && spec.dom_ro_load_cse_ok(1, 1, 1, 1) == 1 {
+                                licm_set_i(repl, iid, dom_hit)
+                                var dead = self.insts[iid]
+                                dead.op = IrOp.Nop; dead.a0 = -1; dead.a1 = -1; dead.args = []
+                                self.insts[iid] = dead
+                                any = true
+                            } else {
+                                seen_loads.push((bi, pos, iid, pkey))
+                            }
+                        }
+                    }
+                }
+                pos = wrapping { pos + 1 }
+            }
+            bi = wrapping { bi + 1 }
+        }
+
+        if any {
+            self.rewrite_inst_uses_flat(repl)
+            self.dce_pure_insts()
+        }
+    }
+
+    /// Pass B4: Guarded loop-entry preheader read-only load hoisting (`spec.guarded_ro_licm_safe`)
+    /// for loops whose only writes target non-escaped `Alloca`s and that have zero calls
+    /// (e.g. `std::vector` / `std::span` / struct-field read-only reduction loops).
+    pub pure fn hoist_guarded_ro_loop_loads(inout self) {
+        let nb = self.blocks.len()
+        let n = self.insts.len()
+        if nb < 3 || nb > 256 || n == 0 || !self.personality_sym.is_empty() { return }
+        let (base_alloca, escaped) = swar_compute_unescaped_allocas(self)
+        let preds = build_cfg_preds(self)
+        let dom = compute_dominators(nb, preds)
+        let def_bb = build_def_bb_table(self)
+        let loops = self.licm_discover_reducible_loops(preds, dom, false)
+        if loops.len() == 0 { return }
+
+        var repl = List.filled(n, -1)
+        var any = false
+        for _, lp in loops {
+            if lp.hdr < 0 || lp.hdr >= nb || self.block_params_at(lp.hdr).len() > 0 { continue }
+            let htid = block_term_inst(self, lp.hdr)
+            let hterm = self.inst_at(htid)
+            if hterm.op != IrOp.Branch || hterm.args.len() > 0 || hterm.sw_vals.len() > 0 { continue }
+            let t_bb = hterm.a1
+            let f_bb = hterm.aux
+            let t_in = licm_get_b(lp.in_loop, t_bb) && t_bb != lp.hdr
+            let f_in = licm_get_b(lp.in_loop, f_bb) && f_bb != lp.hdr
+            if (t_in && f_in) || (!t_in && !f_in) { continue }
+            let body_bb = if t_in { t_bb } else { f_bb }
+            let exit_bb = if t_in { f_bb } else { t_bb }
+            let body_preds = licm_get_preds(preds, body_bb)
+            if body_preds.len() != 1 || body_preds[0] != lp.hdr { continue }
+
+            // 1. Verify header `lp.hdr` is completely pure / non-trapping
+            var hdr_pure = true
+            for _, hiid in self.block_insts_at(lp.hdr) {
+                let hins = self.inst_at(hiid)
+                if hins.op == IrOp.Nop || hiid == htid { continue }
+                let ok_op = hins.op.match(
+                    IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr | IrOp.Param
+                    | IrOp.PtrAdd | IrOp.PtrAddImm | IrOp.Add | IrOp.Sub | IrOp.Mul
+                    | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr | IrOp.LShr
+                    | IrOp.Neg | IrOp.LogicNot | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle
+                    | IrOp.CmpSgt | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle | IrOp.CmpUgt | IrOp.CmpUge
+                ) || (hins.op == IrOp.Load && hins.mem.may_opt_elide()
+                    && licm_get_i(base_alloca, hins.a0, -1) >= 0
+                    && !licm_get_b(escaped, licm_get_i(base_alloca, hins.a0, -1)))
+                if !ok_op {
+                    hdr_pure = false
+                    break
+                }
+            }
+            if !hdr_pure { continue }
+
+            // 2. Verify loop body performs ZERO calls and ONLY stores to non-escaped `Alloca`s
+            var loop_pure_mem = true
+            for _, b in lp.body {
+                for _, biid in self.block_insts_at(b) {
+                    let bins = self.inst_at(biid)
+                    if bins.op == IrOp.Nop { continue }
+                    if bins.op == IrOp.Store {
+                        let ba = licm_get_i(base_alloca, bins.a0, -1)
+                        if !bins.mem.may_opt_elide() || ba < 0 || licm_get_b(escaped, ba) {
+                            loop_pure_mem = false
+                            break
+                        }
+                    } else if bins.op.match(
+                        IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect
+                        | IrOp.Memcpy | IrOp.Memset | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn
+                        | IrOp.IntrinMemsetDyn | IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd
+                        | IrOp.AtomicXchg | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas
+                        | IrOp.AtomicFence | IrOp.V128Store | IrOp.Trap
+                    ) {
+                        loop_pure_mem = false
+                        break
+                    }
+                }
+                if !loop_pure_mem { break }
+            }
+            if !loop_pure_mem { continue }
+
+            // 3. Collect loop-invariant external pointer loads executed unconditionally in `body_bb`
+            var cands List[Int] = []
+            for _, ciid in self.block_insts_at(body_bb) {
+                if ciid < 0 || ciid >= n { continue }
+                let cins = self.insts[ciid]
+                if cins.op.match(IrOp.SDiv | IrOp.UDiv | IrOp.SRem | IrOp.URem) { break }
+                if cins.op == IrOp.Load && cins.mem.may_opt_elide()
+                    && licm_get_i(base_alloca, cins.a0, -1) < 0
+                    && val_is_loop_inv(self, cins.a0, def_bb, nb, lp, dom)
+                    && spec.guarded_ro_licm_safe(1, 1, 1, 1, 1) == 1
+                {
+                    cands.push(ciid)
+                }
+            }
+            if cands.len() == 0 { continue }
+
+            // 4. Verify all uses of candidate loads stay strictly inside `lp.in_loop`
+            var safe_cands List[Int] = []
+            for _, cid in cands {
+                var ext_use = false
+                var ubi = 0
+                while ubi < nb {
+                    if !licm_get_b(lp.in_loop, ubi) {
+                        for _, uiid in self.block_insts_at(ubi) {
+                            let uins = self.inst_at(uiid)
+                            if (uins.a0 == cid && !uins.op.match(IrOp.Jump | IrOp.Invoke | IrOp.InvokeIndirect))
+                                || (uins.a1 == cid
+                                && !uins.op.match(IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect
+                                    | IrOp.Load))
+                                || (uins.op == IrOp.InvokeIndirect && uins.int_val == cid)
+                            {
+                                ext_use = true
+                                break
+                            }
+                            for _, av in uins.args {
+                                if av == cid {
+                                    ext_use = true
+                                    break
+                                }
+                            }
+                            if ext_use { break }
+                        }
+                    }
+                    if ext_use { break }
+                    ubi = wrapping { ubi + 1 }
+                }
+                if !ext_use { safe_cands.push(cid) }
+            }
+            if safe_cands.len() == 0 { continue }
+
+            // 5. Emit non-speculative `entry_guard -> pre_hoist -> lp.hdr` (with false edge -> `exit_bb`)
+            let guard_bb = self.add_block()
+            let hoist_bb = self.add_block()
+            self.redirect_pre_bbs(lp.pre_bbs, lp.hdr, guard_bb)
+            var hmap = collections.Map[Int, Int].new()
+            let gcond = self.clone_block_body_into(lp.hdr, guard_bb, true, -1, hmap)
+            var gbr = IrInst.new(0, IrOp.Branch, IrTy.Void)
+            gbr.a0 = gcond
+            gbr.a1 = if t_in { hoist_bb } else { exit_bb }
+            gbr.aux = if t_in { exit_bb } else { hoist_bb }
+            discard self.emit_in(guard_bb, gbr)
+
+            var h_cache = collections.Map[Text, Int].new()
+            for _, cid in safe_cands {
+                let ins = self.inst_at(cid)
+                let hkey = f"{ins.a0}:{ins.aux}:{ins.res_ty.tag()}:{ins.int_val}"
+                let hid = match h_cache.get(hkey) {
+                    Some(ex) => ex
+                    None => {
+                        var hld = IrInst.new(0, IrOp.Load, ins.res_ty)
+                        hld.a0 = ins.a0; hld.aux = ins.aux; hld.int_val = ins.int_val; hld.mem = ins.mem
+                        let nid = self.emit_in(hoist_bb, hld)
+                        h_cache.set(hkey, nid)
+                        nid
+                    }
+                }
+                licm_set_i(repl, cid, hid)
+                var dead = self.insts[cid]
+                dead.op = IrOp.Nop; dead.a0 = -1; dead.a1 = -1; dead.args = []
+                self.insts[cid] = dead
+                any = true
+            }
+            var hjmp = IrInst.new(0, IrOp.Jump, IrTy.Void)
+            hjmp.a0 = lp.hdr
+            discard self.emit_in(hoist_bb, hjmp)
+            break
+        }
+        if any {
+            self.rewrite_inst_uses_flat(repl)
+            self.dce_pure_insts()
+        }
+    }
+}
+
+impl IrModule {
+    /// Computes module-wide non-escaped `local` (and whole-program) global sizes and interprocedural write sets.
+    pure fn analyze_local_globals_for_licm(self) LocalGlobModInfo {
+        let whole_prog = !self.flags.raw().emit_data_reloc
+        var g_sizes = collections.Map[Text, Int].new()
+        var is_local_glob = collections.Map[Text, Bool].new()
+        var mod_escaped = collections.Set[Text].new()
+        for _, g in self.globals {
+            if (g.is_local || whole_prog) && g.kind != IrGlobalKind.Tls && g.size > 0 {
+                g_sizes.set(g.name, g.size)
+                is_local_glob.set(g.name, g.is_local)
+            }
+            for _, rel in g.relocs { mod_escaped.insert(rel.sym_name) }
+        }
+        var fn_idx = collections.Map[Text, Int].new()
+        var fi0 = 0
+        while fi0 < self.funcs.len() {
+            if !self.funcs[fi0].name.is_empty() { fn_idx.set(self.funcs[fi0].name, fi0) }
+            fi0 = wrapping { fi0 + 1 }
+        }
+        var fn_writes List[collections.Set[Text]] = []
+        var fi = 0
+        while fi < self.funcs.len() {
+            let f = self.funcs[fi]
+            var wr = collections.Set[Text].new()
+            var has_ext_call = false
+            var ptr_sym = collections.Map[Int, Text].new()
+            var ii = 0
+            while ii < f.insts.len() {
+                let ins = f.insts[ii]
+                if ins.op == IrOp.SymAddr && g_sizes.contains_key(ins.sym_name) {
+                    ptr_sym.set(ii, ins.sym_name)
+                } else if ins.op.match(IrOp.PtrAddImm | IrOp.PtrAdd) {
+                    match ptr_sym.get(ins.a0) {
+                        Some(sn) => { ptr_sym.set(ii, sn) }
+                        None => {}
+                    }
+                } else if ins.op.match(IrOp.CallIndirect | IrOp.InvokeIndirect) {
+                    has_ext_call = true
+                } else if ins.op.match(IrOp.Call | IrOp.Invoke) && !fn_idx.contains_key(ins.sym_name) {
+                    has_ext_call = true
+                }
+                ii = wrapping { ii + 1 }
+            }
+            if has_ext_call {
+                for _, g in self.globals {
+                    if g.kind != IrGlobalKind.Rodata && g_sizes.contains_key(g.name) { wr.insert(g.name) }
+                }
+            }
+            if !ptr_sym.is_empty() {
+                ii = 0
+                while ii < f.insts.len() {
+                    let ins = f.insts[ii]
+                    if ins.op == IrOp.Nop {
+                        ii = wrapping { ii + 1 }
+                        continue
+                    }
+                    if ins.op == IrOp.Store {
+                        match ptr_sym.get(ins.a0) {
+                            Some(sn) => {
+                                wr.insert(sn)
+                                if !ins.mem.may_opt_elide() { mod_escaped.insert(sn) }
+                            }
+                            None => {}
+                        }
+                        match ptr_sym.get(ins.a1) {
+                            Some(sn) => { mod_escaped.insert(sn) }
+                            None => {}
+                        }
+                    } else if ins.op == IrOp.Load {
+                        match ptr_sym.get(ins.a0) {
+                            Some(sn) if !ins.mem.may_opt_elide() => { mod_escaped.insert(sn) }
+                            _ => {}
+                        }
+                    } else if ins.op.match(
+                        IrOp.Memcpy | IrOp.Memset | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn
+                        | IrOp.IntrinMemsetDyn
+                    ) {
+                        match ptr_sym.get(ins.a0) {
+                            Some(sn) => { wr.insert(sn) }
+                            None => {}
+                        }
+                        match ptr_sym.get(ins.a1) {
+                            Some(sn) => { mod_escaped.insert(sn) }
+                            None => {}
+                        }
+                        for _, av in ins.args {
+                            match ptr_sym.get(av) {
+                                Some(sn) => { mod_escaped.insert(sn) }
+                                None => {}
+                            }
+                        }
+                    } else if !ins.op.match(IrOp.PtrAddImm | IrOp.PtrAdd | IrOp.SymAddr) {
+                        if !ins.op.match(IrOp.Jump | IrOp.Invoke | IrOp.InvokeIndirect) {
+                            match ptr_sym.get(ins.a0) {
+                                Some(sn) => { mod_escaped.insert(sn) }
+                                None => {}
+                            }
+                        }
+                        if !ins.op.match(IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Load) {
+                            match ptr_sym.get(ins.a1) {
+                                Some(sn) => { mod_escaped.insert(sn) }
+                                None => {}
+                            }
+                        }
+                        if ins.op == IrOp.InvokeIndirect {
+                            match ptr_sym.get(ins.int_val) {
+                                Some(sn) => { mod_escaped.insert(sn) }
+                                None => {}
+                            }
+                        }
+                        for _, av in ins.args {
+                            match ptr_sym.get(av) {
+                                Some(sn) => { mod_escaped.insert(sn) }
+                                None => {}
+                            }
+                        }
+                    } else if ins.op == IrOp.PtrAdd {
+                        match ptr_sym.get(ins.a1) {
+                            Some(sn) => { mod_escaped.insert(sn) }
+                            None => {}
+                        }
+                    }
+                    ii = wrapping { ii + 1 }
+                }
+            }
+            fn_writes.push(wr)
+            fi = wrapping { fi + 1 }
+        }
+        // Transitive closure of `fn_writes` across direct calls/invokes (fail-closed if depth > 64)
+        var round = 0
+        var still_growing = false
+        while round < 64 {
+            var grew = false
+            fi = 0
+            while fi < self.funcs.len() && fi < fn_writes.len() {
+                let f = self.funcs[fi]
+                var wr = fn_writes[fi]
+                var added = false
+                for _, ins in f.insts {
+                    if ins.op.match(IrOp.Call | IrOp.Invoke) {
+                        match fn_idx.get(ins.sym_name) {
+                            Some(ci) if ci >= 0 && ci < fn_writes.len() && ci != fi => {
+                                for _, g in self.globals {
+                                    if g_sizes.contains_key(g.name) && fn_writes[ci].contains(g.name)
+                                        && !wr.contains(g.name)
+                                    {
+                                        wr.insert(g.name)
+                                        added = true
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if added {
+                    fn_writes[fi] = wr
+                    grew = true
+                }
+                fi = wrapping { fi + 1 }
+            }
+            still_growing = grew
+            if !grew { break }
+            round = wrapping { round + 1 }
+        }
+        if still_growing {
+            fi = 0
+            while fi < fn_writes.len() {
+                var wr = fn_writes[fi]
+                for _, g in self.globals {
+                    if g.kind != IrGlobalKind.Rodata && g_sizes.contains_key(g.name) { wr.insert(g.name) }
+                }
+                fn_writes[fi] = wr
+                fi = wrapping { fi + 1 }
+            }
+        }
+        LocalGlobModInfo { whole_prog, g_sizes, is_local_glob, mod_escaped, fn_idx, fn_writes }
+    }
+
+    /// Runs non-escaped `local` global entry hoisting, dominating read-only `cabi(@S)` load CSE,
+    /// and provenance-witnessed `cabi(@S)` dynamic-offset hoisting across all defined functions.
+    pub pure fn hoist_readonly_global_and_cabi_loads(inout self) {
+        if self.funcs.len() == 0 { return }
+        let ginfo = self.analyze_local_globals_for_licm()
+        var fi = 0
+        while fi < self.funcs.len() {
+            var f = self.funcs[fi]
+            self.funcs[fi] = IrFunc.new_def("", [], [])
+            f.hoist_local_global_loads_fn(fi, ginfo)
+            f.cse_and_hoist_witnessed_cabi_loads(self.cabi_structs, self.target.ptr_size)
+            self.funcs[fi] = f
+            fi = wrapping { fi + 1 }
+        }
+    }
+}

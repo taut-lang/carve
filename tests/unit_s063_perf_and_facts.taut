@@ -1,0 +1,384 @@
+// tests/unit_s063_perf_and_facts.taut — FTDD Positive & Negative-Control Tests for S063, IR Perf & OPT-10 FACTs
+//
+// Covers (`live=0`):
+//   1. `OPT-10` `.kbc` v2 `DisjointRegion` on `restrict` (`param_noalias`), `CabiVal`, and distinct `Alloca`s
+//      + strict ISO C99 §6.7.3.1p4 negative controls (read-only `restrict`, plain pointers, escaping allocas).
+//   2. `OPT-10` `.rodata` immutable integer table `MemIntRange` emission + mutable global negative control.
+//   3. `OPT-10` derived `IntRange`, safe `Neg` NSW (`-fwrapv` negative control), & `NonNull` provenance.
+//   4. Narrow-width (1/2/4-byte) local store forwarding & 32/64-bit `IntrinRotr` idiom folding + negative controls.
+//   5. `DEF-270` read-only `cabi(@S)` hoisting across `PtrAdd`, non-escaped `local` global LICM, `CallIndirect`
+//      negative control, and C++23 `constexpr` `.rodata` folding.
+//   6. All 15 new `spec/carve_a11_spec.taut` formal decision kernels (TBAA, `DEF-271`, `DEF-267`, `DEF-298`/`DEF-299`).
+
+import spec
+import layout
+import options
+import preproc
+import front
+import sema
+import ir
+import backend.kova
+
+fn parse_s063_opts(prog Text, args List[Text]) options.LangOptions {
+    match options.parse_cli_args(prog, args) {
+        Ok(o) => o
+        Err(msg) => {
+            assert false, msg
+            options.LangOptions.for_std(options.LangStd.C17, layout.TargetSpec.host())
+        }
+    }
+}
+
+fn compile_s063_ir(name Text, src Text, opts options.LangOptions) ir.IrModule {
+    let pp = preproc.preprocess_source(name, src, opts)
+    assert !pp.diags.has_errors()
+    var dg = pp.diags
+    let toks = front.lex_c_tokens(pp.output, name, opts, dg)
+    assert !dg.has_errors()
+    let (ast_u, pd) = front.parse_translation_unit(name, toks, opts, dg)
+    assert !pd.has_errors()
+    let chk = sema.check_unit(ast_u, opts, pd)
+    assert !chk.diags.has_errors()
+    var m = ir.lower_unit(chk, true)
+    assert m.lower_errors.len() == 0
+    assert m.verify().is_ok()
+    m.optimize(false)
+    if opts.opt_level != options.OptLevel.O0 {
+        m.inline_tiny_leaf_funcs(false)
+        m.prune_dead_after_inline(false)
+        m.run_alias_and_assume_passes()
+        m.optimize_loops()
+    }
+    m.reclamp_folded_mem_aligns()
+    assert m.verify().is_ok()
+    m
+}
+
+fn empty_v2_report() kova.KbcV2ModuleReport {
+    kova.KbcV2ModuleReport {
+        mod_name = "",
+        version = 0,
+        flags = 0,
+        func_count = 0,
+        total_facts = 0,
+        int_range_cnt = 0,
+        nsw_cnt = 0,
+        finite_cnt = 0,
+        nonzero_cnt = 0,
+        inbounds_cnt = 0,
+        disjoint_cnt = 0,
+        per_func_facts = [],
+    }
+}
+
+fn verify_v2_facts(m ir.IrModule) kova.KbcV2ModuleReport {
+    let raw = match kova.try_emit_kbc_v2_module(m) {
+        Ok(b) => b
+        Err(msg) => {
+            assert false, msg
+            Bytes.new(0)
+        }
+    }
+    match kova.parse_and_verify_kbc_v2_module(raw) {
+        Ok(r) => r
+        Err(msg) => {
+            assert false, msg
+            empty_v2_report()
+        }
+    }
+}
+
+fn find_fn_idx(m ir.IrModule, name Text) Int {
+    var i = 0
+    while i < m.funcs.len() {
+        if m.funcs[i].name == name { return i }
+        i += 1
+    }
+    -1
+}
+
+@test
+fn test_s063_opt10_disjoint_region_restrict_and_allocas() {
+    let opts = parse_s063_opts("carve", ["-std=c17", "-O2", "--target", "darwin-arm64", "restrict.c"])
+    let src = "void saxpy_r(double * restrict dst, const double * restrict src) {\n  dst[0] = dst[0] + src[0];\n}\ndouble dot_ro_r(const double * restrict a, const double * restrict b) {\n  return a[0] * b[0];\n}\nvoid saxpy_plain(double *dst, const double *src) {\n  dst[0] = dst[0] + src[0];\n}\nint two_allocas(int k) {\n  int a[4] = {1, 2, 3, 4};\n  int b[4] = {5, 6, 7, 8};\n  return a[k & 3] + b[k & 3];\n}\n"
+    let m = compile_s063_ir("restrict.c", src, opts)
+    let rep = verify_v2_facts(m)
+    assert rep.version == 2 && (rep.flags & kova.KBC_V2_FLAG_HAS_FACTS) != 0
+
+    let i_saxpy_r = find_fn_idx(m, "saxpy_r")
+    let i_dot_ro = find_fn_idx(m, "dot_ro_r")
+    let i_plain = find_fn_idx(m, "saxpy_plain")
+    let i_alloc = find_fn_idx(m, "two_allocas")
+    assert i_saxpy_r >= 0 && i_dot_ro >= 0 && i_plain >= 0 && i_alloc >= 0
+
+    // Positive: `restrict` write+read emits `DisjointRegion`
+    var saxpy_r_disj = 0
+    for _, cf in rep.per_func_facts[i_saxpy_r] {
+        if cf.kind == kova.KirFactKind.DisjointRegion { saxpy_r_disj += 1 }
+    }
+    assert saxpy_r_disj >= 1
+
+    // Negative control (ISO C99 §6.7.3.1p4): read-only `restrict` params MAY alias -> 0 DisjointRegion!
+    var dot_ro_disj = 0
+    for _, cf in rep.per_func_facts[i_dot_ro] {
+        if cf.kind == kova.KirFactKind.DisjointRegion { dot_ro_disj += 1 }
+    }
+    assert dot_ro_disj == 0
+
+    // Negative control: plain non-`restrict` pointer params MAY alias -> 0 DisjointRegion!
+    var plain_disj = 0
+    for _, cf in rep.per_func_facts[i_plain] {
+        if cf.kind == kova.KirFactKind.DisjointRegion { plain_disj += 1 }
+    }
+    assert plain_disj == 0
+
+    // Positive: two distinct stack `Alloca`s emit `DisjointRegion`
+    var alloc_disj = 0
+    for _, cf in rep.per_func_facts[i_alloc] {
+        if cf.kind == kova.KirFactKind.DisjointRegion { alloc_disj += 1 }
+    }
+    assert alloc_disj >= 1
+}
+
+@test
+fn test_s063_opt10_rodata_mem_range_and_negative_control() {
+    let opts = parse_s063_opts("carve", ["-std=c17", "-O2", "--target", "darwin-arm64", "rodata.c"])
+    let src = "static const unsigned int K_RO[4] = { 10U, 20U, 30U, 40U };\nstatic unsigned int K_MUT[4] = { 10U, 20U, 30U, 40U };\nunsigned int load_ro(int i) { return K_RO[i & 3]; }\nunsigned int load_mut(int i) { return K_MUT[i & 3]; }\nvoid bump_mut(int i) { K_MUT[i & 3] += 1U; }\n"
+    let m = compile_s063_ir("rodata.c", src, opts)
+    let rep = verify_v2_facts(m)
+
+    let i_ro = find_fn_idx(m, "load_ro")
+    let i_mut = find_fn_idx(m, "load_mut")
+    assert i_ro >= 0 && i_mut >= 0
+
+    // Positive: `.rodata` table emits `MemIntRange` with exact [10, 40] bounds!
+    var found_ro = false
+    for _, cf in rep.per_func_facts[i_ro] {
+        if cf.kind == kova.KirFactKind.MemIntRange && cf.val0 == 10 && cf.val1 == 40 {
+            found_ro = true
+            assert !cf.authorizes_fma_contraction()
+            assert !cf.authorizes_fast_fp()
+            assert cf.evidence_tag.starts_with(kova.KBC_V2_CERT_PREFIX)
+        }
+    }
+    assert found_ro
+
+    // Negative control: mutable `.data` global MUST NOT emit `MemIntRange`!
+    var found_mut = false
+    for _, cf in rep.per_func_facts[i_mut] {
+        if cf.kind == kova.KirFactKind.MemIntRange { found_mut = true }
+    }
+    assert !found_mut
+}
+
+@test
+fn test_s063_opt10_derived_ranges_neg_nsw_and_nonnull() {
+    let src = "int derived_ops(int x, int y) {\n  unsigned int ux = (unsigned int)(x & 15);\n  unsigned int uy = (unsigned int)(y & 31);\n  int sum = (int)(ux + uy);\n  int prod = (int)(ux * 3U);\n  return -sum + prod;\n}\n"
+    let opts_nsw = parse_s063_opts("carve", ["-std=c17", "-O2", "--target", "darwin-arm64", "derived.c"])
+    let m_nsw = compile_s063_ir("derived.c", src, opts_nsw)
+    let rep_nsw = verify_v2_facts(m_nsw)
+    assert rep_nsw.int_range_cnt >= 2
+    assert rep_nsw.nsw_cnt >= 1
+
+    // Negative control: `-fwrapv` MUST suppress ALL `NoSignedOverflow` facts!
+    let opts_wrap = parse_s063_opts("carve", ["-std=c17", "-O2", "-fwrapv", "--target", "darwin-arm64", "derived.c"])
+    let m_wrap = compile_s063_ir("derived.c", src, opts_wrap)
+    let rep_wrap = verify_v2_facts(m_wrap)
+    assert rep_wrap.nsw_cnt == 0
+
+    // Pointer `NonNull` provenance unit checks (positive + negative controls)
+    var f = ir.IrFunc.new_def("p", [ir.IrTy.Ptr], [ir.IrTy.I64])
+    let id_param = f.emit_in(0, ir.IrInst.new(0, ir.IrOp.Param, ir.IrTy.Ptr))
+    var alloc_ins = ir.IrInst.new(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    alloc_ins.int_val = 16
+    let id_alloca = f.emit_in(0, alloc_ins)
+    var zero_alloc = ir.IrInst.new(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    zero_alloc.int_val = 0
+    let id_zero_alloca = f.emit_in(0, zero_alloc)
+    var sym_ins = ir.IrInst.new(0, ir.IrOp.SymAddr, ir.IrTy.Ptr)
+    sym_ins.sym_name = "g_sym"
+    let id_sym = f.emit_in(0, sym_ins)
+
+    assert kova.kbc_ptr_is_proven_nonnull(f, id_alloca, false, false)
+    assert !kova.kbc_ptr_is_proven_nonnull(f, id_zero_alloca, false, false)
+    assert kova.kbc_ptr_is_proven_nonnull(f, id_sym, false, false)
+    assert !kova.kbc_ptr_is_proven_nonnull(f, id_sym, true, false)
+    assert !kova.kbc_ptr_is_proven_nonnull(f, id_param, false, false)
+    assert kova.kbc_ptr_is_proven_nonnull(f, id_param, false, true)
+}
+
+@test
+fn test_s063_narrow_store_fwd_and_bit_rotate_idioms() {
+    let opts = parse_s063_opts("carve", ["-std=c17", "-O3", "--target", "darwin-arm64", "rot.c"])
+    let src = "static inline unsigned int rotr32(unsigned int x, unsigned int n) {\n  return (x >> n) | (x << (32U - n));\n}\nunsigned int sha_sigma0(unsigned int x) {\n  return rotr32(x, 7U) ^ rotr32(x, 18U) ^ (x >> 3U);\n}\nunsigned int bad_shift_not_rot(unsigned int x) {\n  return (x >> 7U) | (x << 24U);\n}\nunsigned int volatile_narrow(unsigned int x) {\n  volatile unsigned int v = x;\n  return v;\n}\n"
+    let m = compile_s063_ir("rot.c", src, opts)
+
+    let i_sig0 = find_fn_idx(m, "sha_sigma0")
+    let i_bad = find_fn_idx(m, "bad_shift_not_rot")
+    let i_vol = find_fn_idx(m, "volatile_narrow")
+    assert i_sig0 >= 0 && i_bad >= 0 && i_vol >= 0
+
+    // Positive: `sha_sigma0` folds both `rotr32` calls into native 32-bit `IrOp.IntrinRotr`!
+    var rotr_cnt = 0
+    for _, ins in m.funcs[i_sig0].insts {
+        if ins.op == ir.IrOp.IntrinRotr && ins.aux == 32 { rotr_cnt += 1 }
+    }
+    assert rotr_cnt >= 2
+
+    // Negative control: `7 + 24 = 31 != 32` MUST NOT fold to `IntrinRotr`!
+    var bad_rotr_cnt = 0
+    for _, ins in m.funcs[i_bad].insts {
+        if ins.op == ir.IrOp.IntrinRotr { bad_rotr_cnt += 1 }
+    }
+    assert bad_rotr_cnt == 0
+
+    // Negative control: `volatile unsigned int` load/store MUST NOT be forwarded or elided!
+    var vol_loads = 0
+    var vol_stores = 0
+    for _, ins in m.funcs[i_vol].insts {
+        if ins.op == ir.IrOp.Load && ins.mem.is_volatile { vol_loads += 1 }
+        if ins.op == ir.IrOp.Store && ins.mem.is_volatile { vol_stores += 1 }
+    }
+    assert vol_loads >= 1 && vol_stores >= 1
+}
+
+@test
+fn test_s063_ro_cabi_hoist_and_local_global_licm() {
+    let opts = parse_s063_opts("carve", ["-std=c17", "-O3", "--target", "darwin-arm64", "licm.c"])
+    let src = "struct View { const double *p; int n; int stride; };\nstatic int g_stride;\nstatic int g_mut;\nvoid init_stride(int s) { g_stride = s; }\ndouble sum_view(struct View v) {\n  double s = 0.0;\n  for (int i = 0; i < v.n; i++) s += v.p[i * g_stride];\n  return s;\n}\nint sum_mut_global(int n) {\n  int s = 0;\n  for (int i = 0; i < n; i++) { g_mut += 1; s += g_mut; }\n  return s;\n}\nstatic void bump_mut_cb(void) { g_mut += 7; }\nint call_indirect_mut(void (*cb)(void)) {\n  int a = g_mut;\n  cb();\n  int b = g_mut;\n  return b - a;\n}\nint run_cb_caller(void) { return call_indirect_mut(bump_mut_cb); }\n"
+    let m = compile_s063_ir("licm.c", src, opts)
+    let i_sv = find_fn_idx(m, "sum_view")
+    let i_mut = find_fn_idx(m, "sum_mut_global")
+    let i_cb = find_fn_idx(m, "call_indirect_mut")
+    assert i_sv >= 0 && i_mut >= 0 && i_cb >= 0
+
+    // Positive + DEF-270 check: `v.p`, `v.n`, and `g_stride` loads hoisted to `bb0`,
+    // and ZERO loads on `cabi(@View)` ever get `is_invariant == true`!
+    let f_sv = m.funcs[i_sv]
+    var bb0_ro_loads = 0
+    for _, iid in f_sv.blocks[0].insts {
+        let ins = f_sv.insts[iid]
+        if ins.op == ir.IrOp.Load {
+            assert !ins.mem.is_invariant
+            if ins.mem.is_readonly { bb0_ro_loads += 1 }
+        }
+    }
+    assert bb0_ro_loads >= 2
+
+    // Negative control: `g_mut` is written inside `sum_mut_global`, so a load remains inside a non-entry block!
+    let f_mut = m.funcs[i_mut]
+    var loop_loads = 0
+    var bi = 1
+    while bi < f_mut.blocks.len() {
+        for _, iid in f_mut.blocks[bi].insts {
+            if f_mut.insts[iid].op == ir.IrOp.Load { loop_loads += 1 }
+        }
+        bi += 1
+    }
+    assert loop_loads >= 1
+
+    // Negative control (`rw04` virtual-dtor / callback soundness): `CallIndirect` MAY mutate a `static`
+    // global, so both loads of `g_mut` around `cb()` MUST remain distinct (NEVER hoisted/CSEd!).
+    var cb_g_loads = 0
+    for _, ins in m.funcs[i_cb].insts {
+        if ins.op == ir.IrOp.Load && !ins.mem.is_readonly { cb_g_loads += 1 }
+    }
+    assert cb_g_loads >= 2
+}
+
+@test
+fn test_s063_all_15_new_spec_kernels_and_negative_controls() {
+    // 1. `kbc_v2_disjoint_region_pair_ok`
+    assert spec.kbc_v2_disjoint_region_pair_ok(0, 4, 1, 0, 0) == 1
+    assert spec.kbc_v2_disjoint_region_pair_ok(2, 4, 0, 0, 0) == 1
+    assert spec.kbc_v2_disjoint_region_pair_ok(1, 1, 1, 1, 0) == 1
+    assert spec.kbc_v2_disjoint_region_pair_ok(3, 3, 1, 0, 0) == 1
+    assert spec.kbc_v2_disjoint_region_pair_ok(3, 3, 0, 0, 0) == 0 // ISO C99 §6.7.3.1p4 read-only negative control
+    assert spec.kbc_v2_disjoint_region_pair_ok(3, 4, 1, 1, 0) == 0 // restrict vs plain negative control
+    assert spec.kbc_v2_disjoint_region_pair_ok(1, 3, 1, 1, 0) == 0 // escaping alloca vs param negative control
+    assert spec.kbc_v2_disjoint_region_pair_ok(4, 4, 1, 1, 0) == 0 // plain vs plain negative control
+    assert spec.kbc_v2_disjoint_region_pair_ok(0, 0, 1, 1, 1) == 0 // reflexive negative control
+
+    // 2. `kbc_v2_ptr_nonnull_ok`
+    assert spec.kbc_v2_ptr_nonnull_ok(0, 8, 0, 0) == 1
+    assert spec.kbc_v2_ptr_nonnull_ok(0, 0, 0, 0) == 0
+    assert spec.kbc_v2_ptr_nonnull_ok(1, 0, 0, 0) == 1
+    assert spec.kbc_v2_ptr_nonnull_ok(1, 0, 1, 0) == 0
+    assert spec.kbc_v2_ptr_nonnull_ok(2, 0, 0, 1) == 1
+    assert spec.kbc_v2_ptr_nonnull_ok(2, 0, 0, 0) == 0
+    assert spec.kbc_v2_ptr_nonnull_ok(3, 16, 0, 1) == 0
+
+    // 3. `kbc_v2_rodata_mem_range_ok`
+    assert spec.kbc_v2_rodata_mem_range_ok(1, 0, 4, 256, 1, 0, 4294967295) == 1
+    assert spec.kbc_v2_rodata_mem_range_ok(0, 0, 4, 256, 1, 0, 100) == 0
+    assert spec.kbc_v2_rodata_mem_range_ok(1, 1, 4, 256, 1, 0, 100) == 0
+    assert spec.kbc_v2_rodata_mem_range_ok(1, 0, 3, 256, 1, 0, 100) == 0
+    assert spec.kbc_v2_rodata_mem_range_ok(1, 0, 4, 256, 1, 100, 10) == 0
+
+    // 4. `kbc_v2_assume_int_range_ok`
+    assert spec.kbc_v2_assume_int_range_ok(1, 1, 32, 1, 100) == 1
+    assert spec.kbc_v2_assume_int_range_ok(1, 0, 32, 1, 100) == 0
+    assert spec.kbc_v2_assume_int_range_ok(1, 1, 32, 100, 1) == 0
+
+    // 5. `narrow_store_fwd_ok`
+    assert spec.narrow_store_fwd_ok(4, 4, 0, 1, 0, 1) == 1
+    assert spec.narrow_store_fwd_ok(4, 4, 1, 0, 1, 1) == 1
+    assert spec.narrow_store_fwd_ok(4, 4, 0, 0, 1, 1) == 0 // signed stored -> unsigned loaded negative control
+    assert spec.narrow_store_fwd_ok(4, 2, 0, 1, 0, 1) == 0
+    assert spec.narrow_store_fwd_ok(4, 4, 0, 1, 0, 0) == 0 // volatile negative control
+
+    // 6. `bit_rotate_fold_ok`
+    assert spec.bit_rotate_fold_ok(32, 7, 25, 1, 1) == 1
+    assert spec.bit_rotate_fold_ok(64, 19, 45, 0, 0) == 1
+    assert spec.bit_rotate_fold_ok(32, 7, 25, 0, 1) == 0 // dirty upper 32 bits negative control
+    assert spec.bit_rotate_fold_ok(32, 7, 25, 1, 0) == 0 // unmasked shl negative control
+    assert spec.bit_rotate_fold_ok(32, 7, 24, 1, 1) == 0
+
+    // 7. `ro_cabi_load_hoist_ok`, `local_global_licm_safe`, `guarded_ro_licm_safe`, `dom_ro_load_cse_ok`
+    assert spec.ro_cabi_load_hoist_ok(0, 1, 8, 8, 24, 1) == 1
+    assert spec.ro_cabi_load_hoist_ok(1, 1, 8, 8, 24, 1) == 0
+    assert spec.ro_cabi_load_hoist_ok(0, 1, 20, 8, 24, 1) == 0
+    assert spec.local_global_licm_safe(1, 0, 0, 0, 1, 0, 8, 8) == 1
+    assert spec.local_global_licm_safe(1, 0, 1, 0, 1, 0, 8, 8) == 0
+    assert spec.local_global_licm_safe(1, 0, 0, 1, 1, 0, 8, 8) == 0
+    assert spec.guarded_ro_licm_safe(1, 1, 1, 1, 1) == 1
+    assert spec.guarded_ro_licm_safe(0, 1, 1, 1, 1) == 0
+    assert spec.guarded_ro_licm_safe(1, 0, 1, 1, 1) == 0
+    assert spec.dom_ro_load_cse_ok(1, 1, 1, 1) == 1
+    assert spec.dom_ro_load_cse_ok(0, 1, 1, 1) == 0
+    assert spec.dom_ro_load_cse_ok(1, 1, 0, 1) == 0
+
+    // 8. `strict_aliasing_tbaa_may_alias`
+    assert spec.strict_aliasing_tbaa_may_alias(0, 5, 0) == 1 // char/std::byte aliases double
+    assert spec.strict_aliasing_tbaa_may_alias(2, 2, 0) == 1 // int aliases unsigned int
+    assert spec.strict_aliasing_tbaa_may_alias(2, 5, 0) == 0 // int vs double disjoint
+    assert spec.strict_aliasing_tbaa_may_alias(2, 5, 1) == 1 // union/memcpy allows
+
+    // 9. `def271_designated_init_reloc_evict`
+    assert spec.def271_designated_init_reloc_evict(8, 8, 8, 8) == 1
+    assert spec.def271_designated_init_reloc_evict(8, 8, 12, 4) == 1
+    assert spec.def271_designated_init_reloc_evict(8, 8, 16, 8) == 0 // adjacent preserved!
+    assert spec.def271_designated_init_reloc_evict(8, 8, 8, 0) == 0
+
+    // 10. `def267_fma_contract_gate`
+    assert spec.def267_fma_contract_gate(0, 0, 0, 1) == 0 // default O2/O3: strict 2-rounding!
+    assert spec.def267_fma_contract_gate(1, 1, 1, 1) == 0 // -ffp-contract=off beats -ffast-math!
+    assert spec.def267_fma_contract_gate(0, 1, 0, 0) == 0 // no hw FMA rejects!
+    assert spec.def267_fma_contract_gate(0, 1, 0, 1) == 1
+    assert spec.def267_fma_contract_gate(0, 0, 1, 1) == 1
+
+    // 11. `def298_def299_cfg_mem_sound`
+    assert spec.def298_def299_cfg_mem_sound(1, 0, 8, 8, 0, 0) == 0 // unrescued unreachable alloca
+    assert spec.def298_def299_cfg_mem_sound(1, 1, 8, 4, 0, 0) == 0 // unclamped base_align < req_align
+    assert spec.def298_def299_cfg_mem_sound(1, 1, 8, 8, 4, 0) == 0 // unclamped misaligned offset
+    assert spec.def298_def299_cfg_mem_sound(1, 1, 8, 4, 4, 1) == 1 // rescued + reclamped -> sound!
+    assert spec.def298_def299_cfg_mem_sound(0, 0, 8, 8, 0, 0) == 1
+
+    // 12. `cxx_constexpr_rodata_ok` (ISO C++23 `[dcl.constexpr]` + `[dcl.type.cv]/4`)
+    assert spec.cxx_constexpr_rodata_ok(1, 1, 0, 0, 0, 0, 0, 0) == 1
+    assert spec.cxx_constexpr_rodata_ok(1, 1, 0, 0, 0, 0, 0, 1) == 0 // `mutable` field negative control
+    assert spec.cxx_constexpr_rodata_ok(1, 1, 0, 0, 0, 0, 1, 0) == 0 // dynamic init negative control
+    assert spec.cxx_constexpr_rodata_ok(1, 1, 1, 0, 0, 0, 0, 0) == 0 // `volatile` negative control
+    assert spec.cxx_constexpr_rodata_ok(1, 1, 0, 0, 0, 1, 0, 0) == 0 // relocs negative control
+    assert spec.cxx_constexpr_rodata_ok(0, 1, 0, 0, 0, 0, 0, 0) == 0 // non-C++ negative control
+}

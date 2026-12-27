@@ -510,6 +510,25 @@ impl LowerCtx {
         }
     }
 
+    pure fn type_has_mutable_field(self, ty_id Int, depth Int) Bool {
+        if depth > 16 { return true }
+        let t = self.cu.type_of(ty_id)
+        if t.kind == sema.SemaTypeKind.Array && t.inner >= 0 {
+            return self.type_has_mutable_field(t.inner, wrapping { depth + 1 })
+        }
+        if t.kind.match(sema.SemaTypeKind.Struct | sema.SemaTypeKind.Union) && t.rec_id >= 0
+            && t.rec_id < self.cu.syms.records.len()
+        {
+            let rec = self.cu.syms.records[t.rec_id]
+            for _, f in rec.fields {
+                if f.is_mutable || self.type_has_mutable_field(f.type_id, wrapping { depth + 1 }) {
+                    return true
+                }
+            }
+        }
+        false
+    }
+
     pure fn serialize_module_globals(inout self) {
         var gi = 0
         while gi < self.cu.syms.globals.len() {
@@ -549,13 +568,32 @@ impl LowerCtx {
                     self.serialize_init_into(g.init_expr, g.type_id, 0, buf, relocs)
                 }
             }
+            let has_dyn = self.cu.syms.checked_dyn_globals.contains(gi)
+                || (g.init_expr >= 0 && !g.has_const_val && self.global_init_has_call(g.init_expr, 0))
+            let has_static_init = g.has_const_val || g.init_expr >= 0
+            let is_cxx_ro_constexpr = spec.cxx_constexpr_rodata_ok(
+                if self.cu.opts.is_cxx { 1 } else { 0 },
+                if (g.is_constexpr || g.is_const) && has_static_init { 1 } else { 0 },
+                if gt.is_volatile { 1 } else { 0 },
+                if g.is_thread_local { 1 } else { 0 },
+                if g.is_tentative { 1 } else { 0 },
+                if relocs.len() > 0 { 1 } else { 0 },
+                if has_dyn { 1 } else { 0 },
+                if self.type_has_mutable_field(g.type_id, 0) { 1 } else { 0 }
+            ) == 1
             let kind = if g.is_thread_local {
                 self.mod.set_has_tls(true)
                 IrGlobalKind.Tls
             } else if relocs.len() == 0 && (buf.len() == 0 || is_all_zero(buf)) {
-                buf = Bytes.new(0)
-                IrGlobalKind.Bss
-            } else if (g.is_const || g.is_constexpr) && g.is_static && relocs.len() == 0 {
+                if is_cxx_ro_constexpr && buf.len() > 0 && buf.len() <= 64 {
+                    IrGlobalKind.Rodata
+                } else {
+                    buf = Bytes.new(0)
+                    IrGlobalKind.Bss
+                }
+            } else if (((g.is_const || g.is_constexpr) && g.is_static && !gt.is_volatile) || is_cxx_ro_constexpr)
+                && relocs.len() == 0
+            {
                 IrGlobalKind.Rodata
             } else {
                 IrGlobalKind.Data

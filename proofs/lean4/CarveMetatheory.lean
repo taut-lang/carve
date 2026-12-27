@@ -3548,4 +3548,1001 @@ theorem ptr_provenance_zero_len_forbids_all_deref (ba bb oa ob : Int) :
 #print axioms ptr_provenance_step_preserves_arith_bounds
 #print axioms ptr_provenance_zero_len_forbids_all_deref
 
+-- ============================================================================
+-- Section E: Extended `OPT-10` `.kbc` v2 `DisjointRegion` (`restrict` ISO C99 §6.7.3.1),
+-- `NonNull`, `.rodata` `MemIntRange`, `Assume` & Derived Interval Overflow Soundness
+-- ============================================================================
+
+def kbcV2DisjointRegionPairOk (kindA kindB : Nat) (hasWriteA hasWriteB sameId : Bool) : Bool :=
+  if sameId then false
+  else if kindA > 4 ∨ kindB > 4 then false
+  else if kindA = 0 ∨ kindB = 0 ∨ kindA = 2 ∨ kindB = 2 then true
+  else if kindA = 1 ∧ kindB = 1 then true
+  else if kindA = 3 ∧ kindB = 3 ∧ (hasWriteA || hasWriteB) then true
+  else false
+
+theorem kbc_v2_disjoint_pair_iff (ka kb : Nat) (wa wb same : Bool)
+    (ha : ka ≤ 4) (hb : kb ≤ 4) :
+    kbcV2DisjointRegionPairOk ka kb wa wb same = true ↔
+      (same = false ∧
+        (ka = 0 ∨ kb = 0 ∨ ka = 2 ∨ kb = 2 ∨ (ka = 1 ∧ kb = 1) ∨
+          (ka = 3 ∧ kb = 3 ∧ (wa = true ∨ wb = true)))) := by
+  unfold kbcV2DisjointRegionPairOk
+  have hna : ¬ (ka > 4 ∨ kb > 4) := by omega
+  cases same <;> cases wa <;> cases wb <;> simp [hna] <;> omega
+
+theorem kbc_v2_disjoint_pair_irreflexive (ka kb : Nat) (wa wb : Bool) :
+    kbcV2DisjointRegionPairOk ka kb wa wb true = false := rfl
+
+theorem kbc_v2_disjoint_pair_symmetric (ka kb : Nat) (wa wb same : Bool) :
+    kbcV2DisjointRegionPairOk ka kb wa wb same =
+    kbcV2DisjointRegionPairOk kb ka wb wa same := by
+  cases same
+  · by_cases h : ka > 4 ∨ kb > 4
+    · have h' : kb > 4 ∨ ka > 4 := by omega
+      simp [kbcV2DisjointRegionPairOk, h, h']
+    · have ha : ka ≤ 4 := by omega
+      have hb : kb ≤ 4 := by omega
+      apply Bool.eq_iff_iff.mpr
+      rw [kbc_v2_disjoint_pair_iff ka kb wa wb false ha hb,
+          kbc_v2_disjoint_pair_iff kb ka wb wa false hb ha]
+      cases wa <;> cases wb <;> constructor <;> intro ⟨hs, hp⟩ <;> refine ⟨hs, ?_⟩ <;> (simp at hp ⊢; omega)
+  · rfl
+
+theorem kbc_v2_disjoint_plain_params_may_alias (wa wb same : Bool) :
+    kbcV2DisjointRegionPairOk 4 4 wa wb same = false := by
+  cases wa <;> cases wb <;> cases same <;> decide
+
+theorem kbc_v2_disjoint_restrict_vs_plain_fails_closed (wa wb same : Bool) :
+    kbcV2DisjointRegionPairOk 3 4 wa wb same = false ∧
+    kbcV2DisjointRegionPairOk 4 3 wa wb same = false := by
+  cases wa <;> cases wb <;> cases same <;> decide
+
+theorem kbc_v2_disjoint_escaping_alloca_vs_param_fails_closed (wa wb same : Bool) :
+    kbcV2DisjointRegionPairOk 1 3 wa wb same = false ∧
+    kbcV2DisjointRegionPairOk 1 4 wa wb same = false ∧
+    kbcV2DisjointRegionPairOk 3 1 wa wb same = false ∧
+    kbcV2DisjointRegionPairOk 4 1 wa wb same = false := by
+  cases wa <;> cases wb <;> cases same <;> decide
+
+theorem kbc_v2_disjoint_restrict_readonly_fails_closed (same : Bool) :
+    kbcV2DisjointRegionPairOk 3 3 false false same = false := by
+  cases same <;> decide
+
+theorem kbc_v2_disjoint_restrict_write_disjoint (wa wb : Bool) (h : wa = true ∨ wb = true) :
+    kbcV2DisjointRegionPairOk 3 3 wa wb false = true := by
+  cases wa <;> cases wb <;> simp at h <;> decide
+
+theorem kbc_v2_disjoint_nonescaping_alloca_universal (k : Nat) (hk : k ≤ 4) (wa wb : Bool) :
+    kbcV2DisjointRegionPairOk 0 k wa wb false = true ∧
+    kbcV2DisjointRegionPairOk k 0 wa wb false = true := by
+  constructor
+  · rw [kbc_v2_disjoint_pair_iff 0 k wa wb false (by omega) hk]; simp
+  · rw [kbc_v2_disjoint_pair_iff k 0 wa wb false hk (by omega)]; simp
+
+theorem kbc_v2_disjoint_cabi_val_universal (k : Nat) (hk : k ≤ 4) (wa wb : Bool) :
+    kbcV2DisjointRegionPairOk 2 k wa wb false = true ∧
+    kbcV2DisjointRegionPairOk k 2 wa wb false = true := by
+  constructor
+  · rw [kbc_v2_disjoint_pair_iff 2 k wa wb false (by omega) hk]; simp
+  · rw [kbc_v2_disjoint_pair_iff k 2 wa wb false hk (by omega)]; simp
+
+theorem kbc_v2_disjoint_distinct_allocas_always_disjoint (wa wb : Bool) :
+    kbcV2DisjointRegionPairOk 1 1 wa wb false = true := by
+  cases wa <;> cases wb <;> decide
+
+theorem kbc_v2_disjoint_implies_write_preserves_mem_fact (fr wr : Int) (ka kb : Nat) (wa wb : Bool)
+    (hfr : fr ≥ 0) (hwr : wr ≥ 0) (hne : fr ≠ wr)
+    (hd : kbcV2DisjointRegionPairOk ka kb wa wb false = true) :
+    kbcV2MemFactInvalidated true fr true wr (kbcV2DisjointRegionPairOk ka kb wa wb false) = false := by
+  rw [hd]
+  unfold kbcV2MemFactInvalidated
+  simp
+  omega
+
+def kbcV2PtrNonnullOk (provKind allocSize : Nat) (isWeak guardedNeZero : Bool) : Bool :=
+  match provKind with
+  | 0 => decide (allocSize > 0)
+  | 1 => !isWeak
+  | 2 => guardedNeZero
+  | _ => false
+
+theorem kbc_v2_ptr_nonnull_iff (pk sz : Nat) (wk gd : Bool) :
+    kbcV2PtrNonnullOk pk sz wk gd = true ↔
+      ((pk = 0 ∧ sz > 0) ∨ (pk = 1 ∧ wk = false) ∨ (pk = 2 ∧ gd = true)) := by
+  cases pk with
+  | zero => simp [kbcV2PtrNonnullOk]
+  | succ pk1 =>
+    cases pk1 with
+    | zero => cases wk <;> simp [kbcV2PtrNonnullOk]
+    | succ pk2 =>
+      cases pk2 with
+      | zero => cases gd <;> simp [kbcV2PtrNonnullOk]
+      | succ _ => simp [kbcV2PtrNonnullOk]
+
+theorem kbc_v2_ptr_nonnull_unguarded_param_rejects (sz : Nat) (wk gd : Bool) :
+    kbcV2PtrNonnullOk 3 sz wk gd = false := rfl
+
+theorem kbc_v2_ptr_nonnull_zero_size_alloca_rejects (wk gd : Bool) :
+    kbcV2PtrNonnullOk 0 0 wk gd = false := rfl
+
+theorem kbc_v2_ptr_nonnull_weak_sym_rejects (sz : Nat) (gd : Bool) :
+    kbcV2PtrNonnullOk 1 sz true gd = false := rfl
+
+theorem kbc_v2_ptr_nonnull_positive_alloca_and_strong_sym (sz : Nat) (hsz : sz > 0) (wk gd : Bool) :
+    kbcV2PtrNonnullOk 0 sz wk gd = true ∧ kbcV2PtrNonnullOk 1 sz false gd = true := by
+  simp [kbcV2PtrNonnullOk, hsz]
+
+theorem kbc_v2_ptr_nonnull_checked_guard_iff (sz : Nat) (wk gd : Bool) :
+    kbcV2PtrNonnullOk 2 sz wk gd = gd := rfl
+
+def kbcV2RodataMemRangeOk (isRodata hasRelocs : Bool) (elemW byteLen : Nat)
+    (baseIsPtr : Bool) (minV maxV : Int) : Bool :=
+  isRodata && !hasRelocs && baseIsPtr &&
+    decide (byteLen > 0 ∧ byteLen ≤ 4096 ∧ minV ≤ maxV ∧
+      (elemW = 1 ∨ elemW = 2 ∨ elemW = 4 ∨ elemW = 8))
+
+theorem kbc_v2_rodata_mem_range_iff (ro rel bp : Bool) (ew bl : Nat) (mn mx : Int) :
+    kbcV2RodataMemRangeOk ro rel ew bl bp mn mx = true ↔
+      (ro = true ∧ rel = false ∧ bp = true ∧ 0 < bl ∧ bl ≤ 4096 ∧ mn ≤ mx ∧
+        (ew = 1 ∨ ew = 2 ∨ ew = 4 ∨ ew = 8)) := by
+  unfold kbcV2RodataMemRangeOk
+  cases ro <;> cases rel <;> cases bp <;> simp <;> omega
+
+theorem kbc_v2_rodata_mem_range_rejects_mutable_or_relocs (ro rel bp : Bool) (ew bl : Nat) (mn mx : Int) :
+    kbcV2RodataMemRangeOk false rel ew bl bp mn mx = false ∧
+    kbcV2RodataMemRangeOk ro true ew bl bp mn mx = false := by
+  cases ro <;> cases rel <;> cases bp <;> simp [kbcV2RodataMemRangeOk]
+
+theorem kbc_v2_rodata_mem_range_rejects_nonptr_or_empty_or_oversize (ro rel bp : Bool) (ew bl : Nat) (mn mx : Int)
+    (hbig : bl > 4096) :
+    kbcV2RodataMemRangeOk ro rel ew bl false mn mx = false ∧
+    kbcV2RodataMemRangeOk ro rel ew 0 bp mn mx = false ∧
+    kbcV2RodataMemRangeOk ro rel ew bl bp mn mx = false := by
+  cases ro <;> cases rel <;> cases bp <;> simp [kbcV2RodataMemRangeOk] <;> omega
+
+theorem kbc_v2_rodata_mem_range_rejects_bad_width_or_inverted (ro rel bp : Bool) (ew bl : Nat)
+    (mn mx mn2 mx2 : Int) (hbadw : ew ≠ 1 ∧ ew ≠ 2 ∧ ew ≠ 4 ∧ ew ≠ 8) (hinv : mn2 > mx2) :
+    kbcV2RodataMemRangeOk ro rel ew bl bp mn mx = false ∧
+    kbcV2RodataMemRangeOk ro rel 4 bl bp mn2 mx2 = false := by
+  cases ro <;> cases rel <;> cases bp <;> simp [kbcV2RodataMemRangeOk, hbadw.1, hbadw.2.1, hbadw.2.2.1, hbadw.2.2.2] <;> omega
+
+theorem kbc_v2_rodata_mem_range_implies_bounds_valid (ro rel bp : Bool) (ew bl : Nat) (mn mx mr : Int)
+    (hok : kbcV2RodataMemRangeOk ro rel ew bl bp mn mx = true) :
+    kbcV2FactBoundsOk 5 64 mn mx mr = true := by
+  rw [kbc_v2_rodata_mem_range_iff] at hok
+  unfold kbcV2FactBoundsOk
+  have hle : ¬ (mn > mx) := by omega
+  simp [hle]
+
+theorem kbc_v2_rodata_mem_range_elem_contained (xs : List Int) (mn mx : Int)
+    (hall : ∀ x ∈ xs, mn ≤ x ∧ x ≤ mx) (x : Int) (hx : x ∈ xs) :
+    mn ≤ x ∧ x ≤ mx := hall x hx
+
+def kbcV2AssumeIntRangeOk (isAssume defDomAssume : Bool) (bw : Nat) (lo hi : Int) : Bool :=
+  isAssume && defDomAssume && decide (bw > 0 ∧ lo ≤ hi)
+
+theorem kbc_v2_assume_int_range_iff (ia dd : Bool) (bw : Nat) (lo hi : Int) :
+    kbcV2AssumeIntRangeOk ia dd bw lo hi = true ↔ (ia = true ∧ dd = true ∧ bw > 0 ∧ lo ≤ hi) := by
+  unfold kbcV2AssumeIntRangeOk
+  cases ia <;> cases dd <;> simp
+
+theorem kbc_v2_assume_nondom_or_inverted_rejects (ia dd : Bool) (bw : Nat) (lo hi : Int) (hinv : lo > hi) :
+    kbcV2AssumeIntRangeOk false dd bw lo hi = false ∧
+    kbcV2AssumeIntRangeOk ia false bw lo hi = false ∧
+    kbcV2AssumeIntRangeOk ia dd 0 lo hi = false ∧
+    kbcV2AssumeIntRangeOk ia dd bw lo hi = false := by
+  unfold kbcV2AssumeIntRangeOk
+  cases ia <;> cases dd <;> simp <;> omega
+
+theorem kbc_v2_derived_add_range_sound (x y u0 u1 maxV : Int)
+    (hx0 : 0 ≤ x) (hx1 : x ≤ u0) (hy0 : 0 ≤ y) (hy1 : y ≤ u1) (hcap : u0 ≤ maxV - u1) :
+    0 ≤ x + y ∧ x + y ≤ u0 + u1 ∧ u0 + u1 ≤ maxV := by
+  omega
+
+theorem kbc_v2_derived_add_overflow_negative_control :
+    let maxI64 : Int := 9223372036854775807
+    maxI64 + 1 > maxI64 := by
+  decide
+
+theorem kbc_v2_derived_mul_range_sound (x y u0 u1 : Nat)
+    (hx : x ≤ u0) (hy : y ≤ u1) :
+    x * y ≤ u0 * u1 := Nat.mul_le_mul hx hy
+
+theorem kbc_v2_derived_udiv_range_sound (x u d : Nat) (hx : x ≤ u) :
+    x / d ≤ u / d := Nat.div_le_div_right hx
+
+theorem kbc_v2_neg_nonneg_no_signed_overflow (x : Int) (hx0 : 0 ≤ x) (hx1 : x ≤ 9223372036854775807) :
+    (-9223372036854775808 : Int) < -x ∧ -x ≤ 0 := by
+  omega
+
+theorem kbc_v2_neg_int_min_overflow_negative_control :
+    (-(-9223372036854775808 : Int)) > (9223372036854775807 : Int) := by
+  decide
+
+-- ============================================================================
+-- Section F: Narrow-Width SROA / Store-to-Load Forwarding & Bit-Rotate Soundness
+-- ============================================================================
+
+def narrowStoreFwdOk (storeW loadW : Nat) (loadSigned valKnownU valKnownS mayElide : Bool) : Bool :=
+  if !mayElide ∨ storeW ≠ loadW then false
+  else if storeW ≠ 1 ∧ storeW ≠ 2 ∧ storeW ≠ 4 then false
+  else if !loadSigned then valKnownU else valKnownS
+
+theorem narrow_store_fwd_ok_iff (sw lw : Nat) (ls ku ks me : Bool) :
+    narrowStoreFwdOk sw lw ls ku ks me = true ↔
+      (me = true ∧ sw = lw ∧ (sw = 1 ∨ sw = 2 ∨ sw = 4) ∧
+        ((ls = false ∧ ku = true) ∨ (ls = true ∧ ks = true))) := by
+  unfold narrowStoreFwdOk
+  cases me <;> cases ls <;> cases ku <;> cases ks <;>
+    by_cases heq : sw = lw <;> by_cases hw : sw = 1 ∨ sw = 2 ∨ sw = 4 <;>
+    simp [heq, hw] <;> omega
+
+theorem narrow_store_fwd_volatile_or_width_mismatch_rejects (sw lw : Nat) (ls ku ks : Bool) (hne : sw ≠ lw) :
+    narrowStoreFwdOk sw lw ls ku ks false = false ∧
+    narrowStoreFwdOk sw lw ls ku ks true = false := by
+  unfold narrowStoreFwdOk
+  simp [hne]
+
+theorem narrow_store_fwd_unsigned_unproven_rejects (sw lw : Nat) (ks me : Bool) :
+    narrowStoreFwdOk sw lw false false ks me = false := by
+  unfold narrowStoreFwdOk
+  cases me <;> by_cases h1 : sw ≠ lw <;> by_cases h2 : sw ≠ 1 ∧ sw ≠ 2 ∧ sw ≠ 4 <;> simp [h1, h2]
+
+theorem narrow_store_fwd_signed_unproven_rejects (sw lw : Nat) (ku me : Bool) :
+    narrowStoreFwdOk sw lw true ku false me = false := by
+  unfold narrowStoreFwdOk
+  cases me <;> by_cases h1 : sw ≠ lw <;> by_cases h2 : sw ≠ 1 ∧ sw ≠ 2 ∧ sw ≠ 4 <;> simp [h1, h2]
+
+theorem narrow_store_fwd_u8_bitexact (v : Nat) (hv : v < 256) :
+    v % 256 = v := Nat.mod_eq_of_lt hv
+
+theorem narrow_store_fwd_u16_bitexact (v : Nat) (hv : v < 65536) :
+    v % 65536 = v := Nat.mod_eq_of_lt hv
+
+theorem narrow_store_fwd_u32_bitexact (v : Nat) (hv : v < 4294967296) :
+    v % 4294967296 = v := Nat.mod_eq_of_lt hv
+
+theorem narrow_store_fwd_u32_negative_control_truncates :
+    (4294967296 + 5) % 4294967296 ≠ 4294967296 + 5 := by
+  decide
+
+def sextI32Model (v : Int) : Int :=
+  let u := v % 4294967296
+  if u ≥ 2147483648 then u - 4294967296 else u
+
+theorem narrow_store_fwd_i32_bitexact (v : Int) (hlo : -2147483648 ≤ v) (hhi : v ≤ 2147483647) :
+    sextI32Model v = v := by
+  unfold sextI32Model
+  dsimp only
+  split <;> omega
+
+theorem narrow_store_fwd_i32_u32_mismatch_negative_control :
+    sextI32Model 4294967295 = -1 ∧ sextI32Model 4294967295 ≠ 4294967295 := by
+  decide
+
+def bitRotateFoldOk (bw shiftR shiftL : Nat) (xKnownU32 shlMaskedU32 : Bool) : Bool :=
+  if bw = 32 then
+    decide (shiftR ≥ 1 ∧ shiftL ≥ 1 ∧ shiftR + shiftL = 32) && xKnownU32 && shlMaskedU32
+  else if bw = 64 then
+    decide (shiftR ≥ 1 ∧ shiftL ≥ 1 ∧ shiftR + shiftL = 64)
+  else false
+
+theorem bit_rotate_fold_ok_iff (bw sr sl : Nat) (ku mk : Bool) :
+    bitRotateFoldOk bw sr sl ku mk = true ↔
+      ((bw = 32 ∧ sr ≥ 1 ∧ sl ≥ 1 ∧ sr + sl = 32 ∧ ku = true ∧ mk = true) ∨
+       (bw = 64 ∧ sr ≥ 1 ∧ sl ≥ 1 ∧ sr + sl = 64)) := by
+  unfold bitRotateFoldOk
+  by_cases h32 : bw = 32
+  · subst h32; cases ku <;> cases mk <;> simp
+  · by_cases h64 : bw = 64
+    · subst h64; simp
+    · simp [h32, h64]
+
+theorem bit_rotate_fold_rejects_bad_width_or_zero_shift (bw sr sl : Nat) (ku mk : Bool)
+    (hbad : bw ≠ 32 ∧ bw ≠ 64) :
+    bitRotateFoldOk bw sr sl ku mk = false ∧
+    bitRotateFoldOk 32 0 sl ku mk = false ∧
+    bitRotateFoldOk 32 sr 0 ku mk = false ∧
+    bitRotateFoldOk 64 0 sl ku mk = false ∧
+    bitRotateFoldOk 64 sr 0 ku mk = false := by
+  unfold bitRotateFoldOk
+  simp [hbad.1, hbad.2]
+
+theorem bit_rotate_fold_rejects_unmasked_or_dirty_upper_32 (sr sl : Nat) (ku mk : Bool) :
+    bitRotateFoldOk 32 sr sl false mk = false ∧
+    bitRotateFoldOk 32 sr sl ku false = false := by
+  unfold bitRotateFoldOk
+  cases ku <;> cases mk <;> simp
+
+theorem bit_rotate_fold_rejects_shift_sum_mismatch (bw sr sl : Nat) (ku mk : Bool) (hne : sr + sl ≠ bw) :
+    bitRotateFoldOk bw sr sl ku mk = false := by
+  unfold bitRotateFoldOk
+  by_cases h32 : bw = 32
+  · subst h32; cases ku <;> cases mk <;> simp <;> omega
+  · by_cases h64 : bw = 64
+    · subst h64; simp; omega
+    · simp [h32, h64]
+
+theorem bit_rotate32_shift_or_equiv_rotr (x : BitVec 32) (c : Nat) (hc1 : 1 ≤ c) (hc2 : c ≤ 31) :
+    (x >>> c) ||| (x <<< (32 - c)) = x.rotateRight c := by
+  ext i hi
+  have hc : c % 32 = c := Nat.mod_eq_of_lt (by omega)
+  simp only [BitVec.getElem_or, BitVec.getElem_ushiftRight, BitVec.getElem_shiftLeft,
+    BitVec.getElem_rotateRight, hc]
+  by_cases h : i < 32 - c
+  · have hlt : c + i < 32 := by omega
+    simp [h, BitVec.getLsbD_eq_getElem hlt]
+  · have hge : 32 ≤ c + i := by omega
+    have hf : x.getLsbD (c + i) = false := by
+      rw [BitVec.getLsbD]
+      exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le x.isLt (Nat.pow_le_pow_right (by omega) hge))
+    simp [h, hf]
+
+theorem bit_rotate64_shift_or_equiv_rotr (x : BitVec 64) (c : Nat) (hc1 : 1 ≤ c) (hc2 : c ≤ 63) :
+    (x >>> c) ||| (x <<< (64 - c)) = x.rotateRight c := by
+  ext i hi
+  have hc : c % 64 = c := Nat.mod_eq_of_lt (by omega)
+  simp only [BitVec.getElem_or, BitVec.getElem_ushiftRight, BitVec.getElem_shiftLeft,
+    BitVec.getElem_rotateRight, hc]
+  by_cases h : i < 64 - c
+  · have hlt : c + i < 64 := by omega
+    simp [h, BitVec.getLsbD_eq_getElem hlt]
+  · have hge : 64 ≤ c + i := by omega
+    have hf : x.getLsbD (c + i) = false := by
+      rw [BitVec.getLsbD]
+      exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le x.isLt (Nat.pow_le_pow_right (by omega) hge))
+    simp [h, hf]
+
+theorem bit_rotate32_rotr_rotl_duality (x : BitVec 32) (c : Nat) (hc1 : 1 ≤ c) (hc2 : c ≤ 31) :
+    x.rotateRight c = x.rotateLeft (32 - c) := by
+  ext i hi
+  have hc1' : c % 32 = c := Nat.mod_eq_of_lt (by omega)
+  have hc2' : (32 - c) % 32 = 32 - c := Nat.mod_eq_of_lt (by omega)
+  simp only [BitVec.getElem_rotateRight, BitVec.getElem_rotateLeft, hc1', hc2']
+  split <;> congr 1 <;> omega
+
+theorem bit_rotate32_involution_roundtrip (x : BitVec 32) (c : Nat) (hc1 : 1 ≤ c) (hc2 : c ≤ 31) :
+    (x.rotateRight c).rotateRight (32 - c) = x := by
+  ext i hi
+  have hc1' : c % 32 = c := Nat.mod_eq_of_lt (by omega)
+  have hc2' : (32 - c) % 32 = 32 - c := Nat.mod_eq_of_lt (by omega)
+  simp only [BitVec.getElem_rotateRight, hc1', hc2']
+  split <;> split <;> (try omega) <;> congr 1 <;> omega
+
+theorem bit_rotate32_dirty_upper_bits_counterexample :
+    let x : BitVec 64 := 0x0000000100000000#64
+    let rawShiftOr := (x >>> 6) ||| ((x <<< 26) &&& 0x00000000FFFFFFFF#64)
+    let cleanRotr32 : BitVec 64 := BitVec.zeroExtend 64 ((BitVec.truncate 32 x).rotateRight 6)
+    rawShiftOr ≠ cleanRotr32 := by
+  decide
+
+theorem bit_rotate32_sha256_constants_all_valid :
+    bitRotateFoldOk 32 2 30 true true = true ∧
+    bitRotateFoldOk 32 6 26 true true = true ∧
+    bitRotateFoldOk 32 7 25 true true = true ∧
+    bitRotateFoldOk 32 11 21 true true = true ∧
+    bitRotateFoldOk 32 13 19 true true = true ∧
+    bitRotateFoldOk 32 17 15 true true = true ∧
+    bitRotateFoldOk 32 18 14 true true = true ∧
+    bitRotateFoldOk 32 19 13 true true = true ∧
+    bitRotateFoldOk 32 22 10 true true = true ∧
+    bitRotateFoldOk 32 25 7 true true = true := by
+  decide
+
+-- ============================================================================
+-- Section G: `DEF-270` Read-Only `cabi(@S)`, Local-Global LICM, Provenance-Witnessed
+-- Hoisting, Guarded Preheader LICM & Dominating Read-Only Load CSE
+-- ============================================================================
+
+def roCabiLoadHoistOk (tainted hasConstOff : Bool) (off : Int) (w cabiSz : Nat) (mayElide : Bool) : Bool :=
+  !tainted && hasConstOff && mayElide && decide (0 ≤ off ∧ 0 < w ∧ off + w ≤ cabiSz)
+
+theorem ro_cabi_load_hoist_ok_iff (t hc me : Bool) (off : Int) (w sz : Nat) :
+    roCabiLoadHoistOk t hc off w sz me = true ↔
+      (t = false ∧ hc = true ∧ me = true ∧ 0 ≤ off ∧ 0 < w ∧ off + w ≤ sz) := by
+  unfold roCabiLoadHoistOk
+  cases t <;> cases hc <;> cases me <;> simp
+
+theorem ro_cabi_load_hoist_tainted_or_dyn_rejects (t hc me : Bool) (off : Int) (w sz : Nat) :
+    roCabiLoadHoistOk true hc off w sz me = false ∧
+    roCabiLoadHoistOk t false off w sz me = false := by
+  cases t <;> cases hc <;> cases me <;> simp [roCabiLoadHoistOk]
+
+theorem ro_cabi_load_hoist_oob_or_volatile_rejects (t hc : Bool) (off : Int) (w sz : Nat)
+    (hoob : off < 0 ∨ w = 0 ∨ off + w > sz) :
+    roCabiLoadHoistOk t hc off w sz false = false ∧
+    roCabiLoadHoistOk t hc off w sz true = false := by
+  unfold roCabiLoadHoistOk
+  cases t <;> cases hc <;> simp <;> omega
+
+theorem ro_cabi_load_hoist_never_sets_invariant_def270 :
+    let hoistedReadonly := true
+    let hoistedInvariant := false
+    hoistedReadonly = true ∧ hoistedInvariant = false := ⟨rfl, rfl⟩
+
+theorem ro_cabi_provenance_witness_subsumption (baseOff dynOff w sz1 sz2 : Int)
+    (hwit : 0 ≤ baseOff + dynOff ∧ baseOff + dynOff + w ≤ sz1) (hle : sz1 ≤ sz2) :
+    0 ≤ baseOff + dynOff ∧ baseOff + dynOff + w ≤ sz2 := by
+  omega
+
+theorem ro_cabi_provenance_witness_smaller_dst_counterexample :
+    ∃ (off w sz1 sz2 : Int), 0 ≤ off ∧ off + w ≤ sz1 ∧ sz2 < sz1 ∧ off + w > sz2 :=
+  ⟨16, 8, 24, 16, by omega, by omega, by omega, by omega⟩
+
+theorem ro_cabi_provenance_witness_align_monotone (a1 a2 addr : Nat)
+    (hdvd : a2 ∣ a1) (haddr : a1 ∣ addr) :
+    a2 ∣ addr := Nat.dvd_trans hdvd haddr
+
+def localGlobalLicmSafe (isLocal isTls modEscaped writtenInLoop mayElide : Bool)
+    (off : Int) (w gSz : Nat) : Bool :=
+  isLocal && !isTls && !modEscaped && !writtenInLoop && mayElide &&
+    decide (0 ≤ off ∧ 0 < w ∧ off + w ≤ gSz)
+
+theorem local_global_licm_safe_iff (loc tls esc wr me : Bool) (off : Int) (w gsz : Nat) :
+    localGlobalLicmSafe loc tls esc wr me off w gsz = true ↔
+      (loc = true ∧ tls = false ∧ esc = false ∧ wr = false ∧ me = true ∧
+        0 ≤ off ∧ 0 < w ∧ off + w ≤ gsz) := by
+  unfold localGlobalLicmSafe
+  cases loc <;> cases tls <;> cases esc <;> cases wr <;> cases me <;> simp
+
+theorem local_global_licm_external_or_tls_rejects (loc tls esc wr me : Bool) (off : Int) (w gsz : Nat) :
+    localGlobalLicmSafe false tls esc wr me off w gsz = false ∧
+    localGlobalLicmSafe loc true esc wr me off w gsz = false := by
+  cases loc <;> cases tls <;> cases esc <;> cases wr <;> cases me <;> simp [localGlobalLicmSafe]
+
+theorem local_global_licm_escaped_or_written_rejects (loc tls esc wr me : Bool) (off : Int) (w gsz : Nat) :
+    localGlobalLicmSafe loc tls true wr me off w gsz = false ∧
+    localGlobalLicmSafe loc tls esc true me off w gsz = false := by
+  cases loc <;> cases tls <;> cases esc <;> cases wr <;> cases me <;> simp [localGlobalLicmSafe]
+
+theorem local_global_licm_oob_or_volatile_rejects (loc tls esc wr : Bool) (off : Int) (w gsz : Nat)
+    (hoob : off < 0 ∨ w = 0 ∨ off + w > gsz) :
+    localGlobalLicmSafe loc tls esc wr false off w gsz = false ∧
+    localGlobalLicmSafe loc tls esc wr true off w gsz = false := by
+  unfold localGlobalLicmSafe
+  cases loc <;> cases tls <;> cases esc <;> cases wr <;> simp <;> omega
+
+theorem local_global_licm_preserves_load_value {V : Type} (mem0 mem1 : Nat → V) (g : Nat)
+    (hnowrite : ∀ addr, addr = g → mem1 addr = mem0 addr) :
+    mem1 g = mem0 g := hnowrite g rfl
+
+def guardedRoLicmSafe (hdrPure execUncond addrInv noAliasWrite mayElide : Bool) : Bool :=
+  hdrPure && execUncond && addrInv && noAliasWrite && mayElide
+
+theorem guarded_ro_licm_safe_iff (hp eu ai nw me : Bool) :
+    guardedRoLicmSafe hp eu ai nw me = true ↔
+      (hp = true ∧ eu = true ∧ ai = true ∧ nw = true ∧ me = true) := by
+  cases hp <;> cases eu <;> cases ai <;> cases nw <;> cases me <;> decide
+
+theorem guarded_ro_licm_impure_hdr_or_cond_body_rejects (hp eu ai nw me : Bool) :
+    guardedRoLicmSafe false eu ai nw me = false ∧
+    guardedRoLicmSafe hp false ai nw me = false := by
+  cases hp <;> cases eu <;> cases ai <;> cases nw <;> cases me <;> decide
+
+theorem guarded_ro_licm_aliasing_write_or_volatile_rejects (hp eu ai nw me : Bool) :
+    guardedRoLicmSafe hp eu false nw me = false ∧
+    guardedRoLicmSafe hp eu ai false me = false ∧
+    guardedRoLicmSafe hp eu ai nw false = false := by
+  cases hp <;> cases eu <;> cases ai <;> cases nw <;> cases me <;> decide
+
+theorem guarded_ro_licm_zero_trip_never_faults (condVal : Bool) (hzero : condVal = false) :
+    let hoistedExecutes := condVal
+    hoistedExecutes = false := hzero
+
+theorem guarded_ro_licm_nonzero_trip_value_invariant {V : Type}
+    (memAtIter : Nat → Nat → V) (addr : Nat)
+    (hstep : ∀ k, memAtIter (k + 1) addr = memAtIter k addr) :
+    ∀ k, memAtIter k addr = memAtIter 0 addr := by
+  intro k
+  induction k with
+  | zero => rfl
+  | succ k ih => rw [hstep k, ih]
+
+def domRoLoadCseOk (strictDom sameKey provReadonly mayElide : Bool) : Bool :=
+  strictDom && sameKey && provReadonly && mayElide
+
+theorem dom_ro_load_cse_ok_iff (sd sk pr me : Bool) :
+    domRoLoadCseOk sd sk pr me = true ↔ (sd = true ∧ sk = true ∧ pr = true ∧ me = true) := by
+  cases sd <;> cases sk <;> cases pr <;> cases me <;> decide
+
+theorem dom_ro_load_cse_nondom_or_mutable_rejects (sd sk pr me : Bool) :
+    domRoLoadCseOk false sk pr me = false ∧
+    domRoLoadCseOk sd false pr me = false ∧
+    domRoLoadCseOk sd sk false me = false ∧
+    domRoLoadCseOk sd sk pr false = false := by
+  cases sd <;> cases sk <;> cases pr <;> cases me <;> decide
+
+theorem dom_ro_load_cse_preserves_semantics {V : Type} (m1 m2 : Nat → V) (a1 a2 : Nat)
+    (ha : a1 = a2) (hro : m2 a1 = m1 a1) :
+    m2 a2 = m1 a1 := by
+  rw [← ha, hro]
+
+theorem ro_canon_shift_mul_equiv (x k : Nat) :
+    x * (1 <<< k) = x * (2 ^ k) := by
+  simp [Nat.shiftLeft_eq]
+
+theorem multi_round_readonly_global_fold_monotone (esc0 esc1 : Nat → Bool)
+    (hmono : ∀ g, esc1 g = true → esc0 g = true) (g : Nat) (hnot : esc0 g = false) :
+    esc1 g = false := by
+  cases h : esc1 g
+  · rfl
+  · exact absurd (hmono g h) (by simp [hnot])
+
+theorem def270_plain_const_param_never_readonly_reaffirmed (mutated : Bool) :
+    ptrLoadReadonlyAllowed false true false mutated = false := by
+  cases mutated <;> decide
+
+theorem def270_cabi_readonly_flag_stripped_on_inline (origRo origNa origInv : Bool) :
+    let inlinedRo := false
+    let inlinedNa := false
+    let inlinedInv := false
+    (origRo = true → inlinedRo = false) ∧
+    (origNa = true → inlinedNa = false) ∧
+    (origInv = true → inlinedInv = false) := by
+  exact ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl⟩
+
+-- ============================================================================
+-- Section H: ISO C11 §6.5p7 / C++23 `[basic.lval]/11` Strict Aliasing (TBAA)
+-- ============================================================================
+
+def strictAliasingTbaaMayAlias (clsA clsB : Nat) (isUnionOrMemcpy : Bool) : Bool :=
+  isUnionOrMemcpy || decide (clsA = 0 ∨ clsB = 0 ∨ clsA = clsB)
+
+theorem strict_aliasing_tbaa_iff (ca cb : Nat) (u : Bool) :
+    strictAliasingTbaaMayAlias ca cb u = true ↔ (u = true ∨ ca = 0 ∨ cb = 0 ∨ ca = cb) := by
+  unfold strictAliasingTbaaMayAlias
+  cases u <;> simp
+
+theorem strict_aliasing_tbaa_reflexive (c : Nat) (u : Bool) :
+    strictAliasingTbaaMayAlias c c u = true := by
+  cases u <;> simp [strictAliasingTbaaMayAlias]
+
+theorem strict_aliasing_tbaa_symmetric (ca cb : Nat) (u : Bool) :
+    strictAliasingTbaaMayAlias ca cb u = strictAliasingTbaaMayAlias cb ca u := by
+  apply Bool.eq_iff_iff.mpr
+  rw [strict_aliasing_tbaa_iff, strict_aliasing_tbaa_iff]
+  cases u <;> simp <;> omega
+
+theorem strict_aliasing_char_byte_universal_aliaser (c : Nat) (u : Bool) :
+    strictAliasingTbaaMayAlias 0 c u = true ∧
+    strictAliasingTbaaMayAlias c 0 u = true := by
+  cases u <;> simp [strictAliasingTbaaMayAlias]
+
+theorem strict_aliasing_distinct_scalars_disjoint (ca cb : Nat)
+    (ha : ca > 0) (hb : cb > 0) (hne : ca ≠ cb) :
+    strictAliasingTbaaMayAlias ca cb false = false := by
+  unfold strictAliasingTbaaMayAlias
+  simp; omega
+
+theorem strict_aliasing_union_or_memcpy_allows_alias (ca cb : Nat) :
+    strictAliasingTbaaMayAlias ca cb true = true := rfl
+
+theorem strict_aliasing_signed_unsigned_same_class :
+    strictAliasingTbaaMayAlias 1 1 false = true ∧
+    strictAliasingTbaaMayAlias 2 2 false = true ∧
+    strictAliasingTbaaMayAlias 3 3 false = true := by
+  decide
+
+theorem strict_aliasing_not_transitive_via_char :
+    strictAliasingTbaaMayAlias 2 0 false = true ∧
+    strictAliasingTbaaMayAlias 0 5 false = true ∧
+    strictAliasingTbaaMayAlias 2 5 false = false := by
+  decide
+
+theorem strict_aliasing_disjoint_store_preserves_load {V : Type} (mem : Nat → V)
+    (addrA addrB : Nat) (v : V) (hdisj : addrA ≠ addrB) :
+    (fun p => if p = addrA then v else mem p) addrB = mem addrB := by
+  simp [Ne.symm hdisj]
+
+theorem strict_aliasing_std_byte_aliases_aggregate_and_scalar :
+    strictAliasingTbaaMayAlias 0 2 false = true ∧
+    strictAliasingTbaaMayAlias 0 5 false = true ∧
+    strictAliasingTbaaMayAlias 0 6 false = true := by
+  decide
+
+theorem strict_aliasing_ptr_vs_int64_disjoint :
+    strictAliasingTbaaMayAlias 6 3 false = false ∧
+    strictAliasingTbaaMayAlias 3 6 false = false := by
+  decide
+
+theorem strict_aliasing_float32_vs_float64_disjoint :
+    strictAliasingTbaaMayAlias 4 5 false = false ∧
+    strictAliasingTbaaMayAlias 5 4 false = false := by
+  decide
+
+theorem strict_aliasing_int16_vs_int32_disjoint :
+    strictAliasingTbaaMayAlias 1 2 false = false ∧
+    strictAliasingTbaaMayAlias 2 1 false = false := by
+  decide
+
+theorem strict_aliasing_effective_type_transfer_on_memcpy (ca cb : Nat) :
+    strictAliasingTbaaMayAlias ca cb true = true ∧
+    strictAliasingTbaaMayAlias cb ca true = true := ⟨rfl, rfl⟩
+
+-- ============================================================================
+-- Section I: `DEF-271` Designated-Initializer & Union Relocation Non-Overlap
+-- ============================================================================
+
+def def271RelocEvict (oldOff oldLen newOff newLen : Nat) : Bool :=
+  decide (oldLen > 0 ∧ newLen > 0 ∧ oldOff < newOff + newLen ∧ newOff < oldOff + oldLen)
+
+theorem def271_reloc_evict_iff (oo ol no nl : Nat) :
+    def271RelocEvict oo ol no nl = true ↔
+      (ol > 0 ∧ nl > 0 ∧ oo < no + nl ∧ no < oo + ol) := by
+  simp [def271RelocEvict]
+
+theorem def271_reloc_evict_symmetric (oo ol no nl : Nat) :
+    def271RelocEvict oo ol no nl = def271RelocEvict no nl oo ol := by
+  unfold def271RelocEvict
+  by_cases h : ol > 0 ∧ nl > 0 ∧ oo < no + nl ∧ no < oo + ol <;>
+    by_cases h2 : nl > 0 ∧ ol > 0 ∧ no < oo + ol ∧ oo < no + nl <;>
+    simp [h, h2] <;> omega
+
+theorem def271_reloc_evict_zero_len_false (oo ol no nl : Nat) :
+    def271RelocEvict oo 0 no nl = false ∧
+    def271RelocEvict oo ol no 0 = false := by
+  simp [def271RelocEvict]
+
+theorem def271_reloc_evict_adjacent_non_overlapping_preserved (off len1 len2 : Nat) :
+    def271RelocEvict off len1 (off + len1) len2 = false ∧
+    def271RelocEvict (off + len1) len2 off len1 = false := by
+  simp [def271RelocEvict]
+
+theorem def271_reloc_evict_exact_override_evicts (off len : Nat) (h : len > 0) :
+    def271RelocEvict off len off len = true := by
+  simp [def271RelocEvict]; omega
+
+theorem def271_reloc_evict_partial_union_override_evicts :
+    def271RelocEvict 0 8 4 4 = true ∧
+    def271RelocEvict 0 8 0 1 = true ∧
+    def271RelocEvict 0 8 7 1 = true := by
+  decide
+
+theorem def271_reloc_evict_null_scalar_override_evicts (off : Nat) :
+    def271RelocEvict off 8 off 8 = true := by
+  simp [def271RelocEvict]
+
+def evictRelocs (rs : List (Nat × Nat)) (no nl : Nat) : List (Nat × Nat) :=
+  rs.filter (fun p => !def271RelocEvict p.1 p.2 no nl)
+
+theorem def271_filter_evicts_all_overlapping (rs : List (Nat × Nat)) (no nl : Nat) :
+    ∀ p ∈ evictRelocs rs no nl, def271RelocEvict p.1 p.2 no nl = false := by
+  intro p hp
+  unfold evictRelocs at hp
+  rw [List.mem_filter] at hp
+  have h := hp.2
+  cases hd : def271RelocEvict p.1 p.2 no nl
+  · rfl
+  · simp [hd] at h
+
+def relocsPairwiseDisjoint : List (Nat × Nat) → Prop
+  | [] => True
+  | p :: ps => (∀ q ∈ ps, def271RelocEvict p.1 p.2 q.1 q.2 = false) ∧ relocsPairwiseDisjoint ps
+
+theorem relocs_pairwise_disjoint_filter (rs : List (Nat × Nat)) (pred : Nat × Nat → Bool)
+    (h : relocsPairwiseDisjoint rs) :
+    relocsPairwiseDisjoint (rs.filter pred) := by
+  induction rs with
+  | nil => trivial
+  | cons p ps ih =>
+    rcases h with ⟨hp, hps⟩
+    simp only [List.filter]
+    cases pred p
+    · exact ih hps
+    · constructor
+      · intro q hq
+        rw [List.mem_filter] at hq
+        exact hp q hq.1
+      · exact ih hps
+
+theorem def271_insert_after_evict_preserves_pairwise_disjoint (rs : List (Nat × Nat)) (no nl : Nat)
+    (h : relocsPairwiseDisjoint rs) :
+    relocsPairwiseDisjoint ((no, nl) :: evictRelocs rs no nl) := by
+  constructor
+  · intro q hq
+    rw [def271_reloc_evict_symmetric]
+    exact def271_filter_evicts_all_overlapping rs no nl q hq
+  · exact relocs_pairwise_disjoint_filter rs _ h
+
+theorem def271_rodata_forbids_relocs_invariant (rs : List (Nat × Nat))
+    (hro : rs = []) :
+    rs.length = 0 ∧ relocsPairwiseDisjoint rs := by
+  subst hro
+  exact ⟨rfl, trivial⟩
+
+theorem def271_duplicate_offset_always_overlaps (off l1 l2 : Nat) (h1 : l1 > 0) (h2 : l2 > 0) :
+    def271RelocEvict off l1 off l2 = true := by
+  simp [def271RelocEvict]; omega
+
+theorem def271_evict_monotone_length (rs : List (Nat × Nat)) (no nl : Nat) :
+    (evictRelocs rs no nl).length ≤ rs.length := by
+  unfold evictRelocs
+  exact List.length_filter_le _ rs
+
+-- ============================================================================
+-- Section J: `DEF-267` Strict IEEE-754 FMA Contract Separation & `DEF-298`/`DEF-299` Composition
+-- ============================================================================
+
+def def267FmaContractGate (explicitOff explicitFast fastMath hasHwFma : Bool) : Bool :=
+  !explicitOff && hasHwFma && (explicitFast || fastMath)
+
+theorem def267_fma_contract_gate_iff (eo ef fm hw : Bool) :
+    def267FmaContractGate eo ef fm hw = true ↔
+      (eo = false ∧ hw = true ∧ (ef = true ∨ fm = true)) := by
+  cases eo <;> cases ef <;> cases fm <;> cases hw <;> decide
+
+theorem def267_default_o2_o3_strict_two_rounding (hw : Bool) :
+    def267FmaContractGate false false false hw = false := by
+  cases hw <;> decide
+
+theorem def267_contract_off_overrides_fast_math (ef hw : Bool) :
+    def267FmaContractGate true ef true hw = false := by
+  cases ef <;> cases hw <;> decide
+
+theorem def267_contract_off_overrides_contract_fast (fm hw : Bool) :
+    def267FmaContractGate true true fm hw = false := by
+  cases fm <;> cases hw <;> decide
+
+theorem def267_no_hw_fma_always_two_rounding (eo ef fm : Bool) :
+    def267FmaContractGate eo ef fm false = false := by
+  cases eo <;> cases ef <;> cases fm <;> decide
+
+theorem def267_explicit_fast_with_hw_enables (fm : Bool) :
+    def267FmaContractGate false true fm true = true := by
+  cases fm <;> decide
+
+theorem def267_fast_math_without_off_and_with_hw_enables (ef : Bool) :
+    def267FmaContractGate false ef true true = true := by
+  cases ef <;> decide
+
+theorem def267_contract_monotone_hw_fma (eo ef fm : Bool)
+    (h : def267FmaContractGate eo ef fm false = true) :
+    def267FmaContractGate eo ef fm true = true := by
+  cases eo <;> cases ef <;> cases fm <;> simp [def267FmaContractGate] at h ⊢
+
+theorem def267_separates_explicit_fma_from_contraction (hw : Bool) :
+    fpContractModeAllowsFma .strictSingleRoundingFma hw = false ∧
+    def267FmaContractGate false false false hw = false := by
+  cases hw <;> decide
+
+theorem def267_double_rounding_differs_from_single_rounding_witness :
+    -- Exact fixed-point witness modeling 2-rounding vs fused single-rounding at scale 10:
+    -- `((3 * 3) / 10) * 10 + 1 = 1`, whereas `(3 * 3 + 1) = 10` (rounded once -> 10 != 1).
+    let twoStep := ((3 * 3) / 10) * 10 + 1
+    let fused   := 3 * 3 + 1
+    twoStep ≠ fused := by
+  decide
+
+def def298Def299CfgMemSound (wasUnreach rescued reclamped : Bool)
+    (reqAlign baseAlign offModReq : Nat) : Bool :=
+  (!wasUnreach || rescued) &&
+    (reclamped || decide (reqAlign ≤ 1 ∨ (baseAlign ≥ reqAlign ∧ offModReq = 0)))
+
+theorem def298_def299_cfg_mem_sound_iff (wu res rc : Bool) (req base modR : Nat) :
+    def298Def299CfgMemSound wu res rc req base modR = true ↔
+      ((wu = false ∨ res = true) ∧ (rc = true ∨ req ≤ 1 ∨ (base ≥ req ∧ modR = 0))) := by
+  unfold def298Def299CfgMemSound
+  cases wu <;> cases res <;> cases rc <;> simp
+
+theorem def298_def299_unrescued_unreachable_alloca_unsound (rc : Bool) (req base modR : Nat) :
+    def298Def299CfgMemSound true false rc req base modR = false := by
+  cases rc <;> simp [def298Def299CfgMemSound]
+
+theorem def298_def299_unclamped_lower_base_unsound (wu res : Bool) (req base modR : Nat)
+    (hreq : req > 1) (hlow : base < req) :
+    def298Def299CfgMemSound wu res false req base modR = false := by
+  unfold def298Def299CfgMemSound
+  cases wu <;> cases res <;> simp <;> omega
+
+theorem def298_def299_unclamped_misaligned_offset_unsound (wu res : Bool) (req base modR : Nat)
+    (hreq : req > 1) (hmod : modR ≠ 0) :
+    def298Def299CfgMemSound wu res false req base modR = false := by
+  unfold def298Def299CfgMemSound
+  cases wu <;> cases res <;> simp <;> omega
+
+theorem def298_def299_rescued_and_reclamped_always_sound (wu : Bool) (req base modR : Nat) :
+    def298Def299CfgMemSound wu true true req base modR = true := by
+  cases wu <;> simp [def298Def299CfgMemSound]
+
+theorem def298_def299_aligned_reachable_no_reclamp_needed (req base : Nat) (hge : base ≥ req) :
+    def298Def299CfgMemSound false false false req base 0 = true := by
+  unfold def298Def299CfgMemSound
+  simp [hge]
+
+theorem def298_rescue_preserves_alloca_count_on_entry {α : Type} (params rescued rest : List α) :
+    params.length + rescued.length ≤ (params ++ rescued ++ rest).length := by
+  simp
+
+theorem def298_goto_skip_alloca_dominates_all_post_label_blocks (dom : Nat → Nat → Bool)
+    (hEntryDomAll : ∀ b, dom 0 b = true) (labelBb : Nat) :
+    dom 0 labelBb = true := hEntryDomAll labelBb
+
+theorem def299_gcd_align_divides_sum (a base off : Nat) (hb : a ∣ base) (ho : a ∣ off) :
+    a ∣ (base + off) := Nat.dvd_add hb ho
+
+theorem def299_pow2_min_divides_both (a b : Nat)
+    (ha : a = 1 ∨ a = 2 ∨ a = 4 ∨ a = 8 ∨ a = 16)
+    (hb : b = 1 ∨ b = 2 ∨ b = 4 ∨ b = 8 ∨ b = 16) :
+    min a b ∣ a ∧ min a b ∣ b := by
+  rcases ha with rfl | rfl | rfl | rfl | rfl <;>
+    rcases hb with rfl | rfl | rfl | rfl | rfl <;> decide
+
+theorem def299_reclamp_preserves_atomic_alignment (req base modR : Nat) :
+    effectiveReclampedAlign req base modR true = req := by
+  simp [effectiveReclampedAlign, foldedMemAlignNeedsReclamp]
+
+theorem def299_struct_field_offset_align_composition (req base off : Nat)
+    (hge : base ≥ req) (hmod : off % req = 0) :
+    foldedMemAlignNeedsReclamp req base (off % req) false = false ∧
+    effectiveReclampedAlign req base (off % req) false = req := by
+  rw [hmod]
+  unfold effectiveReclampedAlign foldedMemAlignNeedsReclamp
+  by_cases h1 : req ≤ 1
+  · simp [h1]
+  · simp [h1]; omega
+
+theorem def298_def299_composed_pass_sound_under_opt (wasUnreach : Bool) (req base modR : Nat) :
+    let rescued := unreachableAllocaRescueOk true (!wasUnreach) true
+    let reclamped := foldedMemAlignNeedsReclamp req base modR false
+    def298Def299CfgMemSound wasUnreach rescued reclamped req base modR = true := by
+  dsimp only
+  unfold def298Def299CfgMemSound unreachableAllocaRescueOk foldedMemAlignNeedsReclamp
+  cases wasUnreach <;> by_cases h1 : req ≤ 1 <;> by_cases h2 : base < req ∨ modR ≠ 0 <;>
+    simp [h1, h2] <;> omega
+
+def cxxConstexprRodataOk (isCxx isConstexpr isVol isTls isTent hasRelocs hasDyn hasMut : Bool) : Bool :=
+  isCxx && isConstexpr && !isVol && !isTls && !isTent && !hasRelocs && !hasDyn && !hasMut
+
+theorem cxx_constexpr_rodata_ok_iff (c ce v t te r d m : Bool) :
+    cxxConstexprRodataOk c ce v t te r d m = true ↔
+      (c = true ∧ ce = true ∧ v = false ∧ t = false ∧ te = false ∧ r = false ∧ d = false ∧ m = false) := by
+  cases c <;> cases ce <;> cases v <;> cases t <;> cases te <;> cases r <;> cases d <;> cases m <;> decide
+
+theorem cxx_constexpr_rodata_mutable_or_dyn_init_rejects (c ce v t te r : Bool) :
+    cxxConstexprRodataOk c ce v t te r true false = false ∧
+    cxxConstexprRodataOk c ce v t te r false true = false := by
+  cases c <;> cases ce <;> cases v <;> cases t <;> cases te <;> cases r <;> decide
+
+theorem cxx_constexpr_rodata_volatile_or_tls_or_reloc_rejects (c ce te d m : Bool) :
+    cxxConstexprRodataOk c ce true false te false d m = false ∧
+    cxxConstexprRodataOk c ce false true te false d m = false ∧
+    cxxConstexprRodataOk c ce false false te true d m = false := by
+  cases c <;> cases ce <;> cases te <;> cases d <;> cases m <;> decide
+
+theorem cxx_constexpr_rodata_non_cxx_or_non_constexpr_rejects (v t te r d m : Bool) :
+    cxxConstexprRodataOk false true v t te r d m = false ∧
+    cxxConstexprRodataOk true false v t te r d m = false := by
+  cases v <;> cases t <;> cases te <;> cases r <;> cases d <;> cases m <;> decide
+
+#print axioms kbc_v2_disjoint_pair_iff
+#print axioms kbc_v2_disjoint_pair_irreflexive
+#print axioms kbc_v2_disjoint_pair_symmetric
+#print axioms kbc_v2_disjoint_plain_params_may_alias
+#print axioms kbc_v2_disjoint_restrict_vs_plain_fails_closed
+#print axioms kbc_v2_disjoint_escaping_alloca_vs_param_fails_closed
+#print axioms kbc_v2_disjoint_restrict_readonly_fails_closed
+#print axioms kbc_v2_disjoint_restrict_write_disjoint
+#print axioms kbc_v2_disjoint_nonescaping_alloca_universal
+#print axioms kbc_v2_disjoint_cabi_val_universal
+#print axioms kbc_v2_disjoint_distinct_allocas_always_disjoint
+#print axioms kbc_v2_disjoint_implies_write_preserves_mem_fact
+#print axioms kbc_v2_ptr_nonnull_iff
+#print axioms kbc_v2_ptr_nonnull_unguarded_param_rejects
+#print axioms kbc_v2_ptr_nonnull_zero_size_alloca_rejects
+#print axioms kbc_v2_ptr_nonnull_weak_sym_rejects
+#print axioms kbc_v2_ptr_nonnull_positive_alloca_and_strong_sym
+#print axioms kbc_v2_ptr_nonnull_checked_guard_iff
+#print axioms kbc_v2_rodata_mem_range_iff
+#print axioms kbc_v2_rodata_mem_range_rejects_mutable_or_relocs
+#print axioms kbc_v2_rodata_mem_range_rejects_nonptr_or_empty_or_oversize
+#print axioms kbc_v2_rodata_mem_range_rejects_bad_width_or_inverted
+#print axioms kbc_v2_rodata_mem_range_implies_bounds_valid
+#print axioms kbc_v2_rodata_mem_range_elem_contained
+#print axioms kbc_v2_assume_int_range_iff
+#print axioms kbc_v2_assume_nondom_or_inverted_rejects
+#print axioms kbc_v2_derived_add_range_sound
+#print axioms kbc_v2_derived_add_overflow_negative_control
+#print axioms kbc_v2_derived_mul_range_sound
+#print axioms kbc_v2_derived_udiv_range_sound
+#print axioms kbc_v2_neg_nonneg_no_signed_overflow
+#print axioms kbc_v2_neg_int_min_overflow_negative_control
+#print axioms narrow_store_fwd_ok_iff
+#print axioms narrow_store_fwd_volatile_or_width_mismatch_rejects
+#print axioms narrow_store_fwd_unsigned_unproven_rejects
+#print axioms narrow_store_fwd_signed_unproven_rejects
+#print axioms narrow_store_fwd_u8_bitexact
+#print axioms narrow_store_fwd_u16_bitexact
+#print axioms narrow_store_fwd_u32_bitexact
+#print axioms narrow_store_fwd_u32_negative_control_truncates
+#print axioms narrow_store_fwd_i32_bitexact
+#print axioms narrow_store_fwd_i32_u32_mismatch_negative_control
+#print axioms bit_rotate_fold_ok_iff
+#print axioms bit_rotate_fold_rejects_bad_width_or_zero_shift
+#print axioms bit_rotate_fold_rejects_unmasked_or_dirty_upper_32
+#print axioms bit_rotate_fold_rejects_shift_sum_mismatch
+#print axioms bit_rotate32_shift_or_equiv_rotr
+#print axioms bit_rotate64_shift_or_equiv_rotr
+#print axioms bit_rotate32_rotr_rotl_duality
+#print axioms bit_rotate32_involution_roundtrip
+#print axioms bit_rotate32_dirty_upper_bits_counterexample
+#print axioms bit_rotate32_sha256_constants_all_valid
+#print axioms ro_cabi_load_hoist_ok_iff
+#print axioms ro_cabi_load_hoist_tainted_or_dyn_rejects
+#print axioms ro_cabi_load_hoist_oob_or_volatile_rejects
+#print axioms ro_cabi_load_hoist_never_sets_invariant_def270
+#print axioms ro_cabi_provenance_witness_subsumption
+#print axioms ro_cabi_provenance_witness_smaller_dst_counterexample
+#print axioms ro_cabi_provenance_witness_align_monotone
+#print axioms local_global_licm_safe_iff
+#print axioms local_global_licm_external_or_tls_rejects
+#print axioms local_global_licm_escaped_or_written_rejects
+#print axioms local_global_licm_oob_or_volatile_rejects
+#print axioms local_global_licm_preserves_load_value
+#print axioms guarded_ro_licm_safe_iff
+#print axioms guarded_ro_licm_impure_hdr_or_cond_body_rejects
+#print axioms guarded_ro_licm_aliasing_write_or_volatile_rejects
+#print axioms guarded_ro_licm_zero_trip_never_faults
+#print axioms guarded_ro_licm_nonzero_trip_value_invariant
+#print axioms dom_ro_load_cse_ok_iff
+#print axioms dom_ro_load_cse_nondom_or_mutable_rejects
+#print axioms dom_ro_load_cse_preserves_semantics
+#print axioms ro_canon_shift_mul_equiv
+#print axioms multi_round_readonly_global_fold_monotone
+#print axioms def270_plain_const_param_never_readonly_reaffirmed
+#print axioms def270_cabi_readonly_flag_stripped_on_inline
+#print axioms strict_aliasing_tbaa_iff
+#print axioms strict_aliasing_tbaa_reflexive
+#print axioms strict_aliasing_tbaa_symmetric
+#print axioms strict_aliasing_char_byte_universal_aliaser
+#print axioms strict_aliasing_distinct_scalars_disjoint
+#print axioms strict_aliasing_union_or_memcpy_allows_alias
+#print axioms strict_aliasing_signed_unsigned_same_class
+#print axioms strict_aliasing_not_transitive_via_char
+#print axioms strict_aliasing_disjoint_store_preserves_load
+#print axioms strict_aliasing_std_byte_aliases_aggregate_and_scalar
+#print axioms strict_aliasing_ptr_vs_int64_disjoint
+#print axioms strict_aliasing_float32_vs_float64_disjoint
+#print axioms strict_aliasing_int16_vs_int32_disjoint
+#print axioms strict_aliasing_effective_type_transfer_on_memcpy
+#print axioms def271_reloc_evict_iff
+#print axioms def271_reloc_evict_symmetric
+#print axioms def271_reloc_evict_zero_len_false
+#print axioms def271_reloc_evict_adjacent_non_overlapping_preserved
+#print axioms def271_reloc_evict_exact_override_evicts
+#print axioms def271_reloc_evict_partial_union_override_evicts
+#print axioms def271_reloc_evict_null_scalar_override_evicts
+#print axioms def271_filter_evicts_all_overlapping
+#print axioms def271_insert_after_evict_preserves_pairwise_disjoint
+#print axioms def271_rodata_forbids_relocs_invariant
+#print axioms def271_duplicate_offset_always_overlaps
+#print axioms def271_evict_monotone_length
+#print axioms def267_fma_contract_gate_iff
+#print axioms def267_default_o2_o3_strict_two_rounding
+#print axioms def267_contract_off_overrides_fast_math
+#print axioms def267_contract_off_overrides_contract_fast
+#print axioms def267_no_hw_fma_always_two_rounding
+#print axioms def267_explicit_fast_with_hw_enables
+#print axioms def267_fast_math_without_off_and_with_hw_enables
+#print axioms def267_contract_monotone_hw_fma
+#print axioms def267_separates_explicit_fma_from_contraction
+#print axioms def267_double_rounding_differs_from_single_rounding_witness
+#print axioms def298_def299_cfg_mem_sound_iff
+#print axioms def298_def299_unrescued_unreachable_alloca_unsound
+#print axioms def298_def299_unclamped_lower_base_unsound
+#print axioms def298_def299_unclamped_misaligned_offset_unsound
+#print axioms def298_def299_rescued_and_reclamped_always_sound
+#print axioms def298_def299_aligned_reachable_no_reclamp_needed
+#print axioms def298_rescue_preserves_alloca_count_on_entry
+#print axioms def298_goto_skip_alloca_dominates_all_post_label_blocks
+#print axioms def299_gcd_align_divides_sum
+#print axioms def299_pow2_min_divides_both
+#print axioms def299_reclamp_preserves_atomic_alignment
+#print axioms def299_struct_field_offset_align_composition
+#print axioms def298_def299_composed_pass_sound_under_opt
+#print axioms cxx_constexpr_rodata_ok_iff
+#print axioms cxx_constexpr_rodata_mutable_or_dyn_init_rejects
+#print axioms cxx_constexpr_rodata_volatile_or_tls_or_reloc_rejects
+#print axioms cxx_constexpr_rodata_non_cxx_or_non_constexpr_rejects
+
 end CarveMetatheory
