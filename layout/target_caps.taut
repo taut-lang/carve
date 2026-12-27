@@ -1,0 +1,625 @@
+// layout/target_caps.taut — Unified A-11 v2 `TargetCaps` Capability-Driven Descriptor (`OPT-06`, `DEF-295`, `DEF-296`)
+//
+// Single read-only hardware capability schema across ALL 9 Carve targets, wire-locked to
+// `kova/target/{pack,caps}.taut` & `taut-kit/kova_sdk/target_caps.taut`:
+//   1. Exact 128-bit ISA feature bitmasks (`FEAT_POPCNT`, `FEAT_BMI1`, `FEAT_LZCNT`, `FEAT_FMA`,
+//      `FEAT_NEON`, `FEAT_SIMD128`, `FEAT_AVX2`, `FEAT_ZBB`, `FEAT_SSE42`, etc.) with `DEF-296`
+//      independent x86-64 bitmanip bits (`FEAT_BMI1 = 1 << 11`, `FEAT_POPCNT = 1 << 33`,
+//      `FEAT_LZCNT = 1 << 34`).
+//   2. Strict IEEE-754 `DEF-295` 4-way `FpContractMode` separation (`StrictSingleRoundingFma`,
+//      `ContractAllowed`, `FiniteOnly`, `ErrorBound`) and single-rounding `INTRIN_FMA` gating.
+//   3. Explicit 3-axis `IntrinCapQuery` (ISA feature × backend `LoweringPath` × latency cost)
+//      backed directly by `@verify.checkfree` Lean 4-verified kernels in `spec/carve_a11_spec.taut`.
+
+import std.ffi
+import spec
+
+// Exact Kova 128-bit ISA feature bits (`feat_lo`, `0..=34`) matching `kova/target/pack.taut` verbatim.
+// lint_style:allow(S047)
+pub const FEAT_MUL       Int = 1 << 0
+pub const FEAT_SDIV      Int = 1 << 1
+pub const FEAT_UDIV      Int = 1 << 2
+pub const FEAT_REM       Int = 1 << 3
+pub const FEAT_OVF_FLAGS Int = 1 << 4
+pub const FEAT_CMOV      Int = 1 << 5
+pub const FEAT_BARRIER   Int = 1 << 6
+pub const FEAT_LSE       Int = 1 << 7  // AArch64 LSE atomics
+pub const FEAT_RVC       Int = 1 << 8  // RISC-V compressed instructions (C)
+pub const FEAT_ZBB       Int = 1 << 9  // RISC-V basic bitmanip (CLZ/CTZ/CPOP/REV8/ROL/ROR)
+pub const FEAT_FMA       Int = 1 << 10 // Hardware single-rounding FMA (MADD/FMA3/FMADD)
+pub const FEAT_BMI1      Int = 1 << 11 // x86-64 BMI1 (TZCNT) — DEF-296 independent of POPCNT/LZCNT!
+pub const FEAT_AVX2      Int = 1 << 12 // x86-64 VEX 256-bit AVX2
+pub const FEAT_FP16      Int = 1 << 15 // IEEE-754 binary16
+pub const FEAT_BF16      Int = 1 << 16 // BFloat16
+pub const FEAT_IN_ORDER  Int = 1 << 18 // In-order core
+pub const FEAT_SIMD128   Int = 1 << 19 // Portable 128-bit SIMD (NEON / SSE2-4.2 / Wasm128)
+pub const FEAT_NEON      Int = 1 << 19 // AArch64 NEON 128-bit SIMD alias (bit 19)
+pub const FEAT_SSE42     Int = 1 << 20 // x86-64 SSE4.1 / SSE4.2 (ROUND / CRC32)
+pub const FEAT_BMI2      Int = 1 << 21 // x86-64 BMI2
+pub const FEAT_AES       Int = 1 << 22 // Hardware AES
+pub const FEAT_CLMUL     Int = 1 << 23 // Carryless multiply
+pub const FEAT_SHA256    Int = 1 << 24 // Hardware SHA-256
+pub const FEAT_CRC32     Int = 1 << 25 // Hardware CRC32
+pub const FEAT_DOTPROD   Int = 1 << 26 // AArch64 SDOT/UDOT / x86 AVX-VNNI
+pub const FEAT_ZBA       Int = 1 << 27 // RISC-V Zba address generation
+pub const FEAT_ZBS       Int = 1 << 28 // RISC-V Zbs single-bit ops
+pub const FEAT_RVV       Int = 1 << 29 // RISC-V Vector 1.0
+pub const FEAT_AVX512    Int = 1 << 31 // x86-64 AVX-512F/VL
+pub const FEAT_SVE       Int = 1 << 32 // AArch64 SVE/SVE2
+pub const FEAT_POPCNT    Int = 1 << 33 // x86-64 POPCNT (CPUID.01H:ECX[23]) — DEF-296 independent!
+pub const FEAT_LZCNT     Int = 1 << 34 // x86-64 ABM/LZCNT (CPUID.80000001H:ECX[5]) — DEF-296 independent!
+
+/// Closed `@ffi.repr(UInt8)` architecture selector matching Kova arch IDs.
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum TargetCapArch {
+    AArch64 = 1
+    X86_64  = 4
+    Riscv64 = 5
+    Arm32   = 6
+    Wasm32  = 8
+}
+
+/// Closed vector capability tier (`0=Scalar, 1=Simd128, 2=Simd256`).
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum TargetCapTier {
+    Scalar  = 0
+    Simd128 = 1
+    Simd256 = 2
+}
+
+/// Closed 3-axis backend lowering disposition matching `kova/target/caps.taut::IntrinLowerPlan`.
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum LoweringPath {
+    Native            = 0
+    LegalizeKir       = 1
+    RejectUnsupported = 2
+}
+
+impl LoweringPath {
+    pub pure fn is_supported(self) Bool {
+        match self {
+            LoweringPath.Native | LoweringPath.LegalizeKir => true
+            LoweringPath.RejectUnsupported => false
+        }
+    }
+
+    pub pure fn is_native(self) Bool {
+        self == LoweringPath.Native
+    }
+
+    pub pure fn from_code(code Int) LoweringPath {
+        LoweringPath.from_int(code) ?? LoweringPath.RejectUnsupported
+    }
+}
+
+/// Strict 4-way IEEE-754 semantic separation (`A-11 v2`, `DEF-295`):
+///   - `StrictSingleRoundingFma`: explicit `fma()` single-rounding contract (NEVER double-rounds!)
+///   - `ContractAllowed`: explicit source `FLAG_CONTRACT`/`FLAG_FAST_FP` fusion (requires HW FMA)
+///   - `FiniteOnly`: value property (`FiniteFloat`) — NEVER authorizes FMA contraction or reassociation!
+///   - `ErrorBound`: explicit ULP error budget — NEVER authorizes silent FMA contraction!
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum FpContractMode {
+    StrictSingleRoundingFma = 0
+    ContractAllowed         = 1
+    FiniteOnly              = 2
+    ErrorBound              = 3
+}
+
+impl FpContractMode {
+    pub pure fn allows_fma_contraction(self, has_hw_fma Bool) Bool {
+        spec.fp_contract_mode_allows_fma(
+            self.tag().as(Int),
+            if has_hw_fma { 1 } else { 0 }
+        ) == 1
+    }
+
+    pub pure fn forbids_fma_contraction(self) Bool {
+        self.match(FpContractMode.FiniteOnly | FpContractMode.ErrorBound)
+    }
+
+    pub pure fn allows_double_rounding_fallback(self) Bool {
+        discard self
+        false
+    }
+}
+
+/// Closed hardware intrinsic query kind routed through `TargetCaps.query_intrin`.
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum CapIntrinKind {
+    Fsqrt     = 0
+    Fabs      = 1
+    Ffloor    = 2
+    Fceil     = 3
+    Ftrunc    = 4
+    Fma       = 5
+    Fmin      = 6
+    Fmax      = 7
+    Clz       = 8
+    Ctz       = 9
+    Popcnt    = 10
+    Bswap     = 11
+    Rotl      = 12
+    Rotr      = 13
+    V128Fma64 = 14
+}
+
+/// 128-bit ISA capability bitmask matching `kova/target/pack.taut::TargetCaps.{feat_lo, feat_hi}`.
+pub record TargetFeatureFlags {
+    pub feat_lo Int
+    pub feat_hi Int
+}
+
+impl TargetFeatureFlags {
+    pub pure fn empty() TargetFeatureFlags {
+        TargetFeatureFlags { feat_lo = 0, feat_hi = 0 }
+    }
+
+    pub pure fn from_lo(feat_lo Int) TargetFeatureFlags {
+        TargetFeatureFlags { feat_lo, feat_hi = 0 }
+    }
+
+    pub pure fn has(self, mask Int) Bool {
+        mask != 0 && (self.feat_lo & mask) == mask
+    }
+
+    pub pure fn with_feat(self, mask Int) TargetFeatureFlags {
+        TargetFeatureFlags { feat_lo = self.feat_lo | mask, feat_hi = self.feat_hi }
+    }
+
+    pub pure fn without_feat(self, mask Int) TargetFeatureFlags {
+        TargetFeatureFlags { feat_lo = self.feat_lo & (~mask), feat_hi = self.feat_hi }
+    }
+
+    pub pure fn has_popcnt(self) Bool { (self.feat_lo & FEAT_POPCNT) != 0 }
+    pub pure fn has_bmi1(self) Bool { (self.feat_lo & FEAT_BMI1) != 0 }
+    pub pure fn has_lzcnt(self) Bool { (self.feat_lo & FEAT_LZCNT) != 0 }
+    pub pure fn has_fma(self) Bool { (self.feat_lo & FEAT_FMA) != 0 }
+    pub pure fn has_simd128(self) Bool { (self.feat_lo & FEAT_SIMD128) != 0 }
+    pub pure fn has_avx2(self) Bool { (self.feat_lo & FEAT_AVX2) != 0 }
+    pub pure fn has_sse42(self) Bool { (self.feat_lo & FEAT_SSE42) != 0 }
+    pub pure fn has_zbb(self) Bool { (self.feat_lo & FEAT_ZBB) != 0 }
+}
+
+/// Explicit 3-axis intrinsic capability query result:
+///   1. Required ISA feature (`req_feat_lo`, `has_isa_feat`)
+///   2. Implemented backend lowering path (`has_backend_path`, `kir_legalizable`, `path`)
+///   3. Microarchitectural latency estimate (`latency_cycles`, `-1` if unsupported).
+pub record IntrinCapQuery {
+    pub req_feat_lo      Int
+    pub has_isa_feat     Bool
+    pub has_backend_path Bool
+    pub kir_legalizable  Bool
+    pub latency_cycles   Int
+    pub path             LoweringPath
+}
+
+impl IntrinCapQuery {
+    pub pure fn is_supported(self) Bool { self.path.is_supported() }
+    pub pure fn is_native(self) Bool { self.path == LoweringPath.Native }
+    pub pure fn is_legalized(self) Bool { self.path == LoweringPath.LegalizeKir }
+}
+
+/// Structured read-only target capability descriptor across all 9 Carve targets (`OPT-06`).
+pub record TargetCaps {
+    pub arch               TargetCapArch
+    pub ptr_bytes          Int
+    pub features           TargetFeatureFlags
+    pub tier               TargetCapTier
+    pub vec_width_bytes    Int
+    pub has_v128_f64       Bool
+    pub has_v128_fma       Bool
+    pub has_hw_f32         Bool
+    pub has_hw_f64         Bool
+    pub has_hw_fsqrt       Bool
+    pub has_hw_fabs        Bool
+    pub has_hw_fround      Bool
+    pub has_hw_fminmax     Bool
+    pub has_hw_fma         Bool
+    pub has_hw_popcnt      Bool
+    pub has_hw_clz         Bool
+    pub has_hw_ctz         Bool
+    pub has_hw_bswap       Bool
+    pub has_hw_rot         Bool
+    pub is_soft64          Bool
+    pub is_in_order        Bool
+}
+
+pure fn cap_tier_from_width(vec_bytes Int) TargetCapTier {
+    let clamped = if vec_bytes < 0 { 0 } else if vec_bytes > 128 { 128 } else { vec_bytes }
+    TargetCapTier.from_int(spec.target_cap_tier_for_vec_bytes(clamped)) ?? TargetCapTier.Scalar
+}
+
+pure fn build_a64_caps(features TargetFeatureFlags) TargetCaps {
+    let v128 = features.has_simd128()
+    let fma = features.has_fma()
+    let vw = if v128 { 16 } else { 0 }
+    TargetCaps {
+        arch = TargetCapArch.AArch64,
+        ptr_bytes = 8,
+        features,
+        tier = cap_tier_from_width(vw),
+        vec_width_bytes = vw,
+        has_v128_f64 = v128,
+        has_v128_fma = v128 && fma,
+        has_hw_f32 = true,
+        has_hw_f64 = true,
+        has_hw_fsqrt = true,
+        has_hw_fabs = true,
+        has_hw_fround = true,
+        has_hw_fminmax = true,
+        has_hw_fma = fma,
+        has_hw_popcnt = v128,
+        has_hw_clz = true,
+        has_hw_ctz = true,
+        has_hw_bswap = true,
+        has_hw_rot = true,
+        is_soft64 = false,
+        is_in_order = features.has(FEAT_IN_ORDER),
+    }
+}
+
+pure fn build_x64_caps(features TargetFeatureFlags) TargetCaps {
+    let v128 = features.has_simd128()
+    let fma = features.has_fma()
+    let sse42 = features.has_sse42()
+    let pop_i = if features.has_popcnt() { 1 } else { 0 }
+    let lzc_i = if features.has_lzcnt() { 1 } else { 0 }
+    let bmi_i = if features.has_bmi1() { 1 } else { 0 }
+    let vw = if v128 && features.has_avx2() { 32 } else if v128 { 16 } else { 0 }
+    TargetCaps {
+        arch = TargetCapArch.X86_64,
+        ptr_bytes = 8,
+        features,
+        tier = cap_tier_from_width(vw),
+        vec_width_bytes = vw,
+        has_v128_f64 = v128,
+        has_v128_fma = v128 && fma,
+        has_hw_f32 = true,
+        has_hw_f64 = true,
+        has_hw_fsqrt = true,
+        has_hw_fabs = true,
+        has_hw_fround = sse42,
+        has_hw_fminmax = true,
+        has_hw_fma = fma,
+        has_hw_popcnt = spec.target_cap_x64_bitmanip_native(0, pop_i, lzc_i, bmi_i) == 1,
+        has_hw_clz = spec.target_cap_x64_bitmanip_native(1, pop_i, lzc_i, bmi_i) == 1,
+        has_hw_ctz = spec.target_cap_x64_bitmanip_native(2, pop_i, lzc_i, bmi_i) == 1,
+        has_hw_bswap = true,
+        has_hw_rot = true,
+        is_soft64 = false,
+        is_in_order = features.has(FEAT_IN_ORDER),
+    }
+}
+
+pure fn build_rv64_caps(features TargetFeatureFlags) TargetCaps {
+    let zbb = features.has_zbb()
+    let fma = features.has_fma()
+    TargetCaps {
+        arch = TargetCapArch.Riscv64,
+        ptr_bytes = 8,
+        features,
+        tier = TargetCapTier.Scalar,
+        vec_width_bytes = 0,
+        has_v128_f64 = false,
+        has_v128_fma = false,
+        has_hw_f32 = true,
+        has_hw_f64 = true,
+        has_hw_fsqrt = true,
+        has_hw_fabs = true,
+        has_hw_fround = true,
+        has_hw_fminmax = true,
+        has_hw_fma = fma,
+        has_hw_popcnt = zbb,
+        has_hw_clz = zbb,
+        has_hw_ctz = zbb,
+        has_hw_bswap = zbb,
+        has_hw_rot = zbb,
+        is_soft64 = false,
+        is_in_order = features.has(FEAT_IN_ORDER),
+    }
+}
+
+pure fn build_wasm32_caps(features TargetFeatureFlags) TargetCaps {
+    let v128 = features.has_simd128()
+    let vw = if v128 { 16 } else { 0 }
+    TargetCaps {
+        arch = TargetCapArch.Wasm32,
+        ptr_bytes = 4,
+        features,
+        tier = cap_tier_from_width(vw),
+        vec_width_bytes = vw,
+        has_v128_f64 = v128,
+        has_v128_fma = false,
+        has_hw_f32 = true,
+        has_hw_f64 = true,
+        has_hw_fsqrt = true,
+        has_hw_fabs = true,
+        has_hw_fround = true,
+        has_hw_fminmax = false,
+        has_hw_fma = false,
+        has_hw_popcnt = true,
+        has_hw_clz = true,
+        has_hw_ctz = true,
+        has_hw_bswap = false,
+        has_hw_rot = true,
+        is_soft64 = false,
+        is_in_order = false,
+    }
+}
+
+pure fn build_arm32_caps(features TargetFeatureFlags) TargetCaps {
+    TargetCaps {
+        arch = TargetCapArch.Arm32,
+        ptr_bytes = 4,
+        features,
+        tier = TargetCapTier.Scalar,
+        vec_width_bytes = 0,
+        has_v128_f64 = false,
+        has_v128_fma = false,
+        has_hw_f32 = false,
+        has_hw_f64 = false,
+        has_hw_fsqrt = false,
+        has_hw_fabs = false,
+        has_hw_fround = false,
+        has_hw_fminmax = false,
+        has_hw_fma = false,
+        has_hw_popcnt = false,
+        has_hw_clz = true,
+        has_hw_ctz = true,
+        has_hw_bswap = true,
+        has_hw_rot = false,
+        is_soft64 = true,
+        is_in_order = true,
+    }
+}
+
+impl TargetCaps {
+    @deny(wildcard_match)
+    pub pure fn for_arch_features(arch TargetCapArch, features TargetFeatureFlags) TargetCaps {
+        match arch {
+            TargetCapArch.AArch64 => build_a64_caps(features)
+            TargetCapArch.X86_64 => build_x64_caps(features)
+            TargetCapArch.Riscv64 => build_rv64_caps(features)
+            TargetCapArch.Wasm32 => build_wasm32_caps(features)
+            TargetCapArch.Arm32 => build_arm32_caps(features)
+        }
+    }
+
+    pub pure fn aarch64() TargetCaps {
+        let f = TargetFeatureFlags.from_lo(
+            FEAT_MUL | FEAT_SDIV | FEAT_UDIV | FEAT_OVF_FLAGS | FEAT_CMOV | FEAT_BARRIER | FEAT_FMA
+            | FEAT_NEON | FEAT_LSE | FEAT_CRC32 | FEAT_AES | FEAT_CLMUL | FEAT_SHA256 | FEAT_DOTPROD
+        )
+        build_a64_caps(f)
+    }
+
+    /// Strict x86-64-v1 baseline (SSE2 only — NO SSE4.2, POPCNT, BMI1, LZCNT, AVX2, or FMA).
+    pub pure fn x86_64_v1() TargetCaps {
+        let f = TargetFeatureFlags.from_lo(
+            FEAT_MUL | FEAT_SDIV | FEAT_UDIV | FEAT_OVF_FLAGS | FEAT_CMOV | FEAT_BARRIER | FEAT_SIMD128
+        )
+        build_x64_caps(f)
+    }
+
+    /// Strict x86-64-v2 psABI (SSE4.2 + POPCNT + CRC32 — WITHOUT BMI1, LZCNT, AVX2, or FMA; `DEF-296`).
+    pub pure fn x86_64_v2() TargetCaps {
+        let f = TargetFeatureFlags.from_lo(
+            FEAT_MUL | FEAT_SDIV | FEAT_UDIV | FEAT_OVF_FLAGS | FEAT_CMOV | FEAT_BARRIER | FEAT_SIMD128
+            | FEAT_SSE42 | FEAT_POPCNT | FEAT_CRC32
+        )
+        build_x64_caps(f)
+    }
+
+    /// Strict x86-64-v3 psABI (SSE4.2 + POPCNT + BMI1 + BMI2 + LZCNT + AVX2 + FMA + CRC32).
+    pub pure fn x86_64_v3() TargetCaps {
+        let f = TargetFeatureFlags.from_lo(
+            FEAT_MUL | FEAT_SDIV | FEAT_UDIV | FEAT_OVF_FLAGS | FEAT_CMOV | FEAT_BARRIER | FEAT_SIMD128
+            | FEAT_SSE42 | FEAT_POPCNT | FEAT_BMI1 | FEAT_BMI2 | FEAT_LZCNT | FEAT_AVX2 | FEAT_FMA | FEAT_CRC32
+        )
+        build_x64_caps(f)
+    }
+
+    /// Default Carve/Kova x86-64 profile (portable x86-64-v2 baseline + BMI1/LZCNT, NO FMA3 -> `DEF-295` safe!).
+    pub pure fn x86_64() TargetCaps {
+        let f = TargetFeatureFlags.from_lo(
+            FEAT_MUL | FEAT_SDIV | FEAT_UDIV | FEAT_OVF_FLAGS | FEAT_CMOV | FEAT_BARRIER | FEAT_SIMD128
+            | FEAT_SSE42 | FEAT_POPCNT | FEAT_BMI1 | FEAT_LZCNT | FEAT_CRC32 | FEAT_AES | FEAT_CLMUL
+        )
+        build_x64_caps(f)
+    }
+
+    pub pure fn riscv64() TargetCaps {
+        let f = TargetFeatureFlags.from_lo(
+            FEAT_MUL | FEAT_SDIV | FEAT_UDIV | FEAT_BARRIER | FEAT_RVC | FEAT_FMA | FEAT_IN_ORDER
+        )
+        build_rv64_caps(f)
+    }
+
+    pub pure fn riscv64_zbb() TargetCaps {
+        TargetCaps.riscv64().with_feature(FEAT_ZBB)
+    }
+
+    pub pure fn wasm32(enable_simd128 Bool) TargetCaps {
+        let lo = if enable_simd128 {
+            FEAT_MUL | FEAT_SDIV | FEAT_UDIV | FEAT_REM | FEAT_SIMD128
+        } else {
+            FEAT_MUL | FEAT_SDIV | FEAT_UDIV | FEAT_REM
+        }
+        build_wasm32_caps(TargetFeatureFlags.from_lo(lo))
+    }
+
+    pub pure fn arm32() TargetCaps {
+        let f = TargetFeatureFlags.from_lo(FEAT_MUL | FEAT_SDIV | FEAT_UDIV | FEAT_BARRIER | FEAT_IN_ORDER)
+        build_arm32_caps(f)
+    }
+
+    @deny(wildcard_match)
+    pub pure fn for_target(tid TargetId) TargetCaps {
+        match tid {
+            TargetId.DarwinArm64 | TargetId.LinuxArm64 | TargetId.WindowsArm64 => TargetCaps.aarch64()
+            TargetId.DarwinAmd64 | TargetId.LinuxAmd64 | TargetId.WindowsAmd64 => TargetCaps.x86_64()
+            TargetId.LinuxRiscv64 => TargetCaps.riscv64()
+            TargetId.Wasm32 => TargetCaps.wasm32(true)
+            TargetId.Arm32 => TargetCaps.arm32()
+        }
+    }
+
+    pub pure fn with_feature(self, feat_mask Int) TargetCaps {
+        TargetCaps.for_arch_features(self.arch, self.features.with_feat(feat_mask))
+    }
+
+    pub pure fn without_feature(self, feat_mask Int) TargetCaps {
+        TargetCaps.for_arch_features(self.arch, self.features.without_feat(feat_mask))
+    }
+
+    pub pure fn has_feature(self, feat_mask Int) Bool {
+        self.features.has(feat_mask)
+    }
+
+    pub pure fn has_neon(self) Bool {
+        self.arch == TargetCapArch.AArch64 && self.features.has(FEAT_NEON)
+    }
+
+    pub pure fn has_native_fminmax(self) Bool {
+        self.has_hw_fminmax
+    }
+
+    /// Strict `DEF-295` single-rounding `INTRIN_FMA` eligibility backed by `spec.target_cap_fma_single_round_ok`.
+    @deny(wildcard_match)
+    pub pure fn has_single_round_fma(self, is_f32 Bool) Bool {
+        let ak = match self.arch {
+            TargetCapArch.AArch64 | TargetCapArch.Riscv64 => 0
+            TargetCapArch.X86_64 => 1
+            TargetCapArch.Wasm32 | TargetCapArch.Arm32 => 2
+        }
+        spec.target_cap_fma_single_round_ok(
+            ak,
+            if self.has_hw_fma { 1 } else { 0 },
+            if is_f32 { 1 } else { 0 }
+        ) == 1
+    }
+
+    /// Strict 4-way `DEF-295` FMA contraction gate (`FiniteOnly`/`ErrorBound` ALWAYS return `false`!).
+    pub pure fn can_contract_fma(self, mode FpContractMode, is_vec Bool) Bool {
+        let hw = if is_vec { self.has_v128_fma } else { self.has_hw_fma }
+        mode.allows_fma_contraction(hw)
+    }
+
+    @deny(wildcard_match)
+    pub pure fn intrin_req_feat_lo(self, kind CapIntrinKind) Int {
+        match self.arch {
+            TargetCapArch.X86_64 => match kind {
+                CapIntrinKind.Clz => FEAT_LZCNT
+                CapIntrinKind.Ctz => FEAT_BMI1
+                CapIntrinKind.Popcnt => FEAT_POPCNT
+                CapIntrinKind.Ffloor | CapIntrinKind.Fceil | CapIntrinKind.Ftrunc => FEAT_SSE42
+                CapIntrinKind.Fma | CapIntrinKind.V128Fma64 => FEAT_FMA
+                CapIntrinKind.Fsqrt | CapIntrinKind.Fabs | CapIntrinKind.Fmin | CapIntrinKind.Fmax
+                    | CapIntrinKind.Bswap | CapIntrinKind.Rotl | CapIntrinKind.Rotr => 0
+            }
+            TargetCapArch.Riscv64 => match kind {
+                CapIntrinKind.Clz | CapIntrinKind.Ctz | CapIntrinKind.Popcnt | CapIntrinKind.Bswap
+                    | CapIntrinKind.Rotl | CapIntrinKind.Rotr => FEAT_ZBB
+                CapIntrinKind.Fma => FEAT_FMA
+                CapIntrinKind.Fsqrt | CapIntrinKind.Fabs | CapIntrinKind.Ffloor | CapIntrinKind.Fceil
+                    | CapIntrinKind.Ftrunc | CapIntrinKind.Fmin | CapIntrinKind.Fmax | CapIntrinKind.V128Fma64 => 0
+            }
+            TargetCapArch.AArch64 => match kind {
+                CapIntrinKind.Fma | CapIntrinKind.V128Fma64 => FEAT_FMA
+                CapIntrinKind.Popcnt => FEAT_NEON
+                CapIntrinKind.Fsqrt | CapIntrinKind.Fabs | CapIntrinKind.Ffloor | CapIntrinKind.Fceil
+                    | CapIntrinKind.Ftrunc | CapIntrinKind.Fmin | CapIntrinKind.Fmax | CapIntrinKind.Clz
+                    | CapIntrinKind.Ctz | CapIntrinKind.Bswap | CapIntrinKind.Rotl | CapIntrinKind.Rotr => 0
+            }
+            TargetCapArch.Wasm32 | TargetCapArch.Arm32 => 0
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn supports_native_intrin(self, kind CapIntrinKind, bw Int) Bool {
+        let fp_ok = if bw >= 64 { self.has_hw_f64 } else { self.has_hw_f32 }
+        let narrow_ok = self.arch.match(TargetCapArch.AArch64 | TargetCapArch.X86_64)
+        match kind {
+            CapIntrinKind.Fsqrt => fp_ok && self.has_hw_fsqrt
+            CapIntrinKind.Fabs => fp_ok && self.has_hw_fabs
+            CapIntrinKind.Ffloor | CapIntrinKind.Fceil | CapIntrinKind.Ftrunc => fp_ok && self.has_hw_fround
+            CapIntrinKind.Fmin | CapIntrinKind.Fmax => fp_ok && self.has_hw_fminmax
+            CapIntrinKind.Fma => fp_ok && self.has_hw_fma
+            CapIntrinKind.Clz => self.has_hw_clz && (narrow_ok || bw >= 32)
+            CapIntrinKind.Ctz => self.has_hw_ctz && (narrow_ok || bw >= 32)
+            CapIntrinKind.Popcnt => self.has_hw_popcnt && (narrow_ok || bw >= 32)
+            CapIntrinKind.Bswap => self.has_hw_bswap && (narrow_ok || bw >= 32)
+            CapIntrinKind.Rotl | CapIntrinKind.Rotr => self.has_hw_rot && (narrow_ok || bw >= 32)
+            CapIntrinKind.V128Fma64 => self.has_v128_fma
+        }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn can_legalize_intrin_kir(self, kind CapIntrinKind, bw Int) Bool {
+        match kind {
+            CapIntrinKind.Clz | CapIntrinKind.Ctz | CapIntrinKind.Popcnt | CapIntrinKind.Bswap
+                | CapIntrinKind.Rotl | CapIntrinKind.Rotr => !self.is_soft64 || bw <= 32
+            CapIntrinKind.Fabs => !self.is_soft64 || bw <= 32
+            CapIntrinKind.Fma => self.has_single_round_fma(bw <= 32)
+            CapIntrinKind.Ffloor | CapIntrinKind.Fceil | CapIntrinKind.Ftrunc => {
+                if bw >= 64 { self.has_hw_f64 && !self.is_soft64 } else { self.has_hw_f32 }
+            }
+            CapIntrinKind.Fsqrt | CapIntrinKind.Fmin | CapIntrinKind.Fmax | CapIntrinKind.V128Fma64 => false
+        }
+    }
+
+    /// Explicit 3-axis capability query (`ISA feature` × `LoweringPath` × `latency_cycles`).
+    pub pure fn query_intrin(self, kind CapIntrinKind, bw Int) IntrinCapQuery {
+        let req_feat = self.intrin_req_feat_lo(kind)
+        let native_ok = self.supports_native_intrin(kind, bw)
+        let kir_ok = self.can_legalize_intrin_kir(kind, bw)
+        let has_isa = native_ok || (req_feat == 0 && kir_ok)
+        let pcode = spec.target_caps_lowering_path(
+            if has_isa { 1 } else { 0 },
+            if native_ok { 1 } else { 0 },
+            if kir_ok { 1 } else { 0 }
+        )
+        let path = LoweringPath.from_code(pcode)
+        let lat = match path {
+            LoweringPath.Native => match kind {
+                CapIntrinKind.Fsqrt => if bw >= 64 { 14 } else { 10 }
+                CapIntrinKind.Fma | CapIntrinKind.V128Fma64 => 4
+                CapIntrinKind.Clz | CapIntrinKind.Ctz | CapIntrinKind.Popcnt => if self.is_in_order { 2 } else { 3 }
+                CapIntrinKind.Fabs | CapIntrinKind.Ffloor | CapIntrinKind.Fceil | CapIntrinKind.Ftrunc
+                    | CapIntrinKind.Fmin | CapIntrinKind.Fmax | CapIntrinKind.Bswap
+                    | CapIntrinKind.Rotl | CapIntrinKind.Rotr => if self.is_in_order { 2 } else { 1 }
+            }
+            LoweringPath.LegalizeKir => match kind {
+                CapIntrinKind.Fma => if bw >= 64 { 64 } else { 22 }
+                CapIntrinKind.Clz => 18
+                CapIntrinKind.Ctz => 14
+                CapIntrinKind.Popcnt => 12
+                CapIntrinKind.Ffloor | CapIntrinKind.Fceil | CapIntrinKind.Ftrunc => 10
+                CapIntrinKind.Fsqrt | CapIntrinKind.Fabs | CapIntrinKind.Fmin | CapIntrinKind.Fmax
+                    | CapIntrinKind.Bswap | CapIntrinKind.Rotl | CapIntrinKind.Rotr
+                    | CapIntrinKind.V128Fma64 => 8
+            }
+            LoweringPath.RejectUnsupported => -1
+        }
+        IntrinCapQuery {
+            req_feat_lo = req_feat,
+            has_isa_feat = has_isa,
+            has_backend_path = native_ok,
+            kir_legalizable = kir_ok,
+            latency_cycles = lat,
+            path,
+        }
+    }
+}
+
+impl TargetSpec {
+    /// Returns the structured `OPT-06` `TargetCaps` descriptor for this target specification.
+    pub pure fn caps(self) TargetCaps {
+        TargetCaps.for_target(self.id)
+    }
+}

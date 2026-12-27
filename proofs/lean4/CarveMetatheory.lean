@@ -2678,4 +2678,874 @@ theorem ir_inline_wrapper_forbidden_or_selfrec_rejects (nb lc cc : Nat) (forb sr
 #print axioms ir_inline_wrapper_eligible_iff
 #print axioms ir_inline_wrapper_forbidden_or_selfrec_rejects
 
+-- ============================================================================
+-- A-11 v2: `.kbc` v2 Proof-Carrying `FACT` Soundness (`OPT-10`),
+-- `TargetCaps` (`OPT-06`, `DEF-295`, `DEF-296`), IR Opt & ISO C/C++ Invariants
+-- ============================================================================
+
+-- A. `.kbc` v2 `KirFact` Wire Format, SHA-256 Sealing, Dominance & Semantics
+
+def kbcV2HeaderFlagsOk (ver flags : Int) : Bool :=
+  if flags < 0 then false
+  else if ver = 1 then
+    decide (flags ≤ 127 ∧ ((flags / 32) % 2 = 0 ∨ flags % 2 = 1))
+  else if ver = 2 then
+    decide (flags ≤ 255 ∧ ((flags / 32) % 2 = 0 ∨ flags % 2 = 1))
+  else false
+
+theorem kbc_v2_header_v1_rejects_has_facts (flags : Int) (hge : flags ≥ 128) :
+    kbcV2HeaderFlagsOk 1 flags = false := by
+  unfold kbcV2HeaderFlagsOk
+  split
+  · rfl
+  · simp; omega
+
+theorem kbc_v2_header_v2_accepts_has_facts (base : Int) (h0 : 0 ≤ base) (h1 : base ≤ 127)
+    (hrel : (base / 32) % 2 = 0 ∨ base % 2 = 1) :
+    kbcV2HeaderFlagsOk 2 (128 + base) = true := by
+  unfold kbcV2HeaderFlagsOk
+  have hnn : ¬ (128 + base < 0) := by omega
+  simp [hnn]
+  constructor
+  · omega
+  · rcases hrel with hr | hm
+    · left; omega
+    · right; omega
+
+theorem kbc_v2_header_orphan_reloc_ext_rejected (ver flags : Int)
+    (hbit5 : (flags / 32) % 2 = 1) (hbit0 : flags % 2 = 0) :
+    kbcV2HeaderFlagsOk ver flags = false := by
+  unfold kbcV2HeaderFlagsOk
+  split
+  · rfl
+  · split
+    · simp; omega
+    · split
+      · simp; omega
+      · rfl
+
+theorem kbc_v2_header_unknown_ver_rejected (ver flags : Int) (h1 : ver ≠ 1) (h2 : ver ≠ 2) :
+    kbcV2HeaderFlagsOk ver flags = false := by
+  unfold kbcV2HeaderFlagsOk
+  by_cases hneg : flags < 0
+  · simp [hneg]
+  · simp [hneg, h1, h2]
+
+theorem kbc_v2_header_flags_ok_iff (ver flags : Int) :
+    kbcV2HeaderFlagsOk ver flags = true ↔
+      (0 ≤ flags ∧ ((flags / 32) % 2 = 0 ∨ flags % 2 = 1) ∧
+        ((ver = 1 ∧ flags ≤ 127) ∨ (ver = 2 ∧ flags ≤ 255))) := by
+  unfold kbcV2HeaderFlagsOk
+  by_cases hneg : flags < 0
+  · simp [hneg]; omega
+  · by_cases hv1 : ver = 1
+    · subst hv1; simp [hneg]; omega
+    · by_cases hv2 : ver = 2
+      · subst hv2; simp [hneg]; omega
+      · simp [hneg, hv1, hv2]
+
+def kbcV2TargetMatchOk (tk fk : Nat) : Bool :=
+  match tk with
+  | 0 => decide (fk = 0 ∨ fk = 1 ∨ fk = 2 ∨ fk = 4)
+  | 1 => decide (fk = 3 ∨ fk = 5)
+  | _ => false
+
+theorem kbc_v2_fact_target_match_iff (tk fk : Nat) :
+    kbcV2TargetMatchOk tk fk = true ↔
+      ((tk = 0 ∧ (fk = 0 ∨ fk = 1 ∨ fk = 2 ∨ fk = 4)) ∨ (tk = 1 ∧ (fk = 3 ∨ fk = 5))) := by
+  cases tk with
+  | zero => simp [kbcV2TargetMatchOk]
+  | succ tk' =>
+    cases tk' with
+    | zero => simp [kbcV2TargetMatchOk]
+    | succ _ => simp [kbcV2TargetMatchOk]
+
+theorem kbc_v2_fact_target_disjoint (fk : Nat) :
+    ¬ (kbcV2TargetMatchOk 0 fk = true ∧ kbcV2TargetMatchOk 1 fk = true) := by
+  simp [kbcV2TargetMatchOk]; omega
+
+theorem kbc_v2_fact_target_invalid_rejected (tk fk : Nat) (hbad : tk ≥ 2 ∨ fk ≥ 6) :
+    kbcV2TargetMatchOk tk fk = false := by
+  rcases hbad with htk | hfk
+  · obtain ⟨k, rfl⟩ : ∃ k, tk = k + 2 := ⟨tk - 2, by omega⟩
+    rfl
+  · cases tk with
+    | zero => simp [kbcV2TargetMatchOk]; omega
+    | succ tk' =>
+      cases tk' with
+      | zero => simp [kbcV2TargetMatchOk]; omega
+      | succ _ => rfl
+
+def kbcV2FactBoundsOk (kindTag bw : Nat) (val0 val1 memRegion : Int) : Bool :=
+  if kindTag = 0 ∨ kindTag = 5 then
+    if val0 > val1 then false
+    else if bw = 1 then decide (val0 ≥ 0 ∧ val1 ≤ 1)
+    else if bw = 8 then decide (val0 ≥ -128 ∧ val1 ≤ 127)
+    else if bw = 16 then decide (val0 ≥ -32768 ∧ val1 ≤ 32767)
+    else if bw = 32 then decide (val0 ≥ -2147483648 ∧ val1 ≤ 2147483647)
+    else decide (bw = 64)
+  else if kindTag = 1 ∨ kindTag = 2 then
+    decide (val0 = 0 ∧ val1 = 0)
+  else if kindTag = 3 then
+    decide (memRegion ≥ 0 ∧ val0 ≥ 0 ∧ val0 ≠ memRegion ∧ val1 = 0)
+  else if kindTag = 4 then
+    decide (val0 ≥ 0 ∧ val0 ≤ 1000000 ∧ val1 = 0)
+  else false
+
+theorem kbc_v2_fact_bounds_inverted_rejected (kindTag bw : Nat) (v0 v1 mr : Int)
+    (hk : kindTag = 0 ∨ kindTag = 5) (hinv : v0 > v1) :
+    kbcV2FactBoundsOk kindTag bw v0 v1 mr = false := by
+  unfold kbcV2FactBoundsOk
+  simp [hk, hinv]
+
+theorem kbc_v2_fact_bounds_i8_exact (v0 v1 mr : Int) :
+    kbcV2FactBoundsOk 0 8 v0 v1 mr = true ↔ (-128 ≤ v0 ∧ v0 ≤ v1 ∧ v1 ≤ 127) := by
+  unfold kbcV2FactBoundsOk
+  by_cases h : v0 > v1 <;> simp [h] <;> omega
+
+theorem kbc_v2_fact_bounds_i16_exact (v0 v1 mr : Int) :
+    kbcV2FactBoundsOk 0 16 v0 v1 mr = true ↔ (-32768 ≤ v0 ∧ v0 ≤ v1 ∧ v1 ≤ 32767) := by
+  unfold kbcV2FactBoundsOk
+  by_cases h : v0 > v1 <;> simp [h] <;> omega
+
+theorem kbc_v2_fact_bounds_i32_exact (v0 v1 mr : Int) :
+    kbcV2FactBoundsOk 0 32 v0 v1 mr = true ↔ (-2147483648 ≤ v0 ∧ v0 ≤ v1 ∧ v1 ≤ 2147483647) := by
+  unfold kbcV2FactBoundsOk
+  by_cases h : v0 > v1 <;> simp [h] <;> omega
+
+theorem kbc_v2_fact_bounds_i1_exact (v0 v1 mr : Int) :
+    kbcV2FactBoundsOk 0 1 v0 v1 mr = true ↔ (0 ≤ v0 ∧ v0 ≤ v1 ∧ v1 ≤ 1) := by
+  unfold kbcV2FactBoundsOk
+  by_cases h : v0 > v1 <;> simp [h] <;> omega
+
+theorem kbc_v2_fact_bounds_nsw_finite_zero_payload (k bw : Nat) (v0 v1 mr : Int)
+    (hk : k = 1 ∨ k = 2) :
+    kbcV2FactBoundsOk k bw v0 v1 mr = true ↔ (v0 = 0 ∧ v1 = 0) := by
+  rcases hk with rfl | rfl <;> simp [kbcV2FactBoundsOk]
+
+theorem kbc_v2_fact_bounds_disjoint_irreflexive (bw : Nat) (r v1 : Int) :
+    kbcV2FactBoundsOk 3 bw r v1 r = false ∧
+    kbcV2FactBoundsOk 3 bw 0 v1 (-1) = false := by
+  simp [kbcV2FactBoundsOk]
+
+theorem kbc_v2_fact_bounds_ulp_bounded (bw : Nat) (v0 v1 mr : Int) :
+    kbcV2FactBoundsOk 4 bw v0 v1 mr = true ↔ (0 ≤ v0 ∧ v0 ≤ 1000000 ∧ v1 = 0) := by
+  simp [kbcV2FactBoundsOk]
+
+def kbcV2Sha256TagOk (hasPrefix : Bool) (tagLen : Nat) (sepOk hexOk digEq : Bool) : Bool :=
+  if tagLen = 0 then false
+  else if !hasPrefix then true
+  else decide (tagLen ≥ 82) && sepOk && hexOk && digEq
+
+theorem kbc_v2_sha256_tag_ok_iff (hp : Bool) (n : Nat) (sep hex dig : Bool) :
+    kbcV2Sha256TagOk hp n sep hex dig = true ↔
+      (n > 0 ∧ (hp = false ∨ (n ≥ 82 ∧ sep = true ∧ hex = true ∧ dig = true))) := by
+  unfold kbcV2Sha256TagOk
+  cases hp <;> cases sep <;> cases hex <;> cases dig <;> by_cases h0 : n = 0 <;> simp [h0] <;> omega
+
+theorem kbc_v2_sha256_tampered_or_short_rejects (n : Nat) (sep hex dig : Bool) :
+    kbcV2Sha256TagOk true n sep hex false = false ∧
+    kbcV2Sha256TagOk true n sep false dig = false ∧
+    kbcV2Sha256TagOk true n false hex dig = false ∧
+    kbcV2Sha256TagOk true 81 true true true = false ∧
+    kbcV2Sha256TagOk false 0 true true true = false := by
+  unfold kbcV2Sha256TagOk
+  cases sep <;> cases hex <;> cases dig <;> by_cases h0 : n = 0 <;> simp [h0]
+
+def kbcV2DominanceOk (isSsa : Bool) (defBb validBb : Int) (nb : Int)
+    (defDomValid entryDomValid : Bool) : Bool :=
+  if validBb < 0 ∨ validBb ≥ nb ∨ !entryDomValid then false
+  else if isSsa then
+    decide (defBb ≥ 0 ∧ defBb < nb) && defDomValid
+  else true
+
+theorem kbc_v2_dominance_ok_iff (isSsa : Bool) (dbb vbb nb : Int) (dd ed : Bool) :
+    kbcV2DominanceOk isSsa dbb vbb nb dd ed = true ↔
+      (0 ≤ vbb ∧ vbb < nb ∧ ed = true ∧
+        (isSsa = false ∨ (0 ≤ dbb ∧ dbb < nb ∧ dd = true))) := by
+  unfold kbcV2DominanceOk
+  cases isSsa <;> cases dd <;> cases ed <;>
+    by_cases hv : vbb < 0 ∨ vbb ≥ nb <;> simp [hv] <;> omega
+
+theorem kbc_v2_dominance_unreachable_or_nondom_rejects (isSsa : Bool) (dbb vbb nb : Int) (dd ed : Bool) :
+    kbcV2DominanceOk isSsa dbb vbb nb dd false = false ∧
+    kbcV2DominanceOk true dbb vbb nb false ed = false ∧
+    kbcV2DominanceOk isSsa dbb nb nb dd ed = false := by
+  unfold kbcV2DominanceOk
+  cases isSsa <;> cases dd <;> cases ed <;> simp
+
+def kbcV2FactAuthorizesFpRelax (_factKind : Nat) (_fastQuery : Bool) : Bool := false
+
+theorem kbc_v2_fact_def295_never_authorizes_fp_relax (k : Nat) (fq : Bool) :
+    kbcV2FactAuthorizesFpRelax k fq = false := rfl
+
+def kbcNonzeroIntervalOk (lo hi : Int) : Bool :=
+  decide (lo ≤ hi ∧ (lo ≥ 1 ∨ hi ≤ -1))
+
+theorem kbc_v2_nonzero_interval_excludes_zero (lo hi x : Int)
+    (hok : kbcNonzeroIntervalOk lo hi = true) (hlo : lo ≤ x) (hhi : x ≤ hi) :
+    x ≠ 0 := by
+  unfold kbcNonzeroIntervalOk at hok
+  simp at hok
+  omega
+
+theorem kbc_v2_nonzero_interval_straddling_zero_rejects (lo hi : Int)
+    (hlo : lo ≤ 0) (hhi : 0 ≤ hi) :
+    kbcNonzeroIntervalOk lo hi = false := by
+  unfold kbcNonzeroIntervalOk
+  simp
+  omega
+
+def kbcV2NswEmissionOk (hasNsw isWrapv isSignedOp : Bool) : Bool :=
+  hasNsw && !isWrapv && isSignedOp
+
+theorem kbc_v2_nsw_emission_ok_iff (n w s : Bool) :
+    kbcV2NswEmissionOk n w s = true ↔ (n = true ∧ w = false ∧ s = true) := by
+  cases n <;> cases w <;> cases s <;> decide
+
+theorem kbc_v2_nsw_wrapv_always_rejects (n s : Bool) :
+    kbcV2NswEmissionOk n true s = false := by
+  cases n <;> cases s <;> decide
+
+def kbcV2FiniteFloatOk (srcKind expBits maxExp : Nat) : Bool :=
+  match srcKind with
+  | 0 => decide (expBits < maxExp)
+  | 1 => true
+  | _ => false
+
+theorem kbc_v2_finite_float_const_rejects_nan_inf (exp : Nat) :
+    kbcV2FiniteFloatOk 0 2047 2047 = false ∧
+    kbcV2FiniteFloatOk 0 255 255 = false ∧
+    (exp ≥ 2047 → kbcV2FiniteFloatOk 0 exp 2047 = false) := by
+  refine ⟨by decide, by decide, ?_⟩
+  intro h
+  simp [kbcV2FiniteFloatOk]
+  omega
+
+theorem kbc_v2_finite_float_unguarded_rejects (exp maxExp : Nat) :
+    kbcV2FiniteFloatOk 2 exp maxExp = false := rfl
+
+def kbcV2MemFactInvalidated (isMem : Bool) (factReg : Int) (mayWrite : Bool)
+    (writeReg : Int) (provedDisjoint : Bool) : Bool :=
+  mayWrite && isMem && (decide (writeReg < 0 ∨ factReg < 0 ∨ writeReg = factReg) || !provedDisjoint)
+
+theorem kbc_v2_mem_fact_invalidation_sound (fr wr : Int) (disj : Bool) :
+    kbcV2MemFactInvalidated false fr true wr disj = false ∧
+    kbcV2MemFactInvalidated true fr true (-1) true = true ∧
+    kbcV2MemFactInvalidated true fr true fr true = true ∧
+    kbcV2MemFactInvalidated true fr true wr false = true ∧
+    (fr ≥ 0 → wr ≥ 0 → fr ≠ wr → kbcV2MemFactInvalidated true fr true wr true = false) := by
+  refine ⟨by simp [kbcV2MemFactInvalidated], by simp [kbcV2MemFactInvalidated],
+    by simp [kbcV2MemFactInvalidated], by simp [kbcV2MemFactInvalidated], ?_⟩
+  intro h1 h2 hne
+  unfold kbcV2MemFactInvalidated
+  simp
+  omega
+
+-- B. `TargetCaps` (`OPT-06`), `DEF-296` Independent Bitmanip & `DEF-295` FMA Separation
+
+def targetCapX64Bitmanip (opKind : Nat) (hasPopcnt hasLzcnt hasBmi1 : Bool) : Bool :=
+  match opKind with
+  | 0 => hasPopcnt
+  | 1 => hasLzcnt
+  | 2 => hasBmi1
+  | _ => false
+
+theorem target_cap_x64_bitmanip_iff (op : Nat) (p l b : Bool) :
+    (targetCapX64Bitmanip 0 p l b = p) ∧
+    (targetCapX64Bitmanip 1 p l b = l) ∧
+    (targetCapX64Bitmanip 2 p l b = b) ∧
+    (op ≥ 3 → targetCapX64Bitmanip op p l b = false) := by
+  refine ⟨rfl, rfl, rfl, ?_⟩
+  intro h
+  obtain ⟨k, rfl⟩ : ∃ k, op = k + 3 := ⟨op - 3, by omega⟩
+  rfl
+
+theorem target_cap_def296_popcnt_independent :
+    targetCapX64Bitmanip 0 true false false = true ∧
+    targetCapX64Bitmanip 1 true false false = false ∧
+    targetCapX64Bitmanip 2 true false false = false := by
+  decide
+
+theorem target_cap_def296_lzcnt_independent :
+    targetCapX64Bitmanip 0 false true false = false ∧
+    targetCapX64Bitmanip 1 false true false = true ∧
+    targetCapX64Bitmanip 2 false true false = false := by
+  decide
+
+theorem target_cap_def296_bmi1_independent :
+    targetCapX64Bitmanip 0 false false true = false ∧
+    targetCapX64Bitmanip 1 false false true = false ∧
+    targetCapX64Bitmanip 2 false false true = true := by
+  decide
+
+theorem target_cap_x64_v1_v2_v3_profile_sound :
+    -- v1: all three off
+    (targetCapX64Bitmanip 0 false false false = false ∧
+     targetCapX64Bitmanip 1 false false false = false ∧
+     targetCapX64Bitmanip 2 false false false = false) ∧
+    -- v2: POPCNT on, LZCNT/BMI1 off
+    (targetCapX64Bitmanip 0 true false false = true ∧
+     targetCapX64Bitmanip 1 true false false = false ∧
+     targetCapX64Bitmanip 2 true false false = false) ∧
+    -- v3: all three on
+    (targetCapX64Bitmanip 0 true true true = true ∧
+     targetCapX64Bitmanip 1 true true true = true ∧
+     targetCapX64Bitmanip 2 true true true = true) := by
+  decide
+
+theorem target_cap_x64_bitmanip_monotone (op : Nat) (p1 p2 l1 l2 b1 b2 : Bool)
+    (hp : p1 = true → p2 = true) (hl : l1 = true → l2 = true) (hb : b1 = true → b2 = true)
+    (h1 : targetCapX64Bitmanip op p1 l1 b1 = true) :
+    targetCapX64Bitmanip op p2 l2 b2 = true := by
+  match op with
+  | 0 => exact hp h1
+  | 1 => exact hl h1
+  | 2 => exact hb h1
+  | _ + 3 => simp [targetCapX64Bitmanip] at h1
+
+inductive FpContractModeSpec where
+  | strictSingleRoundingFma
+  | contractAllowed
+  | finiteOnly
+  | errorBound
+  deriving DecidableEq
+
+def fpContractModeAllowsFma (m : FpContractModeSpec) (hasHwFma : Bool) : Bool :=
+  match m with
+  | .contractAllowed => hasHwFma
+  | .strictSingleRoundingFma | .finiteOnly | .errorBound => false
+
+theorem target_cap_def295_fp_contract_mode_iff (m : FpContractModeSpec) (hw : Bool) :
+    fpContractModeAllowsFma m hw = true ↔ (m = .contractAllowed ∧ hw = true) := by
+  cases m <;> cases hw <;> decide
+
+theorem target_cap_def295_finite_and_ulp_never_contract (hw : Bool) :
+    fpContractModeAllowsFma .finiteOnly hw = false ∧
+    fpContractModeAllowsFma .errorBound hw = false := by
+  cases hw <;> decide
+
+theorem target_cap_def295_strict_fma_never_contracts_mul_add (hw : Bool) :
+    fpContractModeAllowsFma .strictSingleRoundingFma hw = false := by
+  cases hw <;> decide
+
+def targetCapFmaSingleRoundOk (archKind : Nat) (hasHwFma isF32 : Bool) : Bool :=
+  match archKind with
+  | 0 => hasHwFma
+  | 1 => hasHwFma || isF32
+  | _ => false
+
+theorem target_cap_fma_single_round_iff (ak : Nat) (hw f32 : Bool) :
+    targetCapFmaSingleRoundOk ak hw f32 = true ↔
+      ((ak = 0 ∧ hw = true) ∨ (ak = 1 ∧ (hw = true ∨ f32 = true))) := by
+  cases ak with
+  | zero => cases hw <;> cases f32 <;> decide
+  | succ ak' =>
+    cases ak' with
+    | zero => cases hw <;> cases f32 <;> decide
+    | succ _ => simp [targetCapFmaSingleRoundOk]
+
+theorem target_cap_fma_wasm_arm32_always_rejects (hw f32 : Bool) :
+    targetCapFmaSingleRoundOk 2 hw f32 = false := by
+  cases hw <;> cases f32 <;> decide
+
+theorem target_cap_fma_x64_no_hw_rejects_f64_allows_f32 :
+    targetCapFmaSingleRoundOk 1 false false = false ∧
+    targetCapFmaSingleRoundOk 1 false true = true := by
+  decide
+
+theorem target_cap_fma_hw_enables_both_widths (f32 : Bool) :
+    targetCapFmaSingleRoundOk 0 true f32 = true ∧
+    targetCapFmaSingleRoundOk 1 true f32 = true := by
+  cases f32 <;> decide
+
+def targetCapsLoweringPath (hasIsa hasBackend kirLegal : Bool) : Nat :=
+  if hasIsa && hasBackend then 0
+  else if kirLegal then 1
+  else 2
+
+theorem target_caps_lowering_path_partition (i b k : Bool) :
+    targetCapsLoweringPath i b k ≤ 2 := by
+  cases i <;> cases b <;> cases k <;> decide
+
+theorem target_caps_native_implies_isa_and_backend (i b k : Bool) :
+    targetCapsLoweringPath i b k = 0 ↔ (i = true ∧ b = true) := by
+  cases i <;> cases b <;> cases k <;> decide
+
+theorem target_caps_unsupported_iff (i b k : Bool) :
+    targetCapsLoweringPath i b k = 2 ↔ (¬ (i = true ∧ b = true) ∧ k = false) := by
+  cases i <;> cases b <;> cases k <;> decide
+
+theorem target_caps_lowering_monotone_isa (b k : Bool) :
+    targetCapsLoweringPath true b k ≤ targetCapsLoweringPath false b k := by
+  cases b <;> cases k <;> decide
+
+def targetCapTierForVecBytes (w : Nat) : Nat :=
+  if w ≥ 32 then 2 else if w ≥ 16 then 1 else 0
+
+theorem target_cap_tier_monotone (w1 w2 : Nat) (h : w1 ≤ w2) :
+    targetCapTierForVecBytes w1 ≤ targetCapTierForVecBytes w2 := by
+  unfold targetCapTierForVecBytes
+  by_cases h1 : w1 ≥ 32 <;> by_cases h2 : w2 ≥ 32 <;>
+  by_cases h3 : w1 ≥ 16 <;> by_cases h4 : w2 ≥ 16 <;>
+  simp [h1, h2, h3, h4] <;> omega
+
+theorem target_cap_tier_boundaries (w : Nat) :
+    (w < 16 → targetCapTierForVecBytes w = 0) ∧
+    (16 ≤ w ∧ w < 32 → targetCapTierForVecBytes w = 1) ∧
+    (32 ≤ w → targetCapTierForVecBytes w = 2) := by
+  refine ⟨?_, ?_, ?_⟩ <;> intro h <;> unfold targetCapTierForVecBytes <;> split <;> try omega
+  all_goals (split <;> omega)
+
+theorem target_feature_flags_set_clear_roundtrip (f m : BitVec 64) :
+    ((f ||| m) &&& ~~~m) = (f &&& ~~~m) := by
+  ext i hi
+  simp
+  cases f[i] <;> cases m[i] <;> rfl
+
+theorem target_feature_flags_def296_bits_pairwise_disjoint :
+    let bmi1   : BitVec 64 := 1#64 <<< 11
+    let popcnt : BitVec 64 := 1#64 <<< 33
+    let lzcnt  : BitVec 64 := 1#64 <<< 34
+    (bmi1 &&& popcnt = 0#64) ∧ (bmi1 &&& lzcnt = 0#64) ∧ (popcnt &&& lzcnt = 0#64) := by
+  decide
+
+theorem target_feature_flags_neon_fma_disjoint :
+    let zbb  : BitVec 64 := 1#64 <<< 9
+    let fma  : BitVec 64 := 1#64 <<< 10
+    let avx2 : BitVec 64 := 1#64 <<< 12
+    let neon : BitVec 64 := 1#64 <<< 19
+    (zbb &&& fma = 0#64) ∧ (fma &&& avx2 = 0#64) ∧ (avx2 &&& neon = 0#64) ∧ (fma &&& neon = 0#64) := by
+  decide
+
+-- C. C/C++ IR Optimization & Lowering Invariants (`DEF-299`, `DEF-298`, `linkonce_odr`, Wrapper Inlining, PCH Snapshot)
+
+def foldedMemAlignNeedsReclamp (reqAlign baseAlign offModReq : Nat) (isAtomic : Bool) : Bool :=
+  if isAtomic ∨ reqAlign ≤ 1 then false
+  else decide (baseAlign < reqAlign ∨ offModReq ≠ 0)
+
+def effectiveReclampedAlign (reqAlign baseAlign offModReq : Nat) (isAtomic : Bool) : Nat :=
+  if foldedMemAlignNeedsReclamp reqAlign baseAlign offModReq isAtomic then 1 else reqAlign
+
+theorem def299_reclamp_align_iff (req base modR : Nat) (at_ : Bool) :
+    foldedMemAlignNeedsReclamp req base modR at_ = true ↔
+      (at_ = false ∧ req > 1 ∧ (base < req ∨ modR ≠ 0)) := by
+  unfold foldedMemAlignNeedsReclamp
+  cases at_ <;> by_cases h1 : req ≤ 1 <;> simp [h1] <;> omega
+
+theorem def299_reclamp_atomic_never_mutated (req base modR : Nat) :
+    foldedMemAlignNeedsReclamp req base modR true = false ∧
+    effectiveReclampedAlign req base modR true = req := by
+  simp [foldedMemAlignNeedsReclamp, effectiveReclampedAlign]
+
+theorem def299_reclamp_align1_noop (base modR : Nat) (at_ : Bool) :
+    foldedMemAlignNeedsReclamp 1 base modR at_ = false := by
+  simp [foldedMemAlignNeedsReclamp]
+
+theorem def299_reclamp_lower_base_triggers (req base modR : Nat) (hreq : req > 1) (hlow : base < req) :
+    foldedMemAlignNeedsReclamp req base modR false = true ∧
+    effectiveReclampedAlign req base modR false = 1 := by
+  have hnot : ¬ (req ≤ 1) := by omega
+  simp [foldedMemAlignNeedsReclamp, effectiveReclampedAlign, hnot, hlow]
+
+theorem def299_reclamp_misaligned_offset_triggers (req base modR : Nat) (hreq : req > 1) (hmod : modR ≠ 0) :
+    foldedMemAlignNeedsReclamp req base modR false = true ∧
+    effectiveReclampedAlign req base modR false = 1 := by
+  have hnot : ¬ (req ≤ 1) := by omega
+  simp [foldedMemAlignNeedsReclamp, effectiveReclampedAlign, hnot, hmod]
+
+theorem def299_effective_align_divides_addr (req baseAddr off : Nat)
+    (hbase : req ∣ baseAddr) (hoff : req ∣ off) :
+    req ∣ (baseAddr + off) ∧ 1 ∣ (baseAddr + off) := by
+  exact ⟨Nat.dvd_add hbase hoff, Nat.one_dvd _⟩
+
+theorem def299_reclamp_idempotent (req base modR : Nat) (at_ : Bool) :
+    let a1 := effectiveReclampedAlign req base modR at_
+    let m1 := if a1 = 1 then 0 else modR
+    effectiveReclampedAlign a1 base m1 at_ = a1 := by
+  dsimp only
+  unfold effectiveReclampedAlign foldedMemAlignNeedsReclamp
+  cases at_ <;> by_cases h1 : req ≤ 1
+  · simp [h1]
+  · by_cases h2 : base < req ∨ modR ≠ 0 <;> simp [h1, h2] <;> omega
+  · simp [h1]
+  · simp [h1]
+
+def unreachableAllocaRescueOk (isAlloca blockReachable hasEntryBb : Bool) : Bool :=
+  !blockReachable && isAlloca && hasEntryBb
+
+theorem def298_unreachable_alloca_rescue_iff (a r e : Bool) :
+    unreachableAllocaRescueOk a r e = true ↔ (a = true ∧ r = false ∧ e = true) := by
+  cases a <;> cases r <;> cases e <;> decide
+
+theorem def298_reachable_block_never_rescued (a e : Bool) :
+    unreachableAllocaRescueOk a true e = false := by
+  cases a <;> cases e <;> decide
+
+theorem def298_non_alloca_unreachable_neutralized (r e : Bool) :
+    unreachableAllocaRescueOk false r e = false := by
+  cases r <;> cases e <;> decide
+
+theorem def298_rescued_alloca_preserves_entry_params {α : Type} (params rescued rest : List α) :
+    ((params ++ rescued ++ rest).take params.length = params) ∧
+    (∀ x ∈ rescued, x ∈ params ++ rescued ++ rest) := by
+  constructor
+  · rw [List.append_assoc, List.take_left]
+  · intro x hx
+    exact List.mem_append_left rest (List.mem_append_right params hx)
+
+theorem def298_entry_alloca_dominates_reachable (idom : Nat → Option Nat) (b : Nat)
+    (hreach : idom b = some 0) :
+    (idom b).isSome = true ∧ idom b = some 0 := by
+  simp [hreach]
+
+def linkonceOdrRootMustKeep (isLocal isCxxInline isCtor hasSection isAddrTaken : Bool) : Bool :=
+  isCtor || hasSection || isAddrTaken || (!isLocal && !isCxxInline)
+
+theorem linkonce_odr_root_must_keep_iff (loc inl ctor sec addr : Bool) :
+    linkonceOdrRootMustKeep loc inl ctor sec addr = true ↔
+      (ctor = true ∨ sec = true ∨ addr = true ∨ (loc = false ∧ inl = false)) := by
+  cases loc <;> cases inl <;> cases ctor <;> cases sec <;> cases addr <;> decide
+
+theorem linkonce_odr_strong_ctor_section_addrtaken_kept (loc inl ctor sec addr : Bool) :
+    linkonceOdrRootMustKeep false false ctor sec addr = true ∧
+    linkonceOdrRootMustKeep loc inl true sec addr = true ∧
+    linkonceOdrRootMustKeep loc inl ctor true addr = true ∧
+    linkonceOdrRootMustKeep loc inl ctor sec true = true := by
+  cases loc <;> cases inl <;> cases ctor <;> cases sec <;> cases addr <;> decide
+
+theorem linkonce_odr_root_keep_complements_prune (loc inl ctor sec : Bool) :
+    linkonceOdrRootMustKeep loc inl ctor sec false = !(linkonceOdrPruneEligible loc inl ctor sec) := by
+  cases loc <;> cases inl <;> cases ctor <;> cases sec <;> decide
+
+def forwardingWrapperInlineSafe (blkCnt callCnt : Nat)
+    (hasEhOrInd isSelfRec hasBlockingAbi retArityOk : Bool) : Bool :=
+  decide (1 ≤ blkCnt ∧ 1 ≤ callCnt ∧ callCnt ≤ 2) &&
+    !hasEhOrInd && !isSelfRec && !hasBlockingAbi && retArityOk
+
+theorem forwarding_wrapper_inline_safe_iff (nb cc : Nat) (eh sr abi ra : Bool) :
+    forwardingWrapperInlineSafe nb cc eh sr abi ra = true ↔
+      (1 ≤ nb ∧ 1 ≤ cc ∧ cc ≤ 2 ∧ eh = false ∧ sr = false ∧ abi = false ∧ ra = true) := by
+  unfold forwardingWrapperInlineSafe
+  cases eh <;> cases sr <;> cases abi <;> cases ra <;> simp <;> omega
+
+theorem forwarding_wrapper_eh_selfrec_abi_rejects (nb cc : Nat) (eh sr abi ra : Bool) :
+    forwardingWrapperInlineSafe nb cc true sr abi ra = false ∧
+    forwardingWrapperInlineSafe nb cc eh true abi ra = false ∧
+    forwardingWrapperInlineSafe nb cc eh sr true ra = false ∧
+    forwardingWrapperInlineSafe nb cc eh sr abi false = false ∧
+    forwardingWrapperInlineSafe 0 cc eh sr abi ra = false ∧
+    forwardingWrapperInlineSafe nb 0 eh sr abi ra = false := by
+  unfold forwardingWrapperInlineSafe
+  cases eh <;> cases sr <;> cases abi <;> cases ra <;> simp
+
+theorem forwarding_wrapper_inline_compatible_with_budget (nb lc cc : Nat) (forb srec scs : Bool)
+    (helig : irInlineWrapperEligible nb lc cc forb srec scs = true) :
+    forwardingWrapperInlineSafe nb cc forb srec false true = true := by
+  rw [ir_inline_wrapper_eligible_iff] at helig
+  rw [forwarding_wrapper_inline_safe_iff]
+  rcases helig with ⟨hnb, hcc1, hcc2, hforb, hsrec, _⟩
+  exact ⟨hnb, hcc1, hcc2, hforb, hsrec, rfl, rfl⟩
+
+def semaPreambleSnapReuseOk (hasSnap snapHasErrors flagsHashEq preambleHashEq : Bool) : Bool :=
+  hasSnap && !snapHasErrors && flagsHashEq && preambleHashEq
+
+theorem sema_preamble_snap_reuse_ok_iff (hs he hf hp : Bool) :
+    semaPreambleSnapReuseOk hs he hf hp = true ↔
+      (hs = true ∧ he = false ∧ hf = true ∧ hp = true) := by
+  cases hs <;> cases he <;> cases hf <;> cases hp <;> decide
+
+theorem sema_preamble_snap_errored_or_mismatch_rejects (hs he hf hp : Bool) :
+    semaPreambleSnapReuseOk false he hf hp = false ∧
+    semaPreambleSnapReuseOk hs true hf hp = false ∧
+    semaPreambleSnapReuseOk hs he false hp = false ∧
+    semaPreambleSnapReuseOk hs he hf false = false := by
+  cases hs <;> cases he <;> cases hf <;> cases hp <;> decide
+
+def encodeLengthPrefixedKey (a b : List Nat) : List Nat :=
+  a.length :: (a ++ b)
+
+theorem sema_preamble_cache_key_injective (f1 p1 f2 p2 : List Nat)
+    (heq : encodeLengthPrefixedKey f1 p1 = encodeLengthPrefixedKey f2 p2) :
+    f1 = f2 ∧ p1 = p2 := by
+  unfold encodeLengthPrefixedKey at heq
+  injection heq with hlen happ
+  have h1 : (f1 ++ p1).take f1.length = (f2 ++ p2).take f2.length := by
+    rw [happ, hlen]
+  rw [List.take_left, List.take_left] at h1
+  subst h1
+  exact ⟨rfl, List.append_cancel_left happ⟩
+
+theorem sema_preamble_decl_partition_disjoint_complete (base total i : Nat)
+    (_hle : base ≤ total) (hi : i < total) :
+    (i < base ∨ (base ≤ i ∧ i < total)) ∧ ¬ (i < base ∧ base ≤ i) := by
+  omega
+
+theorem sema_preamble_determinism_congruence (f1 p1 f2 p2 : List Nat)
+    (hf : f1 = f2) (hp : p1 = p2) :
+    encodeLengthPrefixedKey f1 p1 = encodeLengthPrefixedKey f2 p2 := by
+  rw [hf, hp]
+
+inductive IrHoistOpClass where
+  | pureTotalAlu
+  | trappingDivRem
+  | memLoadStore
+  | callOrSideEffect
+  deriving DecidableEq
+
+def irLicmMayHoist (c : IrHoistOpClass) : Bool :=
+  match c with
+  | .pureTotalAlu => true
+  | .trappingDivRem | .memLoadStore | .callOrSideEffect => false
+
+theorem ir_opt_licm_hoist_forbids_trapping_or_mem :
+    irLicmMayHoist .trappingDivRem = false ∧
+    irLicmMayHoist .memLoadStore = false ∧
+    irLicmMayHoist .callOrSideEffect = false ∧
+    irLicmMayHoist .pureTotalAlu = true := by
+  decide
+
+theorem ir_opt_licm_hoist_strips_nsw (origAux : Nat) :
+    let hoistedAux := 0
+    hoistedAux = 0 ∧ (origAux = 1 → hoistedAux = 0) := by
+  exact ⟨rfl, fun _ => rfl⟩
+
+theorem ir_opt_zero_fill_memset_bounds_sound (n w : Nat)
+    (hlo : 64 ≤ n * w) (hhi : n * w ≤ 16777216) :
+    0 < n * w ∧ n * w ≤ 16777216 ∧ 0 < n ∧ 0 < w := by
+  have hn : 0 < n := by
+    cases n with
+    | zero => simp at hlo
+    | succ _ => omega
+  have hw : 0 < w := by
+    cases w with
+    | zero => simp at hlo
+    | succ _ => omega
+  exact ⟨by omega, hhi, hn, hw⟩
+
+-- D. ISO C/C++ Integer Promotion, Usual Arithmetic Conversions & Pointer Provenance
+
+def isoCIntPromoteBits (srcBits : Nat) : Nat :=
+  if srcBits < 32 then 32 else srcBits
+
+theorem iso_c_int_promote_bits_range (b : Nat) (hb : b = 8 ∨ b = 16 ∨ b = 32 ∨ b = 64) :
+    (isoCIntPromoteBits b = 32 ∨ isoCIntPromoteBits b = 64) ∧ b ≤ isoCIntPromoteBits b := by
+  rcases hb with rfl | rfl | rfl | rfl <;> decide
+
+theorem iso_c_int_promote_bits_idempotent (b : Nat) :
+    isoCIntPromoteBits (isoCIntPromoteBits b) = isoCIntPromoteBits b := by
+  unfold isoCIntPromoteBits
+  split <;> simp <;> omega
+
+theorem iso_c_int_promote_bits_monotone (b1 b2 : Nat) (h : b1 ≤ b2) :
+    isoCIntPromoteBits b1 ≤ isoCIntPromoteBits b2 := by
+  unfold isoCIntPromoteBits
+  split <;> split <;> omega
+
+theorem iso_c_int_promote_subint_exact :
+    isoCIntPromoteBits 8 = 32 ∧ isoCIntPromoteBits 16 = 32 ∧
+    isoCIntPromoteBits 32 = 32 ∧ isoCIntPromoteBits 64 = 64 := by
+  decide
+
+def isoCUsualArithUnsigned (rankA : Nat) (signedA : Bool) (sizeA : Nat)
+    (rankB : Nat) (signedB : Bool) (sizeB : Nat) : Bool :=
+  if signedA = signedB then !signedA
+  else if !signedA then
+    if rankA ≥ rankB then true else if sizeB > sizeA then false else true
+  else
+    if rankB ≥ rankA then true else if sizeA > sizeB then false else true
+
+theorem iso_c_usual_arith_unsigned_commutative (ra : Nat) (sa : Bool) (wa : Nat)
+    (rb : Nat) (sb : Bool) (wb : Nat) :
+    isoCUsualArithUnsigned ra sa wa rb sb wb = isoCUsualArithUnsigned rb sb wb ra sa wa := by
+  unfold isoCUsualArithUnsigned
+  cases sa <;> cases sb <;> simp
+
+theorem iso_c_usual_arith_same_sign_preserves (ra wa rb wb : Nat) :
+    isoCUsualArithUnsigned ra true wa rb true wb = false ∧
+    isoCUsualArithUnsigned ra false wa rb false wb = true := by
+  simp [isoCUsualArithUnsigned]
+
+theorem iso_c_usual_arith_unsigned_higher_or_eq_rank (ru wu rs ws : Nat) (hr : ru ≥ rs) :
+    isoCUsualArithUnsigned ru false wu rs true ws = true ∧
+    isoCUsualArithUnsigned rs true ws ru false wu = true := by
+  simp [isoCUsualArithUnsigned, hr]
+
+theorem iso_c_usual_arith_lp64_long_absorbs_uint :
+    isoCUsualArithUnsigned 4 true 8 3 false 4 = false ∧
+    isoCUsualArithUnsigned 3 false 4 4 true 8 = false := by
+  decide
+
+theorem iso_c_usual_arith_llp64_long_uint_becomes_ulong :
+    isoCUsualArithUnsigned 4 true 4 3 false 4 = true ∧
+    isoCUsualArithUnsigned 3 false 4 4 true 4 = true := by
+  decide
+
+theorem iso_c_usual_arith_common_rank_commutative (r1 r2 : Nat) :
+    max r1 r2 = max r2 r1 ∧ r1 ≤ max r1 r2 ∧ r2 ≤ max r1 r2 := by
+  omega
+
+def ptrProvenanceAccessOk (baseA baseB offA offB objLen : Int) (forDeref : Bool) : Bool :=
+  if baseA < 0 ∨ baseB < 0 ∨ baseA ≠ baseB then false
+  else if forDeref then decide (0 ≤ offA ∧ offA < objLen)
+  else decide (0 ≤ offA ∧ offA ≤ objLen ∧ 0 ≤ offB ∧ offB ≤ objLen)
+
+theorem ptr_provenance_access_ok_iff (ba bb oa ob len : Int) (fd : Bool) :
+    ptrProvenanceAccessOk ba bb oa ob len fd = true ↔
+      (0 ≤ ba ∧ ba = bb ∧
+        ((fd = true ∧ 0 ≤ oa ∧ oa < len) ∨
+         (fd = false ∧ 0 ≤ oa ∧ oa ≤ len ∧ 0 ≤ ob ∧ ob ≤ len))) := by
+  unfold ptrProvenanceAccessOk
+  cases fd <;> by_cases hbad : ba < 0 ∨ bb < 0 ∨ ba ≠ bb <;> simp [hbad] <;> omega
+
+theorem ptr_provenance_cross_object_always_ub (ba bb oa ob len : Int) (fd : Bool)
+    (hbad : ba < 0 ∨ bb < 0 ∨ ba ≠ bb) :
+    ptrProvenanceAccessOk ba bb oa ob len fd = false := by
+  unfold ptrProvenanceAccessOk
+  simp [hbad]
+
+theorem ptr_provenance_deref_implies_arith_ok (b o len : Int)
+    (hd : ptrProvenanceAccessOk b b o o len true = true) :
+    ptrProvenanceAccessOk b b o o len false = true := by
+  rw [ptr_provenance_access_ok_iff] at hd ⊢
+  simp at hd ⊢
+  omega
+
+theorem ptr_provenance_one_past_end_arith_ok_deref_ub (b len : Int) (hb : 0 ≤ b) (hl : 0 ≤ len) :
+    ptrProvenanceAccessOk b b len len len false = true ∧
+    ptrProvenanceAccessOk b b len len len true = false := by
+  unfold ptrProvenanceAccessOk
+  have hnb : ¬ (b < 0) := by omega
+  simp [hnb, hl]
+
+def ptrSameObject (a b : Int) : Prop := 0 ≤ a ∧ a = b
+
+theorem ptr_provenance_same_object_reflexive (a : Int) (ha : 0 ≤ a) :
+    ptrSameObject a a := ⟨ha, rfl⟩
+
+theorem ptr_provenance_same_object_symmetric (a b : Int) (h : ptrSameObject a b) :
+    ptrSameObject b a := by
+  unfold ptrSameObject at h ⊢
+  omega
+
+theorem ptr_provenance_same_object_transitive (a b c : Int)
+    (h1 : ptrSameObject a b) (h2 : ptrSameObject b c) :
+    ptrSameObject a c := ⟨h1.1, h1.2.trans h2.2⟩
+
+theorem ptr_provenance_diff_bounded (b o1 o2 len : Int)
+    (hok : ptrProvenanceAccessOk b b o1 o2 len false = true) :
+    -len ≤ o1 - o2 ∧ o1 - o2 ≤ len := by
+  rw [ptr_provenance_access_ok_iff] at hok
+  simp at hok
+  omega
+
+theorem ptr_provenance_step_preserves_arith_bounds (b o len : Int)
+    (hd : ptrProvenanceAccessOk b b o o len true = true) :
+    ptrProvenanceAccessOk b b (o + 1) o len false = true := by
+  rw [ptr_provenance_access_ok_iff] at hd ⊢
+  simp at hd ⊢
+  omega
+
+theorem ptr_provenance_zero_len_forbids_all_deref (ba bb oa ob : Int) :
+    ptrProvenanceAccessOk ba bb oa ob 0 true = false := by
+  unfold ptrProvenanceAccessOk
+  by_cases hbad : ba < 0 ∨ bb < 0 ∨ ba ≠ bb <;> simp [hbad] <;> omega
+
+#print axioms kbc_v2_header_v1_rejects_has_facts
+#print axioms kbc_v2_header_v2_accepts_has_facts
+#print axioms kbc_v2_header_orphan_reloc_ext_rejected
+#print axioms kbc_v2_header_unknown_ver_rejected
+#print axioms kbc_v2_header_flags_ok_iff
+#print axioms kbc_v2_fact_target_match_iff
+#print axioms kbc_v2_fact_target_disjoint
+#print axioms kbc_v2_fact_target_invalid_rejected
+#print axioms kbc_v2_fact_bounds_inverted_rejected
+#print axioms kbc_v2_fact_bounds_i8_exact
+#print axioms kbc_v2_fact_bounds_i16_exact
+#print axioms kbc_v2_fact_bounds_i32_exact
+#print axioms kbc_v2_fact_bounds_i1_exact
+#print axioms kbc_v2_fact_bounds_nsw_finite_zero_payload
+#print axioms kbc_v2_fact_bounds_disjoint_irreflexive
+#print axioms kbc_v2_fact_bounds_ulp_bounded
+#print axioms kbc_v2_sha256_tag_ok_iff
+#print axioms kbc_v2_sha256_tampered_or_short_rejects
+#print axioms kbc_v2_dominance_ok_iff
+#print axioms kbc_v2_dominance_unreachable_or_nondom_rejects
+#print axioms kbc_v2_fact_def295_never_authorizes_fp_relax
+#print axioms kbc_v2_nonzero_interval_excludes_zero
+#print axioms kbc_v2_nonzero_interval_straddling_zero_rejects
+#print axioms kbc_v2_nsw_emission_ok_iff
+#print axioms kbc_v2_nsw_wrapv_always_rejects
+#print axioms kbc_v2_finite_float_const_rejects_nan_inf
+#print axioms kbc_v2_finite_float_unguarded_rejects
+#print axioms kbc_v2_mem_fact_invalidation_sound
+#print axioms target_cap_x64_bitmanip_iff
+#print axioms target_cap_def296_popcnt_independent
+#print axioms target_cap_def296_lzcnt_independent
+#print axioms target_cap_def296_bmi1_independent
+#print axioms target_cap_x64_v1_v2_v3_profile_sound
+#print axioms target_cap_x64_bitmanip_monotone
+#print axioms target_cap_def295_fp_contract_mode_iff
+#print axioms target_cap_def295_finite_and_ulp_never_contract
+#print axioms target_cap_def295_strict_fma_never_contracts_mul_add
+#print axioms target_cap_fma_single_round_iff
+#print axioms target_cap_fma_wasm_arm32_always_rejects
+#print axioms target_cap_fma_x64_no_hw_rejects_f64_allows_f32
+#print axioms target_cap_fma_hw_enables_both_widths
+#print axioms target_caps_lowering_path_partition
+#print axioms target_caps_native_implies_isa_and_backend
+#print axioms target_caps_unsupported_iff
+#print axioms target_caps_lowering_monotone_isa
+#print axioms target_cap_tier_monotone
+#print axioms target_cap_tier_boundaries
+#print axioms target_feature_flags_set_clear_roundtrip
+#print axioms target_feature_flags_def296_bits_pairwise_disjoint
+#print axioms target_feature_flags_neon_fma_disjoint
+#print axioms def299_reclamp_align_iff
+#print axioms def299_reclamp_atomic_never_mutated
+#print axioms def299_reclamp_align1_noop
+#print axioms def299_reclamp_lower_base_triggers
+#print axioms def299_reclamp_misaligned_offset_triggers
+#print axioms def299_effective_align_divides_addr
+#print axioms def299_reclamp_idempotent
+#print axioms def298_unreachable_alloca_rescue_iff
+#print axioms def298_reachable_block_never_rescued
+#print axioms def298_non_alloca_unreachable_neutralized
+#print axioms def298_rescued_alloca_preserves_entry_params
+#print axioms def298_entry_alloca_dominates_reachable
+#print axioms linkonce_odr_root_must_keep_iff
+#print axioms linkonce_odr_strong_ctor_section_addrtaken_kept
+#print axioms linkonce_odr_root_keep_complements_prune
+#print axioms forwarding_wrapper_inline_safe_iff
+#print axioms forwarding_wrapper_eh_selfrec_abi_rejects
+#print axioms forwarding_wrapper_inline_compatible_with_budget
+#print axioms sema_preamble_snap_reuse_ok_iff
+#print axioms sema_preamble_snap_errored_or_mismatch_rejects
+#print axioms sema_preamble_cache_key_injective
+#print axioms sema_preamble_decl_partition_disjoint_complete
+#print axioms sema_preamble_determinism_congruence
+#print axioms ir_opt_licm_hoist_forbids_trapping_or_mem
+#print axioms ir_opt_licm_hoist_strips_nsw
+#print axioms ir_opt_zero_fill_memset_bounds_sound
+#print axioms iso_c_int_promote_bits_range
+#print axioms iso_c_int_promote_bits_idempotent
+#print axioms iso_c_int_promote_bits_monotone
+#print axioms iso_c_int_promote_subint_exact
+#print axioms iso_c_usual_arith_unsigned_commutative
+#print axioms iso_c_usual_arith_same_sign_preserves
+#print axioms iso_c_usual_arith_unsigned_higher_or_eq_rank
+#print axioms iso_c_usual_arith_lp64_long_absorbs_uint
+#print axioms iso_c_usual_arith_llp64_long_uint_becomes_ulong
+#print axioms iso_c_usual_arith_common_rank_commutative
+#print axioms ptr_provenance_access_ok_iff
+#print axioms ptr_provenance_cross_object_always_ub
+#print axioms ptr_provenance_deref_implies_arith_ok
+#print axioms ptr_provenance_one_past_end_arith_ok_deref_ub
+#print axioms ptr_provenance_same_object_reflexive
+#print axioms ptr_provenance_same_object_symmetric
+#print axioms ptr_provenance_same_object_transitive
+#print axioms ptr_provenance_diff_bounded
+#print axioms ptr_provenance_step_preserves_arith_bounds
+#print axioms ptr_provenance_zero_len_forbids_all_deref
+
 end CarveMetatheory

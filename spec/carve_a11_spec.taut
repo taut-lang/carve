@@ -1,0 +1,587 @@
+// spec/carve_a11_spec.taut — Formally Verified A-11 v2 `.kbc` v2 `FACT`, `TargetCaps`, IR Opt & ISO C/C++ Kernels
+//
+// Single-source-of-truth `@verify.checkfree` production decision predicates exported directly
+// to Lean 4 (`taut check spec --export-lean4`, 0 sorry, standard axioms only) and pinned in
+// `verify/pins.txt`:
+//   1. `.kbc` v2 `FACT` header negotiation, payload bounds, target/kind typing, SHA-256 sealing,
+//      CFG dominance, `NonZero` interval exclusion, `NoSignedOverflow` `-fwrapv` guard,
+//      `FiniteFloat` NaN/Inf rejection, `DEF-295` FP relaxation firewall, & memory write invalidation
+//   2. `TargetCaps` (`OPT-06`): `DEF-296` independent x86-64 `POPCNT`/`LZCNT`/`BMI1` gating,
+//      `DEF-295` single-rounding FMA & 4-way `FpContractMode` separation, 3-axis lowering path, & SIMD tier
+//   3. C/C++ IR optimization & lowering invariants: `DEF-299` `reclamp_folded_mem_aligns`,
+//      `DEF-298` unreachable `Alloca` rescue, `SemaPreambleSnapshot` reuse & cache-key collision-freedom,
+//      forwarding-wrapper inlining safety, `linkonce_odr` root preservation, ISO C/C++ integer
+//      promotion / usual arithmetic conversions, and pointer provenance bounds.
+
+import std.verify
+
+// =========================================================================
+// 1. `.kbc` v2 Proof-Carrying `FACT` Wire & Soundness Kernels (`OPT-10`)
+// =========================================================================
+
+/// Versioned `.kbc` v1/v2 header flag negotiation matching `kova/ir/binary.taut` verbatim:
+///   - v1 (`ver == 1`): allows `flags` in `0..=127` (`HAS_FACTS = 128` strictly rejected!)
+///   - v2 (`ver == 2`): allows `flags` in `0..=255` (including `HAS_FACTS = 128`)
+///   - Both reject orphan `DATA_RELOC_EXT` (`bit 5 = 32`) without `EXT_META` (`bit 0 = 1`)
+///   - Any other version fails closed (`0`).
+@verify.checkfree
+pub pure fn kbc_v2_header_flags_ok(
+    ver Int where 0 <= self && self <= 16,
+    flags Int where -1 <= self && self <= 1024
+) Int
+    ensures result == 0 || result == 1
+    ensures !(ver != 1 && ver != 2) || result == 0
+    ensures !(flags < 0) || result == 0
+    ensures !(ver == 1 && flags >= 128) || result == 0
+    ensures !(ver == 2 && flags > 255) || result == 0
+    ensures !((((flags / 32) % 2) == 1) && ((flags % 2) == 0)) || result == 0
+    ensures !(ver == 1 && flags >= 0 && flags <= 127 && (((flags / 32) % 2) == 0 || (flags % 2) == 1)) || result == 1
+    ensures !(ver == 2 && flags >= 0 && flags <= 255 && (((flags / 32) % 2) == 0 || (flags % 2) == 1)) || result == 1
+{
+    if flags < 0 {
+        0
+    } else if ver == 1 {
+        if flags <= 127 && (((flags / 32) % 2) == 0 || (flags % 2) == 1) { 1 } else { 0 }
+    } else if ver == 2 {
+        if flags <= 255 && (((flags / 32) % 2) == 0 || (flags % 2) == 1) { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Validates `.kbc` v2 `KirFact` target-kind (`0=SsaVal, 1=MemRegion`) ↔ predicate-kind (`0..=5`) pairing:
+///   - `SsaVal (0)` requires `IntRange (0) | NoSignedOverflow (1) | FiniteFloat (2) | ErrorBoundUlp (4)`
+///   - `MemRegion (1)` requires `DisjointRegion (3) | MemIntRange (5)`.
+@verify.checkfree
+pub pure fn kbc_v2_fact_target_match_ok(
+    target_kind Int where 0 <= self && self <= 3,
+    fact_kind Int where 0 <= self && self <= 7
+) Int
+    ensures result == 0 || result == 1
+    ensures !(target_kind > 1 || fact_kind > 5) || result == 0
+    ensures !(target_kind == 0 && (fact_kind == 3 || fact_kind == 5)) || result == 0
+    ensures !(target_kind == 1 && fact_kind != 3 && fact_kind != 5) || result == 0
+    ensures !(target_kind == 0 && (fact_kind == 0 || fact_kind == 1 || fact_kind == 2 || fact_kind == 4)) || result == 1 // lint_style:allow(S011)
+    ensures !(target_kind == 1 && (fact_kind == 3 || fact_kind == 5)) || result == 1
+{
+    if target_kind == 0 {
+        if fact_kind == 0 || fact_kind == 1 || fact_kind == 2 || fact_kind == 4 { 1 } else { 0 } // lint_style:allow(S011)
+    } else if target_kind == 1 {
+        if fact_kind == 3 || fact_kind == 5 { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Validates structural bit-width and payload bounds of a `.kbc` v2 `KirFact` (`0..=5`) fail-closed,
+/// matching `kova/ir/facts.taut::kir_fact_bounds_valid` verbatim.
+@verify.checkfree
+pub pure fn kbc_v2_fact_bounds_ok(
+    kind_tag Int where 0 <= self && self <= 7,
+    bw Int where 0 <= self && self <= 64,
+    val0 Int,
+    val1 Int,
+    mem_region Int where -1 <= self && self <= 1048576
+) Int
+    ensures result == 0 || result == 1
+    ensures !(kind_tag > 5) || result == 0
+    ensures !((kind_tag == 0 || kind_tag == 5) && val0 > val1) || result == 0
+    ensures !((kind_tag == 1 || kind_tag == 2) && (val0 != 0 || val1 != 0)) || result == 0
+    ensures !(kind_tag == 3 && (mem_region < 0 || val0 < 0 || val0 == mem_region || val1 != 0)) || result == 0
+    ensures !(kind_tag == 4 && (val0 < 0 || val0 > 1000000 || val1 != 0)) || result == 0
+    ensures !((kind_tag == 1 || kind_tag == 2) && val0 == 0 && val1 == 0) || result == 1
+    ensures !(kind_tag == 3 && mem_region >= 0 && val0 >= 0 && val0 != mem_region && val1 == 0) || result == 1
+    ensures !(kind_tag == 4 && val0 >= 0 && val0 <= 1000000 && val1 == 0) || result == 1
+{
+    if kind_tag == 0 || kind_tag == 5 {
+        if val0 > val1 {
+            0
+        } else if bw == 1 {
+            if val0 >= 0 && val1 <= 1 { 1 } else { 0 }
+        } else if bw == 8 {
+            if val0 >= -128 && val1 <= 127 { 1 } else { 0 }
+        } else if bw == 16 {
+            if val0 >= -32768 && val1 <= 32767 { 1 } else { 0 }
+        } else if bw == 32 {
+            if val0 >= -2147483648 && val1 <= 2147483647 { 1 } else { 0 }
+        } else if bw == 64 {
+            1
+        } else {
+            0
+        }
+    } else if kind_tag == 1 || kind_tag == 2 {
+        if val0 == 0 && val1 == 0 { 1 } else { 0 }
+    } else if kind_tag == 3 {
+        if mem_region >= 0 && val0 >= 0 && val0 != mem_region && val1 == 0 { 1 } else { 0 }
+    } else if kind_tag == 4 {
+        if val0 >= 0 && val0 <= 1000000 && val1 == 0 { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Fail-closed cryptographic witness verification gate for sealed `kbc-cert-sha256:<64-hex>:<origin>` tags:
+///   - Empty tags (`tag_len == 0`) ALWAYS fail closed (`0`).
+///   - Sealed tags (`has_prefix == 1`) require `tag_len >= 82`, colon separator at byte 80 (`sep_colon_ok == 1`),
+///     64 lowercase hex digits (`all_hex_ok == 1`), and exact SHA-256 digest equality (`digest_eq == 1`).
+@verify.checkfree
+pub pure fn kbc_v2_fact_sha256_tag_ok(
+    has_prefix Int where 0 <= self && self <= 1,
+    tag_len Int where 0 <= self && self <= 4096,
+    sep_colon_ok Int where 0 <= self && self <= 1,
+    all_hex_ok Int where 0 <= self && self <= 1,
+    digest_eq Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(tag_len == 0) || result == 0
+    ensures !(has_prefix == 1 && (tag_len < 82 || sep_colon_ok == 0 || all_hex_ok == 0 || digest_eq == 0))
+    || result == 0
+    ensures !(has_prefix == 1 && tag_len >= 82 && sep_colon_ok == 1 && all_hex_ok == 1 && digest_eq == 1)
+    || result == 1
+    ensures !(has_prefix == 0 && tag_len > 0) || result == 1
+{
+    if tag_len == 0 {
+        0
+    } else if has_prefix == 0 {
+        1
+    } else if tag_len >= 82 && sep_colon_ok == 1 && all_hex_ok == 1 && digest_eq == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Fail-closed CFG dominance & reachability gate for `.kbc` v2 `KirFact`:
+///   - `valid_bb` MUST lie in `[0, bb_count)` and be reachable from `bb0` (`entry_dom_valid == 1`).
+///   - SSA-targeted facts (`target_is_ssa == 1`) additionally require `def_bb` in `[0, bb_count)`
+///     and `def_bb` dominating `valid_bb` (`def_dom_valid == 1`).
+@verify.checkfree
+pub pure fn kbc_v2_fact_dominance_ok(
+    target_is_ssa Int where 0 <= self && self <= 1,
+    def_bb Int where -1 <= self && self <= 65536,
+    valid_bb Int where -1 <= self && self <= 65536,
+    bb_count Int where 0 <= self && self <= 65536,
+    def_dom_valid Int where 0 <= self && self <= 1,
+    entry_dom_valid Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(valid_bb < 0 || valid_bb >= bb_count || entry_dom_valid == 0) || result == 0
+    ensures !(target_is_ssa == 1 && (def_bb < 0 || def_bb >= bb_count || def_dom_valid == 0)) || result == 0
+    ensures !(target_is_ssa == 0 && valid_bb >= 0 && valid_bb < bb_count && entry_dom_valid == 1) || result == 1
+    ensures !(target_is_ssa == 1 && valid_bb >= 0 && valid_bb < bb_count && entry_dom_valid == 1 && def_bb >= 0
+    && def_bb < bb_count && def_dom_valid == 1) || result == 1
+{
+    if valid_bb < 0 || valid_bb >= bb_count || entry_dom_valid == 0 {
+        0
+    } else if target_is_ssa == 1 {
+        if def_bb >= 0 && def_bb < bb_count && def_dom_valid == 1 { 1 } else { 0 }
+    } else {
+        1
+    }
+}
+
+/// Strict `A-11 v2` / `DEF-295` FP relaxation firewall:
+/// NO `.kbc` v2 proof fact (including `FiniteFloat` and `ErrorBoundUlp`) EVER authorizes
+/// `K_FLAG_FAST_FP` reassociation or `K_FLAG_CONTRACT` FMA contraction!
+@verify.checkfree
+pub pure fn kbc_v2_fact_authorizes_fp_relax(
+    fact_kind Int where 0 <= self && self <= 5,
+    is_fast_fp_query Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0
+{
+    if fact_kind >= 0 && is_fast_fp_query >= 0 { 0 } else { 0 }
+}
+
+/// Soundness predicate proving an `IntRange [lo, hi]` strictly excludes `0` (`NonZero` divisor guarantee):
+/// holds iff `lo <= hi` AND (`lo >= 1` OR `hi <= -1`). Any interval containing `0` (`lo <= 0 && hi >= 0`) fails closed (`0`).
+@verify.checkfree
+pub pure fn kbc_v2_fact_nonzero_interval_ok(lo Int, hi Int) Int
+    ensures result == 0 || result == 1
+    ensures !(lo > hi) || result == 0
+    ensures !(lo <= 0 && hi >= 0) || result == 0
+    ensures !(lo <= hi && (lo >= 1 || hi <= -1)) || result == 1
+{
+    if lo <= hi && (lo >= 1 || hi <= -1) { 1 } else { 0 }
+}
+
+/// Fail-closed gate for emitting `KirFactKind.NoSignedOverflow`:
+/// strictly requires a signed integer op (`is_signed_int_op == 1`) carrying `.nsw` (`has_nsw_flag == 1`)
+/// with `-fwrapv` disabled (`is_wrapv == 0`). Wrapping arithmetic MUST NEVER emit `NoSignedOverflow`.
+@verify.checkfree
+pub pure fn kbc_v2_fact_nsw_emission_ok(
+    has_nsw_flag Int where 0 <= self && self <= 1,
+    is_wrapv Int where 0 <= self && self <= 1,
+    is_signed_int_op Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_wrapv == 1) || result == 0
+    ensures !(has_nsw_flag == 0 || is_signed_int_op == 0) || result == 0
+    ensures !(has_nsw_flag == 1 && is_wrapv == 0 && is_signed_int_op == 1) || result == 1
+{
+    if has_nsw_flag == 1 && is_wrapv == 0 && is_signed_int_op == 1 { 1 } else { 0 }
+}
+
+/// Fail-closed gate for emitting `KirFactKind.FiniteFloat`:
+///   - `source_kind == 0` (`ConstFloat`): requires biased IEEE-754 exponent `exp_bits < max_exp`
+///     (rejecting `NaN` / `±Inf` where `exp_bits == 2047` for f64 or `255` for f32!)
+///   - `source_kind == 1` (`Sitofp`/`Uitofp` or finite-preserving unary op / guarded `isfinite`): allowed (`1`)
+///   - `source_kind == 2` (unguarded arithmetic / unknown FP): strictly rejected (`0`).
+@verify.checkfree
+pub pure fn kbc_v2_fact_finite_float_ok(
+    source_kind Int where 0 <= self && self <= 2,
+    exp_bits Int where 0 <= self && self <= 2047,
+    max_exp Int where self == 255 || self == 2047
+) Int
+    ensures result == 0 || result == 1
+    ensures !(source_kind == 0 && exp_bits >= max_exp) || result == 0
+    ensures !(source_kind == 0 && exp_bits < max_exp) || result == 1
+    ensures !(source_kind == 1) || result == 1
+    ensures !(source_kind == 2) || result == 0
+{
+    if source_kind == 0 {
+        if exp_bits < max_exp { 1 } else { 0 }
+    } else if source_kind == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Fail-closed memory-fact write invalidation predicate matching `kova/ir/facts.taut`:
+/// returns `1` iff a fact MUST be dropped across a potentially memory-writing instruction.
+@verify.checkfree
+pub pure fn kbc_v2_mem_fact_invalidated(
+    fact_is_mem Int where 0 <= self && self <= 1,
+    fact_reg Int where -1 <= self && self <= 1048576,
+    may_write Int where 0 <= self && self <= 1,
+    write_reg Int where -1 <= self && self <= 1048576,
+    proved_disjoint Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(may_write == 0 || fact_is_mem == 0) || result == 0
+    ensures !(may_write == 1 && fact_is_mem == 1 && (write_reg < 0 || fact_reg < 0 || write_reg == fact_reg
+        || proved_disjoint == 0)) || result == 1
+ensures !(may_write == 1 && fact_is_mem == 1 && write_reg >= 0 && fact_reg >= 0 && write_reg != fact_reg
+    && proved_disjoint == 1) || result == 0
+{
+    if may_write == 0 || fact_is_mem == 0 {
+        0
+    } else if write_reg < 0 || fact_reg < 0 || write_reg == fact_reg || proved_disjoint == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+// =========================================================================
+// 2. `TargetCaps` (`OPT-06`), `DEF-296` Independent Bitmanip & `DEF-295` FMA Kernels
+// =========================================================================
+
+/// Strict `DEF-296` independent x86-64 hardware bitmanip gating:
+///   - `op_kind == 0`: `POPCNT` -> requires `FEAT_POPCNT` ONLY
+///   - `op_kind == 1`: `CLZ` (`LZCNT`) -> requires `FEAT_LZCNT` ONLY
+///   - `op_kind == 2`: `CTZ` (`TZCNT`) -> requires `FEAT_BMI1` ONLY
+/// Enabling any single bit MUST NEVER imply either of the other two!
+@verify.checkfree
+pub pure fn target_cap_x64_bitmanip_native(
+    op_kind Int where 0 <= self && self <= 2,
+    has_popcnt Int where 0 <= self && self <= 1,
+    has_lzcnt Int where 0 <= self && self <= 1,
+    has_bmi1 Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(op_kind == 0) || result == has_popcnt
+    ensures !(op_kind == 1) || result == has_lzcnt
+    ensures !(op_kind == 2) || result == has_bmi1
+{
+    if op_kind == 0 {
+        has_popcnt
+    } else if op_kind == 1 {
+        has_lzcnt
+    } else {
+        has_bmi1
+    }
+}
+
+/// Strict `DEF-295` single-rounding `INTRIN_FMA` target eligibility across architectures:
+///   - `arch_kind == 0` (`AArch64` / `Riscv64`): allowed iff `has_hw_fma == 1`
+///   - `arch_kind == 1` (`X86_64`): allowed iff `has_hw_fma == 1 || is_f32 == 1` (exact Boldo-Melquiond f32; NEVER double-round f64!)
+///   - `arch_kind == 2` (`Wasm32` / `Arm32`): strictly `0` (fail closed!).
+@verify.checkfree
+pub pure fn target_cap_fma_single_round_ok(
+    arch_kind Int where 0 <= self && self <= 2,
+    has_hw_fma Int where 0 <= self && self <= 1,
+    is_f32 Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(arch_kind == 2) || result == 0
+    ensures !(arch_kind == 0) || result == has_hw_fma
+    ensures !(arch_kind == 1 && has_hw_fma == 0 && is_f32 == 0) || result == 0
+    ensures !(arch_kind == 1 && (has_hw_fma == 1 || is_f32 == 1)) || result == 1
+{
+    if arch_kind == 0 {
+        has_hw_fma
+    } else if arch_kind == 1 {
+        if has_hw_fma == 1 || is_f32 == 1 { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Strict 4-way `DEF-295` `FpContractMode` separation:
+///   - `0 = StrictSingleRoundingFma` -> `0` (explicit `fma()` only, NOT `a*b+c` contraction)
+///   - `1 = ContractAllowed`         -> `has_hw_fma`
+///   - `2 = FiniteOnly`              -> `0` (value property NEVER authorizes contraction!)
+///   - `3 = ErrorBound`              -> `0` (ULP budget NEVER authorizes silent contraction!)
+@verify.checkfree
+pub pure fn fp_contract_mode_allows_fma(
+    mode Int where 0 <= self && self <= 3,
+    has_hw_fma Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(mode == 1) || result == has_hw_fma
+    ensures !(mode != 1) || result == 0
+{
+    if mode == 1 { has_hw_fma } else { 0 }
+}
+
+/// 3-axis `TargetCaps` lowering path selector matching `kova/target/caps.taut`:
+///   - `0 = Native` iff `has_isa_feat == 1 && has_backend_path == 1`
+///   - `1 = LegalizeKir` iff not native AND `kir_legalizable == 1`
+///   - `2 = RejectUnsupported` otherwise (fail-closed!).
+@verify.checkfree
+pub pure fn target_caps_lowering_path(
+    has_isa_feat Int where 0 <= self && self <= 1,
+    has_backend_path Int where 0 <= self && self <= 1,
+    kir_legalizable Int where 0 <= self && self <= 1
+) Int
+    ensures result >= 0 && result <= 2
+    ensures !(has_isa_feat == 1 && has_backend_path == 1) || result == 0
+    ensures !((has_isa_feat == 0 || has_backend_path == 0) && kir_legalizable == 1) || result == 1
+    ensures !((has_isa_feat == 0 || has_backend_path == 0) && kir_legalizable == 0) || result == 2
+{
+    if has_isa_feat == 1 && has_backend_path == 1 {
+        0
+    } else if kir_legalizable == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Monotonic SIMD capability tier classification (`0 = Scalar`, `1 = Simd128`, `2 = Simd256`).
+@verify.checkfree
+pub pure fn target_cap_tier_for_vec_bytes(vec_bytes Int where 0 <= self && self <= 128) Int
+    ensures result >= 0 && result <= 2
+    ensures !(vec_bytes < 16) || result == 0
+    ensures !(vec_bytes >= 16 && vec_bytes < 32) || result == 1
+    ensures !(vec_bytes >= 32) || result == 2
+{
+    if vec_bytes >= 32 {
+        2
+    } else if vec_bytes >= 16 {
+        1
+    } else {
+        0
+    }
+}
+
+// =========================================================================
+// 3. C/C++ IR Opt, Lowering, PCH Snapshot & ISO C/C++ Semantic Invariants
+// =========================================================================
+
+/// `DEF-299` `reclamp_folded_mem_aligns` soundness predicate:
+/// Non-atomic scalar `Load`/`Store` with requested alignment `req_align > 1` MUST be re-clamped to `1`
+/// whenever optimization reveals `base_align < req_align` OR `offset_mod_req != 0`.
+/// Atomic memory operations (`is_atomic == 1`) are never modified (`0`).
+@verify.checkfree
+pub pure fn folded_mem_align_needs_reclamp(
+    req_align SpecPow2Align,
+    base_align SpecPow2Align,
+    offset_mod_req Int where 0 <= self && self <= 128,
+    is_atomic Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_atomic == 1 || req_align == 1) || result == 0
+    ensures !(is_atomic == 0 && req_align > 1 && (base_align < req_align || offset_mod_req != 0)) || result == 1
+    ensures !(is_atomic == 0 && base_align >= req_align && offset_mod_req == 0) || result == 0
+{
+    if is_atomic == 1 || req_align <= 1 {
+        0
+    } else if base_align < req_align || offset_mod_req != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// `DEF-298` unreachable `Alloca` rescue decision predicate:
+/// When an unreachable basic block (`block_reachable == 0`) is eliminated during CFG pruning,
+/// fixed-size `Alloca`s (`is_alloca == 1`, e.g. skipped by `goto label;`) are rescued into entry
+/// block `bb0` (`1`) iff `has_entry_bb == 1`, preserving SSA dominance of every reachable use.
+@verify.checkfree
+pub pure fn unreachable_alloca_rescue_ok(
+    is_alloca Int where 0 <= self && self <= 1,
+    block_reachable Int where 0 <= self && self <= 1,
+    has_entry_bb Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(block_reachable == 1 || is_alloca == 0 || has_entry_bb == 0) || result == 0
+    ensures !(block_reachable == 0 && is_alloca == 1 && has_entry_bb == 1) || result == 1
+{
+    if block_reachable == 0 && is_alloca == 1 && has_entry_bb == 1 { 1 } else { 0 }
+}
+
+/// Multi-TU `SemaPreambleSnapshot` reuse admission predicate:
+/// Reusing an in-memory Pass-1/Pass-2 Sema snapshot across TUs requires an error-free snapshot
+/// (`snap_has_errors == 0`) with identical compiler/flag hash (`flags_hash_eq == 1`) AND identical
+/// preamble content hash (`preamble_hash_eq == 1`).
+@verify.checkfree
+pub pure fn sema_preamble_snap_reuse_ok(
+    has_snap Int where 0 <= self && self <= 1,
+    snap_has_errors Int where 0 <= self && self <= 1,
+    flags_hash_eq Int where 0 <= self && self <= 1,
+    preamble_hash_eq Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(has_snap == 0 || snap_has_errors == 1 || flags_hash_eq == 0 || preamble_hash_eq == 0) || result == 0
+    ensures !(has_snap == 1 && snap_has_errors == 0 && flags_hash_eq == 1 && preamble_hash_eq == 1) || result == 1
+{
+    if has_snap == 1 && snap_has_errors == 0 && flags_hash_eq == 1 && preamble_hash_eq == 1 { 1 } else { 0 }
+}
+
+/// Forwarding-wrapper inlining safety predicate:
+/// Rejects EH ops, self-recursion, blocking ABI param attrs, invalid block counts, or mismatched return arity.
+@verify.checkfree
+pub pure fn forwarding_wrapper_inline_safe(
+    blk_cnt Int where 0 <= self && self <= 1024,
+    call_cnt Int where 0 <= self && self <= 1024,
+    has_eh_or_indirect Int where 0 <= self && self <= 1,
+    is_self_rec Int where 0 <= self && self <= 1,
+    has_blocking_abi Int where 0 <= self && self <= 1,
+    ret_arity_ok Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(blk_cnt == 0 || call_cnt == 0 || call_cnt > 2) || result == 0
+    ensures !(has_eh_or_indirect == 1 || is_self_rec == 1 || has_blocking_abi == 1 || ret_arity_ok == 0)
+    || result == 0
+    ensures !(blk_cnt >= 1 && call_cnt >= 1 && call_cnt <= 2 && has_eh_or_indirect == 0 && is_self_rec == 0
+    && has_blocking_abi == 0 && ret_arity_ok == 1) || result == 1
+{
+    if blk_cnt >= 1 && call_cnt >= 1 && call_cnt <= 2 && has_eh_or_indirect == 0 && is_self_rec == 0
+        && has_blocking_abi == 0 && ret_arity_ok == 1
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Multi-TU `linkonce_odr` root-preservation predicate:
+/// Returns `1` iff a function MUST be retained as a live root (strong external export, global ctor,
+/// custom-section symbol, or address-taken symbol).
+@verify.checkfree
+pub pure fn linkonce_odr_root_must_keep(
+    is_local Int where 0 <= self && self <= 1,
+    is_cxx_inline Int where 0 <= self && self <= 1,
+    is_ctor Int where 0 <= self && self <= 1,
+    has_section Int where 0 <= self && self <= 1,
+    is_addr_taken Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_ctor == 1 || has_section == 1 || is_addr_taken == 1) || result == 1
+    ensures !(is_local == 0 && is_cxx_inline == 0) || result == 1
+    ensures !(is_ctor == 0 && has_section == 0 && is_addr_taken == 0 && (is_local == 1 || is_cxx_inline == 1))
+    || result == 0
+{
+    if is_ctor == 1 || has_section == 1 || is_addr_taken == 1 || (is_local == 0 && is_cxx_inline == 0) {
+        1
+    } else {
+        0
+    }
+}
+
+/// ISO C 6.3.1.1 / C++ `[conv.prom]` integer promotion bit-width kernel:
+/// Sub-`int` integer types (`8` / `16` bits) promote to `32`-bit `int`; `>= 32`-bit types retain width.
+@verify.checkfree
+pub pure fn iso_c_int_promote_bits(src_bits Int where self == 8 || self == 16 || self == 32 || self == 64) Int // lint_style:allow(S011)
+    ensures result == 32 || result == 64
+    ensures result >= src_bits
+    ensures !(src_bits <= 32) || result == 32
+    ensures !(src_bits == 64) || result == 64
+{
+    if src_bits < 32 { 32 } else { src_bits }
+}
+
+/// ISO C 6.3.1.8 / C++ `[expr.arith.conv]` usual arithmetic conversion unsignedness kernel
+/// for promoted integer operands (`rank >= 3`, `size in {4, 8}`):
+/// returns `1` iff the common integer type is unsigned, `0` iff signed.
+@verify.checkfree
+pub pure fn iso_c_usual_arith_is_unsigned(
+    rank_a Int where 3 <= self && self <= 5,
+    signed_a Int where 0 <= self && self <= 1,
+    size_a Int where self == 4 || self == 8,
+    rank_b Int where 3 <= self && self <= 5,
+    signed_b Int where 0 <= self && self <= 1,
+    size_b Int where self == 4 || self == 8
+) Int
+    ensures result == 0 || result == 1
+    ensures !(signed_a == 1 && signed_b == 1) || result == 0
+    ensures !(signed_a == 0 && signed_b == 0) || result == 1
+    ensures !(signed_a == 0 && signed_b == 1 && rank_a >= rank_b) || result == 1
+    ensures !(signed_a == 1 && signed_b == 0 && rank_b >= rank_a) || result == 1
+    ensures !(signed_a == 1 && signed_b == 0 && rank_a > rank_b && size_a > size_b) || result == 0
+    ensures !(signed_a == 0 && signed_b == 1 && rank_b > rank_a && size_b > size_a) || result == 0
+{
+    if signed_a == signed_b {
+        if signed_a == 0 { 1 } else { 0 }
+    } else if signed_a == 0 {
+        if rank_a >= rank_b {
+            1
+        } else if size_b > size_a {
+            0
+        } else {
+            1
+        }
+    } else {
+        if rank_b >= rank_a {
+            1
+        } else if size_a > size_b {
+            0
+        } else {
+            1
+        }
+    }
+}
+
+/// ISO C 6.5.6 / C++ `[expr.add]` pointer provenance & in-bounds arithmetic/deref predicate:
+///   - `for_deref == 0` (pointer arithmetic / subtraction / comparison): requires same object (`base_a == base_b >= 0`)
+///     and offsets within `[0, obj_len]` (including one-past-the-end).
+///   - `for_deref == 1` (dereference): strictly requires `0 <= offset_a < obj_len` (one-past-the-end is UB!).
+@verify.checkfree
+pub pure fn ptr_provenance_access_ok(
+    base_a Int where -1 <= self && self <= 1048576,
+    base_b Int where -1 <= self && self <= 1048576,
+    offset_a Int where -1048576 <= self && self <= 1048576,
+    offset_b Int where -1048576 <= self && self <= 1048576,
+    obj_len Int where 0 <= self && self <= 1048576,
+    for_deref Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(base_a < 0 || base_b < 0 || base_a != base_b) || result == 0
+    ensures !(for_deref == 1 && (offset_a < 0 || offset_a >= obj_len)) || result == 0
+    ensures !(for_deref == 0 && (offset_a < 0 || offset_a > obj_len || offset_b < 0 || offset_b > obj_len))
+    || result == 0
+    ensures !(base_a >= 0 && base_a == base_b && for_deref == 1 && offset_a >= 0 && offset_a < obj_len) || result == 1
+    ensures !(base_a >= 0 && base_a == base_b && for_deref == 0 && offset_a >= 0 && offset_a <= obj_len
+    && offset_b >= 0 && offset_b <= obj_len) || result == 1
+{
+    if base_a < 0 || base_b < 0 || base_a != base_b {
+        0
+    } else if for_deref == 1 {
+        if offset_a >= 0 && offset_a < obj_len { 1 } else { 0 }
+    } else {
+        if offset_a >= 0 && offset_a <= obj_len && offset_b >= 0 && offset_b <= obj_len { 1 } else { 0 }
+    }
+}

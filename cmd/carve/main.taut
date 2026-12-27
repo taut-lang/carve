@@ -47,6 +47,7 @@ fn print_help() {
     io.println("  -E / -fsyntax-only    Preprocess only / syntax & semantic check only")
     io.println("  -S / --emit-kir <f>   Emit verified Kova KIR v0.1 text")
     io.println("  --emit-kbc [f]        Emit verified binary Kova KBC v1 directly via taut_kit.kova_sdk")
+    io.println("  --emit-kbc-v2-facts   Opt-in .kbc v2 proof-carrying SHA-256 FACT trailer emission (OPT-10)")
     io.println("  -c                    Compile to native object file (.o / .obj)")
     io.println("  -o <file>             Write output to <file>")
     io.println("  -O0|-O1|-O2|-O3|-Oz   Optimization level")
@@ -647,6 +648,40 @@ pub fn main() Int {
             io.eprint(checked.diags.format_all())
             return 1
         }
+        if v_opts.flags.raw().emit_kbc_v2_facts
+            && (!v_opts.emit_kbc_path.is_empty() || v_opts.stop_stage == options.PipelineStop.EmitKbc) {
+            let proved_fns = verify_c.verify_unit_proved_fns(checked, v_opts)
+            var vm = ir.lower_unit(checked, true)
+            if vm.lower_errors.len() > 0 {
+                io.eprintln("carve: IR lowering failed during --verify-c --emit-kbc-v2-facts")
+                return 1
+            }
+            var vfi = 0
+            while vfi < vm.funcs.len() {
+                if proved_fns.contains(vm.funcs[vfi].name) {
+                    var vf = vm.funcs[vfi]
+                    vf.set_verified_ub_free(true)
+                    vm.funcs[vfi] = vf
+                }
+                vfi += 1
+            }
+            vm.optimize(false)
+            vm.reclamp_folded_mem_aligns()
+            let v2_dst = if !v_opts.emit_kbc_path.is_empty() { v_opts.emit_kbc_path } else { out_path }
+            match kova.try_emit_kbc_v2_module(vm) {
+                Ok(kb2) => match fs.write_bytes(v2_dst, kb2) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        io.eprintln(f"carve: error writing `{v2_dst}`: {e.message()}")
+                        return 1
+                    }
+                }
+                Err(msg) => {
+                    io.eprintln(f"carve: KBC v2 FACT emission failed: {msg}")
+                    return 1
+                }
+            }
+        }
         return verify_c.run_verify_c(checked, primary, v_opts)
     }
 
@@ -961,7 +996,8 @@ pub fn main() Int {
     }
 
     if !opts.emit_kbc_path.is_empty() {
-        match fs.write_bytes(opts.emit_kbc_path, primary_cu.kbc_bytes) {
+        let side_bytes = if primary_cu.has_kbc_v2 { primary_cu.kbc_v2_bytes } else { primary_cu.kbc_bytes }
+        match fs.write_bytes(opts.emit_kbc_path, side_bytes) {
             Ok(_) => {}
             Err(e) => {
                 io.eprintln(f"carve: error writing `{opts.emit_kbc_path}`: {e.message()}")
@@ -970,8 +1006,24 @@ pub fn main() Int {
         }
     }
 
-    // Handle `--emit-kbc` (emit verified binary `.kbc` v1 directly via `taut_kit.kova_sdk`)
+    // Handle `--emit-kbc` (emit verified binary `.kbc` v1, or opt-in `.kbc` v2 with SHA-256 FACTs!)
     if is_kbc {
+        if primary_cu.has_kbc_v2 {
+            match fs.write_bytes(out_path, primary_cu.kbc_v2_bytes) {
+                Ok(_) => {}
+                Err(e) => {
+                    io.eprintln(f"carve: error writing `{out_path}`: {e.message()}")
+                    return 1
+                }
+            }
+            match kova.parse_and_verify_kbc_v2_module(primary_cu.kbc_v2_bytes) {
+                Ok(_) => { return 0 }
+                Err(msg) => {
+                    io.eprintln(f"carve: KBC v2 FACT verification failed:\n{msg}")
+                    return 1
+                }
+            }
+        }
         match fs.write_bytes(out_path, primary_cu.kbc_bytes) {
             Ok(_) => {}
             Err(e) => {

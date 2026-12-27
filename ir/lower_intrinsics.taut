@@ -18,26 +18,28 @@ import front
 import sema
 
 /// Returns `true` iff Kova guarantees exact single-rounding hardware/Boldo-Melquiond `INTRIN_FMA`
-/// on `(tid, is_f32)` (`DEF-295`: NEVER falls back to double-rounding `FMUL + FADD`).
-@deny(wildcard_match)
+/// on `(tid, is_f32)` via `layout.TargetCaps` (`OPT-06`, `DEF-295`: NEVER double-rounds `FMUL + FADD`).
 pub pure fn target_has_single_round_fma(tid layout.TargetId, is_f32 Bool) Bool {
-    match tid {
-        layout.TargetId.DarwinArm64 | layout.TargetId.LinuxArm64 | layout.TargetId.WindowsArm64
-            | layout.TargetId.LinuxRiscv64 => true
-        layout.TargetId.DarwinAmd64 | layout.TargetId.LinuxAmd64 | layout.TargetId.WindowsAmd64 => is_f32
-        layout.TargetId.Wasm32 | layout.TargetId.Arm32 => false
-    }
+    layout.TargetCaps.for_target(tid).has_single_round_fma(is_f32)
 }
 
 /// Returns `true` iff Kova lowers `INTRIN_FMIN`/`INTRIN_FMAX` with IEEE-754 `minNum`/`maxNum`
-/// non-NaN preservation (AArch64 `fminnm`/`fmaxnm`, x86_64 NaN-guarded `minsd`/`maxsd`, RV64 `fmin`/`fmax`).
-@deny(wildcard_match)
+/// non-NaN preservation via `layout.TargetCaps` (`OPT-06`).
 pub pure fn target_has_native_fminmax(tid layout.TargetId) Bool {
-    match tid {
-        layout.TargetId.DarwinArm64 | layout.TargetId.LinuxArm64 | layout.TargetId.WindowsArm64
-            | layout.TargetId.DarwinAmd64 | layout.TargetId.LinuxAmd64 | layout.TargetId.WindowsAmd64
-            | layout.TargetId.LinuxRiscv64 => true
-        layout.TargetId.Wasm32 | layout.TargetId.Arm32 => false
+    layout.TargetCaps.for_target(tid).has_native_fminmax()
+}
+
+pure fn cap_kind_for_fp_base(base Text) Option[layout.CapIntrinKind] {
+    match base {
+        "fabs" => Some(layout.CapIntrinKind.Fabs)
+        "floor" => Some(layout.CapIntrinKind.Ffloor)
+        "ceil" => Some(layout.CapIntrinKind.Fceil)
+        "trunc" => Some(layout.CapIntrinKind.Ftrunc)
+        "sqrt" => Some(layout.CapIntrinKind.Fsqrt)
+        "fma" => Some(layout.CapIntrinKind.Fma)
+        "fmin" => Some(layout.CapIntrinKind.Fmin)
+        "fmax" => Some(layout.CapIntrinKind.Fmax)
+        _ => None
     }
 }
 
@@ -194,8 +196,18 @@ impl LowerCtx {
         } else {
             0
         }
-        let sr_fma = if target_has_single_round_fma(self.cu.opts.target.id, is_f) { 1 } else { 0 }
-        let nf_mm = if target_has_native_fminmax(self.cu.opts.target.id) { 1 } else { 0 }
+        let caps = self.cu.opts.target.caps()
+        let bw = if is_f { 32 } else { 64 }
+        match cap_kind_for_fp_base(base) {
+            Some(ck) => {
+                if !caps.query_intrin(ck, bw).is_supported() {
+                    return None
+                }
+            }
+            None => { return None }
+        }
+        let sr_fma = if caps.has_single_round_fma(is_f) { 1 } else { 0 }
+        let nf_mm = if caps.has_native_fminmax() { 1 } else { 0 }
         let me = if self.cu.opts.flags.raw().math_errno { 1 } else { 0 }
         if spec.fp_intrin_lowering_allowed(op_kind, me, arg_nonneg, sr_fma, nf_mm) == 0 {
             return None
@@ -446,6 +458,15 @@ impl LowerCtx {
                 IrOp.IntrinCtz
             } else {
                 IrOp.IntrinPopcnt
+            }
+            let caps = self.cu.opts.target.caps()
+            match op.bit_cap_kind() {
+                Some(ck) => {
+                    if !caps.query_intrin(ck, bits).is_supported() {
+                        return None
+                    }
+                }
+                None => {}
             }
 
             // 2-arg `__builtin_clzg(x, fb)` / `__builtin_ctzg(x, fb)` (`A-11`, `OPT-02`):

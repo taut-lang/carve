@@ -27,7 +27,18 @@ pub pure fn kbc_can_emit_multi_tu(m ir.IrModule) Bool {
 /// Emits a validated Kova `.kbc` v1 binary module directly from `ir.IrModule` via `taut_kit.kova_sdk`,
 /// failing closed with `Err` on any malformed IR opcode, width, target, or metadata invariant.
 pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
+    emit_kbc_module_core(m, false)
+}
+
+/// Opt-in A-11 v2 (`OPT-10`) emitter: emits a verified `.kbc` v2 binary module with SHA-256-sealed
+/// `FACT` trailer (`NoSignedOverflow`, `NonZero`, `InBounds`, `FiniteFloat`, `DisjointRegion`).
+pub pure fn try_emit_kbc_v2_module(m ir.IrModule) Result[Bytes, Text] {
+    emit_kbc_module_core(m, true)
+}
+
+pure fn emit_kbc_module_core(m ir.IrModule, emit_v2_facts Bool) Result[Bytes, Text] {
     let _triple = ir_target_to_ksdk_triple(m.target.id)?
+    let caps = m.target.caps()
     let cc_default = kbc_cc_from_name(m.target.kova_cc_name())?
     let allow_weak = !m.target.is_windows
 
@@ -190,10 +201,11 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
     }
 
     // 4. Emit every defined function directly into `KbcFnBuf`
+    var def_meta List[KbcLoweredMeta] = []
     fi = 0
-    while fi < len(m.funcs) {
+    while fi < m.funcs.len() {
         let f = m.funcs[fi]
-        let fb = emit_kbc_func(
+        let (fb, meta) = emit_kbc_func(
             f,
             m.funcs,
             def_fn_pos,
@@ -202,20 +214,22 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
             m.target.is_windows,
             m.target.ptr_size,
             m.flags.raw().fast_math,
+            caps,
             n_cabi_structs,
             fn_idx_map,
             data_idx_map,
             cabi_sig_idx_map,
         )?
-        let fid = len(funcs)
+        let fid = funcs.len()
         if fid != def_base_idx + fi {
             return Err(f"kbc_emit: internal function index mismatch for `@{f.name}`")
         }
         funcs.push(fb)
+        if emit_v2_facts { def_meta.push(meta) }
         fi += 1
     }
 
-    serialize_kbc_module(m, funcs, blobs, cc_default)
+    serialize_kbc_module(m, funcs, blobs, cc_default, def_base_idx, def_meta, emit_v2_facts)
 }
 
 pure fn register_kbc_helpers(
@@ -330,11 +344,12 @@ pure fn emit_kbc_func(
     is_win Bool,
     ptr_size Int,
     fast_math Bool,
+    caps layout.TargetCaps,
     n_cabi_structs Int,
     fn_idx_map collections.Map[Text, Int],
     data_idx_map collections.Map[Text, Int],
     cabi_sig_idx_map collections.Map[Text, Int],
-) Result[KbcFnBuf, Text] {
+) Result[(KbcFnBuf, KbcLoweredMeta), Text] {
     var sflags = ksdk.K_SYM_NONE
     let ff = f.flags.raw()
     if ff.is_local { sflags = sflags | ksdk.K_SYM_LINK_LOCAL }
@@ -551,6 +566,7 @@ pure fn emit_kbc_func(
                 cmp_i1,
                 nval,
                 fast_math,
+                caps,
             )?
             if ins.op.is_terminator() {
                 terminated = true
@@ -563,7 +579,7 @@ pure fn emit_kbc_func(
         }
         ri += 1
     }
-    Ok(fb)
+    Ok((fb, KbcLoweredMeta { ir_bb_to_kbc, val_map, non_escaping }))
 }
 
 @deny(wildcard_match)
@@ -641,6 +657,7 @@ pure fn emit_kbc_inst(
     inout cmp_i1 collections.Map[Int, Int],
     needs_val Bool,
     fast_math Bool,
+    caps layout.TargetCaps,
 ) Result[Bool, Text] {
     let vid = ins.id
     match ins.op {
@@ -1119,11 +1136,11 @@ pure fn emit_kbc_inst(
         }
         ir.IrOp.IntrinClz | ir.IrOp.IntrinCtz | ir.IrOp.IntrinPopcnt | ir.IrOp.IntrinBswap
             | ir.IrOp.IntrinRotl | ir.IrOp.IntrinRotr => {
-            discard emit_kbc_bit_intrin(fb, ins, f, val_map)?
+            discard emit_kbc_bit_intrin(fb, ins, f, caps, val_map)?
         }
         ir.IrOp.IntrinFsqrt | ir.IrOp.IntrinFabs | ir.IrOp.IntrinFfloor | ir.IrOp.IntrinFceil
             | ir.IrOp.IntrinFtrunc | ir.IrOp.IntrinFma | ir.IrOp.IntrinFmin | ir.IrOp.IntrinFmax => {
-            discard emit_kbc_fp_intrin(fb, ins, f, val_map)?
+            discard emit_kbc_fp_intrin(fb, ins, f, caps, val_map)?
         }
         ir.IrOp.IntrinMemcpyDyn | ir.IrOp.IntrinMemmoveDyn => {
             let fn_nm = if ins.op == ir.IrOp.IntrinMemcpyDyn { "__carve_builtin_memcpy" } else { "__carve_builtin_memmove" }
