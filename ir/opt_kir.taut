@@ -176,6 +176,20 @@ impl IrFunc {
                 }
                 ak += 1
             }
+            if ins.op == IrOp.Branch {
+                var sk = 0
+                while sk < ins.sw_vals.len() {
+                    let sv = ins.sw_vals[sk]
+                    if sv >= 0 && sv < nr {
+                        let nv = repl[sv]
+                        if nv >= 0 {
+                            ins.sw_vals[sk] = nv
+                            ch = true
+                        }
+                    }
+                    sk += 1
+                }
+            }
             if ch { self.insts[i] = ins }
             i += 1
         }
@@ -442,442 +456,6 @@ impl IrFunc {
             pass += 1
         }
     }
-
-    pure fn is_known_u32_val(self, id Int, depth Int) Bool {
-        if depth > 4 || id < 0 || id >= len(self.insts) { return false }
-        let ins = self.insts[id]
-        if ins.op == IrOp.ConstInt {
-            ins.int_val >= 0 && ins.int_val <= 4294967295
-        } else if ins.op == IrOp.Load {
-            ins.res_ty == IrTy.I64 && ins.aux.match(1 | 2 | 4) && ins.int_val == 0
-        } else if ins.op == IrOp.BitAnd {
-            let (ok0, c0) = self.is_const_int(ins.a0)
-            let (ok1, c1) = self.is_const_int(ins.a1)
-            (ok0 && c0 >= 0 && c0 <= 4294967295) || (ok1 && c1 >= 0 && c1 <= 4294967295)
-        } else if ins.op == IrOp.LShr {
-            let (ok1, sh) = self.is_const_int(ins.a1)
-            (ok1 && sh >= 32 && sh < 64) || self.is_known_u32_val(ins.a0, depth + 1)
-        } else if ins.op == IrOp.Call {
-            len(ins.ret_tys) == 1 && ins.aux == 0
-                && (ins.ret_tys[0] == IrTy.I8 || ins.ret_tys[0] == IrTy.I16 || ins.ret_tys[0] == IrTy.I32)
-        } else {
-            ins.op.is_bool_producing_op()
-        }
-    }
-
-    pure fn is_known_i32_val(self, id Int, depth Int) Bool {
-        if depth > 4 || id < 0 || id >= len(self.insts) { return false }
-        let ins = self.insts[id]
-        if ins.op == IrOp.ConstInt {
-            ins.int_val >= -2147483648 && ins.int_val <= 2147483647
-        } else if ins.op == IrOp.Load {
-            ins.res_ty == IrTy.I64
-                && ((ins.aux.match(1 | 2 | 4) && ins.int_val != 0)
-                || ((ins.aux == 1 || ins.aux == 2) && ins.int_val == 0))
-        } else if ins.op == IrOp.Param {
-            let pi = ins.int_val
-            pi >= 0 && pi < len(self.param_tys)
-                && (self.param_tys[pi] == IrTy.I8 || self.param_tys[pi] == IrTy.I16 || self.param_tys[pi] == IrTy.I32)
-        } else if ins.op == IrOp.BitAnd {
-            let (ok0, c0) = self.is_const_int(ins.a0)
-            let (ok1, c1) = self.is_const_int(ins.a1)
-            (ok0 && c0 >= 0 && c0 <= 2147483647) || (ok1 && c1 >= 0 && c1 <= 2147483647)
-        } else if ins.op == IrOp.AShr {
-            let (ok_r, cr) = self.is_const_int(ins.a1)
-            if ok_r && cr >= 32 && cr < 64 && ins.a0 >= 0 && ins.a0 < len(self.insts) {
-                let shl_i = self.insts[ins.a0]
-                let (ok_l, cl) = self.is_const_int(shl_i.a1)
-                shl_i.op == IrOp.Shl && ok_l && cl == cr
-            } else {
-                false
-            }
-        } else if ins.op == IrOp.Add || ins.op == IrOp.Sub {
-            // Sum/difference of two narrow (<=16-bit) values is guaranteed to fit in signed i32.
-            self.is_known_narrow16_val(ins.a0) && self.is_known_narrow16_val(ins.a1)
-        } else if ins.op == IrOp.Call {
-            len(ins.ret_tys) == 1 && ins.aux != 0
-                && (ins.ret_tys[0] == IrTy.I8 || ins.ret_tys[0] == IrTy.I16 || ins.ret_tys[0] == IrTy.I32)
-        } else {
-            ins.op.is_bool_producing_op()
-        }
-    }
-
-    pure fn is_known_narrow16_val(self, id Int) Bool {
-        if id < 0 || id >= len(self.insts) { return false }
-        let ins = self.insts[id]
-        if ins.op == IrOp.ConstInt {
-            ins.int_val >= -65536 && ins.int_val <= 65535
-        } else if ins.op == IrOp.Load {
-            ins.res_ty == IrTy.I64 && (ins.aux == 1 || ins.aux == 2)
-        } else {
-            ins.op.is_bool_producing_op()
-        }
-    }
-
-    pure fn get_or_add_bb0_const(
-        inout self,
-        val Int,
-        inout c_map collections.Map[Int, Int],
-        inout prepend_ids List[Int]
-    ) Int {
-        match c_map.get(val) {
-            Some(id) => id
-            None => {
-                var ci = IrInst.new(len(self.insts), IrOp.ConstInt, IrTy.I64)
-                ci.int_val = val
-                let nid = ci.id
-                self.insts.push(ci)
-                c_map.set(val, nid)
-                prepend_ids.push(nid)
-                nid
-            }
-        }
-    }
-
-    pure fn peephole_func(inout self, ptr_size Int) {
-        self.promote_readonly_param_slots(ptr_size)
-        var bb0_consts = collections.Map[Int, Int].new()
-        var bb0_prepend List[Int] = []
-
-        // 1. Constant-fold pure `ConstInt op ConstInt` + reassociate `PtrAddImm` / `Mul` chains in-place
-        var i = 0
-        while i < len(self.insts) {
-            let ins = self.insts[i]
-            if ins.op == IrOp.PtrAddImm && ins.a0 >= 0 && ins.a0 < len(self.insts) {
-                let base = self.insts[ins.a0]
-                if base.op == IrOp.PtrAddImm && base.a0 >= 0
-                    && base.int_val >= -1073741824 && base.int_val <= 1073741824
-                    && ins.int_val >= -1073741824 && ins.int_val <= 1073741824
-                {
-                    var np = ins
-                    np.a0 = base.a0
-                    np.int_val = base.int_val + ins.int_val
-                    self.insts[i] = np
-                }
-                i += 1
-                continue
-            }
-            if ins.op.match(
-                IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr
-            ) {
-                let (ok0, v0) = self.is_const_int(ins.a0)
-                let (ok1, v1) = self.is_const_int(ins.a1)
-                if ok0 && ok1 {
-                    var folded = false
-                    var res = 0
-                    if ins.op == IrOp.Add {
-                        if v0 >= -1073741824 && v0 <= 1073741824 && v1 >= -1073741824 && v1 <= 1073741824 {
-                            res = v0 + v1; folded = true
-                        }
-                    } else if ins.op == IrOp.Sub {
-                        if v0 >= -1073741824 && v0 <= 1073741824 && v1 >= -1073741824 && v1 <= 1073741824 {
-                            res = v0 - v1; folded = true
-                        }
-                    } else if ins.op == IrOp.Mul {
-                        if v0 >= -65536 && v0 <= 65536 && v1 >= -65536 && v1 <= 65536 {
-                            res = v0 * v1; folded = true
-                        }
-                    } else if ins.op == IrOp.BitAnd {
-                        res = v0 & v1
-                        folded = true
-                    } else if ins.op == IrOp.BitOr {
-                        res = v0 | v1
-                        folded = true
-                    } else if ins.op == IrOp.BitXor {
-                        res = v0 ^ v1
-                        folded = true
-                    } else if ins.op == IrOp.Shl {
-                        if v1 >= 0 && v1 < 63 && v0 >= -2147483648 && v0 <= 2147483647 && v1 <= 32 {
-                            res = v0 << v1; folded = true
-                        }
-                    } else if ins.op == IrOp.AShr {
-                        if v1 >= 0 && v1 < 63 {
-                            res = v0 >> v1; folded = true
-                        }
-                    }
-                    if folded {
-                        var ni = ins
-                        ni.op = IrOp.ConstInt
-                        ni.res_ty = IrTy.I64
-                        ni.int_val = res
-                        ni.a0 = -1
-                        ni.a1 = -1
-                        self.insts[i] = ni
-                    }
-                } else if ins.op == IrOp.Mul && len(self.blocks) > 0 {
-                    // Fold `mul(mul(x, c1), c2)` -> `mul(x, c1 * c2)`!
-                    let (inner_id, c2_ok, c2) = if ok1 {
-                        (ins.a0, true, v1)
-                    } else if ok0 {
-                        (ins.a1, true, v0)
-                    } else {
-                        (-1, false, 0)
-                    }
-                    if c2_ok && c2 >= -65536 && c2 <= 65536 && inner_id >= 0 && inner_id < len(self.insts) {
-                        let inner = self.insts[inner_id]
-                        if inner.op == IrOp.Mul {
-                            let (iok0, ic0) = self.is_const_int(inner.a0)
-                            let (iok1, ic1) = self.is_const_int(inner.a1)
-                            let (x_id, c1_ok, c1) = if iok1 && !iok0 {
-                                (inner.a0, true, ic1)
-                            } else if iok0 && !iok1 {
-                                (inner.a1, true, ic0)
-                            } else {
-                                (-1, false, 0)
-                            }
-                            if c1_ok && x_id >= 0 && c1 >= -65536 && c1 <= 65536 {
-                                let cid = self.get_or_add_bb0_const(c1 * c2, bb0_consts, bb0_prepend)
-                                var nm = ins
-                                nm.a0 = x_id
-                                nm.a1 = cid
-                                nm.aux = if ins.aux == 1 && inner.aux == 1 { 1 } else { 0 }
-                                self.insts[i] = nm
-                            }
-                        }
-                    }
-                }
-            }
-            i += 1
-        }
-        if len(bb0_prepend) > 0 && len(self.blocks) > 0 {
-            var new_bb0 List[Int] = []
-            var pi = 0
-            while pi < len(bb0_prepend) {
-                new_bb0.push(bb0_prepend[pi])
-                pi += 1
-            }
-            var oi = 0
-            while oi < len(self.blocks[0].insts) {
-                new_bb0.push(self.blocks[0].insts[oi])
-                oi += 1
-            }
-            var b0 = self.blocks[0]
-            b0.insts = new_bb0
-            self.blocks[0] = b0
-        }
-
-        // 1.5. Identity & redundant width-extension elimination (known-u32 `and 0xFFFFFFFF`, known-i32 `ashr(shl(x, 32), 32)`)
-        let n_insts = len(self.insts)
-        var repl List[Int] = []
-        var ri = 0
-        while ri < n_insts {
-            repl.push(-1)
-            ri += 1
-        }
-        var any_repl = false
-        i = 0
-        while i < n_insts {
-            let ins = self.insts[i]
-            var target_id = -1
-            if ins.op.match(IrOp.Add | IrOp.BitOr | IrOp.BitXor) {
-                let (ok0, c0) = self.is_const_int(ins.a0)
-                let (ok1, c1) = self.is_const_int(ins.a1)
-                if ok1 && c1 == 0 && ins.a0 >= 0 { target_id = ins.a0 }
-                else if ok0 && c0 == 0 && ins.a1 >= 0 { target_id = ins.a1 }
-            } else if ins.op.match(IrOp.Sub | IrOp.Shl | IrOp.AShr | IrOp.LShr) {
-                let (ok1, c1) = self.is_const_int(ins.a1)
-                if ok1 && c1 == 0 && ins.a0 >= 0 {
-                    target_id = ins.a0
-                } else if ins.op == IrOp.AShr && ok1 && c1 == 32 && ins.a0 >= 0 && ins.a0 < n_insts {
-                    let shl_i = self.insts[ins.a0]
-                    if shl_i.op == IrOp.Shl {
-                        let (okl, cl) = self.is_const_int(shl_i.a1)
-                        if okl && cl == 32 && shl_i.a0 >= 0 && self.is_known_i32_val(shl_i.a0, 0) {
-                            target_id = shl_i.a0
-                        }
-                    }
-                }
-            } else if ins.op == IrOp.Mul {
-                let (ok0, c0) = self.is_const_int(ins.a0)
-                let (ok1, c1) = self.is_const_int(ins.a1)
-                if ok1 && c1 == 1 && ins.a0 >= 0 { target_id = ins.a0 }
-                else if ok0 && c0 == 1 && ins.a1 >= 0 { target_id = ins.a1 }
-            } else if ins.op == IrOp.BitAnd {
-                let (ok0, c0) = self.is_const_int(ins.a0)
-                let (ok1, c1) = self.is_const_int(ins.a1)
-                if ok1 && c1 == 4294967295 && ins.a0 >= 0 && self.is_known_u32_val(ins.a0, 0) {
-                    target_id = ins.a0
-                } else if ok0 && c0 == 4294967295 && ins.a1 >= 0 && self.is_known_u32_val(ins.a1, 0) {
-                    target_id = ins.a1
-                }
-            } else if ins.op == IrOp.PtrAddImm {
-                if ins.int_val == 0 && ins.a0 >= 0 { target_id = ins.a0 }
-            } else if ins.op == IrOp.PtrAdd {
-                let (ok1, c1) = self.is_const_int(ins.a1)
-                if ok1 && c1 == 0 && ins.a0 >= 0 { target_id = ins.a0 }
-            }
-            if target_id >= 0 && target_id != ins.id && ins.id >= 0 && ins.id < n_insts {
-                var cur = target_id
-                var hops = 0
-                while hops < 8 && cur >= 0 && cur < n_insts {
-                    let nx = repl[cur]
-                    if nx >= 0 { cur = nx; hops += 1 } else { break }
-                }
-                repl[ins.id] = cur
-                any_repl = true
-            }
-            i += 1
-        }
-        if any_repl {
-            self.rewrite_inst_uses_flat(repl)
-        }
-
-        // 2. Simplify `Store` redundant narrow extensions & `Branch(CmpNe(cmp, 0))`!
-        i = 0
-        while i < len(self.insts) {
-            let ins = self.insts[i]
-            if ins.op == IrOp.Store && ins.aux.match(1 | 2 | 4) {
-                let clean_v = self.strip_redundant_store_ext(ins.a1, ins.aux)
-                if clean_v != ins.a1 {
-                    var ns = ins
-                    ns.a1 = clean_v
-                    self.insts[i] = ns
-                }
-            } else if (ins.op == IrOp.Branch || ins.op == IrOp.Assume) && ins.a0 >= 0 && ins.a0 < len(self.insts) {
-                let cond = self.insts[ins.a0]
-                if cond.op == IrOp.CmpNe {
-                    let (z1, c1) = self.is_const_int(cond.a1)
-                    let (z0, c0) = self.is_const_int(cond.a0)
-                    if z1 && c1 == 0 && cond.a0 >= 0 && cond.a0 < len(self.insts)
-                        && self.insts[cond.a0].op.is_bool_producing_op()
-                    {
-                        var nb = ins
-                        nb.a0 = cond.a0
-                        self.insts[i] = nb
-                    } else if z0 && c0 == 0 && cond.a1 >= 0 && cond.a1 < len(self.insts)
-                        && self.insts[cond.a1].op.is_bool_producing_op()
-                    {
-                        var nb = ins
-                        nb.a0 = cond.a1
-                        self.insts[i] = nb
-                    }
-                }
-            }
-            i += 1
-        }
-        self.dce_pure_insts()
-        self.simplify_jump_chains()
-    }
-
-    /// Threads empty parameter-free jump-only trampoline blocks (`jmp bb_mid -> jmp bb_dst` and
-    /// `jmp bb_ret` where `bb_ret` is a void `ret`) and compacts newly unreachable blocks.
-    pure fn simplify_jump_chains(inout self) {
-        let nb = len(self.blocks)
-        if nb <= 2 { return }
-
-        // Classify trivial blocks: `fwd_jmp[b] >= 0` for jump-only blocks, `is_void_ret[b]` for void-ret-only blocks.
-        var fwd_jmp = List.filled(nb, -1)
-        var is_void_ret = List.filled(nb, false)
-        var any_triv = false
-        var bi = 1
-        while bi < nb {
-            let blk = self.blocks[bi]
-            if len(blk.param_ids) == 0 {
-                var live_id = -1
-                var live_cnt = 0
-                for _, iid in blk.insts {
-                    if iid >= 0 && iid < len(self.insts) && self.insts[iid].op != IrOp.Nop {
-                        live_id = iid
-                        live_cnt += 1
-                        if live_cnt > 1 { break }
-                    }
-                }
-                if live_cnt == 1 && live_id >= 0 {
-                    let tins = self.insts[live_id]
-                    if tins.op == IrOp.Jump && len(tins.args) == 0 && tins.a0 >= 0 && tins.a0 < nb && tins.a0 != bi {
-                        fwd_jmp[bi] = tins.a0
-                        any_triv = true
-                    } else if tins.op == IrOp.Ret && len(tins.args) == 0 && len(self.ret_tys) == 0 {
-                        is_void_ret[bi] = true
-                        any_triv = true
-                    }
-                }
-            }
-            bi += 1
-        }
-        if !any_triv { return }
-
-        // Resolve transitive jump chains (bounded to 16 hops to handle any degenerate cycle safely).
-        var resolved = List.filled(nb, -1)
-        bi = 0
-        while bi < nb {
-            var cur = bi
-            var hops = 0
-            while cur >= 0 && cur < nb && fwd_jmp[cur] >= 0 && hops < 16 {
-                cur = fwd_jmp[cur]
-                hops += 1
-            }
-            resolved[bi] = cur
-            bi += 1
-        }
-
-        var changed = false
-        bi = 0
-        while bi < nb {
-            let ids = self.blocks[bi].insts
-            if len(ids) > 0 {
-                let tid = ids[len(ids) - 1]
-                if tid >= 0 && tid < len(self.insts) {
-                    let tins = self.insts[tid]
-                    if tins.op == IrOp.Jump && len(tins.args) == 0 && tins.a0 >= 0 && tins.a0 < nb {
-                        let dst = resolved[tins.a0]
-                        if dst >= 0 && dst < nb && is_void_ret[dst] && dst != bi {
-                            var rins = tins
-                            rins.op = IrOp.Ret
-                            rins.a0 = -1
-                            rins.args = []
-                            self.insts[tid] = rins
-                            changed = true
-                        } else if dst != tins.a0 && dst >= 0 && dst < nb {
-                            var jins = tins
-                            jins.a0 = dst
-                            self.insts[tid] = jins
-                            changed = true
-                        }
-                    } else if tins.op == IrOp.Branch && len(tins.args) == 0 && len(tins.sw_vals) == 0 {
-                        var bins = tins
-                        var bch = false
-                        if bins.a1 >= 0 && bins.a1 < nb && resolved[bins.a1] != bins.a1 {
-                            bins.a1 = resolved[bins.a1]
-                            bch = true
-                        }
-                        if bins.aux >= 0 && bins.aux < nb && resolved[bins.aux] != bins.aux {
-                            bins.aux = resolved[bins.aux]
-                            bch = true
-                        }
-                        if bch {
-                            self.insts[tid] = bins
-                            changed = true
-                        }
-                    } else if tins.op == IrOp.Switch {
-                        var sins = tins
-                        var sch = false
-                        if sins.a1 >= 0 && sins.a1 < nb && resolved[sins.a1] != sins.a1 {
-                            sins.a1 = resolved[sins.a1]
-                            sch = true
-                        }
-                        var si = 0
-                        while si < len(sins.sw_bbs) {
-                            let sb = sins.sw_bbs[si]
-                            if sb >= 0 && sb < nb && resolved[sb] != sb {
-                                sins.sw_bbs[si] = resolved[sb]
-                                sch = true
-                            }
-                            si += 1
-                        }
-                        if sch {
-                            self.insts[tid] = sins
-                            changed = true
-                        }
-                    }
-                }
-            }
-            bi += 1
-        }
-        if changed {
-            self.compact_reachable_blocks()
-        }
-    }
 }
 
 pure fn mark_sym_reachable(
@@ -1067,6 +645,26 @@ impl IrModule {
         }
         self.ext_data_syms = kept_xd
         self.order_funcs_bottom_up()
+    }
+
+    /// Re-clamps non-atomic scalar `Load`/`Store` alignments across all defined functions
+    /// whenever optimization passes expose a lower-aligned `Alloca`/`SymAddr` provenance (DEF-299).
+    pub pure fn reclamp_folded_mem_aligns(inout self) {
+        var glob_aligns = collections.Map[Text, Int].new()
+        var gai = 0
+        while gai < self.globals.len() {
+            let gg = self.globals[gai]
+            glob_aligns.set(gg.name, if gg.align > 0 { gg.align } else { 1 })
+            gai += 1
+        }
+        var fi = 0
+        while fi < self.funcs.len() {
+            var f = self.funcs[fi]
+            self.funcs[fi] = IrFunc.new_def("", [], [])
+            f.reclamp_folded_mem_aligns(glob_aligns)
+            self.funcs[fi] = f
+            fi += 1
+        }
     }
 
     /// Reorders `self.funcs` into iterative call-graph post-order (leaf callees BEFORE callers,

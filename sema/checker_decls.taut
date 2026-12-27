@@ -12,7 +12,6 @@
 import std.collections
 import spec
 import layout
-import options
 import abi
 import front
 
@@ -22,7 +21,7 @@ impl CheckedUnit {
     /// and registering C++ `static` data members.
     pure fn finalize_record_decl(inout self, d front.DeclNode, decl_id Int) {
         let rid = self.ensure_scoped_record_slot(d.scopes, d.name, d.is_union)
-        if len(d.scopes) > 0 && len(self.syms.records[rid].scopes) == 0 {
+        if d.scopes.len() > 0 && self.syms.records[rid].scopes.len() == 0 {
             var r0 = self.syms.records[rid]
             r0.scopes = d.scopes
             self.syms.records[rid] = r0
@@ -30,18 +29,19 @@ impl CheckedUnit {
         let prev_owner_rid = self.state.cur_owner_rec_id
         self.state.cur_owner_rec_id = RecordId.from(rid)
         var mai = 0
-        while mai < len(d.member_tpl_aliases) {
+        while mai < d.member_tpl_aliases.len() {
             let ma_id = d.member_tpl_aliases[mai]
-            if ma_id >= 0 && ma_id < len(self.unit.decls) {
+            if ma_id >= 0 && ma_id < self.unit.decls.len() {
                 let mad = self.unit.decls[ma_id]
                 self.tpl.template_aliases.set(f"__mtpl_{rid}__{mad.name}", ma_id)
             }
             mai += 1
         }
-        let mtd_defer_mark = len(self.tpl.deferred_class_insts)
+        let pre_mtd_rec_n = self.syms.records.len()
+        let mtd_defer_mark = self.tpl.deferred_class_insts.len()
         self.tpl.in_member_typedef_phase += 1
         var pre_mti = 0
-        while pre_mti < len(d.member_typedefs) {
+        while pre_mti < d.member_typedefs.len() {
             let mtd = d.member_typedefs[pre_mti]
             let rty = self.resolve_ast_type(mtd.type_id)
             self.syms.member_typedefs.set(f"{rid}:{mtd.name}", rty)
@@ -55,7 +55,7 @@ impl CheckedUnit {
         let pre_empty_c = collections.Map[Text, Int].new()
         var pre_sfi = 0
         var had_pre_static = false
-        while pre_sfi < len(d.fields) {
+        while pre_sfi < d.fields.len() {
             let sfl = d.fields[pre_sfi]
             if self.opts.is_cxx
                 && spec.static_constexpr_pre_typedef_ok(if sfl.is_static { 1 } else { 0 }, if sfl.init_expr >= 0 { 1 } else { 0 }) == 1
@@ -64,7 +64,7 @@ impl CheckedUnit {
                 let sqn = join_scopes(sscopes, sfl.name)
                 if !self.syms.global_by_name.contains_key(sqn) {
                     var sft_id = self.resolve_ast_type(sfl.type_id)
-                    let is_auto_sfl = if sfl.type_id >= 0 && sfl.type_id < len(self.unit.types)
+                    let is_auto_sfl = if sfl.type_id >= 0 && sfl.type_id < self.unit.types.len()
                         && self.unit.types[sfl.type_id].kind == front.AstTypeKind.Auto
                     {
                         1
@@ -88,7 +88,7 @@ impl CheckedUnit {
                         }
                         None => {}
                     }
-                    let sgid = len(self.syms.globals)
+                    let sgid = self.syms.globals.len()
                     self.syms.globals.push(SemaGlobal {
                             decl_id = -1,
                             name = sfl.name,
@@ -118,7 +118,7 @@ impl CheckedUnit {
         }
         if had_pre_static {
             var re_mti = 0
-            while re_mti < len(d.member_typedefs) {
+            while re_mti < d.member_typedefs.len() {
                 let mtd = d.member_typedefs[re_mti]
                 let rty = self.resolve_ast_type(mtd.type_id)
                 self.syms.member_typedefs.set(f"{rid}:{mtd.name}", rty)
@@ -126,13 +126,50 @@ impl CheckedUnit {
             }
         }
         var mei = 0
-        while mei < len(d.member_enum_decls) {
+        while mei < d.member_enum_decls.len() {
             let edid = d.member_enum_decls[mei]
-            if edid >= 0 && edid < len(self.unit.decls) {
+            if edid >= 0 && edid < self.unit.decls.len() {
                 let ed = self.unit.decls[edid]
                 self.finalize_enum_decl(ed)
             }
             mei += 1
+        }
+        if d.member_enum_decls.len() > 0 || had_pre_static {
+            // Re-finalize nested records (e.g., `basic_string::__short { value_type __data_[__min_cap]; }`)
+            // materialized during `member_typedefs` if any had a dependent array bound referencing an
+            // enclosing class `enum` or `static constexpr` constant not yet registered before drain.
+            var needs_nested_refin = false
+            var chk_rid = pre_mtd_rec_n
+            while chk_rid < self.syms.records.len() {
+                let cr = self.syms.records[chk_rid]
+                if cr.enclosing_rec_id == rid && cr.has_flex_array && cr.decl_id >= 0
+                    && cr.decl_id < self.unit.decls.len()
+                {
+                    for _, cfl in self.unit.decls[cr.decl_id].fields {
+                        if cfl.type_id >= 0 && cfl.type_id < self.unit.types.len()
+                            && self.unit.types[cfl.type_id].kind == front.AstTypeKind.Array
+                            && self.unit.types[cfl.type_id].expr_id >= 0
+                        {
+                            needs_nested_refin = true
+                            break
+                        }
+                    }
+                }
+                if needs_nested_refin { break }
+                chk_rid += 1
+            }
+            if needs_nested_refin {
+                let ref_end = self.syms.records.len()
+                var rf_rid = pre_mtd_rec_n
+                while rf_rid < ref_end {
+                    let cr = self.syms.records[rf_rid]
+                    if cr.enclosing_rec_id == rid && cr.decl_id >= 0 && cr.decl_id < self.unit.decls.len() {
+                        let cr_d = self.unit.decls[cr.decl_id]
+                        self.finalize_record_decl(cr_d, cr.decl_id)
+                    }
+                    rf_rid += 1
+                }
+            }
         }
         var inputs List[layout.StructFieldInput] = []
         var raw_types List[Int] = []
@@ -163,18 +200,18 @@ impl CheckedUnit {
         var all_base_rids List[Int] = []
         var primary_base_idx = -1
         var bi = 0
-        while bi < len(d.bases) {
+        while bi < d.bases.len() {
             let bs = d.bases[bi]
             var brid = -1
-            if bs.name == "__decltype_base" && len(bs.template_args) == 1 && !bs.template_args[0].is_type {
+            if bs.name == "__decltype_base" && bs.template_args.len() == 1 && !bs.template_args[0].is_type {
                 let dty = self.infer_expr_type_quick(bs.template_args[0].expr_id)
                 brid = self.type_of(self.strip_ref(dty)).rec_id
-            } else if len(bs.template_args) > 0 {
+            } else if bs.template_args.len() > 0 {
                 let btname = self.resolve_nested_tpl_name(bs.scopes, bs.name)
                 let bty = self.instantiate_template_spec_type(btname, bs.template_args, d.file, d.line, d.col)
                 brid = self.type_of(bty).rec_id
             } else {
-                brid = self.resolve_scoped_record(bs.scopes, bs.name).unwrap_or(-1)
+                brid = self.resolve_scoped_record(bs.scopes, bs.name) ?? -1
                 if brid < 0 {
                     match self.resolve_scoped_typedef(bs.scopes, bs.name) {
                         Some(td_ty) => { brid = self.type_of(self.strip_ref(td_ty)).rec_id }
@@ -182,7 +219,7 @@ impl CheckedUnit {
                     }
                 }
             }
-            if brid >= 0 && brid < len(self.syms.records) {
+            if brid >= 0 && brid < self.syms.records.len() {
                 if self.tpl.deferred_class_rids.contains(brid) {
                     self.complete_deferred_class_inst(brid)
                 }
@@ -199,7 +236,7 @@ impl CheckedUnit {
                 all_base_rids.push(brid)
                 if !bs.is_virtual {
                     if primary_base_idx < 0 && self.syms.records[brid].is_polymorphic {
-                        primary_base_idx = len(nonvirt_rids)
+                        primary_base_idx = nonvirt_rids.len()
                     }
                     nonvirt_rids.push(brid)
                     nonvirt_accs.push(bs.access)
@@ -209,7 +246,7 @@ impl CheckedUnit {
         }
         let unique_vbases = self.collect_unique_vbases(direct_bases)
         let is_poly = self.opts.is_cxx && !d.is_union
-            && (len(unique_vbases) > 0 || self.record_decl_is_polymorphic(d, all_base_rids))
+            && (unique_vbases.len() > 0 || self.record_decl_is_polymorphic(d, all_base_rids))
         let psz = self.opts.target.ptr_size
 
         // 2. If polymorphic and NO non-virtual polymorphic primary base, prepend hidden `__vptr` at offset 0!
@@ -258,7 +295,7 @@ impl CheckedUnit {
         }
         var seen_empty_bases = collections.Set[Int].new()
         bi = 0
-        while bi < len(nonvirt_rids) {
+        while bi < nonvirt_rids.len() {
             if bi != primary_base_idx {
                 let brid = nonvirt_rids[bi]
                 let brec = self.syms.records[brid]
@@ -291,11 +328,11 @@ impl CheckedUnit {
         // 4. Own non-static fields (static fields become SemaGlobals!)
         var static_gids List[Int] = []
         var fi = 0
-        while fi < len(d.fields) {
+        while fi < d.fields.len() {
             let fl = d.fields[fi]
             var ft_id = self.resolve_ast_type(fl.type_id)
             if fl.is_static && self.opts.is_cxx {
-                let is_auto_fl = if fl.type_id >= 0 && fl.type_id < len(self.unit.types)
+                let is_auto_fl = if fl.type_id >= 0 && fl.type_id < self.unit.types.len()
                     && self.unit.types[fl.type_id].kind == front.AstTypeKind.Auto
                 {
                     1
@@ -331,7 +368,7 @@ impl CheckedUnit {
                         None => {}
                     }
                 }
-                let gid = len(self.syms.globals)
+                let gid = self.syms.globals.len()
                 self.syms.globals.push(SemaGlobal {
                         decl_id = -1,
                         name = fl.name,
@@ -456,10 +493,10 @@ impl CheckedUnit {
             fi += 1
         }
 
-        let n_non_vbase_entries = len(inputs)
+        let n_non_vbase_entries = inputs.len()
         // 4.5 Append unique transitive virtual bases ONCE at the tail of the complete object!
         var vbi = 0
-        while vbi < len(unique_vbases) {
+        while vbi < unique_vbases.len() {
             let (vbrid, vbacc) = unique_vbases[vbi]
             let vbrec = self.syms.records[vbrid]
             let raw_vsz = if vbrec.non_vbase_size > 0 { vbrec.non_vbase_size } else { vbrec.size }
@@ -496,7 +533,7 @@ impl CheckedUnit {
 
         // Compute `non_vbase_size` before virtual base subobjects!
         var nv_size = 0
-        if len(unique_vbases) > 0 && !d.is_union {
+        if unique_vbases.len() > 0 && !d.is_union {
             var nv_inputs List[layout.StructFieldInput] = []
             var nvi = 0
             while nvi < n_non_vbase_entries {
@@ -522,7 +559,7 @@ impl CheckedUnit {
                 var sub_vbases List[BaseSubobj] = []
                 var own_names = collections.Set[Text].new()
                 var ek0 = 0
-                while ek0 < len(entry_kind) {
+                while ek0 < entry_kind.len() {
                     if entry_kind[ek0] == 0 && !raw_names[ek0].is_empty() {
                         own_names.insert(raw_names[ek0])
                     }
@@ -530,7 +567,7 @@ impl CheckedUnit {
                 }
 
                 var k = 0
-                while k < len(rlay.fields) {
+                while k < rlay.fields.len() {
                     let fo = rlay.fields[k]
                     let fnm = raw_names[k]
                     let ft_id = raw_types[k]
@@ -568,7 +605,7 @@ impl CheckedUnit {
                         })
                         let bfs = self.syms.records[brid].fields
                         var bfi = 0
-                        while bfi < len(bfs) {
+                        while bfi < bfs.len() {
                             let bf = bfs[bfi]
                             if bf.name != "__vptr" && bf.vbase_idx < 0 && !own_names.contains(bf.name) {
                                 sfields.push(SemaField {
@@ -594,7 +631,7 @@ impl CheckedUnit {
                     } else if entry_kind[k] == 3 {
                         // Virtual base subobject placed ONCE at tail: flatten fields with dynamic `vbase_idx`!
                         let vbrid = entry_base_rid[k]
-                        let vb_slot_idx = len(sub_vbases)
+                        let vb_slot_idx = sub_vbases.len()
                         sub_vbases.push(BaseSubobj {
                                 base_rec_id = vbrid,
                                 byte_offset = fo.byte_offset,
@@ -605,7 +642,7 @@ impl CheckedUnit {
                         })
                         let bfs = self.syms.records[vbrid].fields
                         var bfi = 0
-                        while bfi < len(bfs) {
+                        while bfi < bfs.len() {
                             let bf = bfs[bfi]
                             if bf.name != "__vptr" && !own_names.contains(bf.name) {
                                 sfields.push(SemaField {
@@ -630,7 +667,7 @@ impl CheckedUnit {
                         }
                     } else if fnm.is_empty() && !fo.is_bitfield
                         && (ft.kind == SemaTypeKind.Struct || ft.kind == SemaTypeKind.Union)
-                        && ft.rec_id >= 0 && ft.rec_id < len(self.syms.records)
+                        && ft.rec_id >= 0 && ft.rec_id < self.syms.records.len()
                     {
                         if !self.opts.is_cxx && self.opts.std_year < 2011
                             && !self.opts.gnu_extensions && !self.opts.ms_extensions
@@ -646,7 +683,7 @@ impl CheckedUnit {
                         }
                         let inner_fs = self.syms.records[ft.rec_id].fields
                         var ik = 0
-                        while ik < len(inner_fs) {
+                        while ik < inner_fs.len() {
                             let inf = inner_fs[ik]
                             sfields.push(SemaField {
                                     name = inf.name,
@@ -696,7 +733,7 @@ impl CheckedUnit {
                     k += 1
                 }
                 let final_sz = if self.opts.is_cxx && rlay.size == 0 { 1 } else { rlay.size }
-                let (is_hfa, hfa_lanes, hfa_lb) = if is_poly || len(sub_bases) > 0 || len(sub_vbases) > 0 {
+                let (is_hfa, hfa_lanes, hfa_lb) = if is_poly || sub_bases.len() > 0 || sub_vbases.len() > 0 {
                     (false, 0, 0)
                 } else {
                     self.detect_hfa(sfields, d.is_union, final_sz)
@@ -729,16 +766,16 @@ impl CheckedUnit {
                 self.syms.records[rid] = rec
                 // Re-resolve member typedefs in case they refer to `Self`
                 var mti = 0
-                while mti < len(d.member_typedefs) {
+                while mti < d.member_typedefs.len() {
                     let mtd = d.member_typedefs[mti]
                     let rty = self.resolve_ast_type(mtd.type_id)
                     self.syms.member_typedefs.set(f"{rid}:{mtd.name}", rty)
                     mti += 1
                 }
                 self.state.cur_owner_rec_id = prev_owner_rid
-                let r_tids = self.tys.rec_type_ids.get(rid).unwrap_or([])
+                let r_tids = self.tys.rec_type_ids.get(rid) ?? []
                 var rti = 0
-                while rti < len(r_tids) {
+                while rti < r_tids.len() {
                     let ti = r_tids[rti]
                     var updated = self.tys.types[ti]
                     updated.size = final_sz
@@ -750,10 +787,10 @@ impl CheckedUnit {
                 while pass < 3 {
                     var changed = false
                     var ati = 0
-                    while ati < len(self.tys.array_type_ids) {
+                    while ati < self.tys.array_type_ids.len() {
                         let ti = self.tys.array_type_ids[ati]
                         let ct = self.tys.types[ti]
-                        if ct.inner >= 0 && ct.inner < len(self.tys.types) {
+                        if ct.inner >= 0 && ct.inner < self.tys.types.len() {
                             let et = self.tys.types[ct.inner]
                             let nsz = if ct.array_len >= 0 { ct.array_len * et.size } else { 0 }
                             if ct.size != nsz || ct.align != et.align {
@@ -787,7 +824,7 @@ impl CheckedUnit {
         var any = false
 
         var i = 0
-        while i < len(d.enumerators) {
+        while i < d.enumerators.len() {
             let en = d.enumerators[i]
             let v = if en.val_expr >= 0 {
                 match self.eval_const_int(en.val_expr, vals) {
@@ -814,13 +851,13 @@ impl CheckedUnit {
                 if spec.class_enum_allows_bare_global(in_rec_i) == 1 {
                     self.syms.enumerator_vals.set(en.name, v)
                 }
-                if len(d.scopes) > 0 {
+                if d.scopes.len() > 0 {
                     self.syms.enumerator_vals.set(join_scopes(d.scopes, en.name), v)
                 }
             }
             if !d.name.is_empty() {
                 self.syms.enumerator_vals.set(f"{d.name}::{en.name}", v)
-                if len(d.scopes) > 0 {
+                if d.scopes.len() > 0 {
                     self.syms.enumerator_vals.set(f"{join_scopes(d.scopes, d.name)}::{en.name}", v)
                 }
             }
@@ -851,7 +888,7 @@ impl CheckedUnit {
             4
         }
         let elay = layout.compute_enum_layout(min_v, max_v, has_fixed, fixed_sz, fixed_signed, self.opts.short_enums)
-        let eid = len(self.syms.enums)
+        let eid = self.syms.enums.len()
         self.syms.enums.push(SemaEnum {
                 name = d.name,
                 scopes = d.scopes,
@@ -863,7 +900,7 @@ impl CheckedUnit {
                 enumerator_names = en_names,
                 enumerator_vals = en_vals,
         })
-        if len(d.scopes) > 0 {
+        if d.scopes.len() > 0 {
             self.syms.enum_by_name.set(join_scopes(d.scopes, d.name), eid)
         }
         self.syms.enum_by_name.set(d.name, eid)
@@ -875,16 +912,16 @@ impl CheckedUnit {
     }
 
     pure fn is_empty_cxx_record_rec(self, rec_id Int, depth Int) Bool {
-        if rec_id < 0 || rec_id >= len(self.syms.records) || depth > 16 { return false }
+        if rec_id < 0 || rec_id >= self.syms.records.len() || depth > 16 { return false }
         let rec = self.syms.records[rec_id]
-        if !rec.is_complete || rec.is_polymorphic || len(rec.vbases) > 0 { return false }
+        if !rec.is_complete || rec.is_polymorphic || rec.vbases.len() > 0 { return false }
         var bi = 0
-        while bi < len(rec.bases) {
+        while bi < rec.bases.len() {
             if !self.is_empty_cxx_record_rec(rec.bases[bi].base_rec_id, depth + 1) { return false }
             bi += 1
         }
         var i = 0
-        while i < len(rec.fields) {
+        while i < rec.fields.len() {
             let f = rec.fields[i]
             if f.storage_size > 0 || f.is_bitfield { return false }
             i += 1
@@ -895,18 +932,18 @@ impl CheckedUnit {
     /// Type-checks constructor member initializer list arguments and triggers resolution/instantiation
     /// of any member-template constructors on record fields & templated base classes (e.g. `__tuple_leaf<0, T>(...)`).
     pub pure fn check_ctor_member_inits(inout self, inout ctx CheckCtx, fid Int) {
-        if fid < 0 || fid >= len(self.syms.funcs) { return }
+        if fid < 0 || fid >= self.syms.funcs.len() { return }
         let f = self.syms.funcs[fid]
         var updated_inits = f.member_inits
         var changed_names = false
         var mi = 0
-        while mi < len(updated_inits) {
+        while mi < updated_inits.len() {
             var minit = updated_inits[mi]
             var catys List[Int] = []
             var calvs List[Bool] = []
             var caxvs List[Bool] = []
             var aj = 0
-            while aj < len(minit.args) {
+            while aj < minit.args.len() {
                 let ae = minit.args[aj]
                 let aty = self.check_expr(ctx, ae)
                 catys.push(aty)
@@ -914,14 +951,14 @@ impl CheckedUnit {
                 caxvs.push(self.is_xvalue_expr(ae))
                 aj += 1
             }
-            if f.owner_rec_id >= 0 && f.owner_rec_id < len(self.syms.records) {
+            if f.owner_rec_id >= 0 && f.owner_rec_id < self.syms.records.len() {
                 let fnm = self.unit.filename
                 var resolved_base = false
-                if len(minit.template_args) > 0 {
+                if minit.template_args.len() > 0 {
                     let bqn = self.resolve_nested_tpl_name([], minit.name)
                     let bty = self.instantiate_template_spec_type(bqn, minit.template_args, fnm, 1, 1)
                     let brid = self.type_of(bty).rec_id
-                    if brid >= 0 && brid < len(self.syms.records) {
+                    if brid >= 0 && brid < self.syms.records.len() {
                         minit.name = self.syms.records[brid].name
                         updated_inits[mi] = minit
                         changed_names = true
@@ -933,7 +970,7 @@ impl CheckedUnit {
                     match self.find_field(f.owner_rec_id, minit.name) {
                         Some(fl) => {
                             let ft = self.type_of(self.strip_ref(fl.type_id))
-                            if ft.rec_id >= 0 && ft.rec_id < len(self.syms.records) {
+                            if ft.rec_id >= 0 && ft.rec_id < self.syms.records.len() {
                                 discard self.resolve_ctor_overload(ft.rec_id, catys, calvs, caxvs, false, fnm, 1, 1)
                             }
                         }
@@ -975,9 +1012,9 @@ impl CheckedUnit {
                                     }
                                 }
                                 var bi = 0
-                                while bi < len(orec.bases) {
+                                while bi < orec.bases.len() {
                                     let brid = orec.bases[bi].base_rec_id
-                                    if brid >= 0 && brid < len(self.syms.records) {
+                                    if brid >= 0 && brid < self.syms.records.len() {
                                         let dir_m = if self.syms.records[brid].name == minit.name { 1 } else { 0 }
                                         let ali_m = if alias_rid >= 0 && brid == alias_rid { 1 } else { 0 }
                                         if spec.ctor_base_init_resolves_alias(dir_m, ali_m) == 1 {
@@ -1019,11 +1056,11 @@ impl CheckedUnit {
     /// Pass 2.6: Refreshes global integer `const`/`constexpr` initializers after vtables & specials stabilize.
     pub pure fn refresh_cxx_const_globals(inout self, empty_c collections.Map[Text, Int]) {
         var rgi = 0
-        while rgi < len(self.syms.globals) {
+        while rgi < self.syms.globals.len() {
             var rg = self.syms.globals[rgi]
-            if rg.decl_id >= 0 && rg.decl_id < len(self.unit.decls) {
+            if rg.decl_id >= 0 && rg.decl_id < self.unit.decls.len() {
                 let rdt = self.unit.decls[rg.decl_id].type_id
-                if rdt >= 0 && rdt < len(self.unit.types) && self.unit.types[rdt].kind == front.AstTypeKind.Array
+                if rdt >= 0 && rdt < self.unit.types.len() && self.unit.types[rdt].kind == front.AstTypeKind.Array
                     && self.unit.types[rdt].expr_id >= 0
                 {
                     rg.type_id = self.resolve_ast_type(rdt)
@@ -1046,7 +1083,7 @@ impl CheckedUnit {
                         if rg.is_constexpr {
                             let rqn = join_scopes(rg.scopes, rg.name)
                             self.syms.enumerator_vals.set(rqn, norm.int_val)
-                            if len(rg.scopes) == 0 { self.syms.enumerator_vals.set(rg.name, norm.int_val) }
+                            if rg.scopes.len() == 0 { self.syms.enumerator_vals.set(rg.name, norm.int_val) }
                         }
                     }
                     None => {}
@@ -1064,7 +1101,7 @@ impl CheckedUnit {
         let prev_sc = self.state.cur_eval_scopes
         let prev_own = self.state.cur_owner_rec_id
         self.state.cur_eval_scopes = d.scopes
-        if len(d.scopes) > 0 {
+        if d.scopes.len() > 0 {
             match self.resolve_record_from_scope_path(d.scopes) {
                 Some(orid) => { self.state.cur_owner_rec_id = RecordId.from(orid) }
                 None => {}
@@ -1096,23 +1133,38 @@ impl CheckedUnit {
     /// paths and namespace aliases so hot lookups (`std`, `std::__1`, `std::__1::ranges`) hit in O(1).
     pub pure fn rebuild_inline_ns_cache(inout self) {
         self.syms.inline_ns_cache = collections.Map[Text, List[List[Text]]].new()
+        self.syms.inline_ns_roots = collections.Set[Text].new()
+        self.syms.inline_ns_parent_keys = collections.Set[Text].new()
         var paths List[List[Text]] = []
         var i = 0
-        while i < len(self.syms.inline_ns_paths) {
-            paths.push(self.syms.inline_ns_paths[i])
+        while i < self.syms.inline_ns_paths.len() {
+            let p = self.syms.inline_ns_paths[i]
+            if p.len() > 0 { self.syms.inline_ns_roots.insert(p[0]) }
+            if p.len() >= 2 {
+                var par List[Text] = []
+                var pj = 0
+                while pj + 1 < p.len() {
+                    par.push(p[pj])
+                    pj += 1
+                }
+                self.syms.inline_ns_parent_keys.insert(join_scopes(par, ""))
+            }
+            paths.push(p)
             i += 1
         }
         i = 0
-        while i < len(self.syms.ns_alias_paths) {
-            paths.push(self.syms.ns_alias_paths[i])
+        while i < self.syms.ns_alias_paths.len() {
+            let p = self.syms.ns_alias_paths[i]
+            if p.len() > 0 { self.syms.inline_ns_roots.insert(p[0]) }
+            paths.push(p)
             i += 1
         }
         i = 0
-        while i < len(paths) {
+        while i < paths.len() {
             let p = paths[i]
             var pref List[Text] = []
             var k = 0
-            while k < len(p) {
+            while k < p.len() {
                 pref.push(p[k])
                 let pk = join_scopes(pref, "")
                 if !self.syms.inline_ns_cache.contains_key(pk) {
@@ -1129,17 +1181,17 @@ impl CheckedUnit {
     /// sibling inline namespaces onto each other) and scoped C++ namespace aliases.
     pub pure fn expand_inline_ns_candidates_uncached(self, base_scopes List[Text]) List[List[Text]] {
         var out List[List[Text]] = [base_scopes]
-        if len(base_scopes) == 0 { return out }
+        if base_scopes.len() == 0 { return out }
         var seen = collections.Set[Text].new()
         seen.insert(join_scopes(base_scopes, ""))
         let has_aliases = !self.syms.ns_alias_map.is_empty()
         var qi = 0
-        while qi < len(out) && len(out) < 32 {
+        while qi < out.len() && out.len() < 32 {
             let cur = out[qi]
-            let clen = len(cur)
+            let clen = cur.len()
             if has_aliases {
                 var k = 1
-                while k <= clen && len(out) < 32 {
+                while k <= clen && out.len() < 32 {
                     var pref List[Text] = []
                     var pi = 0
                     while pi + 1 < k {
@@ -1151,7 +1203,7 @@ impl CheckedUnit {
                         Some(tgt) => {
                             var cand List[Text] = []
                             var ti = 0
-                            while ti < len(tgt) {
+                            while ti < tgt.len() {
                                 cand.push(tgt[ti])
                                 ti += 1
                             }
@@ -1172,9 +1224,9 @@ impl CheckedUnit {
                 }
             }
             var ui = 0
-            while ui < len(self.syms.inline_ns_paths) && len(out) < 32 {
+            while ui < self.syms.inline_ns_paths.len() && out.len() < 32 {
                 let u = self.syms.inline_ns_paths[ui]
-                let ulen = len(u)
+                let ulen = u.len()
                 if ulen >= 2 && ulen <= 64 && clen >= 1 && clen <= 64 {
                     let parent_len = ulen - 1
                     var matched = 0

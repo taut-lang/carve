@@ -49,17 +49,22 @@ record MacroStackEntry {
 }
 
 record PpState {
-    opts          options.LangOptions
-    macros        collections.Map[Text, PpMacro]
-    macro_stacks  collections.Map[Text, List[MacroStackEntry]]
-    pragma_once   collections.Set[Text]
-    deps_seen     collections.Set[Text]
-    deps          List[Text]
-    diags         options.DiagBag
-    counter       MacroCounter
-    base_file     Text
-    include_depth IncludeDepth
-    expand_steps  Int
+    opts           options.LangOptions
+    macros         collections.Map[Text, PpMacro]
+    macro_stacks   collections.Map[Text, List[MacroStackEntry]]
+    pragma_once    collections.Set[Text]
+    include_guards collections.Map[Text, Text]
+    inc_path_cache collections.Map[Text, (Text, Bool, SearchSlotIdx)]
+    deps_seen      collections.Set[Text]
+    deps           List[Text]
+    track_dep_hashes Bool
+    dep_hash_seen  collections.Set[Text]
+    dep_entries    List[PchDepEntry]
+    diags          options.DiagBag
+    counter        MacroCounter
+    base_file      Text
+    include_depth  IncludeDepth
+    expand_steps   Int
 }
 
 impl PpState {
@@ -69,8 +74,13 @@ impl PpState {
             macros = collections.Map[Text, PpMacro].new(),
             macro_stacks = collections.Map[Text, List[MacroStackEntry]].new(),
             pragma_once = collections.Set[Text].new(),
+            include_guards = collections.Map[Text, Text].new(),
+            inc_path_cache = collections.Map[Text, (Text, Bool, SearchSlotIdx)].new(),
             deps_seen = collections.Set[Text].new(),
             deps = [],
+            track_dep_hashes = false,
+            dep_hash_seen = collections.Set[Text].new(),
+            dep_entries = [],
             diags = options.DiagBag.new(),
             counter = MacroCounter.from(0),
             base_file = filename,
@@ -98,7 +108,7 @@ impl PpState {
         inout va_exp List[PpTok],
         inout va_done Bool
     ) {
-        let n = len(body)
+        let n = body.len()
         var i = 0
         while i < n {
             let t = body[i]
@@ -124,14 +134,14 @@ impl PpState {
                     }
                     if !va_done {
                         va_done = true
-                        if len(va_lines) > 0 {
+                        if va_lines.len() > 0 {
                             va_exp = trim_pp_spaces(
                                 self.expand_tokens(va_lines, cur_file, cur_arg_line, ExpandDepth.from(depth.raw() + 1))
                             )
                             if self.diags.has_errors() { return }
                         }
                     }
-                    if len(trim_pp_spaces(va_exp)) > 0 {
+                    if trim_pp_spaces(va_exp).len() > 0 {
                         self.expand_macro_args_in_body_order(
                             opt_body,
                             m,
@@ -161,7 +171,7 @@ impl PpState {
                     if k < n && body[k].kind == PpTokKind.Ident && body[k].text == m.va_param {
                         if !va_done {
                             va_done = true
-                            if len(va_lines) > 0 {
+                            if va_lines.len() > 0 {
                                 va_exp = trim_pp_spaces(
                                     self.expand_tokens(
                                         va_lines,
@@ -203,7 +213,7 @@ impl PpState {
                     if m.is_variadic && t.text == m.va_param {
                         if !va_done {
                             va_done = true
-                            if len(va_lines) > 0 {
+                            if va_lines.len() > 0 {
                                 va_exp = trim_pp_spaces(
                                     self.expand_tokens(
                                         va_lines,
@@ -217,9 +227,9 @@ impl PpState {
                         }
                     } else {
                         let pidx = find_param_idx(m.params, t.text)
-                        if pidx >= 0 && pidx < len(fixed_done) && !fixed_done[pidx] {
+                        if pidx >= 0 && pidx < fixed_done.len() && !fixed_done[pidx] {
                             fixed_done[pidx] = true
-                            let ra_lines = if pidx < len(raw_args_lines) { raw_args_lines[pidx] } else { [] }
+                            let ra_lines = if pidx < raw_args_lines.len() { raw_args_lines[pidx] } else { [] }
                             fixed_exp[pidx] = trim_pp_spaces(
                                 self.expand_tokens(
                                     ra_lines,
@@ -244,6 +254,24 @@ impl PpState {
     fn expand_tokens(inout self, toks List[PpTok], cur_file Text, cur_line Int, depth ExpandDepth) List[PpTok] {
         if depth.raw() == 0 {
             self.expand_steps = 0
+            // Fast-path: if no Ident token is a defined/dynamic macro and no LineSet exists, skip expansion!
+            var needs_exp = false
+            var fi = 0
+            while fi < toks.len() {
+                let tk = toks[fi]
+                if tk.kind == PpTokKind.LineSet {
+                    needs_exp = true
+                    break
+                }
+                if tk.kind == PpTokKind.Ident
+                    && (self.macros.contains_key(tk.text) || is_dynamic_pp_macro(tk.text))
+                {
+                    needs_exp = true
+                    break
+                }
+                fi += 1
+            }
+            if !needs_exp { return toks }
         }
         if depth.raw() > 128 {
             self.diags.error("E_PP_MACRO_LIMIT", cur_file, cur_line, 1, "macro expansion nesting depth exceeded (128)")
@@ -251,14 +279,14 @@ impl PpState {
         }
         var out List[PpTok] = []
         var rev_work List[PpTok] = []
-        var init_i = len(toks) - 1
+        var init_i = toks.len() - 1
         while init_i >= 0 {
             rev_work.push(toks[init_i])
             init_i -= 1
         }
         var tok_line = cur_line
 
-        while len(rev_work) > 0 {
+        while rev_work.len() > 0 {
             let t = rev_work.pop().unwrap_or(PpTok { kind = PpTokKind.None, text = "", hide_set = [] })
             if t.kind == PpTokKind.LineSet {
                 match Int.parse(t.text) {
@@ -329,22 +357,44 @@ impl PpState {
                     )
                     return []
                 }
-                // Object-like macro expansion: execute any `##` in body, paint hide-set, push onto top of `rev_work` (O(|sub|)!)
+                self.expand_steps += 1
+                if !m.has_paste {
+                    let bn = m.body.len()
+                    if bn == 0 { continue }
+                    if bn == 1 {
+                        let b0 = m.body[0]
+                        if b0.kind != PpTokKind.Ident
+                            || (!self.macros.contains_key(b0.text) && !is_dynamic_pp_macro(b0.text))
+                        {
+                            out.push(b0)
+                            continue
+                        }
+                    }
+                    let new_hs = hide_set_add(t.hide_set, m.name)
+                    var sk = bn - 1
+                    while sk >= 0 {
+                        var bt = m.body[sk]
+                        bt.hide_set = if bt.hide_set.len() == 0 { new_hs } else { hide_set_union(bt.hide_set, new_hs) }
+                        rev_work.push(bt)
+                        sk -= 1
+                    }
+                    continue
+                }
+                // Object-like macro with `##`: execute paste in body, paint hide-set, push onto top of `rev_work`
                 let new_hs = hide_set_add(t.hide_set, m.name)
                 let sub = m.subst_body([], [], [], [], self.opts)
-                var sk = len(sub) - 1
+                var sk = sub.len() - 1
                 while sk >= 0 {
                     var bt = sub[sk]
                     bt.hide_set = hide_set_union(bt.hide_set, new_hs)
                     rev_work.push(bt)
                     sk -= 1
                 }
-                self.expand_steps += 1
                 continue
             }
 
             // Function-like macro: must be followed by `(` (ignoring whitespace & LineSet) on top of `rev_work`
-            var j = len(rev_work) - 1
+            var j = rev_work.len() - 1
             while j >= 0 && (rev_work[j].kind == PpTokKind.Space || rev_work[j].kind == PpTokKind.LineSet) { j -= 1 }
             if j < 0 || rev_work[j].kind != PpTokKind.Punct || rev_work[j].text != "(" {
                 out.push(t)
@@ -386,7 +436,7 @@ impl PpState {
             // Pop consumed `( ... )` tokens from `rev_work` in O(arg_len), updating `tok_line` on any crossed `LineSet`
             var arg_start_line = tok_line
             var saw_open_paren = false
-            while len(rev_work) > j + 1 {
+            while rev_work.len() > j + 1 {
                 let popped = rev_work.pop().unwrap_or(PpTok { kind = PpTokKind.None, text = "", hide_set = [] })
                 if popped.kind == PpTokKind.LineSet {
                     match Int.parse(popped.text) {
@@ -400,7 +450,7 @@ impl PpState {
                     saw_open_paren = true
                 }
             }
-            if len(m.params) > 0 || m.is_variadic || len(trim_pp_spaces(strip_pp_linesets(cur_arg))) > 0 {
+            if m.params.len() > 0 || m.is_variadic || trim_pp_spaces(strip_pp_linesets(cur_arg)).len() > 0 {
                 raw_args_lines.push(cur_arg)
             }
             if self.expand_steps >= 262144 {
@@ -417,17 +467,17 @@ impl PpState {
             self.expand_steps += 1
 
             // Split raw fixed args vs raw variadic tail and record each argument's starting physical line.
-            let nfixed = len(m.params)
+            let nfixed = m.params.len()
             var fixed_raw List[List[PpTok]] = []
             var fixed_start_lines List[Int] = []
             var cur_arg_line = arg_start_line
             var ai = 0
             while ai < nfixed {
-                let ra_lines = if ai < len(raw_args_lines) { raw_args_lines[ai] } else { [] }
+                let ra_lines = if ai < raw_args_lines.len() { raw_args_lines[ai] } else { [] }
                 fixed_raw.push(trim_pp_spaces(strip_pp_linesets(ra_lines)))
                 fixed_start_lines.push(cur_arg_line)
                 var rli = 0
-                while rli < len(ra_lines) {
+                while rli < ra_lines.len() {
                     if ra_lines[rli].kind == PpTokKind.LineSet {
                         match Int.parse(ra_lines[rli].text) {
                             Ok(nl) => { cur_arg_line = nl }
@@ -440,9 +490,9 @@ impl PpState {
             }
             var va_raw List[PpTok] = []
             var va_lines List[PpTok] = []
-            if m.is_variadic && len(raw_args_lines) > nfixed {
+            if m.is_variadic && raw_args_lines.len() > nfixed {
                 var vi = nfixed
-                while vi < len(raw_args_lines) {
+                while vi < raw_args_lines.len() {
                     if vi > nfixed {
                         va_raw.push(PpTok { kind = PpTokKind.Punct, text = ",", hide_set = [] })
                         va_raw.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
@@ -451,12 +501,12 @@ impl PpState {
                     }
                     let v_clean = trim_pp_spaces(strip_pp_linesets(raw_args_lines[vi]))
                     var vk = 0
-                    while vk < len(v_clean) {
+                    while vk < v_clean.len() {
                         va_raw.push(v_clean[vk])
                         vk += 1
                     }
                     vk = 0
-                    while vk < len(raw_args_lines[vi]) {
+                    while vk < raw_args_lines[vi].len() {
                         va_lines.push(raw_args_lines[vi][vk])
                         vk += 1
                     }
@@ -494,7 +544,7 @@ impl PpState {
             let combined_hs = hide_set_add(hide_set_intersect(t.hide_set, rparen_hs), m.name)
             let sub_toks = m.subst_body(fixed_raw, fixed_exp, va_raw, va_exp, self.opts)
             // Push painted replacement tokens directly onto `rev_work` in O(|sub_toks|) — ZERO tail copying!
-            var sk = len(sub_toks) - 1
+            var sk = sub_toks.len() - 1
             while sk >= 0 {
                 var bt = sub_toks[sk]
                 bt.hide_set = hide_set_union(bt.hide_set, combined_hs)
@@ -520,81 +570,8 @@ pure fn parent_dir_of(path Text) Text {
     if last_slash < 0 { "." } else if last_slash == 0 { "/" } else { path[..last_slash] }
 }
 
-/// Resolves `#include` / `#include_next` across search directories + built-in headers.
-/// Returns `(resolved_key, contents, is_system_header, search_slot)`.
-fn resolve_include_file(
-    inc_name Text,
-    is_angled Bool,
-    cur_file Text,
-    is_next Bool,
-    prev_slot SearchSlotIdx,
-    opts options.LangOptions
-) Option[(Text, Text, Bool, SearchSlotIdx)] {
-    // Build unified slot-indexed search candidate list: `(slot, dir_or_builtin, is_system)`
-    // Unified slots keep `#include_next` exact even when mixing `"..."` and `<...>` forms!
-    var dirs List[(SearchSlotIdx, Text, Bool)] = []
-    var slot_cur = 0
-    if !is_angled {
-        dirs.push((SearchSlotIdx.from(slot_cur), parent_dir_of(cur_file), false))
-    }
-    slot_cur += 1
-    var q = 0
-    while q < len(opts.iquote_dirs) {
-        if !is_angled {
-            dirs.push((SearchSlotIdx.from(slot_cur), opts.iquote_dirs[q], false))
-        }
-        slot_cur += 1
-        q += 1
-    }
-    var ii = 0
-    while ii < len(opts.include_dirs) {
-        dirs.push((SearchSlotIdx.from(slot_cur), opts.include_dirs[ii], false))
-        slot_cur += 1
-        ii += 1
-    }
-    var si = 0
-    while si < len(opts.isystem_dirs) {
-        dirs.push((SearchSlotIdx.from(slot_cur), opts.isystem_dirs[si], true))
-        slot_cur += 1
-        si += 1
-    }
-    // Built-in virtual slot sentinel `"<builtin>"`
-    dirs.push((SearchSlotIdx.from(slot_cur), "<builtin>", true))
-    slot_cur += 1
-    var ai = 0
-    while ai < len(opts.idirafter_dirs) {
-        dirs.push((SearchSlotIdx.from(slot_cur), opts.idirafter_dirs[ai], true))
-        slot_cur += 1
-        ai += 1
-    }
-
-    var idx = 0
-    while idx < len(dirs) {
-        let (slot, dir, is_sys) = dirs[idx]
-        if is_next && prev_slot.raw() >= 0 && slot.raw() <= prev_slot.raw() {
-            idx += 1
-            continue
-        }
-        if dir == "<builtin>" {
-            match lookup_builtin_header(inc_name, opts) {
-                Some(src) => {
-                    return Some((f"<builtin>/{inc_name}", src, true, slot))
-                }
-                None => {}
-            }
-        } else {
-            let full = if dir == "." { inc_name } else { f"{dir}/{inc_name}" }
-            if fs.is_file(full) {
-                match fs.read(full) {
-                    Ok(src) => { return Some((full, src, is_sys, slot)) }
-                    Err(_) => {}
-                }
-            }
-        }
-        idx += 1
-    }
-    None
-}
+/// Resolves `#include` / `#include_next` path without reading file contents.
+// (`resolve_include_path` & `read_resolved_include` live in `preproc/pp_include_guard.taut`.)
 
 impl PpState {
     /// Evaluates `defined(X)`, `defined X`, `__has_include(...)`, and `__has_include_next(...)` before macro expansion in `#if`.
@@ -609,7 +586,7 @@ impl PpState {
     ) Text {
         let raw = lex_pp_tokens_with_bumps(cond_str, bumps, start_line, line_delta, self.opts)
         var stage1 List[PpTok] = []
-        let n = len(raw)
+        let n = raw.len()
         var i = 0
         while i < n {
             let t = raw[i]
@@ -673,7 +650,7 @@ impl PpState {
                         if (b0 == 34 && b1 == 34) || (b0 == 60 && b1 == 62) {
                             let hn = spec[1..spec.len() - 1]
                             let slot_arg = if is_hn { cur_slot } else { NO_SEARCH_SLOT }
-                            found = resolve_include_file(hn, b0 == 60, cur_file, is_hn, slot_arg, self.opts).is_some()
+                            found = resolve_include_path(hn, b0 == 60, cur_file, is_hn, slot_arg, self.opts).is_some()
                         }
                     }
                     stage1.push(PpTok { kind = PpTokKind.Num, text = if found { "1" } else { "0" }, hide_set = [] })
@@ -702,80 +679,13 @@ impl PpState {
     }
 }
 
-pure fn parse_define_directive(rest Text, opts options.LangOptions) Option[PpMacro] {
-    let s = rest.trim_start()
-    let n = s.len()
-    if n == 0 || !pp_is_alpha(s.byte_at(0)) {
-        return None
-    }
-    var i = 1
-    while i < n && pp_is_alnum(s.byte_at(i)) {
-        i += 1
-    }
-    let name = s[..i]
-    // Function-like macro ONLY when `(` immediately follows macro name with ZERO whitespace!
-    if i < n && s.byte_at(i) == 40 {
-        i += 1
-        var params List[Text] = []
-        var is_var = false
-        var va_name = "__VA_ARGS__"
-        var cur = text.TextBuilder.new()
-        while i < n && s.byte_at(i) != 41 {
-            let c = s.byte_at(i)
-            if c == 44 {
-                let p = cur.finish().trim()
-                if p == "..." {
-                    is_var = true
-                } else if p.ends_with("...") && p.len() > 3 {
-                    is_var = true
-                    va_name = p[..p.len() - 3].trim()
-                } else if !p.is_empty() {
-                    params.push(p)
-                }
-                cur = text.TextBuilder.new()
-            } else {
-                cur.push_byte(c)
-            }
-            i += 1
-        }
-        let last_p = cur.finish().trim()
-        if last_p == "..." {
-            is_var = true
-        } else if last_p.ends_with("...") && last_p.len() > 3 {
-            is_var = true
-            va_name = last_p[..last_p.len() - 3].trim()
-        } else if !last_p.is_empty() {
-            params.push(last_p)
-        }
-        if i < n && s.byte_at(i) == 41 { i += 1 }
-        let body_str = s[i..n].trim()
-        let body_toks = lex_pp_tokens(body_str, opts)
-        return Some(PpMacro {
-                name,
-                is_func = true,
-                params,
-                is_variadic = is_var,
-                va_param = va_name,
-                body = body_toks,
-        })
-    }
-    let body_str = s[i..n].trim()
-    let body_toks = lex_pp_tokens(body_str, opts)
-    Some(PpMacro {
-            name,
-            is_func = false,
-            params = [],
-            is_variadic = false,
-            va_param = "__VA_ARGS__",
-            body = body_toks,
-    })
-}
+// `parse_define_directive` lives in `preproc/pp_include_guard.taut`.
 
 pure fn cond_is_active(stack List[CondFrame]) Bool {
-    if len(stack) == 0 {
+    if stack.len() == 0 {
         true
     } else {
-        stack[len(stack) - 1].this_active
+        stack[stack.len() - 1].this_active
     }
 }
 
@@ -823,15 +733,17 @@ impl PpState {
         var cond_stack List[CondFrame] = []
         var virt_file = filename
         var line_delta = 0
+        // Multiple-Include Optimization (MI Opt): track single enclosing `#ifndef GUARD`...`#endif`
+        var guard_state = 0 // 0=init, 1=inside guard, 2=closed guard, -1=disqualified
+        var guard_name = ""
 
         var li = 0
-        while li < len(lines) {
+        while li < lines.len() {
             let ll = lines[li]
             let raw_line = ll.text
             let phys_line = ll.start_line
             let line_span = if ll.end_line >= ll.start_line { ll.end_line - ll.start_line + 1 } else { 1 }
             let cur_line = phys_line + line_delta
-            let trimmed = raw_line.trim_start()
             let active = cond_is_active(cond_stack)
 
             // Check directive (`#` or digraph `%:`) tracking exact byte offset of `rest` for splice bumps
@@ -842,6 +754,11 @@ impl PpState {
                 || raw_line.byte_at(raw_pos) == 11 || raw_line.byte_at(raw_pos) == 12)
             {
                 raw_pos += 1
+            }
+            if raw_pos >= raw_n {
+                push_newlines(out, line_span)
+                li += 1
+                continue
             }
             var is_dir = false
             var after_hash_off = raw_pos
@@ -878,7 +795,7 @@ impl PpState {
                 let rest = if rest_off < raw_n { raw_line[rest_off..raw_n].trim_end() } else { "" }
                 var rest_bumps List[(Int, Int)] = []
                 var rbi = 0
-                while rbi < len(ll.bumps) {
+                while rbi < ll.bumps.len() {
                     let (bo, bl) = ll.bumps[rbi]
                     rest_bumps.push((if bo > rest_off { bo - rest_off } else { 0 }, bl))
                     rbi += 1
@@ -886,6 +803,19 @@ impl PpState {
 
                 // Conditional directives are processed even inside inactive branches (to track nesting!)
                 if dkw.match("if" | "ifdef" | "ifndef") {
+                    if cond_stack.len() == 0 {
+                        if guard_state == 0 {
+                            let gn = extract_include_guard_macro(dkw, rest)
+                            if !gn.is_empty() {
+                                guard_state = 1
+                                guard_name = gn
+                            } else {
+                                guard_state = -1
+                            }
+                        } else {
+                            guard_state = -1
+                        }
+                    }
                     var taken = false
                     if active {
                         if dkw == "ifdef" {
@@ -922,7 +852,8 @@ impl PpState {
                     continue
                 }
                 if dkw.match("elif" | "elifdef" | "elifndef") {
-                    if len(cond_stack) == 0 {
+                    if cond_stack.len() == 1 && guard_state == 1 { guard_state = -1 }
+                    if cond_stack.len() == 0 {
                         self.diags.error("E_PP_ELIF", virt_file, cur_line, 1, f"`#{dkw}` without matching `#if`")
                     } else {
                         if (dkw == "elifdef" || dkw == "elifndef") && self.opts.std_year < 2023 {
@@ -935,7 +866,7 @@ impl PpState {
                                 f"`#{dkw}` is a C23/C++23 extension",
                             )
                         }
-                        let top_idx = len(cond_stack) - 1
+                        let top_idx = cond_stack.len() - 1
                         var fr = cond_stack[top_idx]
                         if fr.parent_active && !fr.any_taken && !fr.saw_else {
                             var taken = false
@@ -971,10 +902,11 @@ impl PpState {
                     continue
                 }
                 if dkw == "else" {
-                    if len(cond_stack) == 0 {
+                    if cond_stack.len() == 1 && guard_state == 1 { guard_state = -1 }
+                    if cond_stack.len() == 0 {
                         self.diags.error("E_PP_ELSE", virt_file, cur_line, 1, "`#else` without matching `#if`")
                     } else {
-                        let top_idx = len(cond_stack) - 1
+                        let top_idx = cond_stack.len() - 1
                         var fr = cond_stack[top_idx]
                         fr.this_active = fr.parent_active && !fr.any_taken && !fr.saw_else
                         fr.saw_else = true
@@ -986,7 +918,8 @@ impl PpState {
                     continue
                 }
                 if dkw == "endif" {
-                    if len(cond_stack) == 0 {
+                    if cond_stack.len() == 1 && guard_state == 1 { guard_state = 2 }
+                    if cond_stack.len() == 0 {
                         self.diags.error("E_PP_ENDIF", virt_file, cur_line, 1, "`#endif` without matching `#if`")
                     } else {
                         discard cond_stack.pop()
@@ -1001,6 +934,7 @@ impl PpState {
                     li += 1
                     continue
                 }
+                if cond_stack.len() == 0 { guard_state = -1 }
 
                 // Active directives
                 if dkw == "define" {
@@ -1052,8 +986,23 @@ impl PpState {
                     {
                         let is_angled = inc_spec.starts_with("<")
                         let hname = inc_spec[1..inc_spec.len() - 1]
-                        match resolve_include_file(hname, is_angled, filename, is_next, search_slot, self.opts) {
-                            Some((rpath, hsrc, is_sys, slot)) => {
+                        let resolved_opt = if is_angled && !is_next {
+                            match self.inc_path_cache.get(hname) {
+                                Some(hit) => Some(hit)
+                                None => {
+                                    let r = resolve_include_path(hname, true, filename, false, search_slot, self.opts)
+                                    match r {
+                                        Some(v) => { self.inc_path_cache.set(hname, v) }
+                                        None => {}
+                                    }
+                                    r
+                                }
+                            }
+                        } else {
+                            resolve_include_path(hname, is_angled, filename, is_next, search_slot, self.opts)
+                        }
+                        match resolved_opt {
+                            Some((rpath, is_sys, slot)) => {
                                 if !is_sys || self.opts.dep_mode == options.DepMode.M
                                     || self.opts.dep_mode == options.DepMode.MD
                                 {
@@ -1062,12 +1011,44 @@ impl PpState {
                                         self.deps.push(rpath)
                                     }
                                 }
-                                if !self.pragma_once.contains(rpath) {
-                                    self.include_depth = IncludeDepth.from(self.include_depth.raw() + 1)
-                                    out.push(f"# 1 \"{rpath}\"\n")
-                                    self.preprocess_source_inner(hsrc, rpath, slot, out)
-                                    self.include_depth = IncludeDepth.from(self.include_depth.raw() - 1)
-                                    out.push(f"# {ll.end_line + line_delta + 1} \"{virt_file}\"\n")
+                                var skip_inc = self.pragma_once.contains(rpath)
+                                if !skip_inc {
+                                    match self.include_guards.get(rpath) {
+                                        Some(gname) => {
+                                            if self.macros.contains_key(gname) { skip_inc = true }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                if !skip_inc {
+                                    match read_resolved_include(rpath, hname, self.opts) {
+                                        Some(hsrc) => {
+                                            if self.track_dep_hashes && !rpath.starts_with("<builtin>/")
+                                                && !self.dep_hash_seen.contains(rpath)
+                                            {
+                                                self.dep_hash_seen.insert(rpath)
+                                                self.dep_entries.push(PchDepEntry {
+                                                        path = rpath,
+                                                        byte_len = hsrc.len(),
+                                                        sha256 = pch_hash128_text(hsrc),
+                                                })
+                                            }
+                                            self.include_depth = IncludeDepth.from(self.include_depth.raw() + 1)
+                                            out.push(f"# 1 \"{rpath}\"\n")
+                                            self.preprocess_source_inner(hsrc, rpath, slot, out)
+                                            self.include_depth = IncludeDepth.from(self.include_depth.raw() - 1)
+                                            out.push(f"# {ll.end_line + line_delta + 1} \"{virt_file}\"\n")
+                                        }
+                                        None => {
+                                            self.diags.error(
+                                                "E_PP_INCLUDE",
+                                                virt_file,
+                                                cur_line,
+                                                1,
+                                                f"file not found: `{inc_spec}`",
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             None => {
@@ -1100,12 +1081,12 @@ impl PpState {
                     } else if pr.starts_with("push_macro") {
                         let mname = extract_pragma_quoted_arg(pr)
                         if !mname.is_empty() {
-                            var stk = self.macro_stacks.get(mname).unwrap_or([])
+                            var stk = self.macro_stacks.get(mname) ?? []
                             let entry = match self.macros.get(mname) {
                                 Some(mc) => MacroStackEntry { is_defined = true, mac = mc }
                                 None => MacroStackEntry {
                                     is_defined = false,
-                                    mac = PpMacro { name = mname, is_func = false, params = [], is_variadic = false, va_param = "", body = [] },
+                                    mac = PpMacro { name = mname, is_func = false, params = [], is_variadic = false, va_param = "", body = [], has_paste = false },
                                 }
                             }
                             stk.push(entry)
@@ -1114,9 +1095,9 @@ impl PpState {
                     } else if pr.starts_with("pop_macro") {
                         let mname = extract_pragma_quoted_arg(pr)
                         if !mname.is_empty() {
-                            var stk = self.macro_stacks.get(mname).unwrap_or([])
-                            if len(stk) > 0 {
-                                let top = stk[len(stk) - 1]
+                            var stk = self.macro_stacks.get(mname) ?? []
+                            if stk.len() > 0 {
+                                let top = stk[stk.len() - 1]
                                 discard stk.pop()
                                 self.macro_stacks.set(mname, stk)
                                 if top.is_defined {
@@ -1239,11 +1220,12 @@ impl PpState {
                 li += 1
                 continue
             }
+            if cond_stack.len() == 0 { guard_state = -1 }
 
             // Normal code line: tokenize with physical line bumps & join continuation lines for multi-line function-like macro calls!
             var toks = lex_pp_tokens_with_bumps(raw_line, ll.bumps, ll.start_line, line_delta, self.opts)
             var total_span = line_span
-            while has_unclosed_func_macro(toks, self.macros) && li + 1 < len(lines) {
+            while has_unclosed_func_macro(toks, self.macros) && li + 1 < lines.len() {
                 let nxt = lines[li + 1]
                 let nxt_tr = nxt.text.trim_start()
                 if nxt_tr.starts_with("#") || (self.opts.digraphs && nxt_tr.starts_with("%:")) {
@@ -1260,7 +1242,7 @@ impl PpState {
                 })
                 let more = lex_pp_tokens_with_bumps(nxt.text, nxt.bumps, nxt.start_line, line_delta, self.opts)
                 var mi = 0
-                while mi < len(more) {
+                while mi < more.len() {
                     toks.push(more[mi])
                     mi += 1
                 }
@@ -1273,20 +1255,22 @@ impl PpState {
             li += 1
         }
 
-        if len(cond_stack) > 0 {
+        if cond_stack.len() > 0 {
             self.diags.error(
                 "E_PP_UNTERMINATED_IF",
                 virt_file,
-                len(lines),
+                lines.len(),
                 1,
                 "unterminated `#if` conditional directive"
             )
+        } else if guard_state == 2 && !guard_name.is_empty() && self.macros.contains_key(guard_name) {
+            self.include_guards.set(filename, guard_name)
         }
     }
 }
 
 pure fn has_unclosed_func_macro(toks List[PpTok], macros collections.Map[Text, PpMacro]) Bool {
-    let n = len(toks)
+    let n = toks.len()
     var i = 0
     while i < n {
         let t = toks[i]
@@ -1336,7 +1320,7 @@ pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) Prep
     // 1. Install standard & target predefined macros
     let predefs = opts.synthesize_predefined_macros()
     var i = 0
-    while i < len(predefs) {
+    while i < predefs.len() {
         let pm = predefs[i]
         let bt = lex_pp_tokens(pm.value, opts)
         st.macros.set(
@@ -1348,6 +1332,7 @@ pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) Prep
                 is_variadic = false,
                 va_param = "__VA_ARGS__",
                 body = bt,
+                has_paste = pp_body_has_paste(bt),
             },
         )
         i += 1
@@ -1355,7 +1340,7 @@ pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) Prep
 
     // 2. Apply CLI `-D` definitions
     i = 0
-    while i < len(opts.defines) {
+    while i < opts.defines.len() {
         let dm = opts.defines[i]
         let bt = lex_pp_tokens(dm.value, opts)
         st.macros.set(
@@ -1367,6 +1352,7 @@ pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) Prep
                 is_variadic = false,
                 va_param = "__VA_ARGS__",
                 body = bt,
+                has_paste = pp_body_has_paste(bt),
             },
         )
         i += 1
@@ -1374,7 +1360,7 @@ pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) Prep
 
     // 3. Apply CLI `-U` undefinitions
     i = 0
-    while i < len(opts.undefines) {
+    while i < opts.undefines.len() {
         discard st.macros.remove(opts.undefines[i])
         i += 1
     }
@@ -1384,7 +1370,7 @@ pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) Prep
 
     // 4. Process `-include <file>` forced includes first
     i = 0
-    while i < len(opts.force_includes) {
+    while i < opts.force_includes.len() {
         let inc_f = opts.force_includes[i]
         match fs.read(inc_f) {
             Ok(fsrc) => {
@@ -1414,7 +1400,7 @@ pub pure fn format_depfile(target_name Text, primary_src Text, deps List[Text]) 
     tb.push(": ")
     tb.push(primary_src)
     var i = 0
-    while i < len(deps) {
+    while i < deps.len() {
         tb.push(" ")
         tb.push(deps[i])
         i += 1

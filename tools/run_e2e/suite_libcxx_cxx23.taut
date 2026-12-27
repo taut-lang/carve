@@ -133,7 +133,7 @@ impl Runner {
         ]
         var src = ""
         var i = 0
-        while i < len(hdrs) {
+        while i < hdrs.len() {
             src = f"{src}#include <{hdrs[i]}>\n"
             i += 1
         }
@@ -152,6 +152,108 @@ impl Runner {
         }
         let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
         io.println(f"PASS upstream_libcxx_cxx23_20headers ({dt_ms:.1f}ms) [20 unmodified upstream LLVM libc++ C++23 headers combined TU OK]")
+        self.passed += 1
+    }
+
+    fn run_pch_roundtrip_and_negative_controls(inout self) {
+        let t0 = time.monotonic_ns()
+        let hdr = f"{self.out_dir}/pch_e2e_hdr.hpp"
+        let pch = f"{self.out_dir}/pch_e2e_hdr.pch"
+        let src = f"{self.out_dir}/pch_e2e_user.cpp"
+        let exe = f"{self.out_dir}/pch_e2e_bin{exe_suffix()}"
+        discard fs.write(hdr, "namespace pch_e2e { struct Box { int v; int get() const { return v; } }; inline int add_k(int x) { return x + 100; } }\n")
+        discard fs.write(src, "#include <cstdio>\nint main() { pch_e2e::Box b{42}; std::printf(\"%d\\n\", pch_e2e::add_k(b.get())); return 0; }\n")
+
+        let ep = process.Process.spawn_capture(self.carvexx_bin, ["-x", "c++-header", "-std=c++23", hdr, "-o", pch])
+        if !ep.is_ok() || !fs.exists(pch) {
+            io.eprintln(f"FAIL [PCH-EMIT] (code={ep.exit_code}):\n{ep.stderr}")
+            self.failed += 1
+            return
+        }
+        let cp = process.Process.spawn_capture(self.carvexx_bin, ["-std=c++23", "-O2", "-include-pch", pch, src, "-o", exe])
+        if !cp.is_ok() {
+            io.eprintln(f"FAIL [PCH-USE] (code={cp.exit_code}):\n{cp.stderr}")
+            self.failed += 1
+            return
+        }
+        let rp = process.Process.spawn_capture(exe, [])
+        discard fs.remove_file(exe)
+        if !rp.is_ok() || rp.stdout.trim() != "142" {
+            io.eprintln(f"FAIL [PCH-RUN] expected `142`, got `{rp.stdout.trim()}` (exit={rp.exit_code})")
+            self.failed += 1
+            return
+        }
+        // Negative control 1: flag mismatch (`-DFOO=1`) MUST reject fail-closed!
+        let n1 = process.Process.spawn_capture(self.carvexx_bin, ["-std=c++23", "-DFOO=1", "-include-pch", pch, src, "-o", exe])
+        if n1.is_ok() || !n1.stderr.contains("mismatch") {
+            io.eprintln(f"FAIL [PCH-NEG-FLAGS] expected fail-closed flag mismatch, exit={n1.exit_code}, stderr={n1.stderr}")
+            self.failed += 1
+            return
+        }
+        // Negative control 2: 1-byte same-length header mutation MUST invalidate fail-closed!
+        discard fs.write(hdr, "namespace pch_e2e { struct Box { int v; int get() const { return v; } }; inline int add_k(int x) { return x + 200; } }\n")
+        let n2 = process.Process.spawn_capture(self.carvexx_bin, ["-std=c++23", "-include-pch", pch, src, "-o", exe])
+        if n2.is_ok() || !n2.stderr.contains("stale") {
+            io.eprintln(f"FAIL [PCH-NEG-STALE] expected fail-closed stale header rejection, exit={n2.exit_code}, stderr={n2.stderr}")
+            self.failed += 1
+            return
+        }
+        // Negative control 3: 1-byte `.pch` payload corruption MUST reject fail-closed!
+        match fs.read_bytes(pch) {
+            Ok(raw) => {
+                var bad = Bytes.with_capacity(raw.len())
+                var bi = 0
+                while bi < raw.len() {
+                    let b = raw.get(bi)
+                    bad.push(if bi == 64 { b ^ 1u8 } else { b })
+                    bi += 1
+                }
+                discard fs.write_bytes(pch, bad)
+            }
+            Err(_) => {}
+        }
+        let n3 = process.Process.spawn_capture(self.carvexx_bin, ["-std=c++23", "-include-pch", pch, src, "-o", exe])
+        discard fs.remove_file(hdr)
+        discard fs.remove_file(pch)
+        discard fs.remove_file(src)
+        discard fs.remove_file(exe)
+        if n3.is_ok() || !n3.stderr.contains("corrupted") {
+            io.eprintln(f"FAIL [PCH-NEG-CORRUPT] expected fail-closed corruption rejection, exit={n3.exit_code}, stderr={n3.stderr}")
+            self.failed += 1
+            return
+        }
+        let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+        io.println(f"PASS pch_explicit_roundtrip_and_negative_controls ({dt_ms:.1f}ms) [emit+use=142, 3/3 fail-closed negatives]")
+        self.passed += 1
+    }
+
+    fn run_pch_auto_preamble_cache_case(inout self) {
+        let t0 = time.monotonic_ns()
+        let cache_dir = f"{self.out_dir}/pch_auto_cache_e2e"
+        discard fs.mkdir_all(cache_dir)
+        let src = f"{self.out_dir}/pch_auto_user.cpp"
+        let exe1 = f"{self.out_dir}/pch_auto_1{exe_suffix()}"
+        let exe2 = f"{self.out_dir}/pch_auto_2{exe_suffix()}"
+        discard fs.write(src, "#include <cstdint>\n#include <cstdio>\nint main() { uint64_t x = 77; std::printf(\"%llu\\n\", (unsigned long long)(x * 3)); return 0; }\n")
+        let c1 = process.Process.spawn_capture(self.carvexx_bin, ["-std=c++23", "-O2", "--pch-cache-dir", cache_dir, src, "-o", exe1])
+        let c2 = process.Process.spawn_capture(self.carvexx_bin, ["-std=c++23", "-O2", "--pch-cache-dir", cache_dir, src, "-o", exe2])
+        if !c1.is_ok() || !c2.is_ok() {
+            io.eprintln(f"FAIL [PCH-AUTO-COMPILE]: c1={c1.exit_code} {c1.stderr} c2={c2.exit_code} {c2.stderr}")
+            self.failed += 1
+            return
+        }
+        let r1 = process.Process.spawn_capture(exe1, [])
+        let r2 = process.Process.spawn_capture(exe2, [])
+        discard fs.remove_file(src)
+        discard fs.remove_file(exe1)
+        discard fs.remove_file(exe2)
+        if !r1.is_ok() || !r2.is_ok() || r1.stdout.trim() != "231" || r2.stdout.trim() != "231" {
+            io.eprintln(f"FAIL [PCH-AUTO-RUN]: r1=`{r1.stdout.trim()}` r2=`{r2.stdout.trim()}`")
+            self.failed += 1
+            return
+        }
+        let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+        io.println(f"PASS pch_auto_preamble_cache_hit ({dt_ms:.1f}ms) [cold-populate + warm-hit = 231]")
         self.passed += 1
     }
 
@@ -186,7 +288,21 @@ impl Runner {
             "tests/cxx_conformance/libcxx_ieee754_stl_runtime.cpp",
             "fp:bfda1137deef0618,4011f76410888158,4011f76410888158,bff8000000000000,3fd47ae147ae147b"
         )
+        self.run_upstream_libcxx_o0_o2_case(
+            "upstream_libcxx_array_string_vector_runtime",
+            "-std=c++23",
+            "tests/cxx_conformance/libcxx_array_string_vector_runtime.cpp",
+            "libcxx_fix:arr=66|str=69,2|vec=140|swar=15798282050345591012|dot=1.187500,2.507701"
+        )
+        self.run_upstream_libcxx_o0_o2_case(
+            "upstream_libcxx_cxx23_ranges_format_rtti_runtime",
+            "-std=c++23",
+            "tests/cxx_conformance/libcxx_cxx23_ranges_format_rtti_runtime.cpp",
+            "cxx23_ext:rng=216,7,25,55,10,40,3,40|sp=105,8|exp=1070|fmterr=7|rtti=3,0,1,1,4,2"
+        )
         self.run_upstream_libcxx_cxx23_20hdrs()
+        self.run_pch_roundtrip_and_negative_controls()
+        self.run_pch_auto_preamble_cache_case()
 
         let has_z3 = process.Process.spawn_capture("z3", ["--version"]).is_ok()
         if exe_suffix().is_empty() || has_z3 {

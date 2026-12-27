@@ -1,0 +1,707 @@
+// ir/opt_gemm_block.taut — 2-Row Outer-Product Register-Blocking Fast-Path Emitter (`f64` SIMD & `i64` Scalar)
+//
+// Emits guarded 2-row outer-product register-blocked microkernels (`2xB` V128 for `f64`, `2x4` GPR for `i64`)
+// matched by `ir/opt_gemm_match.taut`, with strict IEEE-754 2-rounding default and O(1) runtime disjointness guard.
+
+import std.collections
+
+impl IrFunc {
+    pure fn emit_step_ptr(inout self, bb Int, base Int, stride_id Int, stride_const_b Int) Int {
+        if stride_const_b > 0 && stride_const_b <= 1048576 {
+            var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+            pa.a0 = base; pa.int_val = stride_const_b
+            self.emit_in(bb, pa)
+        } else {
+            self.emit_bin_w(bb, IrOp.PtrAdd, base, stride_id)
+        }
+    }
+
+    pure fn emit_2row_f64_fast_path(
+        inout self,
+        gm GemmMatch,
+        allow_fma Bool,
+        fast_setup Int,
+        a_base Int,
+        a_stride Int,
+        b_base Int,
+        b_stride Int,
+        c_base Int,
+        c_stride Int,
+        i_start Int,
+        i_lim Int,
+        k_start Int,
+        k_lim Int,
+        j0 Int
+    ) {
+        let n_vecs = gm.tile_b / 2
+        let (ok_as, as_c) = self.is_const_int(gm.a_stride)
+        let (ok_bs, bs_c) = self.is_const_int(gm.b_stride)
+        let (ok_cs, cs_c) = self.is_const_int(gm.c_stride)
+        let a_cb = if ok_as && as_c > 0 && as_c <= 65536 { as_c * 8 } else { 0 }
+        let b_cb = if ok_bs && bs_c > 0 && bs_c <= 65536 { bs_c * 8 } else { 0 }
+        let c_cb = if ok_cs && cs_c > 0 && cs_c <= 65536 { cs_c * 8 } else { 0 }
+
+        let c8 = self.emit_c_const(fast_setup, 8)
+        let c2 = self.emit_c_const(fast_setup, 2)
+        let c1 = self.emit_c_const(fast_setup, 1)
+        let a_str_b = self.emit_bin_w(fast_setup, IrOp.Mul, a_stride, c8)
+        let b_str_b = self.emit_bin_w(fast_setup, IrOp.Mul, b_stride, c8)
+        let c_str_b = self.emit_bin_w(fast_setup, IrOp.Mul, c_stride, c8)
+        let a_str_2b = self.emit_bin_w(fast_setup, IrOp.Mul, a_str_b, c2)
+        let c_str_2b = self.emit_bin_w(fast_setup, IrOp.Mul, c_str_b, c2)
+
+        let j0_b = self.emit_bin_w(fast_setup, IrOp.Mul, j0, c8)
+        let k0_b = self.emit_bin_w(fast_setup, IrOp.Mul, k_start, c8)
+        let k_len = self.emit_bin_w(fast_setup, IrOp.Sub, k_lim, k_start)
+        let k_len_b = self.emit_bin_w(fast_setup, IrOp.Mul, k_len, c8)
+        let ks_b = self.emit_bin_w(fast_setup, IrOp.Mul, k_start, b_str_b)
+        let b_off0 = self.emit_bin_w(fast_setup, IrOp.Add, ks_b, j0_b)
+        let b_tile_start = self.emit_bin_w(fast_setup, IrOp.PtrAdd, b_base, b_off0)
+
+        let is_c = self.emit_bin_w(fast_setup, IrOp.Mul, i_start, c_str_b)
+        let c_off0 = self.emit_bin_w(fast_setup, IrOp.Add, is_c, j0_b)
+        let c0_init = self.emit_bin_w(fast_setup, IrOp.PtrAdd, c_base, c_off0)
+
+        let is_a = self.emit_bin_w(fast_setup, IrOp.Mul, i_start, a_str_b)
+        let a_off0 = self.emit_bin_w(fast_setup, IrOp.Add, is_a, k0_b)
+        let a0_init = self.emit_bin_w(fast_setup, IrOp.PtrAdd, a_base, a_off0)
+
+        let i_pair_lim = self.emit_bin_w(fast_setup, IrOp.Sub, i_lim, c1)
+
+        let i_loop = self.add_block()
+        let k_loop = self.add_block()
+        let k_done = self.add_block()
+        let i_done = self.add_block()
+
+        var jmp_il = IrInst.new(0, IrOp.Jump, IrTy.Void)
+        jmp_il.a0 = i_loop
+        jmp_il.args = [i_start, c0_init, a0_init]
+        discard self.emit_in(fast_setup, jmp_il)
+
+        // `i_loop(i_cur, c0_ptr, a0_ptr)`: load 2 rows of `V128` accumulators & enter `k_loop`
+        let p_i = self.add_blk_param(i_loop, IrTy.I64)
+        let p_c0 = self.add_blk_param(i_loop, IrTy.I64)
+        let p_a0 = self.add_blk_param(i_loop, IrTy.I64)
+        let c1_ptr = self.emit_step_ptr(i_loop, p_c0, c_str_b, c_cb)
+        let a1_ptr = self.emit_step_ptr(i_loop, p_a0, a_str_b, a_cb)
+        let a0_end = self.emit_bin_w(i_loop, IrOp.PtrAdd, p_a0, k_len_b)
+
+        var c0_ptrs List[Int] = []
+        var c1_ptrs List[Int] = []
+        var k_enter_args List[Int] = [p_a0, a1_ptr, b_tile_start]
+        var v = 0
+        while v < n_vecs {
+            let cp0 = if v == 0 {
+                p_c0
+            } else {
+                var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                pa.a0 = p_c0; pa.int_val = v * 16
+                self.emit_in(i_loop, pa)
+            }
+            c0_ptrs.push(cp0)
+            var vl0 = IrInst.new(0, IrOp.V128Load, IrTy.V128)
+            vl0.a0 = cp0
+            k_enter_args.push(self.emit_in(i_loop, vl0))
+            v += 1
+        }
+        v = 0
+        while v < n_vecs {
+            let cp1 = if v == 0 {
+                c1_ptr
+            } else {
+                var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                pa.a0 = c1_ptr; pa.int_val = v * 16
+                self.emit_in(i_loop, pa)
+            }
+            c1_ptrs.push(cp1)
+            var vl1 = IrInst.new(0, IrOp.V128Load, IrTy.V128)
+            vl1.a0 = cp1
+            k_enter_args.push(self.emit_in(i_loop, vl1))
+            v += 1
+        }
+        var jmp_kl = IrInst.new(0, IrOp.Jump, IrTy.Void)
+        jmp_kl.a0 = k_loop
+        jmp_kl.args = k_enter_args
+        discard self.emit_in(i_loop, jmp_kl)
+
+        // `k_loop(a0p, a1p, bp, r0_0..r0_{V-1}, r1_0..r1_{V-1})` (zero `k` counter: tests `a0p_nxt <u a0_end`!)
+        let pa0 = self.add_blk_param(k_loop, IrTy.I64)
+        let pa1 = self.add_blk_param(k_loop, IrTy.I64)
+        let pbp = self.add_blk_param(k_loop, IrTy.I64)
+        var r0_cur List[Int] = []
+        var r1_cur List[Int] = []
+        v = 0
+        while v < n_vecs {
+            r0_cur.push(self.add_blk_param(k_loop, IrTy.V128))
+            v += 1
+        }
+        v = 0
+        while v < n_vecs {
+            r1_cur.push(self.add_blk_param(k_loop, IrTy.V128))
+            v += 1
+        }
+
+        var lds0 = IrInst.new(0, IrOp.Load, IrTy.F64)
+        lds0.a0 = pa0; lds0.aux = 8
+        let s0_id = self.emit_in(k_loop, lds0)
+        var spl0 = IrInst.new(0, IrOp.V128SplatF64, IrTy.V128)
+        spl0.a0 = s0_id
+        let spl0_id = self.emit_in(k_loop, spl0)
+
+        var lds1 = IrInst.new(0, IrOp.Load, IrTy.F64)
+        lds1.a0 = pa1; lds1.aux = 8
+        let s1_id = self.emit_in(k_loop, lds1)
+        var spl1 = IrInst.new(0, IrOp.V128SplatF64, IrTy.V128)
+        spl1.a0 = s1_id
+        let spl1_id = self.emit_in(k_loop, spl1)
+
+        // Emit `V128Load` in adjacent pairs `(v, v+1)` so ARM64 fuses them into `ldp q, q`!
+        var r0_nxt List[Int] = []
+        var r1_nxt List[Int] = []
+        v = 0
+        while v + 1 < n_vecs {
+            let bvp0 = if v == 0 {
+                pbp
+            } else {
+                var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                pa.a0 = pbp; pa.int_val = v * 16
+                self.emit_in(k_loop, pa)
+            }
+            var pa_b1 = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+            pa_b1.a0 = pbp; pa_b1.int_val = (v + 1) * 16
+            let bvp1 = self.emit_in(k_loop, pa_b1)
+            var bld0 = IrInst.new(0, IrOp.V128Load, IrTy.V128)
+            bld0.a0 = bvp0
+            let bv0 = self.emit_in(k_loop, bld0)
+            var bld1 = IrInst.new(0, IrOp.V128Load, IrTy.V128)
+            bld1.a0 = bvp1
+            let bv1 = self.emit_in(k_loop, bld1)
+
+            let pair_vs List[Int] = [bv0, bv1]
+            var sub = 0
+            while sub < 2 {
+                let bv = pair_vs[sub]
+                let vi = v + sub
+                if allow_fma {
+                    var f0 = IrInst.new(0, IrOp.V128FmaF64, IrTy.V128)
+                    f0.a0 = spl0_id; f0.a1 = bv; f0.args = [r0_cur[vi]]
+                    r0_nxt.push(self.emit_in(k_loop, f0))
+                    var f1 = IrInst.new(0, IrOp.V128FmaF64, IrTy.V128)
+                    f1.a0 = spl1_id; f1.a1 = bv; f1.args = [r1_cur[vi]]
+                    r1_nxt.push(self.emit_in(k_loop, f1))
+                } else {
+                    var m0 = IrInst.new(0, IrOp.V128MulF64, IrTy.V128)
+                    m0.a0 = spl0_id; m0.a1 = bv
+                    let pr0 = self.emit_in(k_loop, m0)
+                    var m1 = IrInst.new(0, IrOp.V128MulF64, IrTy.V128)
+                    m1.a0 = spl1_id; m1.a1 = bv
+                    let pr1 = self.emit_in(k_loop, m1)
+                    var ad0 = IrInst.new(0, IrOp.V128AddF64, IrTy.V128)
+                    ad0.a0 = r0_cur[vi]; ad0.a1 = pr0
+                    r0_nxt.push(self.emit_in(k_loop, ad0))
+                    var ad1 = IrInst.new(0, IrOp.V128AddF64, IrTy.V128)
+                    ad1.a0 = r1_cur[vi]; ad1.a1 = pr1
+                    r1_nxt.push(self.emit_in(k_loop, ad1))
+                }
+                sub += 1
+            }
+            v += 2
+        }
+
+        var pa0_n = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+        pa0_n.a0 = pa0; pa0_n.int_val = 8
+        let a0p_nxt = self.emit_in(k_loop, pa0_n)
+        var pa1_n = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+        pa1_n.a0 = pa1; pa1_n.int_val = 8
+        let a1p_nxt = self.emit_in(k_loop, pa1_n)
+        let bp_nxt = self.emit_step_ptr(k_loop, pbp, b_str_b, b_cb)
+        let k_cond = self.emit_bin_w(k_loop, IrOp.CmpUlt, a0p_nxt, a0_end)
+
+        var k_back_args List[Int] = [a0p_nxt, a1p_nxt, bp_nxt]
+        var k_out_args List[Int] = []
+        for _, x in r0_nxt {
+            k_back_args.push(x)
+            k_out_args.push(x)
+        }
+        for _, x in r1_nxt {
+            k_back_args.push(x)
+            k_out_args.push(x)
+        }
+
+        var br_k = IrInst.new(0, IrOp.Branch, IrTy.Void)
+        br_k.a0 = k_cond; br_k.a1 = k_loop; br_k.aux = k_done
+        br_k.args = k_back_args; br_k.sw_vals = k_out_args
+        discard self.emit_in(k_loop, br_k)
+
+        // `k_done(out0_0..out0_{V-1}, out1_0..out1_{V-1})`: store both rows & advance `i += 2`
+        v = 0
+        while v < n_vecs {
+            let ov = self.add_blk_param(k_done, IrTy.V128)
+            var vst = IrInst.new(0, IrOp.V128Store, IrTy.Void)
+            vst.a0 = c0_ptrs[v]; vst.a1 = ov
+            discard self.emit_in(k_done, vst)
+            v += 1
+        }
+        v = 0
+        while v < n_vecs {
+            let ov = self.add_blk_param(k_done, IrTy.V128)
+            var vst = IrInst.new(0, IrOp.V128Store, IrTy.Void)
+            vst.a0 = c1_ptrs[v]; vst.a1 = ov
+            discard self.emit_in(k_done, vst)
+            v += 1
+        }
+        let ci2 = self.emit_c_const(k_done, 2)
+        let i_nxt = self.emit_bin_w(k_done, IrOp.Add, p_i, ci2)
+        let c0_nxt = self.emit_step_ptr(k_done, p_c0, c_str_2b, c_cb * 2)
+        let a0_nxt = self.emit_step_ptr(k_done, p_a0, a_str_2b, a_cb * 2)
+        let i_cond = self.emit_bin_w(k_done, IrOp.CmpUlt, i_nxt, i_pair_lim)
+        var br_i = IrInst.new(0, IrOp.Branch, IrTy.Void)
+        br_i.a0 = i_cond; br_i.a1 = i_loop; br_i.aux = i_done
+        br_i.args = [i_nxt, c0_nxt, a0_nxt]
+        br_i.sw_vals = [i_nxt]
+        discard self.emit_in(k_done, br_i)
+
+        // `i_done(i_final)`: store `i_final` to `i_slot` and jump to `i_hdr` (handles odd tail row or immediate exit!)
+        let p_ifin = self.add_blk_param(i_done, IrTy.I64)
+        var st_if = IrInst.new(0, IrOp.Store, IrTy.Void)
+        st_if.a0 = gm.i_slot; st_if.a1 = p_ifin; st_if.aux = gm.i_slot_w
+        discard self.emit_in(i_done, st_if)
+        var jmp_ih = IrInst.new(0, IrOp.Jump, IrTy.Void)
+        jmp_ih.a0 = gm.i_hdr
+        discard self.emit_in(i_done, jmp_ih)
+    }
+
+    pure fn emit_2row_i64_fast_path(
+        inout self,
+        gm GemmMatch,
+        fast_setup Int,
+        a_base Int,
+        a_stride Int,
+        b_base Int,
+        b_stride Int,
+        c_base Int,
+        c_stride Int,
+        i_start Int,
+        i_lim Int,
+        k_start Int,
+        k_lim Int,
+        j0 Int
+    ) {
+        // 2-row x strip widths `<= 6` (`[6, 6, 4]` for `B=16`, `[4, 4]` for `B=8`, `[4]` for `B=4`):
+        // at most 12 GPR accumulators + paired `ldp` loads -> ZERO stack spills on ARM64!
+        let strip_widths List[Int] = if gm.tile_b == 16 {
+            [6, 6, 4]
+        } else if gm.tile_b == 8 {
+            [4, 4]
+        } else {
+            [4]
+        }
+        let n_strips = strip_widths.len()
+        let (ok_as, as_c) = self.is_const_int(gm.a_stride)
+        let (ok_bs, bs_c) = self.is_const_int(gm.b_stride)
+        let (ok_cs, cs_c) = self.is_const_int(gm.c_stride)
+        let a_cb = if ok_as && as_c > 0 && as_c <= 65536 { as_c * 8 } else { 0 }
+        let b_cb = if ok_bs && bs_c > 0 && bs_c <= 65536 { bs_c * 8 } else { 0 }
+        let c_cb = if ok_cs && cs_c > 0 && cs_c <= 65536 { cs_c * 8 } else { 0 }
+
+        let c8 = self.emit_c_const(fast_setup, 8)
+        let c2 = self.emit_c_const(fast_setup, 2)
+        let c1 = self.emit_c_const(fast_setup, 1)
+        let a_str_b = self.emit_bin_w(fast_setup, IrOp.Mul, a_stride, c8)
+        let b_str_b = self.emit_bin_w(fast_setup, IrOp.Mul, b_stride, c8)
+        let c_str_b = self.emit_bin_w(fast_setup, IrOp.Mul, c_stride, c8)
+        let a_str_2b = self.emit_bin_w(fast_setup, IrOp.Mul, a_str_b, c2)
+        let c_str_2b = self.emit_bin_w(fast_setup, IrOp.Mul, c_str_b, c2)
+
+        let j0_b = self.emit_bin_w(fast_setup, IrOp.Mul, j0, c8)
+        let k0_b = self.emit_bin_w(fast_setup, IrOp.Mul, k_start, c8)
+        let k_len = self.emit_bin_w(fast_setup, IrOp.Sub, k_lim, k_start)
+        let k_len_b = self.emit_bin_w(fast_setup, IrOp.Mul, k_len, c8)
+        let ks_b = self.emit_bin_w(fast_setup, IrOp.Mul, k_start, b_str_b)
+        let b_off0 = self.emit_bin_w(fast_setup, IrOp.Add, ks_b, j0_b)
+        let b_tile_start = self.emit_bin_w(fast_setup, IrOp.PtrAdd, b_base, b_off0)
+
+        let is_c = self.emit_bin_w(fast_setup, IrOp.Mul, i_start, c_str_b)
+        let c_off0 = self.emit_bin_w(fast_setup, IrOp.Add, is_c, j0_b)
+        let c0_init = self.emit_bin_w(fast_setup, IrOp.PtrAdd, c_base, c_off0)
+
+        let is_a = self.emit_bin_w(fast_setup, IrOp.Mul, i_start, a_str_b)
+        let a_off0 = self.emit_bin_w(fast_setup, IrOp.Add, is_a, k0_b)
+        let a0_init = self.emit_bin_w(fast_setup, IrOp.PtrAdd, a_base, a_off0)
+
+        let i_pair_lim = self.emit_bin_w(fast_setup, IrOp.Sub, i_lim, c1)
+
+        let i_loop = self.add_block()
+        let i_done = self.add_block()
+        var jmp_il = IrInst.new(0, IrOp.Jump, IrTy.Void)
+        jmp_il.a0 = i_loop
+        jmp_il.args = [i_start, c0_init, a0_init]
+        discard self.emit_in(fast_setup, jmp_il)
+
+        let p_i = self.add_blk_param(i_loop, IrTy.I64)
+        let p_c0 = self.add_blk_param(i_loop, IrTy.I64)
+        let p_a0 = self.add_blk_param(i_loop, IrTy.I64)
+        let c1_ptr = self.emit_step_ptr(i_loop, p_c0, c_str_b, c_cb)
+        let a1_ptr = self.emit_step_ptr(i_loop, p_a0, a_str_b, a_cb)
+        let a0_end = self.emit_bin_w(i_loop, IrOp.PtrAdd, p_a0, k_len_b)
+
+        var cur_entry = i_loop
+        var col_off = 0
+        var s = 0
+        while s < n_strips {
+            let strip_w = strip_widths[s]
+            let byte_off = col_off * 8
+            col_off += strip_w
+            let k_loop = self.add_block()
+            let k_done = self.add_block()
+
+            var c0_ptrs List[Int] = []
+            var c1_ptrs List[Int] = []
+            let bs_ptr = if byte_off == 0 {
+                b_tile_start
+            } else {
+                var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                pa.a0 = b_tile_start; pa.int_val = byte_off
+                self.emit_in(cur_entry, pa)
+            }
+            var k_enter_args List[Int] = [p_a0, a1_ptr, bs_ptr]
+            var c = 0
+            while c < strip_w {
+                let off = byte_off + c * 8
+                let cp0 = if off == 0 {
+                    p_c0
+                } else {
+                    var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                    pa.a0 = p_c0; pa.int_val = off
+                    self.emit_in(cur_entry, pa)
+                }
+                c0_ptrs.push(cp0)
+                var ld0 = IrInst.new(0, IrOp.Load, IrTy.I64)
+                ld0.a0 = cp0; ld0.aux = 8; ld0.int_val = 0
+                k_enter_args.push(self.emit_in(cur_entry, ld0))
+                c += 1
+            }
+            c = 0
+            while c < strip_w {
+                let off = byte_off + c * 8
+                let cp1 = if off == 0 {
+                    c1_ptr
+                } else {
+                    var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                    pa.a0 = c1_ptr; pa.int_val = off
+                    self.emit_in(cur_entry, pa)
+                }
+                c1_ptrs.push(cp1)
+                var ld1 = IrInst.new(0, IrOp.Load, IrTy.I64)
+                ld1.a0 = cp1; ld1.aux = 8; ld1.int_val = 0
+                k_enter_args.push(self.emit_in(cur_entry, ld1))
+                c += 1
+            }
+            var jmp_kl = IrInst.new(0, IrOp.Jump, IrTy.Void)
+            jmp_kl.a0 = k_loop
+            jmp_kl.args = k_enter_args
+            discard self.emit_in(cur_entry, jmp_kl)
+
+            // `k_loop(a0p, a1p, bp, r0[0..S-1], r1[0..S-1])`
+            let pa0 = self.add_blk_param(k_loop, IrTy.I64)
+            let pa1 = self.add_blk_param(k_loop, IrTy.I64)
+            let pbp = self.add_blk_param(k_loop, IrTy.I64)
+            var r0_cur List[Int] = []
+            var r1_cur List[Int] = []
+            c = 0
+            while c < strip_w {
+                r0_cur.push(self.add_blk_param(k_loop, IrTy.I64))
+                c += 1
+            }
+            c = 0
+            while c < strip_w {
+                r1_cur.push(self.add_blk_param(k_loop, IrTy.I64))
+                c += 1
+            }
+
+            var lds0 = IrInst.new(0, IrOp.Load, IrTy.I64)
+            lds0.a0 = pa0; lds0.aux = 8; lds0.int_val = 0
+            let s0_id = self.emit_in(k_loop, lds0)
+            var lds1 = IrInst.new(0, IrOp.Load, IrTy.I64)
+            lds1.a0 = pa1; lds1.aux = 8; lds1.int_val = 0
+            let s1_id = self.emit_in(k_loop, lds1)
+
+            // Pair adjacent `B` loads `(c, c+1)` so ARM64 emits `ldp x, x`!
+            var r0_nxt List[Int] = []
+            var r1_nxt List[Int] = []
+            c = 0
+            while c + 1 < strip_w {
+                let bp0 = if c == 0 {
+                    pbp
+                } else {
+                    var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                    pa.a0 = pbp; pa.int_val = c * 8
+                    self.emit_in(k_loop, pa)
+                }
+                var pa1_b = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                pa1_b.a0 = pbp; pa1_b.int_val = (c + 1) * 8
+                let bp1 = self.emit_in(k_loop, pa1_b)
+                var bld0 = IrInst.new(0, IrOp.Load, IrTy.I64)
+                bld0.a0 = bp0; bld0.aux = 8; bld0.int_val = 0
+                let bv0 = self.emit_in(k_loop, bld0)
+                var bld1 = IrInst.new(0, IrOp.Load, IrTy.I64)
+                bld1.a0 = bp1; bld1.aux = 8; bld1.int_val = 0
+                let bv1 = self.emit_in(k_loop, bld1)
+
+                let p00 = self.emit_bin_w(k_loop, IrOp.Mul, s0_id, bv0)
+                r0_nxt.push(self.emit_bin_w(k_loop, IrOp.Add, r0_cur[c], p00))
+                let p10 = self.emit_bin_w(k_loop, IrOp.Mul, s1_id, bv0)
+                r1_nxt.push(self.emit_bin_w(k_loop, IrOp.Add, r1_cur[c], p10))
+                let p01 = self.emit_bin_w(k_loop, IrOp.Mul, s0_id, bv1)
+                r0_nxt.push(self.emit_bin_w(k_loop, IrOp.Add, r0_cur[c + 1], p01))
+                let p11 = self.emit_bin_w(k_loop, IrOp.Mul, s1_id, bv1)
+                r1_nxt.push(self.emit_bin_w(k_loop, IrOp.Add, r1_cur[c + 1], p11))
+                c += 2
+            }
+
+            var pa0_n = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+            pa0_n.a0 = pa0; pa0_n.int_val = 8
+            let a0p_nxt = self.emit_in(k_loop, pa0_n)
+            var pa1_n = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+            pa1_n.a0 = pa1; pa1_n.int_val = 8
+            let a1p_nxt = self.emit_in(k_loop, pa1_n)
+            let bp_nxt = self.emit_step_ptr(k_loop, pbp, b_str_b, b_cb)
+            let k_cond = self.emit_bin_w(k_loop, IrOp.CmpUlt, a0p_nxt, a0_end)
+
+            var k_back_args List[Int] = [a0p_nxt, a1p_nxt, bp_nxt]
+            var k_out_args List[Int] = []
+            for _, x in r0_nxt {
+                k_back_args.push(x)
+                k_out_args.push(x)
+            }
+            for _, x in r1_nxt {
+                k_back_args.push(x)
+                k_out_args.push(x)
+            }
+            var br_k = IrInst.new(0, IrOp.Branch, IrTy.Void)
+            br_k.a0 = k_cond; br_k.a1 = k_loop; br_k.aux = k_done
+            br_k.args = k_back_args; br_k.sw_vals = k_out_args
+            discard self.emit_in(k_loop, br_k)
+
+            c = 0
+            while c < strip_w {
+                let ov = self.add_blk_param(k_done, IrTy.I64)
+                var st0 = IrInst.new(0, IrOp.Store, IrTy.Void)
+                st0.a0 = c0_ptrs[c]; st0.a1 = ov; st0.aux = 8
+                discard self.emit_in(k_done, st0)
+                c += 1
+            }
+            c = 0
+            while c < strip_w {
+                let ov = self.add_blk_param(k_done, IrTy.I64)
+                var st1 = IrInst.new(0, IrOp.Store, IrTy.Void)
+                st1.a0 = c1_ptrs[c]; st1.a1 = ov; st1.aux = 8
+                discard self.emit_in(k_done, st1)
+                c += 1
+            }
+            cur_entry = k_done
+            s += 1
+        }
+
+        let ci2 = self.emit_c_const(cur_entry, 2)
+        let i_nxt = self.emit_bin_w(cur_entry, IrOp.Add, p_i, ci2)
+        let c0_nxt = self.emit_step_ptr(cur_entry, p_c0, c_str_2b, c_cb * 2)
+        let a0_nxt = self.emit_step_ptr(cur_entry, p_a0, a_str_2b, a_cb * 2)
+        let i_cond = self.emit_bin_w(cur_entry, IrOp.CmpUlt, i_nxt, i_pair_lim)
+        var br_i = IrInst.new(0, IrOp.Branch, IrTy.Void)
+        br_i.a0 = i_cond; br_i.a1 = i_loop; br_i.aux = i_done
+        br_i.args = [i_nxt, c0_nxt, a0_nxt]
+        br_i.sw_vals = [i_nxt]
+        discard self.emit_in(cur_entry, br_i)
+
+        let p_ifin = self.add_blk_param(i_done, IrTy.I64)
+        var st_if = IrInst.new(0, IrOp.Store, IrTy.Void)
+        st_if.a0 = gm.i_slot; st_if.a1 = p_ifin; st_if.aux = gm.i_slot_w
+        discard self.emit_in(i_done, st_if)
+        var jmp_ih = IrInst.new(0, IrOp.Jump, IrTy.Void)
+        jmp_ih.a0 = gm.i_hdr
+        discard self.emit_in(i_done, jmp_ih)
+    }
+
+    pure fn add_blk_param(inout self, bb Int, ty IrTy) Int {
+        var bp = IrInst.new(self.insts.len(), IrOp.BlockParam, ty)
+        let pid = bp.id
+        self.insts.push(bp)
+        var blk = self.blocks[bb]
+        blk.param_ids.push(pid)
+        self.blocks[bb] = blk
+        pid
+    }
+
+    /// Runs general-purpose 2-row outer-product register blocking (`f64` `V128` SIMD and `i64` scalar GPR)
+    /// with static disjoint-global proof OR O(1) runtime bounding-box disjointness & no-wrap guard.
+    pub pure fn block_outer_2row_gemm_loops(inout self, is_arm64 Bool, has_v128 Bool, allow_fma Bool) {
+        let gm = match self.find_2row_gemm_candidate(is_arm64, has_v128) {
+            Some(m) => m
+            None => { return }
+        }
+
+        let nb = self.blocks.len()
+        var preds List[List[Int]] = []
+        var bi = 0
+        while bi < nb {
+            preds.push([])
+            bi += 1
+        }
+        bi = 0
+        while bi < nb {
+            for _, s in block_succs_of(self, bi) {
+                var ps = preds[s]
+                ps.push(bi)
+                preds[s] = ps
+            }
+            bi += 1
+        }
+        let dom = compute_dominators(nb, preds)
+        let def_bb = build_def_bb_table(self)
+
+        // Create `fast_guard` and redirect non-loop entries `i_pre_bbs -> i_hdr` to `fast_guard`
+        let fast_guard = self.add_block()
+        let fast_setup = self.add_block()
+        for _, p in gm.i_pre_bbs {
+            let ptid = block_term_inst(self, p)
+            if ptid >= 0 {
+                var tins = self.insts[ptid]
+                if tins.op == IrOp.Jump && tins.a0 == gm.i_hdr {
+                    tins.a0 = fast_guard
+                } else if tins.op == IrOp.Branch {
+                    if tins.a1 == gm.i_hdr { tins.a1 = fast_guard }
+                    if tins.aux == gm.i_hdr { tins.aux = fast_guard }
+                } else if tins.op == IrOp.Switch {
+                    if tins.a1 == gm.i_hdr { tins.a1 = fast_guard }
+                    var si = 0
+                    while si < tins.sw_bbs.len() {
+                        if tins.sw_bbs[si] == gm.i_hdr { tins.sw_bbs[si] = fast_guard }
+                        si += 1
+                    }
+                }
+                self.insts[ptid] = tins
+            }
+        }
+
+        // Materialize all invariant bases/strides/bounds in `fast_guard`
+        var ld_i0 = IrInst.new(0, IrOp.Load, IrTy.I64)
+        ld_i0.a0 = gm.i_slot; ld_i0.aux = gm.i_slot_w; ld_i0.int_val = gm.i_slot_sgn
+        let i_start = self.emit_in(fast_guard, ld_i0)
+        let i_lim = self.emit_guard_val(fast_guard, gm.i_lim, def_bb, gm.loop_bbs, gm.i_hdr, dom)
+        let k_start = self.emit_guard_val(fast_guard, gm.k_init_val, def_bb, gm.loop_bbs, gm.i_hdr, dom)
+        let k_lim = self.emit_guard_val(fast_guard, gm.k_lim, def_bb, gm.loop_bbs, gm.i_hdr, dom)
+        let j0 = self.emit_guard_val(fast_guard, gm.j0_val, def_bb, gm.loop_bbs, gm.i_hdr, dom)
+        let a_base = self.emit_guard_val(fast_guard, gm.a_base, def_bb, gm.loop_bbs, gm.i_hdr, dom)
+        let a_stride = self.emit_guard_val(fast_guard, gm.a_stride, def_bb, gm.loop_bbs, gm.i_hdr, dom)
+        let b_base = self.emit_guard_val(fast_guard, gm.b_base, def_bb, gm.loop_bbs, gm.i_hdr, dom)
+        let b_stride = self.emit_guard_val(fast_guard, gm.b_stride, def_bb, gm.loop_bbs, gm.i_hdr, dom)
+        let c_base = self.emit_guard_val(fast_guard, gm.c_base, def_bb, gm.loop_bbs, gm.i_hdr, dom)
+        let c_stride = self.emit_guard_val(fast_guard, gm.c_stride, def_bb, gm.loop_bbs, gm.i_hdr, dom)
+
+        // Check static disjoint global provenance (`C != A && C != B && const c_stride >= tile_b`)
+        let c_sym = root_sym_of(self, gm.c_base, 0)
+        let a_sym = root_sym_of(self, gm.a_base, 0)
+        let b_sym = root_sym_of(self, gm.b_base, 0)
+        let (cs_ok, cs_val) = self.is_const_int(gm.c_stride)
+        let (as_ok, as_val) = self.is_const_int(gm.a_stride)
+        let (bs_ok, bs_val) = self.is_const_int(gm.b_stride)
+        let is_static_safe = !c_sym.is_empty() && !a_sym.is_empty() && !b_sym.is_empty()
+            && c_sym != a_sym && c_sym != b_sym
+            && cs_ok && cs_val >= gm.tile_b && cs_val <= 268435455
+            && as_ok && as_val >= 0 && as_val <= 268435455
+            && bs_ok && bs_val >= 0 && bs_val <= 268435455
+
+        // Always verify bounds `[0, 2^28 - 1]`, `i_start + 1 < i_lim`, and `k_start < k_lim`
+        let c_max = self.emit_c_const(fast_guard, 268435455)
+        let c_one = self.emit_c_const(fast_guard, 1)
+        let o1 = self.emit_bin_w(fast_guard, IrOp.BitOr, i_start, i_lim)
+        let o2 = self.emit_bin_w(fast_guard, IrOp.BitOr, k_start, k_lim)
+        let o3 = self.emit_bin_w(fast_guard, IrOp.BitOr, o1, o2)
+        var all_or = self.emit_bin_w(fast_guard, IrOp.BitOr, o3, j0)
+        if !is_static_safe {
+            let os1 = self.emit_bin_w(fast_guard, IrOp.BitOr, a_stride, b_stride)
+            let os2 = self.emit_bin_w(fast_guard, IrOp.BitOr, os1, c_stride)
+            all_or = self.emit_bin_w(fast_guard, IrOp.BitOr, all_or, os2)
+        }
+        let rng_ok = self.emit_bin_w(fast_guard, IrOp.CmpUle, all_or, c_max)
+        let i_p1 = self.emit_bin_w(fast_guard, IrOp.Add, i_start, c_one)
+        let i_ok = self.emit_bin_w(fast_guard, IrOp.CmpUlt, i_p1, i_lim)
+        let k_ok = self.emit_bin_w(fast_guard, IrOp.CmpUlt, k_start, k_lim)
+        var guard_ok = self.emit_bin_w(fast_guard, IrOp.BitAnd, rng_ok, i_ok)
+        guard_ok = self.emit_bin_w(fast_guard, IrOp.BitAnd, guard_ok, k_ok)
+
+        if !is_static_safe {
+            // O(1) runtime row-disjointness (`c_stride >= tile_b`) + exact non-wrap bounding-box disjointness!
+            let c_b = self.emit_c_const(fast_guard, gm.tile_b)
+            let c_8 = self.emit_c_const(fast_guard, 8)
+            let cs_ok_rt = self.emit_bin_w(fast_guard, IrOp.CmpUge, c_stride, c_b)
+            guard_ok = self.emit_bin_w(fast_guard, IrOp.BitAnd, guard_ok, cs_ok_rt)
+
+            let i_last = self.emit_bin_w(fast_guard, IrOp.Sub, i_lim, c_one)
+            let k_last = self.emit_bin_w(fast_guard, IrOp.Sub, k_lim, c_one)
+            let j_hi = self.emit_bin_w(fast_guard, IrOp.Add, j0, c_b)
+
+            // C byte range `[c_lo, c_hi)`
+            let clo_m = self.emit_bin_w(fast_guard, IrOp.Mul, i_start, c_stride)
+            let clo_e = self.emit_bin_w(fast_guard, IrOp.Add, clo_m, j0)
+            let chi_m = self.emit_bin_w(fast_guard, IrOp.Mul, i_last, c_stride)
+            let chi_e = self.emit_bin_w(fast_guard, IrOp.Add, chi_m, j_hi)
+            let clo_b = self.emit_bin_w(fast_guard, IrOp.Mul, clo_e, c_8)
+            let chi_b = self.emit_bin_w(fast_guard, IrOp.Mul, chi_e, c_8)
+            let c_lo = self.emit_bin_w(fast_guard, IrOp.PtrAdd, c_base, clo_b)
+            let c_hi = self.emit_bin_w(fast_guard, IrOp.PtrAdd, c_base, chi_b)
+
+            // A byte range `[a_lo, a_hi)`
+            let alo_m = self.emit_bin_w(fast_guard, IrOp.Mul, i_start, a_stride)
+            let alo_e = self.emit_bin_w(fast_guard, IrOp.Add, alo_m, k_start)
+            let ahi_m = self.emit_bin_w(fast_guard, IrOp.Mul, i_last, a_stride)
+            let ahi_e = self.emit_bin_w(fast_guard, IrOp.Add, ahi_m, k_lim)
+            let alo_b = self.emit_bin_w(fast_guard, IrOp.Mul, alo_e, c_8)
+            let ahi_b = self.emit_bin_w(fast_guard, IrOp.Mul, ahi_e, c_8)
+            let a_lo = self.emit_bin_w(fast_guard, IrOp.PtrAdd, a_base, alo_b)
+            let a_hi = self.emit_bin_w(fast_guard, IrOp.PtrAdd, a_base, ahi_b)
+
+            // B byte range `[b_lo, b_hi)`
+            let blo_m = self.emit_bin_w(fast_guard, IrOp.Mul, k_start, b_stride)
+            let blo_e = self.emit_bin_w(fast_guard, IrOp.Add, blo_m, j0)
+            let bhi_m = self.emit_bin_w(fast_guard, IrOp.Mul, k_last, b_stride)
+            let bhi_e = self.emit_bin_w(fast_guard, IrOp.Add, bhi_m, j_hi)
+            let blo_b = self.emit_bin_w(fast_guard, IrOp.Mul, blo_e, c_8)
+            let bhi_b = self.emit_bin_w(fast_guard, IrOp.Mul, bhi_e, c_8)
+            let b_lo = self.emit_bin_w(fast_guard, IrOp.PtrAdd, b_base, blo_b)
+            let b_hi = self.emit_bin_w(fast_guard, IrOp.PtrAdd, b_base, bhi_b)
+
+            let nw_c = self.emit_bin_w(fast_guard, IrOp.CmpUle, c_lo, c_hi)
+            let nw_a = self.emit_bin_w(fast_guard, IrOp.CmpUle, a_lo, a_hi)
+            let nw_b = self.emit_bin_w(fast_guard, IrOp.CmpUle, b_lo, b_hi)
+            let ca1 = self.emit_bin_w(fast_guard, IrOp.CmpUle, c_hi, a_lo)
+            let ca2 = self.emit_bin_w(fast_guard, IrOp.CmpUle, a_hi, c_lo)
+            let disj_ca = self.emit_bin_w(fast_guard, IrOp.BitOr, ca1, ca2)
+            let cb1 = self.emit_bin_w(fast_guard, IrOp.CmpUle, c_hi, b_lo)
+            let cb2 = self.emit_bin_w(fast_guard, IrOp.CmpUle, b_hi, c_lo)
+            let disj_cb = self.emit_bin_w(fast_guard, IrOp.BitOr, cb1, cb2)
+            let g1 = self.emit_bin_w(fast_guard, IrOp.BitAnd, nw_c, nw_a)
+            let g2 = self.emit_bin_w(fast_guard, IrOp.BitAnd, nw_b, disj_ca)
+            let g3 = self.emit_bin_w(fast_guard, IrOp.BitAnd, g1, g2)
+            let g4 = self.emit_bin_w(fast_guard, IrOp.BitAnd, g3, disj_cb)
+            guard_ok = self.emit_bin_w(fast_guard, IrOp.BitAnd, guard_ok, g4)
+        }
+
+        var br_g = IrInst.new(0, IrOp.Branch, IrTy.Void)
+        br_g.a0 = guard_ok; br_g.a1 = fast_setup; br_g.aux = gm.i_hdr
+        discard self.emit_in(fast_guard, br_g)
+
+        if gm.is_f64 {
+            self.emit_2row_f64_fast_path(
+                gm, allow_fma, fast_setup, a_base, a_stride, b_base, b_stride, c_base, c_stride,
+                i_start, i_lim, k_start, k_lim, j0
+            )
+        } else {
+            self.emit_2row_i64_fast_path(
+                gm, fast_setup, a_base, a_stride, b_base, b_stride, c_base, c_stride,
+                i_start, i_lim, k_start, k_lim, j0
+            )
+        }
+    }
+}

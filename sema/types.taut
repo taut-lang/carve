@@ -8,7 +8,6 @@ import std.collections
 import std.ffi
 import spec
 import layout
-import options
 import abi
 import front
 
@@ -253,6 +252,7 @@ pub record SemaFunc {
     pub member_inits    List[front.MemberInit]
     pub body_stmt       Int
     pub is_synthesized  Bool
+    pub constraint_spec Int
     pub thunk_target_id   Int   // >= 0 for `this`-adjusting / covariant-return thunk functions
     pub thunk_this_adj    abi.ThisAdjBytes
     pub thunk_ret_adj     Int   // non-zero byte offset added to covariant return pointer/reference
@@ -312,7 +312,7 @@ pub record SemaGlobal {
     pub is_tentative    Bool
     pub section_name    Text
     pub is_const        Bool
-    is_constexpr   Bool
+    pub is_constexpr    Bool
     pub init_expr      Int
     pub has_const_val  Bool
     pub const_val      Int
@@ -346,19 +346,147 @@ impl SemaType {
 }
 
 impl CheckedUnit {
+    /// Appends a resolved `SemaFunc` to `self.syms.funcs` and updates O(1) mangled-name & per-record indices.
+    pub pure fn push_sema_func(inout self, sf SemaFunc) Int {
+        let fid = self.syms.funcs.len()
+        let mangled = sf.mangled_name
+        let orid = sf.owner_rec_id
+        self.syms.funcs.push(sf)
+        if !mangled.is_empty() && !self.syms.fn_by_mangled.contains_key(mangled) {
+            self.syms.fn_by_mangled.set(mangled, fid)
+        }
+        if orid >= 0 {
+            while self.syms.rec_method_ids.len() <= orid {
+                self.syms.rec_method_ids.push([])
+            }
+            var ml = self.syms.rec_method_ids[orid]
+            ml.push(fid)
+            self.syms.rec_method_ids[orid] = ml
+        }
+        fid
+    }
+
+    /// Returns `true` iff `ast_tid` may contain an expression referencing function parameter names
+    /// (e.g. trailing `-> decltype(param)` or dependent `TemplateSpec` / `Array` size expressions).
+    pub pure fn ast_type_may_ref_params(self, ast_tid Int, depth Int) Bool {
+        if depth > 8 || ast_tid < 0 || ast_tid >= self.unit.types.len() { return false }
+        let at = self.unit.types[ast_tid]
+        match at.kind {
+            front.AstTypeKind.DecltypeExpr | front.AstTypeKind.TypeofExpr
+                | front.AstTypeKind.TemplateSpec | front.AstTypeKind.DependentMemberType
+                | front.AstTypeKind.Array | front.AstTypeKind.BitInt
+                | front.AstTypeKind.SpliceType | front.AstTypeKind.TypeTransform
+                | front.AstTypeKind.PackExpansion | front.AstTypeKind.PackIndex => true
+            front.AstTypeKind.Ptr | front.AstTypeKind.Ref | front.AstTypeKind.RValueRef
+                | front.AstTypeKind.TypeofType | front.AstTypeKind.Func
+                | front.AstTypeKind.MemberPtr => self.ast_type_may_ref_params(at.inner, depth + 1)
+            front.AstTypeKind.Void | front.AstTypeKind.Bool | front.AstTypeKind.Char
+                | front.AstTypeKind.SChar | front.AstTypeKind.UChar | front.AstTypeKind.Short
+                | front.AstTypeKind.UShort | front.AstTypeKind.Int | front.AstTypeKind.UInt
+                | front.AstTypeKind.Long | front.AstTypeKind.ULong | front.AstTypeKind.LLong
+                | front.AstTypeKind.ULLong | front.AstTypeKind.Float | front.AstTypeKind.Double
+                | front.AstTypeKind.LDouble | front.AstTypeKind.StructRef | front.AstTypeKind.UnionRef
+                | front.AstTypeKind.EnumRef | front.AstTypeKind.TypedefRef | front.AstTypeKind.Auto
+                | front.AstTypeKind.NullPtrType | front.AstTypeKind.TemplateParamRef
+                | front.AstTypeKind.Char8 | front.AstTypeKind.MetaInfo
+                | front.AstTypeKind.ComplexFloat | front.AstTypeKind.ComplexDouble => false
+        }
+    }
+
     pub pure fn mark_func_odr_used(inout self, fid Int) {
-        if fid < 0 || fid >= len(self.syms.funcs) { return }
+        if fid < 0 || fid >= self.syms.funcs.len() { return }
         let newly_used = self.tpl.lazy_class_tpl_methods.contains(fid) && !self.tpl.odr_used_tpl_methods.contains(fid)
         if newly_used {
             self.tpl.odr_used_tpl_methods.insert(fid)
         }
-        // ISO C++ [basic.def.odr]/8: ODR-using a constructor of a polymorphic class ODR-uses its vtable slots.
+        // ISO C++ [basic.def.odr]/8: ODR-using a constructor ODR-uses its vtable slots, class dtor,
+        // and (for copy/move ctors) base/member copy/move constructors.
         let sf = self.syms.funcs[fid]
-        if sf.is_ctor && sf.owner_rec_id >= 0 && sf.owner_rec_id < len(self.syms.records) {
+        if sf.is_ctor && sf.owner_rec_id >= 0 && sf.owner_rec_id < self.syms.records.len() {
             let r = self.syms.records[sf.owner_rec_id]
+            let is_copy = fid == r.copy_ctor_id
+            let is_move = fid == r.move_ctor_id
+            if r.dtor_fn_id >= 0 && self.tpl.lazy_class_tpl_methods.contains(r.dtor_fn_id)
+                && !self.tpl.odr_used_tpl_methods.contains(r.dtor_fn_id)
+            {
+                self.mark_func_odr_used(r.dtor_fn_id)
+            }
+            if is_copy || is_move {
+                var bi = 0
+                while bi < r.bases.len() {
+                    let brid = r.bases[bi].base_rec_id
+                    if brid >= 0 && brid < self.syms.records.len() && brid != sf.owner_rec_id {
+                        let brec = self.syms.records[brid]
+                        let bcid = if is_move && brec.move_ctor_id >= 0 { brec.move_ctor_id } else { brec.copy_ctor_id }
+                        if bcid >= 0 && self.tpl.lazy_class_tpl_methods.contains(bcid)
+                            && !self.tpl.odr_used_tpl_methods.contains(bcid)
+                        {
+                            self.mark_func_odr_used(bcid)
+                        }
+                    }
+                    bi += 1
+                }
+                var vbi = 0
+                while vbi < r.vbases.len() {
+                    let vrid = r.vbases[vbi].base_rec_id
+                    if vrid >= 0 && vrid < self.syms.records.len() && vrid != sf.owner_rec_id {
+                        let vrec = self.syms.records[vrid]
+                        let vcid = if is_move && vrec.move_ctor_id >= 0 { vrec.move_ctor_id } else { vrec.copy_ctor_id }
+                        if vcid >= 0 && self.tpl.lazy_class_tpl_methods.contains(vcid)
+                            && !self.tpl.odr_used_tpl_methods.contains(vcid)
+                        {
+                            self.mark_func_odr_used(vcid)
+                        }
+                    }
+                    vbi += 1
+                }
+            }
+            var fli = 0
+            while fli < r.fields.len() {
+                let fld = r.fields[fli]
+                var ft = self.type_of(fld.type_id)
+                var is_arr = false
+                var ad = 0
+                while ft.kind == SemaTypeKind.Array && ft.inner >= 0 && ad < 8 {
+                    is_arr = true
+                    ft = self.type_of(ft.inner)
+                    ad += 1
+                }
+                if (is_copy || is_move) && fld.owner_rec_id == sf.owner_rec_id
+                    && ft.rec_id >= 0 && ft.rec_id < self.syms.records.len() && ft.rec_id != sf.owner_rec_id
+                {
+                    let frec = self.syms.records[ft.rec_id]
+                    let fcm = if is_move && frec.move_ctor_id >= 0 { frec.move_ctor_id } else { frec.copy_ctor_id }
+                    if fcm >= 0 && self.tpl.lazy_class_tpl_methods.contains(fcm)
+                        && !self.tpl.odr_used_tpl_methods.contains(fcm)
+                    {
+                        self.mark_func_odr_used(fcm)
+                    }
+                }
+                if is_arr && ft.rec_id >= 0 && ft.rec_id < self.syms.records.len() && ft.rec_id != sf.owner_rec_id {
+                    var inited = false
+                    var mii = 0
+                    while mii < sf.member_inits.len() {
+                        if sf.member_inits[mii].name == fld.name {
+                            inited = true
+                            break
+                        }
+                        mii += 1
+                    }
+                    let fcfid = self.syms.records[ft.rec_id].ctor_fn_id
+                    if !inited && fcfid >= 0 && fcfid < self.syms.funcs.len()
+                        && self.syms.funcs[fcfid].param_types.len() <= 1
+                        && self.tpl.lazy_class_tpl_methods.contains(fcfid)
+                        && !self.tpl.odr_used_tpl_methods.contains(fcfid)
+                    {
+                        self.mark_func_odr_used(fcfid)
+                    }
+                }
+                fli += 1
+            }
             if r.is_polymorphic {
                 var si = 0
-                while si < len(r.vtable_plan.primary_slots) {
+                while si < r.vtable_plan.primary_slots.len() {
                     let vfid = r.vtable_plan.primary_slots[si].fn_id
                     if vfid >= 0 && self.tpl.lazy_class_tpl_methods.contains(vfid)
                         && !self.tpl.odr_used_tpl_methods.contains(vfid)
@@ -371,6 +499,30 @@ impl CheckedUnit {
         }
     }
 
+    /// Marks already-verified PCH non-virtual inline/static/method functions (`decl_id < pch_decl_count`)
+    /// as lazy-on-ODR-use via `spec.pch_decl_body_skippable` so Pass 3 checks only TU code + ODR-used PCH fns.
+    pub pure fn mark_pch_lazy_funcs(inout self, pch_decl_count Int) {
+        if pch_decl_count <= 0 || pch_decl_count > 1048576 { return }
+        var fi = 0
+        while fi < self.syms.funcs.len() {
+            let f = self.syms.funcs[fi]
+            let is_im = if (f.is_inline || f.is_static || f.is_method || (self.opts.is_cxx && f.is_constexpr))
+                && !f.is_virtual && !f.is_synthesized && !f.is_defaulted
+                && !f.name.starts_with("operator ") && f.name != "operator==" && f.name != "operator<=>"
+                && f.has_body && !f.is_deleted && !f.is_pure_virtual && f.name != "main"
+            {
+                1
+            } else {
+                0
+            }
+            let did = if f.decl_id >= -1 && f.decl_id <= 1048576 { f.decl_id } else { -1 }
+            if spec.pch_decl_body_skippable(did, pch_decl_count, is_im, 0) == 1 {
+                self.tpl.lazy_class_tpl_methods.insert(fi)
+            }
+            fi += 1
+        }
+    }
+
     pub pure fn set_call_target(inout self, expr_id Int, fid Int) {
         self.cxx.call_target_fn.set(expr_id, fid)
         self.mark_func_odr_used(fid)
@@ -378,10 +530,10 @@ impl CheckedUnit {
     }
 
     pub pure fn add_type(inout self, ty SemaType) Int {
-        let id = len(self.tys.types)
+        let id = self.tys.types.len()
         self.tys.types.push(ty)
         if (ty.kind == SemaTypeKind.Struct || ty.kind == SemaTypeKind.Union) && ty.rec_id >= 0 {
-            var lst = self.tys.rec_type_ids.get(ty.rec_id).unwrap_or([])
+            var lst = self.tys.rec_type_ids.get(ty.rec_id) ?? []
             lst.push(id)
             self.tys.rec_type_ids.set(ty.rec_id, lst)
         } else if ty.kind == SemaTypeKind.Array {
@@ -391,7 +543,7 @@ impl CheckedUnit {
     }
 
     pub pure fn sync_expr_arrays(inout self) {
-        while len(self.cxx.expr_types) < len(self.unit.exprs) {
+        while self.cxx.expr_types.len() < self.unit.exprs.len() {
             self.cxx.expr_types.push(-1)
         }
     }
@@ -424,17 +576,34 @@ impl CheckedUnit {
         let res_k = spec.cxx_ref_collapse_kind(outer_k, inner_k)
         let base_ref = if inner_k > 0 && inner_t.inner >= 0 { inner_t.inner } else { safe_ref }
         if inner_k == res_k {
-            return safe_ref
+            safe_ref
+        } else {
+            let cached_opt = if res_k == 2 {
+                self.tys.rref_cache.get(base_ref)
+            } else {
+                self.tys.lref_cache.get(base_ref)
+            }
+            match cached_opt {
+                Some(cached) => cached
+                None => {
+                    let psz = self.opts.target.ptr_size
+                    var rt = SemaType.new(
+                        if res_k == 2 { SemaTypeKind.RValueRef } else { SemaTypeKind.Ref },
+                        psz,
+                        psz,
+                        false,
+                    )
+                    rt.inner = base_ref
+                    let rtid = self.add_type(rt)
+                    if res_k == 2 {
+                        self.tys.rref_cache.set(base_ref, rtid)
+                    } else {
+                        self.tys.lref_cache.set(base_ref, rtid)
+                    }
+                    rtid
+                }
+            }
         }
-        let psz = self.opts.target.ptr_size
-        var rt = SemaType.new(
-            if res_k == 2 { SemaTypeKind.RValueRef } else { SemaTypeKind.Ref },
-            psz,
-            psz,
-            false,
-        )
-        rt.inner = base_ref
-        self.add_type(rt)
     }
 
     pub pure fn make_member_ptr(inout self, rec_id Int, inner Int) Int {
@@ -531,7 +700,7 @@ impl CheckedUnit {
     }
 
     pub pure fn type_of(self, id Int) SemaType {
-        if id >= 0 && id < len(self.tys.types) {
+        if id >= 0 && id < self.tys.types.len() {
             self.tys.types[id]
         } else {
             self.tys.types[self.tys.ty_int]
@@ -542,27 +711,27 @@ impl CheckedUnit {
 
     pub pure fn record_at(self, id RecordId) Option[SemaRecord] {
         let i = id.raw()
-        if i >= 0 && i < len(self.syms.records) { Some(self.syms.records[i]) } else { None }
+        if i >= 0 && i < self.syms.records.len() { Some(self.syms.records[i]) } else { None }
     }
 
     pub pure fn enum_at(self, id EnumId) Option[SemaEnum] {
         let i = id.raw()
-        if i >= 0 && i < len(self.syms.enums) { Some(self.syms.enums[i]) } else { None }
+        if i >= 0 && i < self.syms.enums.len() { Some(self.syms.enums[i]) } else { None }
     }
 
     pub pure fn func_at(self, id FuncId) Option[SemaFunc] {
         let i = id.raw()
-        if i >= 0 && i < len(self.syms.funcs) { Some(self.syms.funcs[i]) } else { None }
+        if i >= 0 && i < self.syms.funcs.len() { Some(self.syms.funcs[i]) } else { None }
     }
 
     pub pure fn global_at(self, id GlobalId) Option[SemaGlobal] {
         let i = id.raw()
-        if i >= 0 && i < len(self.syms.globals) { Some(self.syms.globals[i]) } else { None }
+        if i >= 0 && i < self.syms.globals.len() { Some(self.syms.globals[i]) } else { None }
     }
 
     pub pure fn reflect_at(self, id ReflectId) Option[ReflectionInfo] {
         let i = id.raw()
-        if i >= 0 && i < len(self.meta.reflections) { Some(self.meta.reflections[i]) } else { None }
+        if i >= 0 && i < self.meta.reflections.len() { Some(self.meta.reflections[i]) } else { None }
     }
 
     pub pure fn is_float(self, id Int) Bool {
@@ -732,22 +901,78 @@ impl CheckedUnit {
         }
     }
 
-    /// Propagates `const`/`volatile` qualifiers onto a `SemaType` (and recursively onto element types of arrays
-    /// per ISO C 6.7.3p9 / C++ `[basic.type.qualifier]/3`).
-    pub pure fn qualify_sema_type_cv(inout self, tid Int, add_const Bool, add_volatile Bool) Int {
-        if !add_const && !add_volatile { return tid }
+    /// Interned CV/restrict/atomic qualifier propagation onto a `SemaType` (and recursively onto array element types).
+    pub pure fn qualify_sema_type_flags(
+        inout self,
+        tid Int,
+        add_const Bool,
+        add_volatile Bool,
+        add_restrict Bool,
+        add_atomic Bool
+    ) Int {
+        if !add_const && !add_volatile && !add_restrict && !add_atomic { return tid }
+        var mask = 0
+        if add_const { mask = mask | 1 }
+        if add_volatile { mask = mask | 2 }
+        if add_restrict { mask = mask | 4 }
+        if add_atomic { mask = mask | 8 }
+        let ckey = (tid << 4) | mask
+        match self.tys.cv_cache.get(ckey) {
+            Some(cached) => { return cached }
+            None => {}
+        }
         let t = self.type_of(tid)
         let need_c = add_const && !t.is_const
         let need_v = add_volatile && !t.is_volatile
-        let need_arr = t.kind == SemaTypeKind.Array && t.inner >= 0
-        if !need_c && !need_v && !need_arr { return tid }
-        var cp = t
-        if add_const { cp.is_const = true }
-        if add_volatile { cp.is_volatile = true }
-        if need_arr {
-            cp.inner = self.qualify_sema_type_cv(cp.inner, add_const, add_volatile)
+        let need_r = add_restrict && !t.is_restrict
+        let need_a = add_atomic && !t.is_atomic
+        let need_arr = t.kind == SemaTypeKind.Array && (add_const || add_volatile) && t.inner >= 0
+        if !need_c && !need_v && !need_r && !need_a && !need_arr {
+            self.tys.cv_cache.set(ckey, tid)
+            tid
+        } else {
+            var cp = self.type_of(tid)
+            if add_const { cp.is_const = true }
+            if add_volatile { cp.is_volatile = true }
+            if add_restrict { cp.is_restrict = true }
+            if add_atomic { cp.is_atomic = true }
+            if need_arr {
+                cp.inner = self.qualify_sema_type_flags(cp.inner, add_const, add_volatile, false, false)
+            }
+            let ntid = self.add_type(cp)
+            self.tys.cv_cache.set(ckey, ntid)
+            ntid
         }
-        self.add_type(cp)
+    }
+
+    /// Propagates `const`/`volatile` qualifiers onto a `SemaType` (and recursively onto element types of arrays
+    /// per ISO C 6.7.3p9 / C++ `[basic.type.qualifier]/3`).
+    pub pure fn qualify_sema_type_cv(inout self, tid Int, add_const Bool, add_volatile Bool) Int {
+        self.qualify_sema_type_flags(tid, add_const, add_volatile, false, false)
+    }
+
+    /// Strips top-level `const`/`volatile` qualifiers from a prvalue non-class type (`[basic.lval]/6`).
+    pub pure fn unqual_sema_type(inout self, tid Int) Int {
+        match self.tys.unqual_cache.get(tid) {
+            Some(cached) => cached
+            None => {
+                let t = self.type_of(tid)
+                let res = if spec.prvalue_ptr_arith_cv_cleared(
+                    1,
+                    if t.is_const { 1 } else { 0 },
+                    if t.is_volatile { 1 } else { 0 }
+                ) == 0 && (t.is_const || t.is_volatile) {
+                    var nt = self.type_of(tid)
+                    nt.is_const = false
+                    nt.is_volatile = false
+                    self.add_type(nt)
+                } else {
+                    tid
+                }
+                self.tys.unqual_cache.set(tid, res)
+                res
+            }
+        }
     }
 
     /// Applies enclosing record `volatile` qualifier and packed sub-alignment to a member field type
@@ -807,11 +1032,11 @@ impl CheckedUnit {
                 if ta.is_const != tb.is_const || ta.is_volatile != tb.is_volatile || ta.ref_qual != tb.ref_qual {
                     return false
                 }
-                if !self.types_equal_unqual(ta.inner, tb.inner) || len(ta.param_tys) != len(tb.param_tys) {
+                if !self.types_equal_unqual(ta.inner, tb.inner) || ta.param_tys.len() != tb.param_tys.len() {
                     return false
                 }
                 var k = 0
-                while k < len(ta.param_tys) {
+                while k < ta.param_tys.len() {
                     if !self.types_equal_unqual(ta.param_tys[k], tb.param_tys[k]) { return false }
                     k += 1
                 }
@@ -873,7 +1098,7 @@ impl CheckedUnit {
                 abi.mangle_ref_type_cv(self.mangle_type(t.inner), true, pt.is_const, pt.is_volatile)
             }
             SemaTypeKind.Struct | SemaTypeKind.Union => {
-                if t.rec_id >= 0 && t.rec_id < len(self.syms.records) {
+                if t.rec_id >= 0 && t.rec_id < self.syms.records.len() {
                     let r = self.syms.records[t.rec_id]
                     var parts = r.scopes
                     parts.push(r.name)
@@ -883,14 +1108,14 @@ impl CheckedUnit {
                 }
             }
             SemaTypeKind.Enum => {
-                if t.enum_id >= 0 && t.enum_id < len(self.syms.enums) {
+                if t.enum_id >= 0 && t.enum_id < self.syms.enums.len() {
                     abi.mangle_source_name(self.syms.enums[t.enum_id].name)
                 } else {
                     "i"
                 }
             }
             SemaTypeKind.MemberPtr => {
-                let cls_m = if t.rec_id >= 0 && t.rec_id < len(self.syms.records) {
+                let cls_m = if t.rec_id >= 0 && t.rec_id < self.syms.records.len() {
                     let r = self.syms.records[t.rec_id]
                     var parts = r.scopes
                     parts.push(r.name)
@@ -910,11 +1135,11 @@ impl CheckedUnit {
                 if t.is_const { qpref = f"{qpref}K" }
                 if t.is_volatile { qpref = f"{qpref}V" }
                 var out = f"{qpref}F{self.mangle_type(t.inner)}"
-                if len(t.param_tys) == 0 {
+                if t.param_tys.len() == 0 {
                     out = f"{out}v"
                 } else {
                     var pi = 0
-                    while pi < len(t.param_tys) {
+                    while pi < t.param_tys.len() {
                         out = f"{out}{self.mangle_type(t.param_tys[pi])}"
                         pi += 1
                     }
@@ -931,10 +1156,10 @@ impl CheckedUnit {
 
     /// Finds a field inside a `SemaRecord` by name.
     pub pure fn find_field(self, rec_id Int, fname Text) Option[SemaField] {
-        if rec_id < 0 || rec_id >= len(self.syms.records) { return None }
+        if rec_id < 0 || rec_id >= self.syms.records.len() { return None }
         let fs = self.syms.records[rec_id].fields
         var i = 0
-        while i < len(fs) {
+        while i < fs.len() {
             if fs[i].name == fname {
                 return Some(fs[i])
             }
@@ -960,7 +1185,7 @@ impl CheckedUnit {
             is_hfa = true
             raw_lanes = 2
             raw_lb = 8
-        } else if is_agg && t.rec_id >= 0 && t.rec_id < len(self.syms.records) {
+        } else if is_agg && t.rec_id >= 0 && t.rec_id < self.syms.records.len() {
             let r = self.syms.records[t.rec_id]
             is_hfa = r.is_hfa
             raw_lanes = r.hfa_lanes
@@ -988,7 +1213,7 @@ impl CheckedUnit {
             is_hfa = true
             raw_lanes = 2
             raw_lb = 8
-        } else if is_agg && t.rec_id >= 0 && t.rec_id < len(self.syms.records) {
+        } else if is_agg && t.rec_id >= 0 && t.rec_id < self.syms.records.len() {
             let r = self.syms.records[t.rec_id]
             is_hfa = r.is_hfa
             raw_lanes = r.hfa_lanes

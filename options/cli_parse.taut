@@ -196,6 +196,10 @@ pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text
     var output_path = ""
     var emit_kir_path = ""
     var emit_kbc_path = ""
+    var include_pch = ""
+    var emit_pch_path = ""
+    var pch_cache_dir = ""
+    var pch_cache_enabled = true
 
     var include_dirs List[Text] = []
     var isystem_dirs List[Text] = []
@@ -226,9 +230,12 @@ pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text
     var verify_c_slow_ms = VERIFY_DEFAULT_SLOW_MS
     var verify_c_rlimit = VERIFY_RLIMIT_UNLIMITED
     var verify_c_watchdog = true
+    var svcomp_mode = false
+    var svcomp_property = ""
+    var svcomp_witness = ""
 
     var i = 0
-    let n = len(args)
+    let n = args.len()
     while i < n {
         let a = args[i]
 
@@ -243,6 +250,12 @@ pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text
             "-c" => { stop_stage = PipelineStop.CompileObj }
             "--verify" => { ov_verify = 1 }
             "--verify-c" => { verify_c_mode = true }
+            "--svcomp" => {
+                verify_c_mode = true
+                svcomp_mode = true
+            }
+            "--no-pch-cache" => { pch_cache_enabled = false }
+            "--pch-cache" => { pch_cache_enabled = true }
             "--json" => { verify_c_json = true }
             "--no-verify-watchdog" => { verify_c_watchdog = false }
             "--verify-watchdog" => { verify_c_watchdog = true }
@@ -385,12 +398,23 @@ pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text
             i += 1
             continue
         }
+        if a == "--emit-pch" {
+            if i + 1 < n && (str_ends_with(args[i + 1], ".pch") || str_ends_with(args[i + 1], ".gch")) {
+                i += 1
+                emit_pch_path = args[i]
+            }
+            stop_stage = PipelineStop.EmitPch
+            i += 1
+            continue
+        }
 
         // 2. Two-argument flags (`-o <arg>`, `-I <arg>`, etc.)
         if a.match(
             "-o" | "--emit-kir" | "-target" | "--target" | "-x" | "-I" | "-isystem" | "-iquote"
-            | "-idirafter" | "-D" | "-U" | "-include" | "-MF" | "-MT" | "-L" | "-l"
+            | "-idirafter" | "-D" | "-U" | "-include" | "-include-pch" | "--pch-cache-dir"
+            | "-MF" | "-MT" | "-L" | "-l"
             | "--fn" | "--contract" | "--verify-timeout" | "--verify-slow-ms" | "--verify-rlimit"
+            | "--svcomp-property" | "--svcomp-witness"
         ) {
             if i + 1 >= n {
                 return Err(f"missing argument after `{a}`")
@@ -423,6 +447,18 @@ pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text
                 "-D" => { defines.push(parse_macro_def_arg(val)) }
                 "-U" => { undefines.push(val) }
                 "-include" => { force_includes.push(val) }
+                "-include-pch" => { include_pch = val }
+                "--pch-cache-dir" => { pch_cache_dir = val }
+                "--svcomp-property" => {
+                    verify_c_mode = true
+                    svcomp_mode = true
+                    svcomp_property = val
+                }
+                "--svcomp-witness" => {
+                    verify_c_mode = true
+                    svcomp_mode = true
+                    svcomp_witness = val
+                }
                 "-MF" => { dep_file = val }
                 "-MT" => { dep_target = val }
                 "-L" => { lib_dirs.push(val) }
@@ -448,6 +484,31 @@ pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text
         }
         if str_starts_with(a, "--emit-kbc=") {
             emit_kbc_path = a[11..a.len()]
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "--emit-pch=") {
+            emit_pch_path = a[11..a.len()]
+            stop_stage = PipelineStop.EmitPch
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "--pch-cache-dir=") {
+            pch_cache_dir = a[16..a.len()]
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "--svcomp-property=") {
+            verify_c_mode = true
+            svcomp_mode = true
+            svcomp_property = a[18..a.len()]
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "--svcomp-witness=") {
+            verify_c_mode = true
+            svcomp_mode = true
+            svcomp_witness = a[17..a.len()]
             i += 1
             continue
         }
@@ -583,7 +644,7 @@ pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text
         effective_cxx = true
     } else if has_std {
         effective_cxx = explicit_std.is_cxx()
-    } else if len(input_files) > 0 {
+    } else if input_files.len() > 0 {
         let inf = infer_lang_from_ext(input_files[0], driver_mode)
         effective_cxx = inf == InputLang.Cxx || inf == InputLang.CxxHeader
     }
@@ -594,6 +655,12 @@ pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text
         if effective_cxx { LangStd.Cxx98 } else { LangStd.C89 }
     } else {
         if effective_cxx { LangStd.GnuCxx17 } else { LangStd.Gnu17 }
+    }
+
+    if (input_lang == InputLang.CHeader || input_lang == InputLang.CxxHeader)
+        && stop_stage == PipelineStop.LinkExe && !verify_c_mode && !precompile_pcm
+    {
+        stop_stage = PipelineStop.EmitPch
     }
 
     let base = LangOptions.for_std(resolved_std, target)
@@ -617,6 +684,10 @@ pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text
         output_path,
         emit_kir_path,
         emit_kbc_path,
+        include_pch,
+        emit_pch_path,
+        pch_cache_dir,
+        pch_cache_enabled,
         opt_level,
         stop_stage,
         cxx_exceptions = if ov_exceptions == 0 { false } else if ov_exceptions == 1 { true } else { base.cxx_exceptions },
@@ -683,6 +754,9 @@ pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text
         verify_c_slow_ms,
         verify_c_rlimit,
         verify_c_watchdog,
+        svcomp_mode,
+        svcomp_property,
+        svcomp_witness,
         precompile_pcm,
         module_files,
         prebuilt_mod_dirs,

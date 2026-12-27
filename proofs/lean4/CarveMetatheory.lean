@@ -2190,6 +2190,64 @@ theorem reloc_bucket_check_complete (a b w : Nat) (hw : 0 < w)
       rw [Nat.mul_add] at hmul
       omega
 
+-- ============================================================================
+-- 29. Content-Addressed PCH Cache & SV-COMP 2027 Fail-Closed Verdict Soundness
+-- ============================================================================
+
+def pchCacheEntryValid (magicOk schemaOk flagsOk depsOk payloadOk : Bool) : Bool :=
+  magicOk && schemaOk && flagsOk && depsOk && payloadOk
+
+theorem pch_cache_entry_valid_iff (m s f d p : Bool) :
+    pchCacheEntryValid m s f d p = true ↔
+      (m = true ∧ s = true ∧ f = true ∧ d = true ∧ p = true) := by
+  cases m <;> cases s <;> cases f <;> cases d <;> cases p <;> decide
+
+theorem pch_cache_stale_dep_rejects (m s f p : Bool) :
+    pchCacheEntryValid m s f false p = false := by
+  cases m <;> cases s <;> cases f <;> cases p <;> rfl
+
+def pchDeclBodySkippable (declId : Int) (pchDeclCount : Nat) (isInlineOrMeth isOdrUsed : Bool) : Bool :=
+  decide (0 ≤ declId ∧ declId < Int.ofNat pchDeclCount) && isInlineOrMeth && !isOdrUsed
+
+theorem pch_decl_user_never_skipped (declId : Int) (pchDeclCount : Nat)
+    (huser : Int.ofNat pchDeclCount ≤ declId) (i o : Bool) :
+    pchDeclBodySkippable declId pchDeclCount i o = false := by
+  unfold pchDeclBodySkippable
+  have hnot : ¬ (0 ≤ declId ∧ declId < Int.ofNat pchDeclCount) := by omega
+  rw [decide_eq_false hnot]
+  rfl
+
+theorem pch_decl_odr_used_never_skipped (declId : Int) (pchDeclCount : Nat) (i : Bool) :
+    pchDeclBodySkippable declId pchDeclCount i true = false := by
+  simp [pchDeclBodySkippable]
+
+/-- SV-COMP 2027 verdict code (`0=TRUE`, `1=FALSE(unreach-call)`, `2=FALSE(no-overflow)`, `3=FALSE(valid-deref)`, `4=UNKNOWN`). -/
+def svcompVerdictCode (propKind : Nat) (reachErr ovf memDeref unk : Bool) : Nat :=
+  if propKind == 1 then
+    if reachErr then 1 else if unk then 4 else 0
+  else if propKind == 2 then
+    if ovf then 2 else if unk then 4 else 0
+  else if propKind == 3 then
+    if memDeref then 3 else if unk then 4 else 0
+  else
+    if reachErr then 1 else if ovf then 2 else if memDeref then 3 else if unk then 4 else 0
+
+theorem svcomp_verdict_unknown_never_true (pk : Nat) (r o m : Bool) :
+    svcompVerdictCode pk r o m true ≠ 0 := by
+  unfold svcompVerdictCode
+  cases r <;> cases o <;> cases m <;> simp only [ite_true] <;> repeat' (first | split | decide)
+
+theorem svcomp_verdict_all_true_iff (r o m u : Bool) :
+    svcompVerdictCode 0 r o m u = 0 ↔ (r = false ∧ o = false ∧ m = false ∧ u = false) := by
+  cases r <;> cases o <;> cases m <;> cases u <;> decide
+
+def svcompLoopInvDischarged (baseOk stepUbOk stepPreservesOk : Bool) : Bool :=
+  baseOk && stepUbOk && stepPreservesOk
+
+theorem svcomp_loop_inv_discharged_iff (b u p : Bool) :
+    svcompLoopInvDischarged b u p = true ↔ (b = true ∧ u = true ∧ p = true) := by
+  cases b <;> cases u <;> cases p <;> decide
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -2386,5 +2444,12 @@ theorem reloc_bucket_check_complete (a b w : Nat) (hw : 0 < w)
 #print axioms reloc_spans_overlap_iff
 #print axioms reloc_spans_overlap_sym
 #print axioms reloc_bucket_check_complete
+#print axioms pch_cache_entry_valid_iff
+#print axioms pch_cache_stale_dep_rejects
+#print axioms pch_decl_user_never_skipped
+#print axioms pch_decl_odr_used_never_skipped
+#print axioms svcomp_verdict_unknown_never_true
+#print axioms svcomp_verdict_all_true_iff
+#print axioms svcomp_loop_inv_discharged_iff
 
 end CarveMetatheory

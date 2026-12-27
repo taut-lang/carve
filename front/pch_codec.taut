@@ -1,0 +1,536 @@
+// front/pch_codec.taut — Compact String-Interned Binary PCH Codec & ParserSnapshot
+//
+// Encodes and decodes `ParserSnapshot` + `AstUnit` into a compact binary stream with full
+// string deduplication so repeated header file paths and identifiers are stored once as `u32` IDs.
+
+import std.collections
+import options
+
+/// Complete top-level parser disambiguation state at the end of a header or preamble.
+pub record ParserSnapshot {
+    pub typedef_set              List[Text]
+    pub tag_keys                 List[Text]
+    pub tag_vals                 List[Text]
+    pub cxx_tags                 List[Text]
+    pub template_classes         List[Text]
+    pub template_fns             List[Text]
+    pub qualified_member_tpl_cls List[Text]
+    pub qualified_member_cxx_tags List[Text]
+    pub owner_tpl_cls_keys       List[Text]
+    pub owner_tpl_cls_vals       List[List[Text]]
+    pub owner_tpl_fns_keys       List[Text]
+    pub owner_tpl_fns_vals       List[List[Text]]
+    pub owner_cxx_tags_keys      List[Text]
+    pub owner_cxx_tags_vals      List[List[Text]]
+    pub known_record_owners      List[Text]
+    pub concept_names            List[Text]
+    pub ns_alias_keys            List[Text]
+    pub ns_alias_vals            List[List[Text]]
+    pub fwd_tpl_def_keys         List[Text]
+    pub fwd_tpl_def_vals         List[List[TemplateParam]]
+    pub typedef_base_keys        List[Text]
+    pub typedef_base_vals        List[Text]
+    pub anon_counter             AnonCounter
+    pub cur_pack                 PackAlign
+}
+
+record PchWriter {
+    str_map collections.Map[Text, Int]
+    strs    List[Text]
+    body    Bytes
+}
+
+record PchReader {
+    strs List[Text]
+    buf  Bytes
+    pos  Int
+    end  Int
+}
+
+impl PchWriter {
+    pure fn new() PchWriter {
+        var sm = collections.Map[Text, Int].new()
+        sm.set("", 0)
+        PchWriter {
+            str_map = sm,
+            strs = [""],
+            body = Bytes.with_capacity(65536),
+        }
+    }
+
+    pure fn intern(inout self, s Text) Int {
+        match self.str_map.get(s) {
+            Some(id) => id
+            None => {
+                let id = self.strs.len()
+                self.strs.push(s)
+                self.str_map.set(s, id)
+                id
+            }
+        }
+    }
+
+    pure fn put_u8(inout self, v Int) { self.body.push(v.wrapping_as(UInt8)) }
+    pure fn put_u32(inout self, v Int) { self.body.push_u32_le(v) }
+    pure fn put_i64(inout self, v Int) { self.body.push_u64_le(v) }
+    pure fn put_i32(inout self, v Int) { self.body.push_u32_le(v) }
+    pure fn put_str(inout self, s Text) {
+        let id = self.intern(s)
+        self.body.push_u32_le(id)
+    }
+
+    pure fn put_str_list(inout self, xs List[Text]) {
+        self.put_u32(xs.len())
+        var i = 0
+        while i < xs.len() {
+            self.put_str(xs[i])
+            i += 1
+        }
+    }
+
+    pure fn put_int_list(inout self, xs List[Int]) {
+        self.put_u32(xs.len())
+        var i = 0
+        while i < xs.len() {
+            self.put_i32(xs[i])
+            i += 1
+        }
+    }
+
+    pure fn put_str_list_map(inout self, ks List[Text], vs List[List[Text]]) {
+        let n = ks.len()
+        self.put_u32(n)
+        var i = 0
+        while i < n {
+            self.put_str(ks[i])
+            self.put_str_list(vs[i])
+            i += 1
+        }
+    }
+
+    pure fn write_parser_snapshot(inout self, ps ParserSnapshot) {
+        self.put_str_list(ps.typedef_set)
+        self.put_str_list(ps.tag_keys)
+        self.put_str_list(ps.tag_vals)
+        self.put_str_list(ps.cxx_tags)
+        self.put_str_list(ps.template_classes)
+        self.put_str_list(ps.template_fns)
+        self.put_str_list(ps.qualified_member_tpl_cls)
+        self.put_str_list(ps.qualified_member_cxx_tags)
+        self.put_str_list_map(ps.owner_tpl_cls_keys, ps.owner_tpl_cls_vals)
+        self.put_str_list_map(ps.owner_tpl_fns_keys, ps.owner_tpl_fns_vals)
+        self.put_str_list_map(ps.owner_cxx_tags_keys, ps.owner_cxx_tags_vals)
+        self.put_str_list(ps.known_record_owners)
+        self.put_str_list(ps.concept_names)
+        self.put_str_list_map(ps.ns_alias_keys, ps.ns_alias_vals)
+        self.put_u32(ps.fwd_tpl_def_keys.len())
+        var i = 0
+        while i < ps.fwd_tpl_def_keys.len() {
+            self.put_str(ps.fwd_tpl_def_keys[i])
+            self.put_tpl_params(ps.fwd_tpl_def_vals[i])
+            i += 1
+        }
+        self.put_str_list(ps.typedef_base_keys)
+        self.put_str_list(ps.typedef_base_vals)
+        self.put_i32(ps.anon_counter.raw())
+        self.put_i32(ps.cur_pack.raw())
+    }
+
+    pure fn finish_to(self, inout out Bytes) {
+        out.push_u32_le(self.strs.len())
+        var i = 0
+        while i < self.strs.len() {
+            let s = self.strs[i]
+            out.push_u32_le(s.len())
+            if s.len() > 0 { out.push_text(s) }
+            i += 1
+        }
+        out.push_u32_le(self.body.len())
+        out.append(self.body)
+    }
+}
+
+pure fn sign_extend_i32(u Int) Int {
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+impl PchReader {
+    pure fn open(buf Bytes, inout pos Int) Result[PchReader, Text] {
+        let total = buf.len()
+        if pos < 0 || pos + 4 > total { return Err("truncated PCH string table count") }
+        let nstr = buf.read_u32_le(pos).as(Int)
+        pos += 4
+        var strs List[Text] = []
+        var i = 0
+        while i < nstr {
+            if pos + 4 > total { return Err("truncated PCH string length") }
+            let slen = buf.read_u32_le(pos).as(Int)
+            pos += 4
+            if slen < 0 || pos + slen > total { return Err("truncated PCH string bytes") }
+            if slen == 0 {
+                strs.push("")
+            } else {
+                var sb = Bytes.with_capacity(slen)
+                sb.append_range(buf, pos, slen)
+                strs.push(sb.to_text())
+                pos += slen
+            }
+            i += 1
+        }
+        if pos + 4 > total { return Err("truncated PCH AST body length") }
+        let blen = buf.read_u32_le(pos).as(Int)
+        pos += 4
+        if blen < 0 || pos + blen > total { return Err("truncated PCH AST body") }
+        let bstart = pos
+        pos += blen
+        Ok(PchReader { strs, buf, pos = bstart, end = bstart + blen })
+    }
+
+    pure fn get_u8(inout self) Result[Int, Text] {
+        if self.pos >= self.end { return Err("truncated PCH u8") }
+        let v = self.buf.get(self.pos).as(Int)
+        self.pos += 1
+        Ok(v)
+    }
+
+    pure fn get_u32(inout self) Result[Int, Text] {
+        if self.pos + 4 > self.end { return Err("truncated PCH u32") }
+        let v = self.buf.read_u32_le(self.pos).as(Int)
+        self.pos += 4
+        Ok(v)
+    }
+
+    pure fn get_i32(inout self) Result[Int, Text] {
+        let u = self.get_u32()?
+        Ok(sign_extend_i32(u))
+    }
+
+    pure fn get_i64(inout self) Result[Int, Text] {
+        if self.pos + 8 > self.end { return Err("truncated PCH i64") }
+        let v = self.buf.read_u64_le(self.pos).wrapping_as(Int)
+        self.pos += 8
+        Ok(v)
+    }
+
+    pure fn get_str(inout self) Result[Text, Text] {
+        let id = self.get_u32()?
+        if id < 0 || id >= self.strs.len() { return Err("invalid PCH string ID") }
+        Ok(self.strs[id])
+    }
+
+    pure fn get_str_list(inout self) Result[List[Text], Text] {
+        let n = self.get_u32()?
+        var out List[Text] = []
+        var i = 0
+        while i < n {
+            out.push(self.get_str()?)
+            i += 1
+        }
+        Ok(out)
+    }
+
+    pure fn get_int_list(inout self) Result[List[Int], Text] {
+        let n = self.get_u32()?
+        var out List[Int] = []
+        var i = 0
+        while i < n {
+            out.push(self.get_i32()?)
+            i += 1
+        }
+        Ok(out)
+    }
+
+    pure fn get_str_list_map(inout self) Result[(List[Text], List[List[Text]]), Text] {
+        let n = self.get_u32()?
+        var ks List[Text] = []
+        var vs List[List[Text]] = []
+        var i = 0
+        while i < n {
+            ks.push(self.get_str()?)
+            vs.push(self.get_str_list()?)
+            i += 1
+        }
+        Ok((ks, vs))
+    }
+
+    pure fn read_parser_snapshot(inout self) Result[ParserSnapshot, Text] {
+        let typedef_set = self.get_str_list()?
+        let tag_keys = self.get_str_list()?
+        let tag_vals = self.get_str_list()?
+        let cxx_tags = self.get_str_list()?
+        let template_classes = self.get_str_list()?
+        let template_fns = self.get_str_list()?
+        let qualified_member_tpl_cls = self.get_str_list()?
+        let qualified_member_cxx_tags = self.get_str_list()?
+        let (owner_tpl_cls_keys, owner_tpl_cls_vals) = self.get_str_list_map()?
+        let (owner_tpl_fns_keys, owner_tpl_fns_vals) = self.get_str_list_map()?
+        let (owner_cxx_tags_keys, owner_cxx_tags_vals) = self.get_str_list_map()?
+        let known_record_owners = self.get_str_list()?
+        let concept_names = self.get_str_list()?
+        let (ns_alias_keys, ns_alias_vals) = self.get_str_list_map()?
+        let nf = self.get_u32()?
+        var fwd_tpl_def_keys List[Text] = []
+        var fwd_tpl_def_vals List[List[TemplateParam]] = []
+        var i = 0
+        while i < nf {
+            fwd_tpl_def_keys.push(self.get_str()?)
+            fwd_tpl_def_vals.push(self.get_tpl_params()?)
+            i += 1
+        }
+        let typedef_base_keys = self.get_str_list()?
+        let typedef_base_vals = self.get_str_list()?
+        let anon_counter = AnonCounter.from(self.get_i32()?)
+        let cur_pack = PackAlign.from(self.get_i32()?)
+        Ok(ParserSnapshot {
+                typedef_set,
+                tag_keys,
+                tag_vals,
+                cxx_tags,
+                template_classes,
+                template_fns,
+                qualified_member_tpl_cls,
+                qualified_member_cxx_tags,
+                owner_tpl_cls_keys,
+                owner_tpl_cls_vals,
+                owner_tpl_fns_keys,
+                owner_tpl_fns_vals,
+                owner_cxx_tags_keys,
+                owner_cxx_tags_vals,
+                known_record_owners,
+                concept_names,
+                ns_alias_keys,
+                ns_alias_vals,
+                fwd_tpl_def_keys,
+                fwd_tpl_def_vals,
+                typedef_base_keys,
+                typedef_base_vals,
+                anon_counter,
+                cur_pack,
+        })
+    }
+}
+
+/// Encodes `(ParserSnapshot, AstUnit)` onto `out` using compact string-interned binary layout.
+pub pure fn encode_pch_ast_and_parser(ps ParserSnapshot, unit AstUnit, inout out Bytes) {
+    var w = PchWriter.new()
+    w.write_parser_snapshot(ps)
+    w.write_ast_unit(unit)
+    w.finish_to(out)
+}
+
+/// Decodes `(ParserSnapshot, AstUnit)` from `buf` starting at `pos`.
+pub pure fn decode_pch_ast_and_parser(buf Bytes, inout pos Int) Result[(ParserSnapshot, AstUnit), Text] {
+    var r = PchReader.open(buf, pos)?
+    let ps = r.read_parser_snapshot()?
+    let unit = r.read_ast_unit()?
+    Ok((ps, unit))
+}
+
+impl Parser {
+    pure fn take_snapshot(self) ParserSnapshot {
+        let tag_ks = self.tag_map.keys()
+        var tag_vs List[Text] = []
+        var i = 0
+        while i < tag_ks.len() {
+            tag_vs.push(self.tag_map.get(tag_ks[i]) ?? "")
+            i += 1
+        }
+        let otc_ks = self.owner_member_tpl_cls.keys()
+        var otc_vs List[List[Text]] = []
+        i = 0
+        while i < otc_ks.len() {
+            otc_vs.push(self.owner_member_tpl_cls.get(otc_ks[i]) ?? [])
+            i += 1
+        }
+        let otf_ks = self.owner_member_tpl_fns.keys()
+        var otf_vs List[List[Text]] = []
+        i = 0
+        while i < otf_ks.len() {
+            otf_vs.push(self.owner_member_tpl_fns.get(otf_ks[i]) ?? [])
+            i += 1
+        }
+        let oct_ks = self.owner_member_cxx_tags.keys()
+        var oct_vs List[List[Text]] = []
+        i = 0
+        while i < oct_ks.len() {
+            oct_vs.push(self.owner_member_cxx_tags.get(oct_ks[i]) ?? [])
+            i += 1
+        }
+        let nsa_ks = self.ns_aliases.keys()
+        var nsa_vs List[List[Text]] = []
+        i = 0
+        while i < nsa_ks.len() {
+            nsa_vs.push(self.ns_aliases.get(nsa_ks[i]) ?? [])
+            i += 1
+        }
+        let fwd_ks = self.fwd_tpl_defaults.keys()
+        var fwd_vs List[List[TemplateParam]] = []
+        i = 0
+        while i < fwd_ks.len() {
+            fwd_vs.push(self.fwd_tpl_defaults.get(fwd_ks[i]) ?? [])
+            i += 1
+        }
+        let tdb_ks = self.typedef_base_class.keys()
+        var tdb_vs List[Text] = []
+        i = 0
+        while i < tdb_ks.len() {
+            tdb_vs.push(self.typedef_base_class.get(tdb_ks[i]) ?? "")
+            i += 1
+        }
+        ParserSnapshot {
+            typedef_set = self.typedef_set.items(),
+            tag_keys = tag_ks,
+            tag_vals = tag_vs,
+            cxx_tags = self.cxx_tags.items(),
+            template_classes = self.template_classes.items(),
+            template_fns = self.template_fns.items(),
+            qualified_member_tpl_cls = self.qualified_member_tpl_cls.items(),
+            qualified_member_cxx_tags = self.qualified_member_cxx_tags.items(),
+            owner_tpl_cls_keys = otc_ks,
+            owner_tpl_cls_vals = otc_vs,
+            owner_tpl_fns_keys = otf_ks,
+            owner_tpl_fns_vals = otf_vs,
+            owner_cxx_tags_keys = oct_ks,
+            owner_cxx_tags_vals = oct_vs,
+            known_record_owners = self.known_record_owners.items(),
+            concept_names = self.concept_names.items(),
+            ns_alias_keys = nsa_ks,
+            ns_alias_vals = nsa_vs,
+            fwd_tpl_def_keys = fwd_ks,
+            fwd_tpl_def_vals = fwd_vs,
+            typedef_base_keys = tdb_ks,
+            typedef_base_vals = tdb_vs,
+            anon_counter = self.anon_counter,
+            cur_pack = self.cur_pack,
+        }
+    }
+
+    pure fn restore_snapshot(inout self, snap ParserSnapshot, base_unit AstUnit, filename Text) {
+        self.unit = AstUnit { ..base_unit, filename }
+        for _, nm in snap.typedef_set { self.typedef_set.insert(nm) }
+        var i = 0
+        while i < snap.tag_keys.len() && i < snap.tag_vals.len() {
+            self.tag_map.set(snap.tag_keys[i], snap.tag_vals[i])
+            self.tag_depth.set(snap.tag_keys[i], 0)
+            i += 1
+        }
+        for _, nm in snap.cxx_tags { self.cxx_tags.insert(nm) }
+        for _, nm in snap.template_classes { self.template_classes.insert(nm) }
+        for _, nm in snap.template_fns { self.template_fns.insert(nm) }
+        for _, nm in snap.qualified_member_tpl_cls { self.qualified_member_tpl_cls.insert(nm) }
+        for _, nm in snap.qualified_member_cxx_tags { self.qualified_member_cxx_tags.insert(nm) }
+        i = 0
+        while i < snap.owner_tpl_cls_keys.len() && i < snap.owner_tpl_cls_vals.len() {
+            self.owner_member_tpl_cls.set(snap.owner_tpl_cls_keys[i], snap.owner_tpl_cls_vals[i])
+            i += 1
+        }
+        i = 0
+        while i < snap.owner_tpl_fns_keys.len() && i < snap.owner_tpl_fns_vals.len() {
+            self.owner_member_tpl_fns.set(snap.owner_tpl_fns_keys[i], snap.owner_tpl_fns_vals[i])
+            i += 1
+        }
+        i = 0
+        while i < snap.owner_cxx_tags_keys.len() && i < snap.owner_cxx_tags_vals.len() {
+            self.owner_member_cxx_tags.set(snap.owner_cxx_tags_keys[i], snap.owner_cxx_tags_vals[i])
+            i += 1
+        }
+        for _, nm in snap.known_record_owners { self.known_record_owners.insert(nm) }
+        for _, nm in snap.concept_names { self.concept_names.insert(nm) }
+        i = 0
+        while i < snap.ns_alias_keys.len() && i < snap.ns_alias_vals.len() {
+            self.ns_aliases.set(snap.ns_alias_keys[i], snap.ns_alias_vals[i])
+            i += 1
+        }
+        i = 0
+        while i < snap.fwd_tpl_def_keys.len() && i < snap.fwd_tpl_def_vals.len() {
+            self.fwd_tpl_defaults.set(snap.fwd_tpl_def_keys[i], snap.fwd_tpl_def_vals[i])
+            i += 1
+        }
+        i = 0
+        while i < snap.typedef_base_keys.len() && i < snap.typedef_base_vals.len() {
+            self.typedef_base_class.set(snap.typedef_base_keys[i], snap.typedef_base_vals[i])
+            i += 1
+        }
+        self.anon_counter = snap.anon_counter
+        self.cur_pack = snap.cur_pack
+    }
+}
+
+/// Parses a header or preamble token stream and returns `(AstUnit, ParserSnapshot, DiagBag)`.
+pub pure fn parse_translation_unit_with_snapshot(
+    filename Text,
+    toks List[Token],
+    opts options.LangOptions,
+    initial_diags options.DiagBag
+) (AstUnit, ParserSnapshot, options.DiagBag) {
+    var p = Parser.new(filename, toks, opts, initial_diags)
+    p.add_typedef("__builtin_va_list")
+    if opts.is_cxx {
+        p.add_typedef("wchar_t")
+        p.template_classes.insert("__type_pack_element")
+        p.template_classes.insert("__make_integer_seq")
+        p.template_classes.insert("__integer_pack")
+        if opts.std_year >= 2011 {
+            p.add_typedef("char16_t")
+            p.add_typedef("char32_t")
+        }
+    }
+    if opts.cxx_concepts {
+        p.concept_names.insert("__carve_same_as")
+        p.concept_names.insert("__carve_derived_from")
+        p.concept_names.insert("__carve_convertible_to")
+        p.concept_names.insert("__carve_integral")
+        p.concept_names.insert("__carve_signed_integral")
+        p.concept_names.insert("__carve_unsigned_integral")
+        p.concept_names.insert("__carve_floating_point")
+        p.concept_names.insert("__carve_arithmetic")
+        p.concept_names.insert("__carve_pointer")
+        p.concept_names.insert("__carve_class_type")
+        p.concept_names.insert("__carve_equality_comparable")
+        p.concept_names.insert("__carve_totally_ordered")
+    }
+    while !p.check(TokKind.Eof) {
+        let before = p.pos
+        p.parse_top_level_item()
+        if p.pos == before && !p.check(TokKind.Eof) {
+            let stuck = p.advance()
+            p.diags.error(
+                "E_PARSE_SYNC",
+                stuck.file,
+                stuck.line,
+                stuck.col,
+                f"unexpected token `{stuck.text}` at top level"
+            )
+        }
+    }
+    let snap = p.take_snapshot()
+    (p.unit, snap, p.diags)
+}
+
+/// Parses a translation unit's remaining tokens directly on top of a validated PCH `(base_unit, base_snap)`.
+pub pure fn parse_translation_unit_from_snapshot(
+    filename Text,
+    toks List[Token],
+    opts options.LangOptions,
+    initial_diags options.DiagBag,
+    base_unit AstUnit,
+    base_snap ParserSnapshot
+) (AstUnit, options.DiagBag) {
+    var p = Parser.new(filename, toks, opts, initial_diags)
+    p.restore_snapshot(base_snap, base_unit, filename)
+    while !p.check(TokKind.Eof) {
+        let before = p.pos
+        p.parse_top_level_item()
+        if p.pos == before && !p.check(TokKind.Eof) {
+            let stuck = p.advance()
+            p.diags.error(
+                "E_PARSE_SYNC",
+                stuck.file,
+                stuck.line,
+                stuck.col,
+                f"unexpected token `{stuck.text}` at top level"
+            )
+        }
+    }
+    (p.unit, p.diags)
+}

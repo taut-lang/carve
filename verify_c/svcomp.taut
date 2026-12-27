@@ -1,0 +1,300 @@
+// verify_c/svcomp.taut — Official SV-COMP 2027 Property Parser, Fail-Closed Verdict Classifier & Witness 2.0 YAML Emitter
+//
+// Maps `carve --verify-c --svcomp` verification receipts through the formally verified
+// `spec.svcomp_verdict_code(...)` kernel into canonical SV-COMP 2027 verdicts:
+//   - `TRUE`
+//   - `FALSE(unreach-call)`
+//   - `FALSE(no-overflow)`
+//   - `FALSE(valid-deref)`
+//   - `UNKNOWN` (strictly fail-closed whenever any obligation is unknown/unsupported/timed-out!)
+// and emits deterministic SV-COMP Witness Format 2.0 YAML (`--svcomp-witness <path.yml>`).
+
+import std.crypto
+import std.ffi
+import std.os.fs
+import std.os.io
+import std.text
+import spec
+import options
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum SvcompProp {
+    All = 0
+    UnreachCall = 1
+    NoOverflow = 2
+    ValidDeref = 3
+}
+
+impl SvcompProp {
+    /// Parses an SV-COMP `.prp` LTL property file path or shorthand name (`unreach-call`, `no-overflow`, `valid-deref`, `all`).
+    pub fn resolve(raw Text) SvcompProp {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed == "all" {
+            return SvcompProp.All
+        }
+        let body = if fs.is_file(trimmed) {
+            fs.read(trimmed).unwrap_or(trimmed)
+        } else {
+            trimmed
+        }
+        if body.contains("reach_error") || body.contains("unreach-call") {
+            return SvcompProp.UnreachCall
+        }
+        if body.contains("no-overflow") || body.contains("! overflow") {
+            return SvcompProp.NoOverflow
+        }
+        if body.contains("valid-deref") || body.contains("valid-memsafety") || body.contains("valid-free") {
+            return SvcompProp.ValidDeref
+        }
+        SvcompProp.All
+    }
+
+    pub pure fn spec_ltl(self) Text {
+        match self {
+            SvcompProp.UnreachCall => "CHECK( init(main()), LTL(G ! call(reach_error())) )"
+            SvcompProp.NoOverflow => "CHECK( init(main()), LTL(G ! overflow) )"
+            SvcompProp.ValidDeref => "CHECK( init(main()), LTL(G valid-deref) )"
+            SvcompProp.All => "CHECK( init(main()), LTL(G ! call(reach_error()) && G ! overflow && G valid-deref) )"
+        }
+    }
+
+    pub pure fn label(self) Text {
+        match self {
+            SvcompProp.UnreachCall => "unreach-call"
+            SvcompProp.NoOverflow => "no-overflow"
+            SvcompProp.ValidDeref => "valid-deref"
+            SvcompProp.All => "all"
+        }
+    }
+
+    /// Classifies all receipts into `(verdict_code, verdict_string, primary_receipt_idx)`
+    /// via the formally verified `spec.svcomp_verdict_code(...)` fail-closed kernel!
+    pub pure fn classify_verdict(
+        self,
+        receipts List[FnVerifyReceipt],
+        budget_exhausted Bool
+    ) (Int, Text, Int) {
+        var has_reach = false
+        var has_ovf = false
+        var has_mem = false
+        var has_unk = budget_exhausted || receipts.len() == 0
+        var first_reach_idx = -1
+        var first_ovf_idx = -1
+        var first_mem_idx = -1
+
+        var i = 0
+        while i < receipts.len() {
+            let r = receipts[i]
+            if r.verdict == "refuted" {
+                if kind_is_reach(r.kind) {
+                    has_reach = true
+                    if first_reach_idx < 0 { first_reach_idx = i }
+                } else if kind_is_overflow(r.kind) {
+                    has_ovf = true
+                    if first_ovf_idx < 0 { first_ovf_idx = i }
+                } else if kind_is_mem_deref(r.kind) {
+                    has_mem = true
+                    if first_mem_idx < 0 { first_mem_idx = i }
+                } else {
+                    has_unk = true
+                }
+            } else if r.verdict != "proved" {
+                has_unk = true
+            }
+            i += 1
+        }
+
+        let pk = match self {
+            SvcompProp.All => 0
+            SvcompProp.UnreachCall => 1
+            SvcompProp.NoOverflow => 2
+            SvcompProp.ValidDeref => 3
+        }
+        let code = spec.svcomp_verdict_code(
+            pk,
+            if has_reach { 1 } else { 0 },
+            if has_ovf { 1 } else { 0 },
+            if has_mem { 1 } else { 0 },
+            if has_unk { 1 } else { 0 }
+        )
+        match code {
+            0 => (0, "TRUE", 0)
+            1 => (1, "FALSE(unreach-call)", if first_reach_idx >= 0 { first_reach_idx } else { 0 })
+            2 => (2, "FALSE(no-overflow)", if first_ovf_idx >= 0 { first_ovf_idx } else { 0 })
+            3 => (3, "FALSE(valid-deref)", if first_mem_idx >= 0 { first_mem_idx } else { 0 })
+            _ => (4, "UNKNOWN", 0)
+        }
+    }
+}
+
+pure fn kind_is_overflow(k Text) Bool {
+    k.match("ub_signed_overflow" | "ub_div_zero" | "ub_shift_range" | "ub_signed_shift")
+}
+
+pure fn kind_is_mem_deref(k Text) Bool {
+    k.match("ub_null_deref" | "ub_array_oob" | "ub_use_after_free" | "ub_valid_free")
+}
+
+pure fn kind_is_reach(k Text) Bool {
+    k.match("reach_error" | "contract_violation")
+}
+
+pure fn yaml_escape(s Text) Text {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c == 34 { tb.push("\\\"") }
+        else if c == 92 { tb.push("\\\\") }
+        else if c == 10 { tb.push("\\n") }
+        else if c == 13 { tb.push("\\r") }
+        else { tb.push_byte(c) }
+        i += 1
+    }
+    tb.finish()
+}
+
+pure fn parse_loc_line_col(loc Text) (Int, Int) {
+    // Format: `<file>:<line>:<col>` — scan from right for last two `:`
+    let n = loc.len()
+    var c2 = -1
+    var c1 = -1
+    var i = n - 1
+    while i >= 0 {
+        if loc.byte_at(i) == 58 {
+            if c2 < 0 {
+                c2 = i
+            } else {
+                c1 = i
+                break
+            }
+        }
+        i -= 1
+    }
+    if c1 < 0 || c2 <= c1 { return (1, 1) }
+    let line = parse_pos_dec(loc[c1 + 1..c2])
+    let col = parse_pos_dec(loc[c2 + 1..n])
+    (if line > 0 { line } else { 1 }, if col > 0 { col } else { 1 })
+}
+
+pure fn parse_pos_dec(s Text) Int {
+    var acc = 0
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { return 0 }
+        if acc > 100000000 { return acc }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    acc
+}
+
+/// Generates a deterministic SV-COMP Witness Format 2.0 YAML document for `TRUE` or `FALSE(...)`.
+pub fn format_svcomp_witness_yaml(
+    in_path Text,
+    prop SvcompProp,
+    verdict_code Int,
+    verdict_str Text,
+    r FnVerifyReceipt,
+    opts options.LangOptions
+) Text {
+    let src_bytes = fs.read_bytes(in_path).unwrap_or(Bytes.new(0))
+    let src_sha256 = crypto.crypto_sha256_bytes(src_bytes).to_hex()
+    let data_model = if opts.target.is_windows { "LLP64" } else { "LP64" }
+    let entry_type = if verdict_code == 0 { "correctness_witness" } else { "violation_witness" }
+    let (wline, wcol) = parse_loc_line_col(r.location)
+
+    let tb = text.TextBuilder.new()
+    tb.push("- entry_type: \"")
+    tb.push(entry_type)
+    tb.push("\"\n")
+    tb.push("  metadata:\n")
+    tb.push("    format_version: \"2.0\"\n")
+    tb.push("    uuid: \"00000000-0000-4000-8000-000000000001\"\n")
+    tb.push("    creation_time: \"2027-01-01T00:00:00Z\"\n")
+    tb.push("    producer:\n")
+    tb.push("      name: \"Carve\"\n")
+    tb.push("      version: \"0.1.0\"\n")
+    tb.push("      configuration: \"svcomp27-qf-abv-preopt\"\n")
+    tb.push("    task:\n")
+    tb.push("      input_files:\n")
+    tb.push(f"        - \"{yaml_escape(in_path)}\"\n")
+    tb.push("      input_file_hashes:\n")
+    tb.push(f"        \"{yaml_escape(in_path)}\": \"{src_sha256}\"\n")
+    tb.push(f"      specification: \"{yaml_escape(prop.spec_ltl())}\"\n")
+    tb.push(f"      data_model: \"{data_model}\"\n")
+    tb.push("      language: \"C\"\n")
+    tb.push("  content:\n")
+    if verdict_code == 0 {
+        tb.push("    - invariant:\n")
+        tb.push("        type: \"location_invariant\"\n")
+        tb.push("        location:\n")
+        tb.push(f"          file_name: \"{yaml_escape(in_path)}\"\n")
+        tb.push("          line: 1\n")
+        tb.push("          column: 1\n")
+        tb.push(f"          function: \"{yaml_escape(r.fn_name)}\"\n")
+        tb.push("        value: \"1\"\n")
+        tb.push("        format: \"c_expression\"\n")
+    } else {
+        tb.push("    - segment:\n")
+        tb.push("        - waypoint:\n")
+        tb.push("            type: \"target\"\n")
+        tb.push("            action: \"follow\"\n")
+        tb.push("            location:\n")
+        tb.push(f"              file_name: \"{yaml_escape(in_path)}\"\n")
+        tb.push(f"              line: {wline}\n")
+        tb.push(f"              column: {wcol}\n")
+        tb.push(f"              function: \"{yaml_escape(r.fn_name)}\"\n")
+        if !r.witness.is_empty() {
+            tb.push("            constraint:\n")
+            tb.push(f"              value: \"{yaml_escape(r.witness)}\"\n")
+            tb.push("              format: \"carve_bv_model\"\n")
+        }
+    }
+    tb.push(f"# Carve SV-COMP 2027 verdict: {verdict_str}\n")
+    tb.finish()
+}
+
+/// Emits canonical SV-COMP 2027 output and optional Witness 2.0 YAML (`--svcomp-witness`),
+/// returning exit code `0` iff verdict is `TRUE` (fail-closed on `FALSE(...)` and `UNKNOWN`!).
+pub fn emit_svcomp_report(
+    in_path Text,
+    receipts List[FnVerifyReceipt],
+    budget_exhausted Bool,
+    opts options.LangOptions
+) Int {
+    let prop = SvcompProp.resolve(opts.svcomp_property)
+    let (vcode, vstr, pidx) = prop.classify_verdict(receipts, budget_exhausted)
+    let primary = if pidx >= 0 && pidx < receipts.len() {
+        receipts[pidx]
+    } else {
+        FnVerifyReceipt.budget_skipped("main", "", options.VERIFY_TIMEOUT_UNLIMITED)
+    }
+
+    if !opts.svcomp_witness.is_empty() && vcode != 4 {
+        let yml = format_svcomp_witness_yaml(in_path, prop, vcode, vstr, primary, opts)
+        match fs.write(opts.svcomp_witness, yml) {
+            Ok(_) => {}
+            Err(e) => {
+                io.eprintln(f"carve --svcomp: error writing witness `{opts.svcomp_witness}`: {e.message()}")
+                return 1
+            }
+        }
+    }
+
+    io.println(f"SVCOMP_VERDICT: {vstr}")
+    io.println(f"SVCOMP_PROPERTY: {prop.label()}")
+    io.println(f"SVCOMP_SPEC: {prop.spec_ltl()}")
+    if !primary.location.is_empty() {
+        io.println(f"SVCOMP_LOCATION: {primary.location}")
+    }
+    if !primary.witness.is_empty() {
+        io.println(f"SVCOMP_WITNESS: {primary.witness}")
+    }
+    if !primary.reason.is_empty() {
+        io.println(f"SVCOMP_REASON: {primary.reason}")
+    }
+    if vcode == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,215 @@
+// tests/unit_gemm_mdspan_opt.taut — FTDD Unit Tests & Negative Controls for General-Purpose
+// Loop Stride LICM, Zero-Fill Memset Idiom, Multi-Block Small-Alloca Inlining & 2-Row GEMM Blocking.
+
+import layout
+import options
+import ir
+import backend.kova
+import taut_kit.kova_sdk as ksdk
+
+@test
+fn test_ftdd_mdspan_inline_cabi_hoist_and_stride_licm() {
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let cxx23 = options.LangOptions.for_std(options.LangStd.Cxx23, tgt)
+
+    // 1. Positive: 2D & 3D `std::mdspan<double, dextents>` inlines all `extent()`/`operator[]` calls,
+    //    hoists all `cabi` struct field loads, splits 3D row pointers, and triggers guarded 2-row V128 blocking!
+    let md_src = "#include <mdspan>\n"
+        ++ "#include <stddef.h>\n"
+        ++ "using M2 = std::mdspan<double, std::dextents<size_t, 2>>;\n"
+        ++ "using T3 = std::mdspan<double, std::dextents<size_t, 3>>;\n"
+        ++ "__attribute__((noinline)) void gemm2(M2 a, M2 b, M2 c) {\n"
+        ++ "  size_t M = a.extent(0), K = a.extent(1), N = b.extent(1);\n"
+        ++ "  for (size_t ii = 0; ii < M; ii += 16)\n"
+        ++ "    for (size_t kk = 0; kk < K; kk += 16)\n"
+        ++ "      for (size_t jj = 0; jj < N; jj += 16)\n"
+        ++ "        for (size_t i = ii; i < ii + 16; ++i)\n"
+        ++ "          for (size_t k = kk; k < kk + 16; ++k) {\n"
+        ++ "            double s = a[i, k];\n"
+        ++ "            for (size_t j = jj; j < jj + 16; ++j) c[i, j] += s * b[k, j];\n"
+        ++ "          }\n"
+        ++ "}\n"
+        ++ "__attribute__((noinline)) double axpy3(T3 x, T3 y, T3 o, double a) {\n"
+        ++ "  double sum = 0.0;\n"
+        ++ "  for (size_t i = 0; i < x.extent(0); ++i)\n"
+        ++ "    for (size_t j = 0; j < x.extent(1); ++j)\n"
+        ++ "      for (size_t k = 0; k < x.extent(2); ++k) {\n"
+        ++ "        double v = a * x[i, j, k] + y[i, j, k]; o[i, j, k] = v; sum += v;\n"
+        ++ "      }\n"
+        ++ "  return sum;\n"
+        ++ "}\n"
+        ++ "int main() {\n"
+        ++ "  static double g[32*32*32];\n"
+        ++ "  M2 m(g, 32, 32); T3 t(g, 8, 8, 8);\n"
+        ++ "  gemm2(m, m, m); return (int)axpy3(t, t, t, 0.5);\n"
+        ++ "}\n"
+    var m_md = lower_perf_pipeline("ftdd_mdspan_2d3d.cpp", md_src, cxx23, false)
+    m_md.optimize_loops()
+    assert m_md.verify().is_ok()
+    let kir_md = kova.emit_kir_module(m_md)
+    // Zero un-inlined `extent` or `operator[]` calls remain!
+    assert !kir_md.contains("extentEm(")
+    assert !kir_md.contains("ixEmmm(")
+    // Strict IEEE-754 2-row V128 blocking fired with runtime guard (zero silent FMA!)
+    assert kir_md.contains("intrin.v128_mul_f64")
+    assert kir_md.contains("intrin.v128_add_f64")
+    assert !kir_md.contains("v128_fma_f64")
+    assert kova.try_emit_kbc_module(m_md).is_ok()
+
+    // 2. Negative control: trapping division inside guarded branch MUST NOT be hoisted by `opt_loop_str`!
+    let c17 = options.LangOptions.for_std(options.LangStd.C17, tgt)
+    let div_src = "int safe_div_loop(int *a, int n, int d) {\n"
+        ++ "  int s = 0;\n"
+        ++ "  for (int i = 0; i < n; ++i) {\n"
+        ++ "    if (d != 0) s += a[i] + (100 / d);\n"
+        ++ "  }\n"
+        ++ "  return s;\n"
+        ++ "}\n"
+        ++ "int main(void) { int a[4] = {1,2,3,4}; return safe_div_loop(a, 4, 0); }\n"
+    var m_div = lower_perf_pipeline("ftdd_no_hoist_div.c", div_src, c17, true)
+    m_div.optimize_loops()
+    assert m_div.verify().is_ok()
+    // Ensure `SDiv` remains strictly inside a non-entry block (NOT hoisted to bb0!)
+    for _, f in m_div.funcs {
+        if f.name == "safe_div_loop" {
+            for _, iid in f.blocks[0].insts {
+                assert f.insts[iid].op != ir.IrOp.SDiv
+            }
+        }
+    }
+}
+
+@test
+fn test_ftdd_zero_fill_memset_idiom_pos_and_neg_controls() {
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let c17 = options.LangOptions.for_std(options.LangStd.C17, tgt)
+
+    // 1. Positive: counted zero-fill loop -> `IrOp.Memset(73728)` (`intrin.memset`)
+    let pos_src = "static unsigned long long g_buf[9216];\n"
+        ++ "void clear_buf(void) { for (int i = 0; i < 9216; ++i) g_buf[i] = 0ULL; }\n"
+        ++ "int main(void) { clear_buf(); return (int)g_buf[0]; }\n"
+    var m_pos = lower_perf_pipeline("zf_pos.c", pos_src, c17, true)
+    m_pos.optimize_loops()
+    assert m_pos.verify().is_ok()
+    assert kova.emit_kir_module(m_pos).contains("intrin.memset ")
+    assert kova.try_emit_kbc_module(m_pos).is_ok()
+
+    // 2. Negative controls: volatile store, non-zero fill (`1` and `-0.0`), live-out iv, non-zero start -> NO Memset!
+    let neg_src = "static volatile unsigned long long g_vol[256];\n"
+        ++ "static double g_nz[256];\n"
+        ++ "static unsigned long long g_out[256];\n"
+        ++ "void neg_vol(void) { for (int i = 0; i < 256; ++i) g_vol[i] = 0ULL; }\n"
+        ++ "void neg_negzero(void) { for (int i = 0; i < 256; ++i) g_nz[i] = -0.0; }\n"
+        ++ "int neg_liveout(void) { int i = 0; for (; i < 256; ++i) g_out[i] = 0ULL; return i; }\n"
+        ++ "void neg_nonzero_start(void) { for (int i = 4; i < 256; ++i) g_out[i] = 0ULL; }\n"
+        ++ "int main(void) { neg_vol(); neg_negzero(); neg_nonzero_start(); return neg_liveout(); }\n"
+    var m_neg = lower_perf_pipeline("zf_neg.c", neg_src, c17, true)
+    m_neg.optimize_loops()
+    assert m_neg.verify().is_ok()
+    for _, f in m_neg.funcs {
+        if f.name.match("neg_vol" | "neg_negzero" | "neg_liveout" | "neg_nonzero_start") {
+            for _, ins in f.insts {
+                assert ins.op != ir.IrOp.Memset
+            }
+        }
+    }
+}
+
+@test
+fn test_ftdd_2row_gemm_blocking_multiarch_and_negative_controls() {
+    // 1. Multi-arch verification of 2-row `f64` & `i64` GEMM blocking across ARM64 + AMD64 targets
+    let gemm_src = "static double FA[256], FB[256], FC[256];\n"
+        ++ "static unsigned long long IA[256], IB[256], IC[256];\n"
+        ++ "void gf64(void) {\n"
+        ++ "  for (int i0 = 0; i0 < 16; i0 += 16)\n"
+        ++ "    for (int k0 = 0; k0 < 16; k0 += 16)\n"
+        ++ "      for (int j0 = 0; j0 < 16; j0 += 16)\n"
+        ++ "        for (int i = i0; i < i0 + 16; ++i) {\n"
+        ++ "          double *cr = &FC[i * 16];\n"
+        ++ "          for (int k = k0; k < k0 + 16; ++k) {\n"
+        ++ "            double s = FA[i * 16 + k];\n"
+        ++ "            const double *br = &FB[k * 16];\n"
+        ++ "            for (int j = j0; j < j0 + 16; ++j) cr[j] += s * br[j];\n"
+        ++ "          }\n"
+        ++ "        }\n"
+        ++ "}\n"
+        ++ "void gi64(void) {\n"
+        ++ "  for (int i0 = 0; i0 < 16; i0 += 16)\n"
+        ++ "    for (int k0 = 0; k0 < 16; k0 += 16)\n"
+        ++ "      for (int j0 = 0; j0 < 16; j0 += 16)\n"
+        ++ "        for (int i = i0; i < i0 + 16; ++i) {\n"
+        ++ "          unsigned long long *cr = &IC[i * 16];\n"
+        ++ "          for (int k = k0; k < k0 + 16; ++k) {\n"
+        ++ "            unsigned long long s = IA[i * 16 + k];\n"
+        ++ "            const unsigned long long *br = &IB[k * 16];\n"
+        ++ "            for (int j = j0; j < j0 + 16; ++j) cr[j] += s * br[j];\n"
+        ++ "          }\n"
+        ++ "        }\n"
+        ++ "}\n"
+        ++ "int main(void) { gf64(); gi64(); return (int)FC[0] + (int)IC[0]; }\n"
+
+    let targets List[layout.TargetId] = [
+        layout.TargetId.DarwinArm64,
+        layout.TargetId.LinuxArm64,
+        layout.TargetId.LinuxAmd64,
+        layout.TargetId.WindowsAmd64,
+    ]
+    for _, tid in targets {
+        let tgt = layout.TargetSpec.for_target(tid)
+        let c17 = options.LangOptions.for_std(options.LangStd.C17, tgt)
+        var m = lower_perf_pipeline("gemm_ma.c", gemm_src, c17, false)
+        m.optimize_loops()
+        assert m.verify().is_ok()
+        let kir = kova.emit_kir_module(m)
+        assert kir.contains("intrin.v128_mul_f64")
+        assert !kir.contains("v128_fma_f64")
+        let kbc = match kova.try_emit_kbc_module(m) {
+            Ok(b) => b
+            Err(_) => {
+                assert false
+                Bytes.new(0)
+            }
+        }
+        assert ksdk.KbcHeaderInfo.validate(kbc).is_ok()
+    }
+
+    // 2. Negative controls: volatile C, side-effecting call, and non-unit stride MUST NOT emit V128 blocking!
+    let arm_tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let c17_arm = options.LangOptions.for_std(options.LangStd.C17, arm_tgt)
+    let neg_src = "extern void side_fx(void);\n"
+        ++ "static double A[64], B[64];\n"
+        ++ "static volatile double VC[64];\n"
+        ++ "static double C[128];\n"
+        ++ "void neg_vol_gemm(void) {\n"
+        ++ "  for (int i = 0; i < 4; ++i) {\n"
+        ++ "    volatile double *cr = &VC[i * 4];\n"
+        ++ "    for (int k = 0; k < 4; ++k) {\n"
+        ++ "      double s = A[i * 4 + k]; const double *br = &B[k * 4];\n"
+        ++ "      for (int j = 0; j < 4; ++j) cr[j] += s * br[j];\n"
+        ++ "    }\n"
+        ++ "  }\n"
+        ++ "}\n"
+        ++ "void neg_call_gemm(void) {\n"
+        ++ "  for (int i = 0; i < 4; ++i) {\n"
+        ++ "    double *cr = &C[i * 4];\n"
+        ++ "    for (int k = 0; k < 4; ++k) {\n"
+        ++ "      side_fx(); double s = A[i * 4 + k]; const double *br = &B[k * 4];\n"
+        ++ "      for (int j = 0; j < 4; ++j) cr[j] += s * br[j];\n"
+        ++ "    }\n"
+        ++ "  }\n"
+        ++ "}\n"
+        ++ "void neg_stride2_gemm(void) {\n"
+        ++ "  for (int i = 0; i < 4; ++i) {\n"
+        ++ "    double *cr = &C[i * 8];\n"
+        ++ "    for (int k = 0; k < 4; ++k) {\n"
+        ++ "      double s = A[i * 4 + k]; const double *br = &B[k * 4];\n"
+        ++ "      for (int j = 0; j < 4; ++j) cr[j * 2] += s * br[j];\n"
+        ++ "    }\n"
+        ++ "  }\n"
+        ++ "}\n"
+        ++ "int main(void) { neg_vol_gemm(); neg_call_gemm(); neg_stride2_gemm(); return 0; }\n"
+    var m_neg = lower_perf_pipeline("gemm_neg.c", neg_src, c17_arm, true)
+    m_neg.optimize_loops()
+    assert m_neg.verify().is_ok()
+    assert !kova.emit_kir_module(m_neg).contains("v128_mul_f64")
+}

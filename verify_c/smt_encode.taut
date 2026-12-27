@@ -10,7 +10,6 @@
 import std.collections
 import std.text
 import spec
-import options
 import front
 import sema
 
@@ -60,6 +59,7 @@ pub record EncodedFn {
     pre_cond         Text
     pub ub_obligations   List[UbObligation]
     pub bound_obligations List[UbObligation]
+    pub inductive_loops  List[InductiveLoopCheck]
     post_obligations List[UbObligation]
     pub unrolled_loops   Int
     ret_term         Text
@@ -73,20 +73,28 @@ record EncCtx {
     sym_counter      SmtSymIdx
     decls            List[Text]
     pre_cond         Text
-    ub_obligations   List[UbObligation]
-    bound_obligations List[UbObligation]
-    post_obligations List[UbObligation]
-    unrolled_loops   Int
-    env              collections.Map[Text, BvVal]
-    arr_envs         collections.Map[Text, BvArr]
-    struct_vars      collections.Map[Text, Int]
-    ptr_envs         collections.Map[Text, BvPtrSlice]
-    ptr_mems         collections.Map[Text, Text]
-    ret_flag         Text
-    ret_val          BvVal
-    brk_flag         Text
-    cont_flag        Text
-    in_loop_or_switch Bool
+    ub_obligations        List[UbObligation]
+    bound_obligations     List[UbObligation]
+    inductive_loops       List[InductiveLoopCheck]
+    post_obligations      List[UbObligation]
+    unrolled_loops        Int
+    allow_inductive_loops Bool
+    env                   collections.Map[Text, BvVal]
+    arr_envs              collections.Map[Text, BvArr]
+    arr_ptr_alias         collections.Map[Text, Text]
+    struct_vars           collections.Map[Text, Int]
+    ptr_envs              collections.Map[Text, BvPtrSlice]
+    ptr_mems              collections.Map[Text, Text]
+    freed_mems            collections.Map[Text, Text]
+    nondet_names          List[Text]
+    nondet_widths         List[BitWidth]
+    nondet_signed         List[Bool]
+    ret_flag              Text
+    ret_val               BvVal
+    brk_flag              Text
+    cont_flag             Text
+    trunc_flag            Text
+    in_loop_or_switch     Bool
     ret_width        BitWidth
     ret_signed       Bool
     supported        Bool
@@ -229,17 +237,25 @@ impl EncCtx {
             pre_cond = "true",
             ub_obligations = [],
             bound_obligations = [],
+            inductive_loops = [],
             post_obligations = [],
             unrolled_loops = 0,
+            allow_inductive_loops = true,
             env = collections.Map[Text, BvVal].new(),
             arr_envs = collections.Map[Text, BvArr].new(),
+            arr_ptr_alias = collections.Map[Text, Text].new(),
             struct_vars = collections.Map[Text, Int].new(),
             ptr_envs = collections.Map[Text, BvPtrSlice].new(),
             ptr_mems = collections.Map[Text, Text].new(),
+            freed_mems = collections.Map[Text, Text].new(),
+            nondet_names = [],
+            nondet_widths = [],
+            nondet_signed = [],
             ret_flag = "false",
             ret_val = BvVal { term = ret_term, width = ret_width, is_signed = ret_signed },
             brk_flag = "false",
             cont_flag = "false",
+            trunc_flag = "false",
             in_loop_or_switch = false,
             ret_width,
             ret_signed,
@@ -375,7 +391,7 @@ impl EncCtx {
     }
 
     pure fn encode_expr_u(inout self, u front.AstUnit, eid Int, path_cond Text, is_contract Bool) BvVal {
-        if !self.supported || eid < 0 || eid >= len(u.exprs) {
+        if !self.supported || eid < 0 || eid >= u.exprs.len() {
             return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
         }
         let e = u.exprs[eid]
@@ -434,7 +450,7 @@ impl EncCtx {
             }
             front.ExprKind.SizeofType | front.ExprKind.SizeofExpr => {
                 let sz = if !is_contract {
-                    self.cu.eval_const_int(eid, collections.Map[Text, Int].new()).unwrap_or(4)
+                    self.cu.eval_const_int(eid, collections.Map[Text, Int].new()) ?? 4
                 } else {
                     4
                 }
@@ -740,7 +756,7 @@ impl EncCtx {
                 BvVal { term = nt, width = w, is_signed = is_s }
             }
             front.ExprKind.Assign => {
-                if is_contract || e.a < 0 || e.a >= len(u.exprs) {
+                if is_contract || e.a < 0 || e.a >= u.exprs.len() {
                     self.fail("unsupported assignment target in pure-int verifier")
                     return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
                 }
@@ -845,8 +861,17 @@ impl EncCtx {
                 discard self.encode_expr_u(u, e.a, path_cond, is_contract)
                 self.encode_expr_u(u, e.b, path_cond, is_contract)
             }
+            front.ExprKind.Call => {
+                match self.try_encode_svcomp_call(u, e, path_cond, is_contract) {
+                    Some(v) => v
+                    None => {
+                        self.fail("unsupported function call (outside SV-COMP intrinsic / pure-int subset)")
+                        BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+                    }
+                }
+            }
             front.ExprKind.FloatLit | front.ExprKind.StrLit
-                | front.ExprKind.ScopedIdent | front.ExprKind.This | front.ExprKind.Call
+                | front.ExprKind.ScopedIdent | front.ExprKind.This
                 | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr
                 | front.ExprKind.InitList | front.ExprKind.CompoundLit | front.ExprKind.GenericSel
                 | front.ExprKind.StmtExpr | front.ExprKind.VaStart | front.ExprKind.VaArg
@@ -869,7 +894,7 @@ pure fn clone_env(m collections.Map[Text, BvVal]) collections.Map[Text, BvVal] {
     var out = collections.Map[Text, BvVal].new()
     let ks = m.keys()
     var i = 0
-    while i < len(ks) {
+    while i < ks.len() {
         let k = ks[i]
         match m.get(k) {
             Some(v) => { out.set(k, v) }
@@ -883,7 +908,7 @@ pure fn clone_env(m collections.Map[Text, BvVal]) collections.Map[Text, BvVal] {
 impl EncCtx {
     @deny(wildcard_match)
     pure fn encode_stmt(inout self, sid Int, path_cond Text) {
-        if !self.supported || sid < 0 || sid >= len(self.cu.unit.stmts) { return }
+        if !self.supported || sid < 0 || sid >= self.cu.unit.stmts.len() { return }
         let s = self.cu.unit.stmts[sid]
         let u = self.cu.unit
         match s.kind {
@@ -924,20 +949,20 @@ impl EncCtx {
             }
             front.StmtKind.Block => {
                 var i = 0
-                while i < len(s.stmts) && self.supported {
+                while i < s.stmts.len() && self.supported {
                     self.encode_stmt(s.stmts[i], path_cond)
                     i += 1
                 }
             }
             front.StmtKind.VarDecl => {
                 var di = 0
-                while di < len(s.decls) && self.supported {
+                while di < s.decls.len() && self.supported {
                     let d = s.decls[di]
                     if d.is_static || d.is_thread_local {
                         self.fail("unsupported `static`/`_Thread_local` local variable in pure-int verifier")
                         return
                     }
-                    let vty = self.cu.cxx.local_var_types.get(f"{sid}:{di}").unwrap_or(self.cu.tys.ty_int)
+                    let vty = self.cu.cxx.local_var_types.get(f"{sid}:{di}") ?? self.cu.tys.ty_int
                     let vt = self.cu.type_of(vty)
                     if vt.kind == sema.SemaTypeKind.Array {
                         self.encode_local_array_decl(u, d, vty, path_cond)
@@ -957,6 +982,17 @@ impl EncCtx {
                                 continue
                             }
                             None => {
+                                let (e_ok, ew, es) = type_bv_spec(self.cu, vt.inner)
+                                if e_ok {
+                                    match self.try_encode_heap_alloc_ptr(u, d.init_expr, ew, es) {
+                                        Some(hps) => {
+                                            self.ptr_envs.set(d.name, hps)
+                                            di += 1
+                                            continue
+                                        }
+                                        None => {}
+                                    }
+                                }
                                 self.fail(f"unsupported local pointer initializer on `{d.name}`")
                                 return
                             }
@@ -1028,10 +1064,12 @@ impl EncCtx {
                 let base_arrs = clone_arr_envs(self.arr_envs)
                 let base_ptrs = clone_ptr_envs(self.ptr_envs)
                 let base_mems = clone_ptr_mems(self.ptr_mems)
+                let base_freed = clone_bool_map(self.freed_mems)
                 let base_rf = self.ret_flag
                 let base_rv = self.ret_val
                 let base_bf = self.brk_flag
                 let base_cf = self.cont_flag
+                let base_tf = self.trunc_flag
 
                 // Then branch
                 self.encode_stmt(s.stmt_a, and_cond(path_cond, cb))
@@ -1039,20 +1077,24 @@ impl EncCtx {
                 let then_arrs = clone_arr_envs(self.arr_envs)
                 let then_ptrs = clone_ptr_envs(self.ptr_envs)
                 let then_mems = clone_ptr_mems(self.ptr_mems)
+                let then_freed = clone_bool_map(self.freed_mems)
                 let then_rf = self.ret_flag
                 let then_rv = self.ret_val
                 let then_bf = self.brk_flag
                 let then_cf = self.cont_flag
+                let then_tf = self.trunc_flag
 
                 // Else branch (reset to pre-`if` state!)
                 self.env = clone_env(base_env)
                 self.arr_envs = clone_arr_envs(base_arrs)
                 self.ptr_envs = clone_ptr_envs(base_ptrs)
                 self.ptr_mems = clone_ptr_mems(base_mems)
+                self.freed_mems = clone_bool_map(base_freed)
                 self.ret_flag = base_rf
                 self.ret_val = base_rv
                 self.brk_flag = base_bf
                 self.cont_flag = base_cf
+                self.trunc_flag = base_tf
                 if s.stmt_b >= 0 {
                     self.encode_stmt(s.stmt_b, and_cond(path_cond, f"(not {cb})"))
                 }
@@ -1060,10 +1102,12 @@ impl EncCtx {
                 let else_arrs = clone_arr_envs(self.arr_envs)
                 let else_ptrs = clone_ptr_envs(self.ptr_envs)
                 let else_mems = clone_ptr_mems(self.ptr_mems)
+                let else_freed = clone_bool_map(self.freed_mems)
                 let else_rf = self.ret_flag
                 let else_rv = self.ret_val
                 let else_bf = self.brk_flag
                 let else_cf = self.cont_flag
+                let else_tf = self.trunc_flag
 
                 self.merge_states(
                     cb,
@@ -1082,7 +1126,13 @@ impl EncCtx {
                     then_cf,
                     else_cf
                 )
+                self.trunc_flag = if then_tf == else_tf {
+                    then_tf
+                } else {
+                    self.fresh_bool("trm", f"(ite {cb} {then_tf} {else_tf})")
+                }
                 self.merge_ptr_states(cb, base_ptrs, then_ptrs, else_ptrs, base_mems, then_mems, else_mems)
+                self.merge_freed_mems(cb, base_freed, then_freed, else_freed)
             }
             front.StmtKind.For => self.encode_bounded_loop(true, s, path_cond)
             front.StmtKind.While => self.encode_bounded_loop(false, s, path_cond)
@@ -1098,8 +1148,13 @@ impl EncCtx {
     }
 }
 
-/// Encodes a single checked C function `sf` into pre-optimization `QF_BV` SMT declarations + UB obligations!
+/// Encodes a single checked C function `sf` into pre-optimization `QF_BV`/`QF_ABV` SMT declarations + UB obligations!
 pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
+    encode_c_function_opts(cu, sf, true)
+}
+
+/// Encodes `sf` with explicit control over inductive loop invariant encoding (`allow_inductive_loops`).
+pub pure fn encode_c_function_opts(cu sema.CheckedUnit, sf sema.SemaFunc, allow_inductive_loops Bool) EncodedFn {
     var p_names List[Text] = []
     var p_smt List[Text] = []
     var p_w List[BitWidth] = []
@@ -1108,6 +1163,7 @@ pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
     let (r_ok, r_w, r_s) = type_bv_spec(cu, sf.ret_type)
 
     var ec = EncCtx.new(cu, cu.opts.wrapv, SmtSymIdx.from(0), bv_const(0, r_w), r_w, r_s)
+    ec.allow_inductive_loops = allow_inductive_loops
     if !r_ok {
         ec.fail("return type is not a pure scalar integer/bool type")
     }
@@ -1116,7 +1172,7 @@ pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
     }
     var pending_ptr_idxs List[Int] = []
     var pi = 0
-    while pi < len(sf.param_types) && ec.supported {
+    while pi < sf.param_types.len() && ec.supported {
         let pty_id = sf.param_types[pi]
         let pty = cu.type_of(pty_id)
         let pname = if sf.param_names[pi].is_empty() { f"arg{pi}" } else { sf.param_names[pi] }
@@ -1130,7 +1186,7 @@ pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
             p_w.push(w)
             p_s.push(is_s)
             p_ptr.push(false)
-        } else if pty.kind == sema.SemaTypeKind.Ptr && len(sf.contracts) > 0 {
+        } else if pty.kind == sema.SemaTypeKind.Ptr && sf.contracts.len() > 0 {
             let (e_ok, _, _) = type_bv_spec(cu, pty.inner)
             if !e_ok {
                 ec.fail(f"pointer parameter `{pname}` does not point to a supported integer scalar type")
@@ -1145,20 +1201,20 @@ pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
     }
     // Bind contracted pointer-slice parameters to their paired slice-length integer parameter (`pre(...)` required!)
     var ppi = 0
-    while ppi < len(pending_ptr_idxs) && ec.supported {
+    while ppi < pending_ptr_idxs.len() && ec.supported {
         let idx = pending_ptr_idxs[ppi]
         let pname = if sf.param_names[idx].is_empty() { f"arg{idx}" } else { sf.param_names[idx] }
         let pty = cu.type_of(sf.param_types[idx])
         let (_, ew, es) = type_bv_spec(cu, pty.inner)
         var len_pname = ""
-        if idx + 1 < len(sf.param_types) {
+        if idx + 1 < sf.param_types.len() {
             let nxt_nm = if sf.param_names[idx + 1].is_empty() { f"arg{idx + 1}" } else { sf.param_names[idx + 1] }
             if ec.env.contains_key(nxt_nm) { len_pname = nxt_nm }
         }
         if len_pname.is_empty() {
             let len_cands List[Text] = ["n", "len", "count", "size"]
             var lci = 0
-            while lci < len(len_cands) {
+            while lci < len_cands.len() {
                 if ec.env.contains_key(len_cands[lci]) {
                     len_pname = len_cands[lci]
                     break
@@ -1197,52 +1253,20 @@ pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
         ppi += 1
     }
 
-    // Encode C++26 P2900R14 `pre(...)` assumptions before body encoding!
-    if ec.supported && len(sf.contracts) > 0 {
-        var ci = 0
-        while ci < len(sf.contracts) && ec.supported {
-            let cs = sf.contracts[ci]
-            if !cs.is_post && cs.cond_expr >= 0 {
-                let pv = ec.encode_expr_u(cu.unit, cs.cond_expr, "true", true)
-                let pb = ec.fresh_bool("pre", pv.to_bool())
-                ec.pre_cond = and_cond(ec.pre_cond, pb)
-            }
-            ci += 1
-        }
-    }
+    // Encode C++26 P2900R14 `pre(...)` assumptions, body, and `post(r: ...)` obligations!
+    ec.encode_cxx26_pre_contracts(sf.contracts)
+    if ec.supported { ec.encode_stmt(sf.body_stmt, "true") }
+    if ec.supported { ec.decls.push(f"(define-fun p_result () (_ BitVec {r_w.raw()}) {ec.ret_val.term})") }
+    ec.encode_cxx26_post_contracts(sf.contracts, r_w, r_s)
 
-    if ec.supported {
-        ec.encode_stmt(sf.body_stmt, "true")
-    }
-    if ec.supported {
-        ec.decls.push(f"(define-fun p_result () (_ BitVec {r_w.raw()}) {ec.ret_val.term})")
-    }
-    // Encode C++26 P2900R14 `post(r: ...)` obligations against `p_result`!
-    if ec.supported && len(sf.contracts) > 0 {
-        var ci = 0
-        while ci < len(sf.contracts) && ec.supported {
-            let cs = sf.contracts[ci]
-            if cs.is_post && cs.cond_expr >= 0 {
-                let saved_env = clone_env(ec.env)
-                if !cs.result_name.is_empty() {
-                    ec.env.set(cs.result_name, BvVal { term = "p_result", width = r_w, is_signed = r_s })
-                }
-                let qv = ec.encode_expr_u(cu.unit, cs.cond_expr, "true", true)
-                let qb = ec.fresh_bool("post", qv.to_bool())
-                ec.env = saved_env
-                ec.post_obligations.push(UbObligation {
-                        kind = "contract_violation",
-                        op = "post",
-                        path_cond = "true",
-                        ub_cond = f"(not {qb})",
-                        file = cs.file,
-                        line = cs.line,
-                        col = cs.col,
-                        desc = "C++26 `post(...)` contract violation",
-                })
-            }
-            ci += 1
-        }
+    var ndi = 0
+    while ndi < ec.nondet_names.len() {
+        p_names.push(ec.nondet_names[ndi])
+        p_smt.push(ec.nondet_names[ndi])
+        p_w.push(ec.nondet_widths[ndi])
+        p_s.push(ec.nondet_signed[ndi])
+        p_ptr.push(false)
+        ndi += 1
     }
 
     EncodedFn {
@@ -1261,41 +1285,10 @@ pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
         pre_cond = ec.pre_cond,
         ub_obligations = ec.ub_obligations,
         bound_obligations = ec.bound_obligations,
+        inductive_loops = ec.inductive_loops,
         post_obligations = ec.post_obligations,
         unrolled_loops = ec.unrolled_loops,
         ret_term = "p_result",
         ret_flag = ec.ret_flag,
     }
-}
-
-/// Encodes a user `--contract "<c-expr>"` over `(params..., result)` into a `QF_BV` Bool predicate + helper decls!
-pub pure fn encode_contract_expr(
-    cu sema.CheckedUnit,
-    ef EncodedFn,
-    contract_src Text
-) Result[(List[Text], Text), Text] {
-    let (c_unit, root_eid, c_diags) = front.parse_standalone_expr(contract_src, cu.opts)
-    if c_diags.has_errors() {
-        return Err(f"failed to parse --contract `{contract_src}`:\n{c_diags.format_all()}")
-    }
-    // contracts evaluate mathematical bitvector semantics without generating UB alerts
-    var ec = EncCtx.new(cu, true, SmtSymIdx.from(9000), "p_result", ef.ret_width, ef.ret_signed)
-    var pi = 0
-    while pi < len(ef.param_names) {
-        ec.env.set(
-            ef.param_names[pi],
-            BvVal {
-                term = ef.param_smt_names[pi],
-                width = ef.param_widths[pi],
-                is_signed = ef.param_signed[pi],
-            },
-        )
-        pi += 1
-    }
-    ec.env.set("result", BvVal { term = "p_result", width = ef.ret_width, is_signed = ef.ret_signed })
-    let v = ec.encode_expr_u(c_unit, root_eid, "true", true)
-    if !ec.supported {
-        return Err(f"unsupported contract expression: {ec.unsupported_why}")
-    }
-    Ok((ec.decls, v.to_bool()))
 }
