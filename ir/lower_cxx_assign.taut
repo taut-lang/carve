@@ -1,22 +1,23 @@
 // ir/lower_cxx_assign.taut — C++ Implicit Memberwise Default-Init, Assignment, `new` Init & NRVO Analysis
-//
-// Extracted from `ir/lower_cxx_copy.taut` (`A-10`) to keep every compiler module well below the LOC ratchet.
 
 import front
 import sema
 
+// =========================================================================
+// Block 1: Memberwise Default-Init & Assignment
+// =========================================================================
 impl LowerCtx {
-    /// Recursively default-constructs a C++ record/array with implicit default ctor or field initializers.
     pub pure fn emit_cxx_memberwise_default_init(inout self, dst Int, ty_id Int, depth Int) {
         if depth > 16 { return }
+        let next_d = wrapping { depth + 1 }
         let t = self.cu.type_of(ty_id)
         if t.kind == sema.SemaTypeKind.Array && t.array_len > 0 {
             let esz = self.cu.type_of(t.inner).size
             var ai = 0
             while ai < t.array_len {
-                let edst = self.ptr_add_imm(dst, ai * esz)
-                self.emit_cxx_memberwise_default_init(edst, t.inner, depth + 1)
-                ai += 1
+                let elem_dst = self.cur_f.ptr_add_imm_in(self.cur_bb, dst, wrapping { ai * esz })
+                self.emit_cxx_memberwise_default_init(elem_dst, t.inner, next_d)
+                ai = wrapping { ai + 1 }
             }
             return
         }
@@ -25,8 +26,8 @@ impl LowerCtx {
         {
             if t.size > 0 {
                 var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
-                ms.a0 = dst; ms.a1 = self.const_i64(0); ms.int_val = t.size
-                discard self.emit(ms)
+                ms.a0 = dst; ms.a1 = self.cur_f.const_i64_in(self.cur_bb, 0); ms.int_val = t.size
+                discard self.cur_f.emit_in(self.cur_bb, ms)
             }
             return
         }
@@ -38,8 +39,8 @@ impl LowerCtx {
         }
         if rec.size > 0 && !self.cu.is_empty_cxx_record(t.rec_id) {
             var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
-            ms.a0 = dst; ms.a1 = self.const_i64(0); ms.int_val = rec.size
-            discard self.emit(ms)
+            ms.a0 = dst; ms.a1 = self.cur_f.const_i64_in(self.cur_bb, 0); ms.int_val = rec.size
+            discard self.cur_f.emit_in(self.cur_bb, ms)
         }
         if rec.is_union { return }
         self.install_record_vptrs(dst, rec)
@@ -48,85 +49,79 @@ impl LowerCtx {
             let b = rec.bases[bi]
             if b.base_rec_id >= 0 && b.base_rec_id < self.cu.syms.records.len() {
                 let brec = self.cu.syms.records[b.base_rec_id]
-                let bdst = self.ptr_add_imm(dst, b.byte_offset)
+                let bdst = self.cur_f.ptr_add_imm_in(self.cur_bb, dst, b.byte_offset)
                 if brec.ctor_fn_id >= 0 && self.ctor_fn_accepts_arity(brec.ctor_fn_id, 0) {
                     self.lower_call_ctor(IrAddrId.from(bdst), brec.ctor_fn_id, [])
                 }
             }
-            bi += 1
+            bi = wrapping { bi + 1 }
         }
         var fi = 0
         while fi < rec.fields.len() {
             let fl = rec.fields[fi]
             if fl.owner_rec_id == t.rec_id && fl.name != "__vptr" {
-                let fdst = self.ptr_add_imm(dst, fl.byte_offset)
+                let fdst = self.cur_f.ptr_add_imm_in(self.cur_bb, dst, fl.byte_offset)
                 if fl.init_expr >= 0 {
                     self.lower_local_init(fdst, fl.type_id, fl.init_expr)
                 } else if !fl.is_bitfield && self.cu.is_cxx_nontrivial_for_abi(fl.type_id) {
-                    self.emit_cxx_memberwise_default_init(fdst, fl.type_id, depth + 1)
+                    self.emit_cxx_memberwise_default_init(fdst, fl.type_id, next_d)
                 }
             }
-            fi += 1
+            fi = wrapping { fi + 1 }
         }
     }
 
-    /// Recursively emits memberwise copy- or move-assignment for a non-trivial C++ record (`dst = src`),
-    /// preserving vptrs and invoking each subobject's `operator=`.
     pub pure fn emit_cxx_memberwise_assign_record(
-        inout self,
-        dst Int,
-        src Int,
-        rec_id Int,
-        is_move Bool,
-        skip_self_op Bool,
-        depth Int
+        inout self, dst Int, src Int, rec_id Int, is_move Bool, skip_self_op Bool, depth Int
     ) {
         if depth > 16 || rec_id < 0 || rec_id >= self.cu.syms.records.len() { return }
         if self.cu.is_empty_cxx_record(rec_id) { return }
+        let next_d = wrapping { depth + 1 }
         let rec = self.cu.syms.records[rec_id]
         if !skip_self_op {
             let op_fid = self.cu.find_record_copy_move_assign_op(rec_id, is_move)
-            if op_fid >= 0 && op_fid < self.cu.syms.funcs.len() {
+            if op_fid >= 0 && op_fid < self.cu.syms.funcs.len() && op_fid < self.fn_abis.len() {
                 let of = self.cu.syms.funcs[op_fid]
                 let of_abi = self.fn_abis[op_fid]
-                var cargs List[Int] = []
-                var catys List[IrTy] = []
-                var sret_slot = -1
-                if of_abi.has_ret_slot() {
-                    let rt = self.cu.type_of(of.ret_type)
-                    sret_slot = self.alloca(if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
-                    cargs.push(sret_slot)
+                if of.param_types.len() >= 2 && of_abi.param_trs.len() >= 2 {
+                    var cargs List[Int] = []
+                    var catys List[IrTy] = []
+                    var sret_slot = -1
+                    if of_abi.has_ret_slot() {
+                        let rt = self.cu.type_of(of.ret_type)
+                        sret_slot = self.cur_f.alloca_in(self.cur_bb,
+                            if rt.size > 0 { rt.size } else { 8 },
+                            if rt.align > 0 { rt.align } else { 8 }
+                        )
+                        cargs.push(sret_slot)
+                        catys.push(IrTy.Ptr)
+                    }
+                    cargs.push(dst)
                     catys.push(IrTy.Ptr)
-                }
-                cargs.push(dst)
-                catys.push(IrTy.Ptr)
-                let p1 = self.cu.type_of(of.param_types[1])
-                if p1.kind == sema.SemaTypeKind.Ref || p1.kind == sema.SemaTypeKind.RValueRef {
-                    cargs.push(src)
-                    catys.push(IrTy.Ptr)
-                } else {
-                    let tsz = if p1.size > 0 { p1.size } else { 8 }
-                    let tal = if p1.align > 0 { p1.align } else { 8 }
-                    let tmp = self.alloca(tsz, tal)
-                    self.emit_cxx_memberwise_copy_or_move(tmp, src, of.param_types[1], is_move, depth + 1)
-                    self.push_abi_transfer_arg(
-                        tmp,
-                        of.param_types[1],
-                        of.param_types[1],
-                        of_abi.param_trs[1],
-                        cargs,
-                        catys
+                    let p1_ty = of.param_types[1]
+                    let p1 = self.cu.type_of(p1_ty)
+                    if p1.kind == sema.SemaTypeKind.Ref || p1.kind == sema.SemaTypeKind.RValueRef {
+                        cargs.push(src)
+                        catys.push(IrTy.Ptr)
+                    } else {
+                        let tsz = if p1.size > 0 { p1.size } else { 8 }
+                        let tal = if p1.align > 0 { p1.align } else { 8 }
+                        let tmp = self.cur_f.alloca_in(self.cur_bb, tsz, tal)
+                        self.emit_cxx_memberwise_copy_or_move(tmp, src, p1_ty, is_move, next_d)
+                        self.push_abi_transfer_arg(tmp, p1_ty, p1_ty, of_abi.param_trs[1], cargs, catys)
+                    }
+                    discard self.emit_call_or_invoke(
+                        of.mangled_name, cargs, catys, of_abi.ret_tys, false, of.is_noexcept
                     )
+                    return
                 }
-                discard self.emit_call_or_invoke(of.mangled_name, cargs, catys, of_abi.ret_tys, false, of.is_noexcept)
-                return
             }
         }
         if rec.is_union || !self.cu.is_cxx_record_nontrivial_for_abi(rec_id) {
             if rec.size > 0 {
                 var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
                 mc.a0 = dst; mc.a1 = src; mc.int_val = rec.size
-                discard self.emit(mc)
+                discard self.cur_f.emit_in(self.cur_bb, mc)
             }
             return
         }
@@ -134,40 +129,55 @@ impl LowerCtx {
         while bi < rec.bases.len() {
             let b = rec.bases[bi]
             if b.base_rec_id >= 0 && b.base_rec_id < self.cu.syms.records.len() {
-                let bdst = self.ptr_add_imm(dst, b.byte_offset)
-                let bsrc = self.ptr_add_imm(src, b.byte_offset)
-                self.emit_cxx_memberwise_assign_record(bdst, bsrc, b.base_rec_id, is_move, false, depth + 1)
+                let b_dst = self.cur_f.ptr_add_imm_in(self.cur_bb, dst, b.byte_offset)
+                let b_src = self.cur_f.ptr_add_imm_in(self.cur_bb, src, b.byte_offset)
+                self.emit_cxx_memberwise_assign_record(
+                    b_dst,
+                    b_src,
+                    b.base_rec_id,
+                    is_move,
+                    false,
+                    next_d
+                )
             }
-            bi += 1
+            bi = wrapping { bi + 1 }
         }
         var fi = 0
         while fi < rec.fields.len() {
             let fl = rec.fields[fi]
             if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
                 if fl.is_bitfield && fl.bit_width > 0 {
-                    let lv = self.read_bitfield(IrAddrId.from(src), fl, self.cu.type_of(fl.type_id).is_volatile)
-                    discard self.write_bitfield(IrAddrId.from(dst), fl, lv, self.cu.type_of(fl.type_id).is_volatile)
+                    let is_vol = self.cu.type_of(fl.type_id).is_volatile
+                    let lv = self.read_bitfield(IrAddrId.from(src), fl, is_vol)
+                    discard self.write_bitfield(IrAddrId.from(dst), fl, lv, is_vol)
                 } else {
-                    let fdst = self.ptr_add_imm(dst, fl.byte_offset)
-                    let fsrc = self.ptr_add_imm(src, fl.byte_offset)
-                    self.emit_cxx_memberwise_assign(fdst, fsrc, fl.type_id, is_move, depth + 1)
+                    let f_dst = self.cur_f.ptr_add_imm_in(self.cur_bb, dst, fl.byte_offset)
+                    let f_src = self.cur_f.ptr_add_imm_in(self.cur_bb, src, fl.byte_offset)
+                    self.emit_cxx_memberwise_assign(
+                        f_dst,
+                        f_src,
+                        fl.type_id,
+                        is_move,
+                        next_d
+                    )
                 }
             }
-            fi += 1
+            fi = wrapping { fi + 1 }
         }
     }
 
-    /// Recursively emits memberwise copy- or move-assignment for any C++ type (`dst = src`).
     pub pure fn emit_cxx_memberwise_assign(inout self, dst Int, src Int, ty_id Int, is_move Bool, depth Int) {
         let t = self.cu.type_of(ty_id)
         if depth <= 16 && t.kind == sema.SemaTypeKind.Array && t.array_len > 0 {
             let esz = self.cu.type_of(t.inner).size
+            let next_d = wrapping { depth + 1 }
             var ai = 0
             while ai < t.array_len {
-                let edst = self.ptr_add_imm(dst, ai * esz)
-                let esrc = self.ptr_add_imm(src, ai * esz)
-                self.emit_cxx_memberwise_assign(edst, esrc, t.inner, is_move, depth + 1)
-                ai += 1
+                let off = wrapping { ai * esz }
+                let e_dst = self.cur_f.ptr_add_imm_in(self.cur_bb, dst, off)
+                let e_src = self.cur_f.ptr_add_imm_in(self.cur_bb, src, off)
+                self.emit_cxx_memberwise_assign(e_dst, e_src, t.inner, is_move, next_d)
+                ai = wrapping { ai + 1 }
             }
             return
         }
@@ -181,23 +191,21 @@ impl LowerCtx {
             if t.size > 0 {
                 var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
                 mc.a0 = dst; mc.a1 = src; mc.int_val = t.size
-                discard self.emit(mc)
+                discard self.cur_f.emit_in(self.cur_bb, mc)
             }
             return
         }
         let sv = self.load_ty(IrAddrId.from(src), ty_id)
         self.store_ty(IrAddrId.from(dst), sv, ty_id, ty_id)
     }
+}
 
-    /// Lowers element initialization for C++ placement `new`, single `new`, and `new[]`,
-    /// preserving non-trivial implicit copy/move/default construction and converting constructors.
+// =========================================================================
+// Block 2: `new` Element Init, Store/Memberwise Init & Special Assign
+// =========================================================================
+impl LowerCtx {
     pub pure fn lower_new_elem_init(
-        inout self,
-        ptr Int,
-        elem_ty Int,
-        ctor_fid Int,
-        args List[Int],
-        zero_empty_agg Bool
+        inout self, ptr Int, elem_ty Int, ctor_fid Int, args List[Int], zero_empty_agg Bool
     ) {
         let et = self.cu.type_of(elem_ty)
         let esz = if et.size > 0 { et.size } else { 1 }
@@ -221,11 +229,7 @@ impl LowerCtx {
                 let src_t = self.cu.type_of(self.cu.strip_ref(vt0))
                 if et.rec_id >= 0 && src_t.rec_id >= 0 {
                     let is_same = src_t.rec_id == et.rec_id
-                    let (is_der, _) = if !is_same {
-                        self.cu.is_derived_from(src_t.rec_id, et.rec_id)
-                    } else {
-                        (false, 0)
-                    }
+                    let is_der = if !is_same { self.cu.is_derived_from(src_t.rec_id, et.rec_id).0 } else { false }
                     if is_same || is_der {
                         let src_ptr = if is_der {
                             self.lower_adjust_derived_to_base_ptr(IrAddrId.from(v0), src_t.rec_id, et.rec_id, false)
@@ -248,17 +252,16 @@ impl LowerCtx {
                 self.emit_cxx_memberwise_default_init(ptr, elem_ty, 0)
             } else if zero_empty_agg && self.cu.is_aggregate(elem_ty) {
                 var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
-                ms.a0 = ptr; ms.a1 = self.const_i64(0); ms.int_val = esz
-                discard self.emit(ms)
+                ms.a0 = ptr; ms.a1 = self.cur_f.const_i64_in(self.cur_bb, 0); ms.int_val = esz
+                discard self.cur_f.emit_in(self.cur_bb, ms)
             }
             return
         }
-        // C++20 parenthesized aggregate initialization `new Point(a, b)`
         if et.rec_id >= 0 && et.rec_id < self.cu.syms.records.len() {
             if esz > 0 && !self.cu.is_empty_cxx_record(et.rec_id) {
                 var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
-                ms.a0 = ptr; ms.a1 = self.const_i64(0); ms.int_val = esz
-                discard self.emit(ms)
+                ms.a0 = ptr; ms.a1 = self.cur_f.const_i64_in(self.cur_bb, 0); ms.int_val = esz
+                discard self.cur_f.emit_in(self.cur_bb, ms)
             }
             let arec = self.cu.syms.records[et.rec_id]
             var ai = 0
@@ -266,36 +269,24 @@ impl LowerCtx {
             while ai < args.len() && fi < arec.fields.len() {
                 let fl = arec.fields[fi]
                 if fl.name != "__vptr" && !(fl.is_bitfield && fl.bit_width == 0) {
-                    let fdst = self.ptr_add_imm(ptr, fl.byte_offset)
-                    self.lower_local_init(fdst, fl.type_id, args[ai])
-                    ai += 1
+                    let f_ptr = self.cur_f.ptr_add_imm_in(self.cur_bb, ptr, fl.byte_offset)
+                    self.lower_local_init(f_ptr, fl.type_id, args[ai])
+                    ai = wrapping { ai + 1 }
                 }
-                fi += 1
+                fi = wrapping { fi + 1 }
             }
         }
     }
 
-    /// Stores `v` into `slot` during local variable initialization, using memberwise copy/move
-    /// construction instead of shallow `Memcpy` when `ty_id` is a non-trivial C++ record.
     pub pure fn store_or_memberwise_init(
-        inout self,
-        slot Int,
-        v Int,
-        vt0 Int,
-        raw_vt Int,
-        ty_id Int,
-        init_expr Int
+        inout self, slot Int, v Int, vt0 Int, raw_vt Int, ty_id Int, init_expr Int
     ) {
         if self.cu.opts.is_cxx && self.cu.is_cxx_nontrivial_for_abi(ty_id) {
             let dt = self.cu.type_of(ty_id)
             let st = self.cu.type_of(raw_vt)
             if dt.rec_id >= 0 && st.rec_id >= 0 {
                 let is_same = st.rec_id == dt.rec_id
-                let (is_der, _) = if !is_same {
-                    self.cu.is_derived_from(st.rec_id, dt.rec_id)
-                } else {
-                    (false, 0)
-                }
+                let is_der = if !is_same { self.cu.is_derived_from(st.rec_id, dt.rec_id).0 } else { false }
                 if is_same || is_der {
                     let src_ptr = if is_der {
                         self.lower_adjust_derived_to_base_ptr(IrAddrId.from(v), st.rec_id, dt.rec_id, false)
@@ -313,8 +304,16 @@ impl LowerCtx {
         self.store_ty(IrAddrId.from(slot), v, raw_vt, ty_id)
     }
 
-    /// Handles C++ braced-init-list RHS (`a = {1, 2}`), converting-ctor RHS, and non-trivial
-    /// implicit memberwise copy/move assignment in `lower_assign_expr`.
+    pure fn emit_destroy_temp_record(inout self, tmp Int, rec_id Int) {
+        if rec_id < 0 || rec_id >= self.cu.syms.records.len() { return }
+        if !self.cu.record_needs_dtor_call(rec_id) { return }
+        let dfid = self.cu.syms.records[rec_id].dtor_fn_id
+        if dfid >= 0 && dfid < self.cu.syms.funcs.len() {
+            let df = self.cu.syms.funcs[dfid]
+            discard self.emit_call_or_invoke(df.mangled_name, [tmp], [IrTy.Ptr], [], false, df.is_noexcept)
+        }
+    }
+
     pub pure fn try_lower_cxx_special_assign(inout self, e front.ExprNode, l_ty Int) Option[(Int, Int)] {
         if e.op != "=" || e.b < 0 || e.b >= self.cu.unit.exprs.len() { return None }
         let rhs_e = self.cu.unit.exprs[e.b]
@@ -323,13 +322,12 @@ impl LowerCtx {
         let al = if lt.align > 0 { lt.align } else { 8 }
 
         if rhs_e.kind == front.ExprKind.InitList {
-            let tmp = self.alloca(sz, al)
+            let tmp = self.cur_f.alloca_in(self.cur_bb, sz, al)
             self.lower_local_init(tmp, l_ty, e.b)
             match self.try_lower_bitfield_lval(e.a) {
                 Some((base_addr, bf)) => {
                     let sv = self.load_ty(IrAddrId.from(tmp), l_ty)
-                    let written = self.write_bitfield(IrAddrId.from(base_addr), bf, sv, lt.is_volatile)
-                    return Some((written, l_ty))
+                    return Some((self.write_bitfield(IrAddrId.from(base_addr), bf, sv, lt.is_volatile), l_ty))
                 }
                 None => {}
             }
@@ -337,20 +335,7 @@ impl LowerCtx {
             if self.cu.is_aggregate(l_ty) {
                 if self.cu.opts.is_cxx && self.cu.is_cxx_nontrivial_for_abi(l_ty) {
                     self.emit_cxx_memberwise_assign(addr, tmp, l_ty, true, 0)
-                    if lt.rec_id >= 0 && self.cu.record_needs_dtor_call(lt.rec_id) {
-                        let dfid = self.cu.syms.records[lt.rec_id].dtor_fn_id
-                        if dfid >= 0 {
-                            let df = self.cu.syms.funcs[dfid]
-                            discard self.emit_call_or_invoke(
-                                df.mangled_name,
-                                [tmp],
-                                [IrTy.Ptr],
-                                [],
-                                false,
-                                df.is_noexcept
-                            )
-                        }
-                    }
+                    self.emit_destroy_temp_record(tmp, lt.rec_id)
                 } else {
                     self.store_ty(IrAddrId.from(addr), tmp, l_ty, l_ty)
                 }
@@ -364,25 +349,12 @@ impl LowerCtx {
         if self.cu.opts.is_cxx && self.cu.is_aggregate(l_ty) {
             let conv_ctor = find_cxx_converting_ctor(self.cu, l_ty, e.b)
             if conv_ctor >= 0 {
-                let tmp = self.alloca(sz, al)
+                let tmp = self.cur_f.alloca_in(self.cur_bb, sz, al)
                 self.emit_cxx_converting_ctor(tmp, l_ty, conv_ctor, e.b)
                 let addr = self.lower_lval_addr(e.a)
                 if self.cu.is_cxx_nontrivial_for_abi(l_ty) {
                     self.emit_cxx_memberwise_assign(addr, tmp, l_ty, true, 0)
-                    if lt.rec_id >= 0 && self.cu.record_needs_dtor_call(lt.rec_id) {
-                        let dfid = self.cu.syms.records[lt.rec_id].dtor_fn_id
-                        if dfid >= 0 {
-                            let df = self.cu.syms.funcs[dfid]
-                            discard self.emit_call_or_invoke(
-                                df.mangled_name,
-                                [tmp],
-                                [IrTy.Ptr],
-                                [],
-                                false,
-                                df.is_noexcept
-                            )
-                        }
-                    }
+                    self.emit_destroy_temp_record(tmp, lt.rec_id)
                 } else {
                     self.store_ty(IrAddrId.from(addr), tmp, l_ty, l_ty)
                 }
@@ -400,15 +372,18 @@ impl LowerCtx {
         }
         None
     }
-
 }
 
+// =========================================================================
+// Block 3: NRVO Static Analysis Helpers
+// =========================================================================
 pure fn collect_return_ident_rec(cu sema.CheckedUnit, stmt_id Int, inout ret_name Text, inout ok Bool, depth Int) {
     if !ok || stmt_id < 0 || stmt_id >= cu.unit.stmts.len() { return }
     if depth > 32 {
         ok = false
         return
     }
+    let next_d = wrapping { depth + 1 }
     let s = cu.unit.stmts[stmt_id]
     match s.kind {
         front.StmtKind.Return => {
@@ -421,36 +396,29 @@ pure fn collect_return_ident_rec(cu sema.CheckedUnit, stmt_id Int, inout ret_nam
                 ok = false
                 return
             }
-            if ret_name.is_empty() {
-                ret_name = e.text_val
-            } else if ret_name != e.text_val {
-                ok = false
-            }
+            if ret_name.is_empty() { ret_name = e.text_val } else if ret_name != e.text_val { ok = false }
         }
         front.StmtKind.Block => {
             var i = 0
             while i < s.stmts.len() && ok {
-                collect_return_ident_rec(cu, s.stmts[i], ret_name, ok, depth + 1)
-                i += 1
+                collect_return_ident_rec(cu, s.stmts[i], ret_name, ok, next_d)
+                i = wrapping { i + 1 }
             }
         }
-        front.StmtKind.If | front.StmtKind.IfConstexpr | front.StmtKind.IfConsteval => {
-            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
-            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
-        }
-        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.RangeFor
+        front.StmtKind.If | front.StmtKind.IfConstexpr | front.StmtKind.IfConsteval
+            | front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.RangeFor
             | front.StmtKind.TemplateFor | front.StmtKind.Switch | front.StmtKind.Label
             | front.StmtKind.Case | front.StmtKind.Default => {
-            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
-            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
+            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, next_d)
+            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, next_d)
         }
         front.StmtKind.TryCatch => {
-            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
-            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
+            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, next_d)
+            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, next_d)
             var ci = 0
             while ci < s.catches.len() && ok {
-                collect_return_ident_rec(cu, s.catches[ci].body_stmt, ret_name, ok, depth + 1)
-                ci += 1
+                collect_return_ident_rec(cu, s.catches[ci].body_stmt, ret_name, ok, next_d)
+                ci = wrapping { ci + 1 }
             }
         }
         front.StmtKind.Empty | front.StmtKind.Expr | front.StmtKind.VarDecl | front.StmtKind.Break
@@ -461,78 +429,72 @@ pure fn collect_return_ident_rec(cu sema.CheckedUnit, stmt_id Int, inout ret_nam
     }
 }
 
-/// Counts ALL local variable / range-for / catch-variable declarations named `target_name` anywhere inside `stmt_id`,
-/// failing closed (`ok = false`) if nesting exceeds depth 32 so incomplete analysis can NEVER enable NRVO!
 pure fn count_all_local_decls_named(
-    cu sema.CheckedUnit,
-    stmt_id Int,
-    target_name Text,
-    inout cnt Int,
-    inout ok Bool,
-    depth Int
+    cu sema.CheckedUnit, stmt_id Int, target_name Text, inout cnt Int, inout ok Bool, depth Int
 ) {
     if !ok || stmt_id < 0 || stmt_id >= cu.unit.stmts.len() { return }
     if depth > 32 {
         ok = false
         return
     }
+    let next_d = wrapping { depth + 1 }
     let s = cu.unit.stmts[stmt_id]
     match s.kind {
         front.StmtKind.VarDecl | front.StmtKind.StructBind => {
             var di = 0
             while di < s.decls.len() {
-                if s.decls[di].name == target_name { cnt += 1 }
-                di += 1
+                if s.decls[di].name == target_name { cnt = wrapping { cnt + 1 } }
+                di = wrapping { di + 1 }
             }
             var bi = 0
             while bi < s.bind_names.len() {
-                if s.bind_names[bi] == target_name { cnt += 1 }
-                bi += 1
+                if s.bind_names[bi] == target_name { cnt = wrapping { cnt + 1 } }
+                bi = wrapping { bi + 1 }
             }
         }
         front.StmtKind.Block => {
             var i = 0
             while i < s.stmts.len() && ok {
-                count_all_local_decls_named(cu, s.stmts[i], target_name, cnt, ok, depth + 1)
-                i += 1
+                count_all_local_decls_named(cu, s.stmts[i], target_name, cnt, ok, next_d)
+                i = wrapping { i + 1 }
             }
         }
         front.StmtKind.If | front.StmtKind.IfConstexpr | front.StmtKind.IfConsteval => {
-            count_all_local_decls_named(cu, s.init_stmt, target_name, cnt, ok, depth + 1)
-            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, ok, depth + 1)
-            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, ok, depth + 1)
+            count_all_local_decls_named(cu, s.init_stmt, target_name, cnt, ok, next_d)
+            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, ok, next_d)
+            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, ok, next_d)
         }
         front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.RangeFor
             | front.StmtKind.TemplateFor | front.StmtKind.Switch | front.StmtKind.Label
             | front.StmtKind.Case | front.StmtKind.Default => {
-            count_all_local_decls_named(cu, s.init_stmt, target_name, cnt, ok, depth + 1)
+            count_all_local_decls_named(cu, s.init_stmt, target_name, cnt, ok, next_d)
             var di = 0
             while di < s.decls.len() {
-                if s.decls[di].name == target_name { cnt += 1 }
-                di += 1
+                if s.decls[di].name == target_name { cnt = wrapping { cnt + 1 } }
+                di = wrapping { di + 1 }
             }
             var bi = 0
             while bi < s.bind_names.len() {
-                if s.bind_names[bi] == target_name { cnt += 1 }
-                bi += 1
+                if s.bind_names[bi] == target_name { cnt = wrapping { cnt + 1 } }
+                bi = wrapping { bi + 1 }
             }
             if (s.kind == front.StmtKind.RangeFor || s.kind == front.StmtKind.TemplateFor)
                 && s.label_name == target_name
             {
-                cnt += 1
+                cnt = wrapping { cnt + 1 }
             }
-            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, ok, depth + 1)
-            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, ok, depth + 1)
+            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, ok, next_d)
+            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, ok, next_d)
         }
         front.StmtKind.TryCatch => {
-            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, ok, depth + 1)
-            if s.label_name == target_name { cnt += 1 }
-            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, ok, depth + 1)
+            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, ok, next_d)
+            if s.label_name == target_name { cnt = wrapping { cnt + 1 } }
+            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, ok, next_d)
             var ci = 0
             while ci < s.catches.len() && ok {
-                if s.catches[ci].var_name == target_name { cnt += 1 }
-                count_all_local_decls_named(cu, s.catches[ci].body_stmt, target_name, cnt, ok, depth + 1)
-                ci += 1
+                if s.catches[ci].var_name == target_name { cnt = wrapping { cnt + 1 } }
+                count_all_local_decls_named(cu, s.catches[ci].body_stmt, target_name, cnt, ok, next_d)
+                ci = wrapping { ci + 1 }
             }
         }
         front.StmtKind.Empty | front.StmtKind.Expr | front.StmtKind.Break | front.StmtKind.Continue
@@ -542,7 +504,6 @@ pure fn count_all_local_decls_named(
     }
 }
 
-/// Identifies a unique, unshadowed top-level local variable eligible for true zero-copy NRVO directly in `cur_sret_val`.
 pub pure fn find_nrvo_var_name(cu sema.CheckedUnit, sf sema.SemaFunc) Text {
     if !cu.opts.is_cxx || sf.body_stmt < 0 || sf.body_stmt >= cu.unit.stmts.len() { return "" }
     let rt = cu.type_of(sf.ret_type)
@@ -551,20 +512,17 @@ pub pure fn find_nrvo_var_name(cu sema.CheckedUnit, sf sema.SemaFunc) Text {
     var ok = true
     collect_return_ident_rec(cu, sf.body_stmt, ret_name, ok, 0)
     if !ok || ret_name.is_empty() { return "" }
-    // Must not shadow a parameter
     var pi = 0
     while pi < sf.param_names.len() {
         if sf.param_names[pi] == ret_name { return "" }
-        pi += 1
+        pi = wrapping { pi + 1 }
     }
     let body = cu.unit.stmts[sf.body_stmt]
     if body.kind != front.StmtKind.Block { return "" }
-    // Reject if ANY nested scope, init-stmt, range-for, or catch clause ALSO declares `ret_name` (or depth > 32)!
     var total_decls = 0
     var scan_ok = true
     count_all_local_decls_named(cu, sf.body_stmt, ret_name, total_decls, scan_ok, 0)
     if !scan_ok || total_decls != 1 { return "" }
-    // Also reject if any return statement precedes the top-level declaration of `ret_name`!
     var matches = 0
     var si = 0
     while si < body.stmts.len() {
@@ -584,15 +542,15 @@ pub pure fn find_nrvo_var_name(cu sema.CheckedUnit, sf sema.SemaFunc) Text {
                     let vty = cu.cxx.local_var_types.get(f"{sid}:{di}") ?? -1
                     let vt = cu.type_of(vty)
                     if !d.is_static && !cu.is_ref(vty) && vt.rec_id == rt.rec_id && vt.size == rt.size {
-                        matches += 1
+                        matches = wrapping { matches + 1 }
                     } else {
                         return ""
                     }
                 }
-                di += 1
+                di = wrapping { di + 1 }
             }
         }
-        si += 1
+        si = wrapping { si + 1 }
     }
     if matches == 1 { ret_name } else { "" }
 }

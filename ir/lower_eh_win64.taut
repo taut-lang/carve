@@ -39,11 +39,23 @@ record Win64RaiiSlot {
     ptr_slot IrAddrId
 }
 
-record Win64EhFnState {
+record Win64EhFrameInfo {
     has_fn_frame Bool
     fn_frame     Int
     fn_old_top   Int
     fn_unwind_bb Int
+}
+
+impl Win64EhFrameInfo {
+    pub pure fn empty() Win64EhFrameInfo {
+        Win64EhFrameInfo { has_fn_frame = false, fn_frame = -1, fn_old_top = -1, fn_unwind_bb = -1 }
+    }
+}
+
+type Win64EhFrameHandle = Win64EhFrameInfo
+
+record Win64EhFnState {
+    frame        Win64EhFrameHandle
     raii_entries List[Win64RaiiSlot]
     try_stack    List[Win64TryScope]
     catch_stack  List[Win64CatchCtx]
@@ -52,14 +64,17 @@ record Win64EhFnState {
 impl Win64EhFnState {
     pub pure fn empty() Win64EhFnState {
         Win64EhFnState {
-            has_fn_frame = false,
-            fn_frame = -1,
-            fn_old_top = -1,
-            fn_unwind_bb = -1,
+            frame = Win64EhFrameHandle.from(Win64EhFrameInfo.empty()),
             raii_entries = [],
             try_stack = [],
             catch_stack = [],
         }
+    }
+
+    pub pure fn set_fn_frame(inout self, fn_frame Int, fn_old_top Int, fn_unwind_bb Int) {
+        self.frame = Win64EhFrameHandle.from(
+            Win64EhFrameInfo { has_fn_frame = true, fn_frame, fn_old_top, fn_unwind_bb }
+        )
     }
 }
 
@@ -69,7 +84,7 @@ impl LowerCtx {
     {
         spec.cxx_eh_lowering_strategy(
             if self.cu.opts.is_cxx { 1 } else { 0 },
-            if self.cu.opts.cxx_exceptions { 1 } else { 0 },
+            if self.cu.opts.flags.raw().cxx_exceptions { 1 } else { 0 },
             if self.cu.opts.target.is_windows { 1 } else { 0 }
         )
     }
@@ -82,7 +97,7 @@ impl LowerCtx {
         if !self.extern_set.contains(name) {
             self.extern_set.insert(name)
             var ef = IrFunc.new_extern(name, ptys, rtys, -1)
-            ef.is_returns_twice = true
+            ef.set_returns_twice(true)
             self.mod.externs.push(ef)
         }
     }
@@ -99,7 +114,7 @@ impl LowerCtx {
     /// Emits the local `.data` global lazily on first use so `global_addr` resolves directly via `sym_addr`
     /// without creating any undefined external symbol!
     pure fn win64_eh_state_addr(inout self) Int {
-        self.mod.uses_cxx_eh = true
+        self.mod.set_uses_cxx_eh(true)
         self.ensure_win64_eh_externs()
         var found = false
         var gi = 0
@@ -297,7 +312,7 @@ impl LowerCtx {
     pub pure fn win64_eh_fn_prologue(inout self, sf sema.SemaFunc) {
         self.win64_eh = Win64EhFnState.empty()
         let strat = self.eh_strategy()
-        if strat != 2 || !self.cu.cxx.uses_exceptions { return }
+        if strat != 2 || !self.cu.cxx.flags.raw().uses_exceptions { return }
         let need = spec.win64_eh_needs_fn_cleanup_frame(
             strat,
             1,
@@ -308,52 +323,49 @@ impl LowerCtx {
         let setjmp_bb = self.cur_f.add_block()
         let body_bb = self.cur_f.add_block()
         let unwind_bb = self.cur_f.add_block()
-        let frame = self.alloca(WIN64_EH_FRAME_BYTES, 16)
-        self.jmp(setjmp_bb)
+        let frame = self.cur_f.alloca_in(self.cur_bb, WIN64_EH_FRAME_BYTES, 16)
+        self.cur_f.jmp_in(self.cur_bb, setjmp_bb)
 
         self.cur_bb = setjmp_bb
         let state_p = self.win64_eh_state_addr()
         var ld_top = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld_top.a0 = state_p; ld_top.aux = 8
-        let old_top = self.emit(ld_top)
+        let old_top = self.cur_f.emit_in(self.cur_bb, ld_top)
         var st_prev = IrInst.new(0, IrOp.Store, IrTy.Void)
         st_prev.a0 = frame; st_prev.a1 = old_top; st_prev.aux = 8
-        discard self.emit(st_prev)
+        discard self.cur_f.emit_in(self.cur_bb, st_prev)
         var st_top = IrInst.new(0, IrOp.Store, IrTy.Void)
         st_top.a0 = state_p; st_top.a1 = frame; st_top.aux = 8
-        discard self.emit(st_top)
+        discard self.cur_f.emit_in(self.cur_bb, st_top)
 
-        let jb_ptr = self.ptr_add_imm(frame, WIN64_EH_JMPBUF_OFF)
+        let jb_ptr = self.cur_f.ptr_add_imm_in(self.cur_bb, frame, WIN64_EH_JMPBUF_OFF)
         var sj = IrInst.new(0, IrOp.Call, IrTy.I64)
         sj.sym_name = "_setjmp"
-        sj.args = [jb_ptr, self.const_i64(0)]
+        sj.args = [jb_ptr, self.cur_f.const_i64_in(self.cur_bb, 0)]
         sj.arg_tys = [IrTy.Ptr, IrTy.Ptr]
         sj.ret_tys = [IrTy.I32]
-        let sj_v = self.emit(sj)
+        let sj_v = self.cur_f.emit_in(self.cur_bb, sj)
         var is_z = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
-        is_z.a0 = sj_v; is_z.a1 = self.const_i64(0)
-        let is_z_v = self.emit(is_z)
-        self.br(is_z_v, body_bb, unwind_bb)
+        is_z.a0 = sj_v; is_z.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
+        let is_z_v = self.cur_f.emit_in(self.cur_bb, is_z)
+        self.cur_f.br_in(self.cur_bb, is_z_v, body_bb, unwind_bb)
 
         self.cur_bb = body_bb
-        self.win64_eh.has_fn_frame = true
-        self.win64_eh.fn_frame = frame
-        self.win64_eh.fn_old_top = old_top
-        self.win64_eh.fn_unwind_bb = unwind_bb
+        self.win64_eh.set_fn_frame(frame, old_top, unwind_bb)
     }
 
     /// Attaches an entry-zeroed 1-byte construction guard flag AND an entry-block 8-byte pointer slot
     /// to `ent` so function-level & `try`-dispatch Win64 SJLJ RAII unwinding is 100% SSA-dominant
     /// (zero double-destroys, exact LIFO order, works for subobjects/locals inside any CFG block).
     pub pure fn win64_attach_raii_guard(inout self, ent RaiiEntry) RaiiEntry {
-        if !self.win64_eh.has_fn_frame { return ent }
+        if !self.win64_eh.frame.raw().has_fn_frame { return ent }
         var out = ent
         var alp = IrInst.new(0, IrOp.Alloca, IrTy.I64)
         alp.int_val = 8; alp.aux = 8
         let pslot = self.emit_before_term(0, alp)
         var stp = IrInst.new(0, IrOp.Store, IrTy.Void)
         stp.a0 = pslot; stp.a1 = out.addr_val.raw(); stp.aux = 8
-        discard self.emit(stp)
+        discard self.cur_f.emit_in(self.cur_bb, stp)
         if out.guard_slot < 0 {
             var al = IrInst.new(0, IrOp.Alloca, IrTy.I64)
             al.int_val = 1; al.aux = 1
@@ -365,8 +377,8 @@ impl LowerCtx {
             st0.a0 = gslot; st0.a1 = zv; st0.aux = 1
             discard self.emit_before_term(0, st0)
             var st1 = IrInst.new(0, IrOp.Store, IrTy.Void)
-            st1.a0 = gslot; st1.a1 = self.const_i64(1); st1.aux = 1
-            discard self.emit(st1)
+            st1.a0 = gslot; st1.a1 = self.cur_f.const_i64_in(self.cur_bb, 1); st1.aux = 1
+            discard self.cur_f.emit_in(self.cur_bb, st1)
             out.guard_slot = gslot
         }
         self.win64_eh.raii_entries.push(Win64RaiiSlot { entry = out, ptr_slot = IrAddrId.from(pslot) })
@@ -378,15 +390,16 @@ impl LowerCtx {
         var r = slot.entry
         var ld_p = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld_p.a0 = slot.ptr_slot.raw(); ld_p.aux = 8
-        r.addr_val = IrInstId.from(self.emit(ld_p))
+        r.addr_val = IrInstId.from(self.cur_f.emit_in(self.cur_bb, ld_p))
         self.emit_single_raii_entry_dtor_at(r, orig_meta_key)
     }
 
     /// Populates the function-level Win64 unwind landing block with reverse LIFO guarded dtors
     /// and chains propagation to the enclosing frame via `@__carve_win64_eh_unwind()`.
     pub pure fn win64_eh_fn_epilogue(inout self) {
-        if !self.win64_eh.has_fn_frame || self.win64_eh.fn_unwind_bb < 0 { return }
-        self.cur_bb = self.win64_eh.fn_unwind_bb
+        let wf = self.win64_eh.frame.raw()
+        if !wf.has_fn_frame || wf.fn_unwind_bb < 0 { return }
+        self.cur_bb = wf.fn_unwind_bb
         var ei = self.win64_eh.raii_entries.len() - 1
         while ei >= 0 {
             let slot = self.win64_eh.raii_entries[ei]
@@ -395,8 +408,8 @@ impl LowerCtx {
         }
         var uc = IrInst.new(0, IrOp.Call, IrTy.Void)
         uc.sym_name = "__carve_win64_eh_unwind"
-        discard self.emit(uc)
-        discard self.emit(IrInst.new(0, IrOp.Unreachable, IrTy.Void))
+        discard self.cur_f.emit_in(self.cur_bb, uc)
+        discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Unreachable, IrTy.Void))
     }
 
     /// Restores `@__carve_win64_eh_state[0]` when leaving `try` scopes via `break`/`continue`/`goto`.
@@ -414,7 +427,7 @@ impl LowerCtx {
             let state_p = self.win64_eh_state_addr()
             var st = IrInst.new(0, IrOp.Store, IrTy.Void)
             st.a0 = state_p; st.a1 = restore_top; st.aux = 8
-            discard self.emit(st)
+            discard self.cur_f.emit_in(self.cur_bb, st)
         }
     }
 
@@ -428,8 +441,9 @@ impl LowerCtx {
             ci -= 1
         }
         var restore_top = -1
-        if self.win64_eh.has_fn_frame {
-            restore_top = self.win64_eh.fn_old_top
+        let wf = self.win64_eh.frame.raw()
+        if wf.has_fn_frame {
+            restore_top = wf.fn_old_top
         } else if self.win64_eh.try_stack.len() > 0 {
             restore_top = self.win64_eh.try_stack[0].old_top
         }
@@ -437,7 +451,7 @@ impl LowerCtx {
             let state_p = self.win64_eh_state_addr()
             var st = IrInst.new(0, IrOp.Store, IrTy.Void)
             st.a0 = state_p; st.a1 = restore_top; st.aux = 8
-            discard self.emit(st)
+            discard self.cur_f.emit_in(self.cur_bb, st)
         }
     }
 
@@ -445,44 +459,44 @@ impl LowerCtx {
     pure fn emit_win64_end_catch(inout self, ctx Win64CatchCtx) {
         var ld_o = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld_o.a0 = ctx.obj_slot; ld_o.aux = 8
-        let obj_v = self.emit(ld_o)
+        let obj_v = self.cur_f.emit_in(self.cur_bb, ld_o)
         let do_bb = self.cur_f.add_block()
         let done_bb = self.cur_f.add_block()
         var ne0 = IrInst.new(0, IrOp.CmpNe, IrTy.I64)
-        ne0.a0 = obj_v; ne0.a1 = self.const_i64(0)
-        let ne0_v = self.emit(ne0)
-        self.br(ne0_v, do_bb, done_bb)
+        ne0.a0 = obj_v; ne0.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
+        let ne0_v = self.cur_f.emit_in(self.cur_bb, ne0)
+        self.cur_f.br_in(self.cur_bb, ne0_v, do_bb, done_bb)
 
         self.cur_bb = do_bb
         var clr_o = IrInst.new(0, IrOp.Store, IrTy.Void)
-        clr_o.a0 = ctx.obj_slot; clr_o.a1 = self.const_i64(0); clr_o.aux = 8
-        discard self.emit(clr_o)
+        clr_o.a0 = ctx.obj_slot; clr_o.a1 = self.cur_f.const_i64_in(self.cur_bb, 0); clr_o.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, clr_o)
 
         var ld_d = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld_d.a0 = ctx.dtor_slot; ld_d.aux = 8
-        let dtor_v = self.emit(ld_d)
+        let dtor_v = self.cur_f.emit_in(self.cur_bb, ld_d)
         let call_dtor_bb = self.cur_f.add_block()
         let free_bb = self.cur_f.add_block()
         var dne = IrInst.new(0, IrOp.CmpNe, IrTy.I64)
-        dne.a0 = dtor_v; dne.a1 = self.const_i64(0)
-        let dne_v = self.emit(dne)
-        self.br(dne_v, call_dtor_bb, free_bb)
+        dne.a0 = dtor_v; dne.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
+        let dne_v = self.cur_f.emit_in(self.cur_bb, dne)
+        self.cur_f.br_in(self.cur_bb, dne_v, call_dtor_bb, free_bb)
 
         self.cur_bb = call_dtor_bb
         var dc = IrInst.new(0, IrOp.CallIndirect, IrTy.Void)
         dc.a0 = dtor_v
         dc.args = [obj_v]
         dc.arg_tys = [IrTy.Ptr]
-        discard self.emit(dc)
-        self.jmp(free_bb)
+        discard self.cur_f.emit_in(self.cur_bb, dc)
+        self.cur_f.jmp_in(self.cur_bb, free_bb)
 
         self.cur_bb = free_bb
         var fc = IrInst.new(0, IrOp.Call, IrTy.Void)
         fc.sym_name = "free"
         fc.args = [obj_v]
         fc.arg_tys = [IrTy.Ptr]
-        discard self.emit(fc)
-        self.jmp(done_bb)
+        discard self.cur_f.emit_in(self.cur_bb, fc)
+        self.cur_f.jmp_in(self.cur_bb, done_bb)
 
         self.cur_bb = done_bb
     }
@@ -496,19 +510,19 @@ impl LowerCtx {
                 var lo = IrInst.new(0, IrOp.Load, IrTy.I64); lo.a0 = top_c.obj_slot; lo.aux = 8
                 var lt = IrInst.new(0, IrOp.Load, IrTy.I64); lt.a0 = top_c.ti_slot; lt.aux = 8
                 var ld = IrInst.new(0, IrOp.Load, IrTy.I64); ld.a0 = top_c.dtor_slot; ld.aux = 8
-                let ov = self.emit(lo); let tv = self.emit(lt); let dv = self.emit(ld)
+                let ov = self.cur_f.emit_in(self.cur_bb, lo); let tv = self.cur_f.emit_in(self.cur_bb, lt); let dv = self.cur_f.emit_in(self.cur_bb, ld)
                 var clr = IrInst.new(0, IrOp.Store, IrTy.Void)
-                clr.a0 = top_c.obj_slot; clr.a1 = self.const_i64(0); clr.aux = 8
-                discard self.emit(clr)
-                var s1 = IrInst.new(0, IrOp.Store, IrTy.Void); s1.a0 = self.ptr_add_imm(state_p, 8); s1.a1 = ov; s1.aux = 8
-                var s2 = IrInst.new(0, IrOp.Store, IrTy.Void); s2.a0 = self.ptr_add_imm(state_p, 16); s2.a1 = tv; s2.aux = 8
-                var s3 = IrInst.new(0, IrOp.Store, IrTy.Void); s3.a0 = self.ptr_add_imm(state_p, 24); s3.a1 = dv; s3.aux = 8
-                discard self.emit(s1); discard self.emit(s2); discard self.emit(s3)
+                clr.a0 = top_c.obj_slot; clr.a1 = self.cur_f.const_i64_in(self.cur_bb, 0); clr.aux = 8
+                discard self.cur_f.emit_in(self.cur_bb, clr)
+                var s1 = IrInst.new(0, IrOp.Store, IrTy.Void); s1.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, state_p, 8); s1.a1 = ov; s1.aux = 8
+                var s2 = IrInst.new(0, IrOp.Store, IrTy.Void); s2.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, state_p, 16); s2.a1 = tv; s2.aux = 8
+                var s3 = IrInst.new(0, IrOp.Store, IrTy.Void); s3.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, state_p, 24); s3.a1 = dv; s3.aux = 8
+                discard self.cur_f.emit_in(self.cur_bb, s1); discard self.cur_f.emit_in(self.cur_bb, s2); discard self.cur_f.emit_in(self.cur_bb, s3)
             }
             var uc = IrInst.new(0, IrOp.Call, IrTy.Void)
             uc.sym_name = "__carve_win64_eh_unwind"
-            discard self.emit(uc)
-            discard self.emit(IrInst.new(0, IrOp.Unreachable, IrTy.Void))
+            discard self.cur_f.emit_in(self.cur_bb, uc)
+            discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Unreachable, IrTy.Void))
             return
         }
 
@@ -519,10 +533,10 @@ impl LowerCtx {
 
         var mc_call = IrInst.new(0, IrOp.Call, IrTy.I64)
         mc_call.sym_name = "malloc"
-        mc_call.args = [self.const_i64(sz)]
+        mc_call.args = [self.cur_f.const_i64_in(self.cur_bb, sz)]
         mc_call.arg_tys = [IrTy.I64]
         mc_call.ret_tys = [IrTy.Ptr]
-        let exc_mem = self.emit(mc_call)
+        let exc_mem = self.cur_f.emit_in(self.cur_bb, mc_call)
 
         if self.cu.is_aggregate(thrown_ty) {
             self.emit_cxx_memberwise_copy(exc_mem, val, thrown_ty, 0)
@@ -536,54 +550,135 @@ impl LowerCtx {
             let dsym = self.cu.syms.funcs[dt.dtor_fid].mangled_name
             self.global_addr(dsym)
         } else {
-            self.const_i64(0)
+            self.cur_f.const_i64_in(self.cur_bb, 0)
         }
 
-        var st1 = IrInst.new(0, IrOp.Store, IrTy.Void); st1.a0 = self.ptr_add_imm(state_p, 8); st1.a1 = exc_mem; st1.aux = 8
-        var st2 = IrInst.new(0, IrOp.Store, IrTy.Void); st2.a0 = self.ptr_add_imm(state_p, 16); st2.a1 = ti_ptr; st2.aux = 8
-        var st3 = IrInst.new(0, IrOp.Store, IrTy.Void); st3.a0 = self.ptr_add_imm(state_p, 24); st3.a1 = dtor_ptr; st3.aux = 8
-        discard self.emit(st1); discard self.emit(st2); discard self.emit(st3)
+        var st1 = IrInst.new(0, IrOp.Store, IrTy.Void); st1.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, state_p, 8); st1.a1 = exc_mem; st1.aux = 8
+        var st2 = IrInst.new(0, IrOp.Store, IrTy.Void); st2.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, state_p, 16); st2.a1 = ti_ptr; st2.aux = 8
+        var st3 = IrInst.new(0, IrOp.Store, IrTy.Void); st3.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, state_p, 24); st3.a1 = dtor_ptr; st3.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st1); discard self.cur_f.emit_in(self.cur_bb, st2); discard self.cur_f.emit_in(self.cur_bb, st3)
 
         var uc = IrInst.new(0, IrOp.Call, IrTy.Void)
         uc.sym_name = "__carve_win64_eh_unwind"
-        discard self.emit(uc)
-        discard self.emit(IrInst.new(0, IrOp.Unreachable, IrTy.Void))
+        discard self.cur_f.emit_in(self.cur_bb, uc)
+        discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Unreachable, IrTy.Void))
+    }
+
+    pure fn lower_win64_try_enter(inout self, state_p Int, try_bb Int, dispatch_bb Int) (Int, Int) {
+        let frame = self.cur_f.alloca_in(self.cur_bb, WIN64_EH_FRAME_BYTES, 16)
+        var ld_top = IrInst.new(0, IrOp.Load, IrTy.I64)
+        ld_top.a0 = state_p; ld_top.aux = 8
+        let old_top = self.cur_f.emit_in(self.cur_bb, ld_top)
+        var st_prev = IrInst.new(0, IrOp.Store, IrTy.Void)
+        st_prev.a0 = frame; st_prev.a1 = old_top; st_prev.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st_prev)
+        var st_top = IrInst.new(0, IrOp.Store, IrTy.Void)
+        st_top.a0 = state_p; st_top.a1 = frame; st_top.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st_top)
+
+        let jb_ptr = self.cur_f.ptr_add_imm_in(self.cur_bb, frame, WIN64_EH_JMPBUF_OFF)
+        var sj = IrInst.new(0, IrOp.Call, IrTy.I64)
+        sj.sym_name = "_setjmp"
+        sj.args = [jb_ptr, self.cur_f.const_i64_in(self.cur_bb, 0)]
+        sj.arg_tys = [IrTy.Ptr, IrTy.Ptr]
+        sj.ret_tys = [IrTy.I32]
+        let sj_v = self.cur_f.emit_in(self.cur_bb, sj)
+        var is_z2 = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
+        is_z2.a0 = sj_v; is_z2.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
+        let is_z2_v = self.cur_f.emit_in(self.cur_bb, is_z2)
+        self.cur_f.br_in(self.cur_bb, is_z2_v, try_bb, dispatch_bb)
+        (frame, old_top)
+    }
+
+    pure fn lower_win64_catch_body(
+        inout self,
+        cc front.CatchClause,
+        exc_obj Int,
+        exc_ti Int,
+        exc_dtor Int,
+        adj_ptr Int,
+        cty Int,
+        is_ref Bool,
+        end_bb Int
+    ) {
+        let c_obj_s = self.cur_f.alloca_in(self.cur_bb, 8, 8)
+        let c_ti_s = self.cur_f.alloca_in(self.cur_bb, 8, 8)
+        let c_dt_s = self.cur_f.alloca_in(self.cur_bb, 8, 8)
+        var so = IrInst.new(0, IrOp.Store, IrTy.Void); so.a0 = c_obj_s; so.a1 = exc_obj; so.aux = 8
+        var st = IrInst.new(0, IrOp.Store, IrTy.Void); st.a0 = c_ti_s; st.a1 = exc_ti; st.aux = 8
+        var sd = IrInst.new(0, IrOp.Store, IrTy.Void); sd.a0 = c_dt_s; sd.a1 = exc_dtor; sd.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, so)
+        discard self.cur_f.emit_in(self.cur_bb, st)
+        discard self.cur_f.emit_in(self.cur_bb, sd)
+        let cctx = Win64CatchCtx { obj_slot = c_obj_s, ti_slot = c_ti_s, dtor_slot = c_dt_s }
+        self.win64_eh.catch_stack.push(cctx)
+        self.push_scope()
+        self.in_catch_depth = wrapping { self.in_catch_depth + 1 }
+
+        if !cc.var_name.is_empty() && cty >= 0 {
+            let inner_ty = self.cu.strip_ref(cty)
+            if is_ref {
+                let rslot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
+                var rs = IrInst.new(0, IrOp.Store, IrTy.Void)
+                rs.a0 = rslot; rs.a1 = adj_ptr; rs.aux = 8
+                discard self.cur_f.emit_in(self.cur_bb, rs)
+                self.define_local(cc.var_name, LocalSlot {
+                        addr_val = IrAddrId.from(rslot),
+                        type_id = cty,
+                        is_static = false,
+                        is_vla = false,
+                        vla_size_val = -1,
+                        sym_name = "",
+                })
+            } else {
+                let it = self.cu.type_of(inner_ty)
+                let sz = if it.size > 0 { it.size } else { 8 }
+                let al = if it.align > 0 { it.align } else { 8 }
+                let vslot = self.cur_f.alloca_in(self.cur_bb, sz, al)
+                if self.cu.is_aggregate(inner_ty) {
+                    self.emit_cxx_memberwise_copy(vslot, adj_ptr, inner_ty, 0)
+                    self.register_local_raii(vslot, inner_ty)
+                } else {
+                    let loaded = self.load_ty(IrAddrId.from(adj_ptr), inner_ty)
+                    self.store_ty(IrAddrId.from(vslot), loaded, inner_ty, inner_ty)
+                }
+                self.define_local(cc.var_name, LocalSlot {
+                        addr_val = IrAddrId.from(vslot),
+                        type_id = inner_ty,
+                        is_static = false,
+                        is_vla = false,
+                        vla_size_val = -1,
+                        sym_name = "",
+                })
+            }
+        }
+
+        if cc.body_stmt >= 0 {
+            self.lower_stmt(cc.body_stmt)
+        }
+        self.pop_scope()
+        self.in_catch_depth = wrapping { self.in_catch_depth - 1 }
+        discard self.win64_eh.catch_stack.pop()
+
+        if !self.cur_f.block_terminated(self.cur_bb) {
+            self.emit_win64_end_catch(cctx)
+            self.cur_f.jmp_in(self.cur_bb, end_bb)
+        }
     }
 
     /// Lowers C++ `try { ... } catch (...)` on Windows x86_64 via `-O2`-sound `returns_twice` `_setjmp`.
     pub pure fn lower_win64_try_catch(inout self, stmt_id Int) {
+        if stmt_id < 0 || stmt_id >= self.cu.unit.stmts.len() { return }
         let s = self.cu.unit.stmts[stmt_id]
         if s.catches.len() == 0 {
             self.lower_stmt(s.stmt_a)
             return
         }
         let state_p = self.win64_eh_state_addr()
-        let frame = self.alloca(WIN64_EH_FRAME_BYTES, 16)
-        var ld_top = IrInst.new(0, IrOp.Load, IrTy.I64)
-        ld_top.a0 = state_p; ld_top.aux = 8
-        let old_top = self.emit(ld_top)
-        var st_prev = IrInst.new(0, IrOp.Store, IrTy.Void)
-        st_prev.a0 = frame; st_prev.a1 = old_top; st_prev.aux = 8
-        discard self.emit(st_prev)
-        var st_top = IrInst.new(0, IrOp.Store, IrTy.Void)
-        st_top.a0 = state_p; st_top.a1 = frame; st_top.aux = 8
-        discard self.emit(st_top)
-
         let try_bb = self.cur_f.add_block()
         let dispatch_bb = self.cur_f.add_block()
         let end_bb = self.cur_f.add_block()
-
-        let jb_ptr = self.ptr_add_imm(frame, WIN64_EH_JMPBUF_OFF)
-        var sj = IrInst.new(0, IrOp.Call, IrTy.I64)
-        sj.sym_name = "_setjmp"
-        sj.args = [jb_ptr, self.const_i64(0)]
-        sj.arg_tys = [IrTy.Ptr, IrTy.Ptr]
-        sj.ret_tys = [IrTy.I32]
-        let sj_v = self.emit(sj)
-        var is_z2 = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
-        is_z2.a0 = sj_v; is_z2.a1 = self.const_i64(0)
-        let is_z2_v = self.emit(is_z2)
-        self.br(is_z2_v, try_bb, dispatch_bb)
+        let (frame, old_top) = self.lower_win64_try_enter(state_p, try_bb, dispatch_bb)
 
         let try_raii_depth = self.raii_scopes.len()
         let try_raii_mark = self.win64_eh.raii_entries.len()
@@ -598,24 +693,27 @@ impl LowerCtx {
         if !self.cur_f.block_terminated(self.cur_bb) {
             var pop_st = IrInst.new(0, IrOp.Store, IrTy.Void)
             pop_st.a0 = state_p; pop_st.a1 = old_top; pop_st.aux = 8
-            discard self.emit(pop_st)
-            self.jmp(end_bb)
+            discard self.cur_f.emit_in(self.cur_bb, pop_st)
+            self.cur_f.jmp_in(self.cur_bb, end_bb)
         }
 
         // Dispatch block: destroy any guarded RAII locals constructed inside `try`, then match catches!
         self.cur_bb = dispatch_bb
-        var ri = self.win64_eh.raii_entries.len() - 1
-        while ri >= try_raii_mark {
+        var ri = wrapping { self.win64_eh.raii_entries.len() - 1 }
+        while ri >= try_raii_mark && ri >= 0 && ri < self.win64_eh.raii_entries.len() {
             let slot = self.win64_eh.raii_entries[ri]
             self.emit_win64_guarded_raii_dtor(slot)
-            ri -= 1
+            ri = wrapping { ri - 1 }
         }
-        var lo = IrInst.new(0, IrOp.Load, IrTy.I64); lo.a0 = self.ptr_add_imm(state_p, 8); lo.aux = 8
-        var lt = IrInst.new(0, IrOp.Load, IrTy.I64); lt.a0 = self.ptr_add_imm(state_p, 16); lt.aux = 8
-        var ld = IrInst.new(0, IrOp.Load, IrTy.I64); ld.a0 = self.ptr_add_imm(state_p, 24); ld.aux = 8
-        let exc_obj = self.emit(lo)
-        let exc_ti = self.emit(lt)
-        let exc_dtor = self.emit(ld)
+        var lo = IrInst.new(0, IrOp.Load, IrTy.I64)
+        lo.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, state_p, 8); lo.aux = 8
+        var lt = IrInst.new(0, IrOp.Load, IrTy.I64)
+        lt.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, state_p, 16); lt.aux = 8
+        var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
+        ld.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, state_p, 24); ld.aux = 8
+        let exc_obj = self.cur_f.emit_in(self.cur_bb, lo)
+        let exc_ti = self.cur_f.emit_in(self.cur_bb, lt)
+        let exc_dtor = self.cur_f.emit_in(self.cur_bb, ld)
 
         var has_catch_all = false
         var ci = 0
@@ -629,7 +727,7 @@ impl LowerCtx {
             if cc.is_catch_all {
                 has_catch_all = true
                 if spec.win64_eh_catch_matches(1, 0) == 1 {
-                    self.jmp(hit_bb)
+                    self.cur_f.jmp_in(self.cur_bb, hit_bb)
                 }
             } else {
                 cty = self.cu.resolve_ast_type(cc.type_id)
@@ -640,90 +738,29 @@ impl LowerCtx {
                 mc.args = [exc_obj, exc_ti, c_ti]
                 mc.arg_tys = [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr]
                 mc.ret_tys = [IrTy.Ptr]
-                adj_ptr = self.emit(mc)
+                adj_ptr = self.cur_f.emit_in(self.cur_bb, mc)
                 var nz = IrInst.new(0, IrOp.CmpNe, IrTy.I64)
-                nz.a0 = adj_ptr; nz.a1 = self.const_i64(0)
-                let nz_v = self.emit(nz)
-                self.br(nz_v, hit_bb, next_bb)
+                nz.a0 = adj_ptr; nz.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
+                let nz_v = self.cur_f.emit_in(self.cur_bb, nz)
+                self.cur_f.br_in(self.cur_bb, nz_v, hit_bb, next_bb)
             }
 
             self.cur_bb = hit_bb
-            let c_obj_s = self.alloca(8, 8)
-            let c_ti_s = self.alloca(8, 8)
-            let c_dt_s = self.alloca(8, 8)
-            var so = IrInst.new(0, IrOp.Store, IrTy.Void); so.a0 = c_obj_s; so.a1 = exc_obj; so.aux = 8
-            var st = IrInst.new(0, IrOp.Store, IrTy.Void); st.a0 = c_ti_s; st.a1 = exc_ti; st.aux = 8
-            var sd = IrInst.new(0, IrOp.Store, IrTy.Void); sd.a0 = c_dt_s; sd.a1 = exc_dtor; sd.aux = 8
-            discard self.emit(so); discard self.emit(st); discard self.emit(sd)
-            let cctx = Win64CatchCtx { obj_slot = c_obj_s, ti_slot = c_ti_s, dtor_slot = c_dt_s }
-            self.win64_eh.catch_stack.push(cctx)
-            self.push_scope()
-            self.in_catch_depth += 1
-
-            if !cc.var_name.is_empty() && cty >= 0 {
-                let inner_ty = self.cu.strip_ref(cty)
-                if is_ref {
-                    let rslot = self.alloca(8, 8)
-                    var rs = IrInst.new(0, IrOp.Store, IrTy.Void)
-                    rs.a0 = rslot; rs.a1 = adj_ptr; rs.aux = 8
-                    discard self.emit(rs)
-                    self.define_local(cc.var_name, LocalSlot {
-                            addr_val = IrAddrId.from(rslot),
-                            type_id = cty,
-                            is_static = false,
-                            is_vla = false,
-                            vla_size_val = -1,
-                            sym_name = "",
-                    })
-                } else {
-                    let it = self.cu.type_of(inner_ty)
-                    let sz = if it.size > 0 { it.size } else { 8 }
-                    let al = if it.align > 0 { it.align } else { 8 }
-                    let vslot = self.alloca(sz, al)
-                    if self.cu.is_aggregate(inner_ty) {
-                        self.emit_cxx_memberwise_copy(vslot, adj_ptr, inner_ty, 0)
-                        self.register_local_raii(vslot, inner_ty)
-                    } else {
-                        let loaded = self.load_ty(IrAddrId.from(adj_ptr), inner_ty)
-                        self.store_ty(IrAddrId.from(vslot), loaded, inner_ty, inner_ty)
-                    }
-                    self.define_local(cc.var_name, LocalSlot {
-                            addr_val = IrAddrId.from(vslot),
-                            type_id = inner_ty,
-                            is_static = false,
-                            is_vla = false,
-                            vla_size_val = -1,
-                            sym_name = "",
-                    })
-                }
-            }
-
-            if cc.body_stmt >= 0 {
-                self.lower_stmt(cc.body_stmt)
-            }
-            self.pop_scope()
-            self.in_catch_depth -= 1
-            discard self.win64_eh.catch_stack.pop()
-
-            if !self.cur_f.block_terminated(self.cur_bb) {
-                self.emit_win64_end_catch(cctx)
-                self.jmp(end_bb)
-            }
+            self.lower_win64_catch_body(cc, exc_obj, exc_ti, exc_dtor, adj_ptr, cty, is_ref, end_bb)
             if has_catch_all {
                 self.cur_bb = next_bb
-                discard self.emit(IrInst.new(0, IrOp.Unreachable, IrTy.Void))
+                discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Unreachable, IrTy.Void))
                 break
             }
             self.cur_bb = next_bb
-            ci += 1
+            ci = wrapping { ci + 1 }
         }
 
-        // No catch clause matched: propagate to enclosing frame (fn cleanup or outer try/caller)!
         if !has_catch_all {
             var uc = IrInst.new(0, IrOp.Call, IrTy.Void)
             uc.sym_name = "__carve_win64_eh_unwind"
-            discard self.emit(uc)
-            discard self.emit(IrInst.new(0, IrOp.Unreachable, IrTy.Void))
+            discard self.cur_f.emit_in(self.cur_bb, uc)
+            discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Unreachable, IrTy.Void))
         }
 
         self.cur_bb = end_bb
@@ -732,12 +769,12 @@ impl LowerCtx {
     /// Emits `@__carve_win64_eh_state`, `@__carve_win64_eh_unwind`, and portable RTTI matcher
     /// `@__carve_win64_eh_match` into the module whenever Windows x86_64 C++ EH is used.
     pub pure fn emit_win64_eh_runtime_helpers(inout self) {
-        if !self.can_use_win64_eh() || !self.mod.uses_cxx_eh { return }
+        if !self.can_use_win64_eh() || !self.mod.flags.raw().uses_cxx_eh { return }
         self.ensure_win64_eh_externs()
 
         // 1. `@__carve_win64_eh_unwind()`: pops `top_frame` and calls `longjmp(top_frame + 16, 1)` or `abort()`.
         var uf = IrFunc.new_def("__carve_win64_eh_unwind", [], [])
-        uf.is_local = true
+        uf.set_local(true)
         var sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64); sa.sym_name = "__carve_win64_eh_state"
         let sp = uf.emit_in(0, sa)
         var lt = IrInst.new(0, IrOp.Load, IrTy.I64); lt.a0 = sp; lt.aux = 8
@@ -775,7 +812,7 @@ impl LowerCtx {
         //    Handles `catch(...)` (catch_ti==0), exact match (thrown_ti==catch_ti), and all single/multiple
         //    derived-to-base upcasts with exact byte-offset adjustment (both polymorphic & non-polymorphic!).
         var mf = IrFunc.new_def("__carve_win64_eh_match", [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr], [IrTy.Ptr])
-        mf.is_local = true
+        mf.set_local(true)
         var p0 = IrInst.new(0, IrOp.Param, IrTy.I64); p0.int_val = 0
         var p1 = IrInst.new(0, IrOp.Param, IrTy.I64); p1.int_val = 1
         var p2 = IrInst.new(0, IrOp.Param, IrTy.I64); p2.int_val = 2

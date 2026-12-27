@@ -17,7 +17,6 @@
 //   offset 16 (8B): state_idx      (`0` = initial, `1..K` = suspend point k, `-1` = done)
 //   offset 24 (P) : `promise_type` object (8-byte aligned)
 
-import std.collections
 import std.core.{Default}
 import spec
 import layout
@@ -34,43 +33,62 @@ pub record CoroRaiiEntry {
     elem_size  Int
 }
 
-pub record CoroLowerState {
-    active         Bool
-    frame_ptr      IrAddrId
-    promise_ptr    IrAddrId
-    promise_ty     Int
-    promise_rec_id Int
-    resume_sym     Text
-    destroy_sym    Text
-    body_start_bb  IrBlockId
-    suspend_bbs    List[IrBlockId]
-    var_offs       collections.Map[Text, CoroFrameOff]
-    var_addr_vals  collections.Map[Text, IrAddrId]
-    flag_offs      collections.Map[Text, CoroFrameOff]
-    awaiter_offs   collections.Map[Int, Int]
-    awaiter_addrs  collections.Map[Int, IrAddrId]
-    raii_entries   List[CoroRaiiEntry]
+pub record CoroMeta {
+    pub active         Bool
+    pub frame_ptr      IrAddrId
+    pub promise_ptr    IrAddrId
+    pub promise_ty     Int
+    pub promise_rec_id Int
+    pub body_start_bb  IrBlockId
 }
 
-impl CoroLowerState {
-    pub pure fn empty() CoroLowerState {
-        CoroLowerState {
+impl CoroMeta {
+    pub pure fn empty() CoroMeta {
+        CoroMeta {
             active = false,
             frame_ptr = NO_IR_ADDR,
             promise_ptr = NO_IR_ADDR,
             promise_ty = -1,
             promise_rec_id = -1,
+            body_start_bb = NO_IR_BLOCK,
+        }
+    }
+}
+
+/// Zero-cost nominal handle (`D-54`) over `CoroMeta`.
+pub type CoroMetaHandle = CoroMeta
+
+pub record CoroLowerState {
+    pub meta      CoroMetaHandle
+    resume_sym    Text
+    destroy_sym   Text
+    suspend_bbs   List[IrBlockId]
+    var_offs      sema.FastMap[Text, CoroFrameOff]
+    var_addr_vals sema.FastMap[Text, IrAddrId]
+    flag_offs     sema.FastMap[Text, CoroFrameOff]
+    awaiter_offs  sema.FastMap[Int, Int]
+    awaiter_addrs sema.FastMap[Int, IrAddrId]
+    raii_entries  List[CoroRaiiEntry]
+}
+
+impl CoroLowerState {
+    pub pure fn empty() CoroLowerState {
+        CoroLowerState {
+            meta = CoroMetaHandle.from(CoroMeta.empty()),
             resume_sym = "",
             destroy_sym = "",
-            body_start_bb = NO_IR_BLOCK,
             suspend_bbs = [],
-            var_offs = collections.Map[Text, CoroFrameOff].new(),
-            var_addr_vals = collections.Map[Text, IrAddrId].new(),
-            flag_offs = collections.Map[Text, CoroFrameOff].new(),
-            awaiter_offs = collections.Map[Int, Int].new(),
-            awaiter_addrs = collections.Map[Int, IrAddrId].new(),
+            var_offs = sema.FastMap[Text, CoroFrameOff].new(),
+            var_addr_vals = sema.FastMap[Text, IrAddrId].new(),
+            flag_offs = sema.FastMap[Text, CoroFrameOff].new(),
+            awaiter_offs = sema.FastMap[Int, Int].new(),
+            awaiter_addrs = sema.FastMap[Int, IrAddrId].new(),
             raii_entries = [],
         }
+    }
+
+    pub pure fn is_active(self) Bool {
+        self.meta.raw().active
     }
 
     pub pure fn default() CoroLowerState {
@@ -91,7 +109,7 @@ pure fn coro_scan_expr_slots(
     cu sema.CheckedUnit,
     expr_id Int,
     inout cur_off Int,
-    inout awaiter_offs collections.Map[Int, Int]
+    inout awaiter_offs sema.FastMap[Int, Int]
 ) {
     if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return }
     let e = cu.unit.exprs[expr_id]
@@ -123,8 +141,8 @@ pure fn coro_scan_expr_slots(
         i += 1
     }
     if e.stmt_id >= 0 {
-        var dummy_v = collections.Map[Text, CoroFrameOff].new()
-        var dummy_f = collections.Map[Text, CoroFrameOff].new()
+        var dummy_v = sema.FastMap[Text, CoroFrameOff].new()
+        var dummy_f = sema.FastMap[Text, CoroFrameOff].new()
         var dummy_r List[CoroRaiiEntry] = []
         coro_scan_stmt_slots(cu, e.stmt_id, cur_off, dummy_v, dummy_f, awaiter_offs, dummy_r)
     }
@@ -136,9 +154,9 @@ pure fn coro_scan_stmt_slots(
     cu sema.CheckedUnit,
     stmt_id Int,
     inout cur_off Int,
-    inout var_offs collections.Map[Text, CoroFrameOff],
-    inout flag_offs collections.Map[Text, CoroFrameOff],
-    inout awaiter_offs collections.Map[Int, Int],
+    inout var_offs sema.FastMap[Text, CoroFrameOff],
+    inout flag_offs sema.FastMap[Text, CoroFrameOff],
+    inout awaiter_offs sema.FastMap[Int, Int],
     inout raii_entries List[CoroRaiiEntry]
 ) {
     if stmt_id < 0 || stmt_id >= len(cu.unit.stmts) { return }
@@ -215,7 +233,7 @@ impl LowerCtx {
         extra_tys List[IrTy]
     ) (Int, Int) {
         if fid < 0 || fid >= len(self.cu.syms.funcs) {
-            return (self.const_i64(0), self.cu.tys.ty_void)
+            return (self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_void)
         }
         let sf = self.cu.syms.funcs[fid]
         let abi = self.fn_abis[fid]
@@ -224,7 +242,11 @@ impl LowerCtx {
         var sret_slot = -1
         if abi.has_ret_slot() {
             let rt = self.cu.type_of(sf.ret_type)
-            sret_slot = self.alloca(if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+            sret_slot = self.cur_f.alloca_in(
+                self.cur_bb,
+                if rt.size > 0 { rt.size } else { 8 },
+                if rt.align > 0 { rt.align } else { 8 }
+            )
             cargs.push(sret_slot)
             catys.push(IrTy.Ptr)
         }
@@ -253,25 +275,25 @@ impl LowerCtx {
         let fp = frame_ptr.raw()
         var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld.a0 = fp; ld.aux = 8
-        let fn_ptr = self.emit(ld)
+        let fn_ptr = self.cur_f.emit_in(self.cur_bb, ld)
         var call = IrInst.new(0, IrOp.CallIndirect, IrTy.Void)
         call.a0 = fn_ptr
         call.args = [fp]
         call.arg_tys = [IrTy.Ptr]
-        discard self.emit(call)
+        discard self.cur_f.emit_in(self.cur_bb, call)
     }
 
     /// Emits an indirect destroy call on a coroutine frame handle: `(*(void(**)(void*))(h + 8))(h)`.
     pure fn emit_coro_destroy_indirect(inout self, frame_ptr IrAddrId) {
         let fp = frame_ptr.raw()
         var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
-        ld.a0 = self.ptr_add_imm(fp, 8); ld.aux = 8
-        let fn_ptr = self.emit(ld)
+        ld.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, fp, 8); ld.aux = 8
+        let fn_ptr = self.cur_f.emit_in(self.cur_bb, ld)
         var call = IrInst.new(0, IrOp.CallIndirect, IrTy.Void)
         call.a0 = fn_ptr
         call.args = [fp]
         call.arg_tys = [IrTy.Ptr]
-        discard self.emit(call)
+        discard self.cur_f.emit_in(self.cur_bb, call)
     }
 
     /// Pushes `frame_ptr` as the `coroutine_handle` (8B struct via `cabi(@S)` or raw ptr/i64) for `await_suspend`.
@@ -286,10 +308,10 @@ impl LowerCtx {
         if target_fid >= 0 && target_fid < len(self.fn_abis) && len(self.fn_abis[target_fid].param_trs) >= 2 {
             let htr = self.fn_abis[target_fid].param_trs[1]
             if htr.kind.match(AbiPassKind.CabiDecl | AbiPassKind.IndirectPtr | AbiPassKind.ByValStack) {
-                let hslot = self.alloca(8, 8)
+                let hslot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
                 var st = IrInst.new(0, IrOp.Store, IrTy.Void)
                 st.a0 = hslot; st.a1 = fp; st.aux = 8
-                discard self.emit(st)
+                discard self.cur_f.emit_in(self.cur_bb, st)
                 evals.push(hslot)
                 etys.push(IrTy.Ptr)
                 return
@@ -305,7 +327,7 @@ impl LowerCtx {
     /// Lowers `await_suspend(coroutine_handle)` result handling (void, bool, or symmetric-transfer handle).
     pure fn emit_coro_await_suspend_call(inout self, suspend_fid Int, aw_slot Int, frame_ptr IrAddrId, resume_bb Int) {
         if suspend_fid < 0 || suspend_fid >= len(self.cu.syms.funcs) {
-            discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
+            discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Ret, IrTy.Void))
             return
         }
         let sf = self.cu.syms.funcs[suspend_fid]
@@ -315,7 +337,7 @@ impl LowerCtx {
             self.coro_push_handle_arg(suspend_fid, frame_ptr, evals, etys)
         }
         if sf.is_variadic {
-            evals.push(self.const_i64(0))
+            evals.push(self.cur_f.const_i64_in(self.cur_bb, 0))
             etys.push(IrTy.Ptr)
         }
         let (s_res, s_rty) = self.coro_call_method(suspend_fid, IrAddrId.from(aw_slot), evals, etys)
@@ -324,30 +346,30 @@ impl LowerCtx {
             // `bool await_suspend(h)`: return `true` => stay suspended (`ret`), `false` => resume immediately!
             let do_susp = self.lower_to_bool_i64(s_res, s_rty)
             let susp_bb = self.cur_f.add_block()
-            self.br(do_susp, susp_bb, resume_bb)
+            self.cur_f.br_in(self.cur_bb, do_susp, susp_bb, resume_bb)
             self.cur_bb = susp_bb
-            discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
+            discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Ret, IrTy.Void))
             return
         }
         if self.cu.is_aggregate(s_rty) && srt.size == 8 {
             // Symmetric transfer: `coroutine_handle await_suspend(h)` -> resume returned handle if non-null!
             var ld_h = IrInst.new(0, IrOp.Load, IrTy.I64)
             ld_h.a0 = s_res; ld_h.aux = 8
-            let next_h = self.emit(ld_h)
+            let next_h = self.cur_f.emit_in(self.cur_bb, ld_h)
             var ne0 = IrInst.new(0, IrOp.CmpNe, IrTy.I64)
-            ne0.a0 = next_h; ne0.a1 = self.const_i64(0)
+            ne0.a0 = next_h; ne0.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
             let call_bb = self.cur_f.add_block()
             let ret_bb = self.cur_f.add_block()
-            let ne0_v = self.emit(ne0)
-            self.br(ne0_v, call_bb, ret_bb)
+            let ne0_v = self.cur_f.emit_in(self.cur_bb, ne0)
+            self.cur_f.br_in(self.cur_bb, ne0_v, call_bb, ret_bb)
             self.cur_bb = call_bb
             self.emit_coro_resume_indirect(IrAddrId.from(next_h))
-            self.jmp(ret_bb)
+            self.cur_f.jmp_in(self.cur_bb, ret_bb)
             self.cur_bb = ret_bb
-            discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
+            discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Ret, IrTy.Void))
             return
         }
-        discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
+        discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Ret, IrTy.Void))
     }
 
     /// Lowers `co_await expr` or `co_yield expr` inside a coroutine resume function!
@@ -355,16 +377,21 @@ impl LowerCtx {
         let e = self.cu.unit.exprs[expr_id]
         let info = match self.cu.cxx.co_await_info.get(expr_id) {
             Some(inf) => inf
-            None => { return (self.const_i64(0), self.cu.tys.ty_void) }
+            None => { return (self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_void) }
         }
+        let cm = self.coro.meta.raw()
         let aw_off = self.coro.awaiter_offs.get(expr_id).unwrap_or(-1)
         let aw_t = self.cu.type_of(info.awaiter_ty)
         let aw_slot = match self.coro.awaiter_addrs.get(expr_id) {
             Some(a) => a
             None => IrAddrId.from(if aw_off >= 0 {
-                    self.ptr_add_imm(self.coro.frame_ptr.raw(), aw_off)
+                    self.cur_f.ptr_add_imm_in(self.cur_bb, cm.frame_ptr.raw(), aw_off)
                 } else {
-                    self.alloca(if aw_t.size > 0 { aw_t.size } else { 8 }, if aw_t.align > 0 { aw_t.align } else { 8 })
+                    self.cur_f.alloca_in(
+                        self.cur_bb,
+                        if aw_t.size > 0 { aw_t.size } else { 8 },
+                        if aw_t.align > 0 { aw_t.align } else { 8 }
+                    )
             })
         }
 
@@ -374,10 +401,10 @@ impl LowerCtx {
             let yabi = self.fn_abis[info.yield_fid]
             var yargs List[Int] = []
             var yatys List[IrTy] = []
-            if len(yf.param_types) >= 2 {
+            if yf.param_types.len() >= 2 {
                 self.lower_pass_single_arg(e.a, yf.param_types[1], yabi.param_abis[1], yargs, yatys)
             }
-            self.coro_call_method(info.yield_fid, self.coro.promise_ptr, yargs, yatys)
+            self.coro_call_method(info.yield_fid, cm.promise_ptr, yargs, yatys)
         } else {
             self.lower_expr(e.a)
         }
@@ -393,8 +420,8 @@ impl LowerCtx {
         }
 
         // 3. Allocate suspension point ID `state_id = 1..K` via verified `spec.coro_next_state_id` and resume block.
-        let cur_n = len(self.coro.suspend_bbs)
-        let state_id = CoroStateId.from(if cur_n >= 0 && cur_n <= 4096 { spec.coro_next_state_id(cur_n, 0) } else { cur_n + 1 })
+        let cur_n = self.coro.suspend_bbs.len()
+        let state_id = CoroStateId.from(if cur_n >= 0 && cur_n <= 4096 { spec.coro_next_state_id(cur_n, 0) } else { wrapping { cur_n + 1 } })
         let resume_bb = self.cur_f.add_block()
         self.coro.suspend_bbs.push(IrBlockId.from(resume_bb))
 
@@ -402,22 +429,26 @@ impl LowerCtx {
         let (ready_v, ready_ty) = self.coro_call_method(info.ready_fid, aw_slot, [], [])
         let is_ready = self.lower_to_bool_i64(ready_v, ready_ty)
         let suspend_bb = self.cur_f.add_block()
-        self.br(is_ready, resume_bb, suspend_bb)
+        self.cur_f.br_in(self.cur_bb, is_ready, resume_bb, suspend_bb)
 
         // 5. Suspend path: store `state_idx = state_id` at `frame + 16`, invoke `await_suspend(handle)`, return!
         self.cur_bb = suspend_bb
         var st_state = IrInst.new(0, IrOp.Store, IrTy.Void)
-        st_state.a0 = self.ptr_add_imm(self.coro.frame_ptr.raw(), 16)
-        st_state.a1 = self.const_i64(state_id.raw())
+        st_state.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, cm.frame_ptr.raw(), 16)
+        st_state.a1 = self.cur_f.const_i64_in(self.cur_bb, state_id.raw())
         st_state.aux = 8
-        discard self.emit(st_state)
-        self.emit_coro_await_suspend_call(info.suspend_fid, aw_slot.raw(), self.coro.frame_ptr, resume_bb)
+        discard self.cur_f.emit_in(self.cur_bb, st_state)
+        self.emit_coro_await_suspend_call(info.suspend_fid, aw_slot.raw(), cm.frame_ptr, resume_bb)
 
         // 6. Resume path: recompute persistent awaiter slot from bb0-dominant `frame_ptr` and invoke `await_resume()`!
         self.cur_bb = resume_bb
         let res_aw_slot = match self.coro.awaiter_addrs.get(expr_id) {
             Some(a) => a
-            None => if aw_off >= 0 { IrAddrId.from(self.ptr_add_imm(self.coro.frame_ptr.raw(), aw_off)) } else { aw_slot }
+            None => if aw_off >= 0 {
+                IrAddrId.from(self.cur_f.ptr_add_imm_in(self.cur_bb, cm.frame_ptr.raw(), aw_off))
+            } else {
+                aw_slot
+            }
         }
         self.coro_call_method(info.resume_fid, res_aw_slot, [], [])
     }
@@ -428,29 +459,29 @@ impl LowerCtx {
         var ri = len(entries) - 1
         while ri >= 0 {
             let ent = entries[ri]
-            let f_addr = self.ptr_add_imm(fp, ent.flag_off.raw())
+            let f_addr = self.cur_f.ptr_add_imm_in(self.cur_bb, fp, ent.flag_off.raw())
             var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
             ld.a0 = f_addr; ld.aux = 1; ld.int_val = 0
-            let fl = self.emit(ld)
+            let fl = self.cur_f.emit_in(self.cur_bb, ld)
             var nz = IrInst.new(0, IrOp.CmpNe, IrTy.I64)
-            nz.a0 = fl; nz.a1 = self.const_i64(0)
+            nz.a0 = fl; nz.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
             let d_bb = self.cur_f.add_block()
             let next_bb = self.cur_f.add_block()
-            let nz_v = self.emit(nz)
-            self.br(nz_v, d_bb, next_bb)
+            let nz_v = self.cur_f.emit_in(self.cur_bb, nz)
+            self.cur_f.br_in(self.cur_bb, nz_v, d_bb, next_bb)
             self.cur_bb = d_bb
             var clr = IrInst.new(0, IrOp.Store, IrTy.Void)
-            clr.a0 = f_addr; clr.a1 = self.const_i64(0); clr.aux = 1
-            discard self.emit(clr)
+            clr.a0 = f_addr; clr.a1 = self.cur_f.const_i64_in(self.cur_bb, 0); clr.aux = 1
+            discard self.cur_f.emit_in(self.cur_bb, clr)
             let df = self.cu.syms.funcs[ent.dtor_fid]
-            let obj_addr = self.ptr_add_imm(fp, ent.var_off.raw())
+            let obj_addr = self.cur_f.ptr_add_imm_in(self.cur_bb, fp, ent.var_off.raw())
             if ent.is_array && ent.elem_count > 0 {
-                let cnt_v = self.const_i64(ent.elem_count)
+                let cnt_v = self.cur_f.const_i64_in(self.cur_bb, ent.elem_count)
                 self.emit_cxx_array_dtor_loop(IrAddrId.from(obj_addr), df.mangled_name, ent.elem_size, cnt_v)
             } else {
                 discard self.emit_call_or_invoke(df.mangled_name, [obj_addr], [IrTy.Ptr], [], false, df.is_noexcept)
             }
-            self.jmp(next_bb)
+            self.cur_f.jmp_in(self.cur_bb, next_bb)
             self.cur_bb = next_bb
             ri -= 1
         }
@@ -460,7 +491,8 @@ impl LowerCtx {
     /// invokes `promise.return_value(expr)` / `return_void()`, destroys frame locals in LIFO order,
     /// marks `state = -1` (`done() == true`), and runs `final_suspend()`!
     pub pure fn lower_coro_co_return(inout self, expr_id Int) {
-        let p_rec = self.coro.promise_rec_id
+        let cm = self.coro.meta.raw()
+        let p_rec = cm.promise_rec_id
         if expr_id >= 0 {
             let ret_ty = self.cu.cxx.expr_types[expr_id]
             let rvfid = self.cu.find_coro_method(p_rec, "return_value", ret_ty)
@@ -469,122 +501,109 @@ impl LowerCtx {
                 let rvabi = self.fn_abis[rvfid]
                 var rargs List[Int] = []
                 var ratys List[IrTy] = []
-                if len(rvf.param_types) >= 2 {
+                if rvf.param_types.len() >= 2 {
                     self.lower_pass_single_arg(expr_id, rvf.param_types[1], rvabi.param_abis[1], rargs, ratys)
                 }
-                discard self.coro_call_method(rvfid, self.coro.promise_ptr, rargs, ratys)
+                discard self.coro_call_method(rvfid, cm.promise_ptr, rargs, ratys)
             }
         } else {
             let rvfid = self.cu.find_coro_method(p_rec, "return_void", -1)
             if rvfid >= 0 {
-                discard self.coro_call_method(rvfid, self.coro.promise_ptr, [], [])
+                discard self.coro_call_method(rvfid, cm.promise_ptr, [], [])
             }
         }
 
         // Destroy all constructed frame locals in deterministic LIFO order
-        let cur_fp = self.coro.frame_ptr
+        let cur_fp = cm.frame_ptr
         let cur_raii = self.coro.raii_entries
         self.emit_coro_destroy_all_locals(cur_fp, cur_raii)
 
         // Mark coroutine done via verified `spec.coro_next_state_id(0, 1) == -1`: `*(i64*)(frame + 16) = -1`
         var st_done = IrInst.new(0, IrOp.Store, IrTy.Void)
-        st_done.a0 = self.ptr_add_imm(self.coro.frame_ptr.raw(), 16)
-        st_done.a1 = self.const_i64(spec.coro_next_state_id(0, 1))
+        st_done.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, cur_fp.raw(), 16)
+        st_done.a1 = self.cur_f.const_i64_in(self.cur_bb, spec.coro_next_state_id(0, 1))
         st_done.aux = 8
-        discard self.emit(st_done)
+        discard self.cur_f.emit_in(self.cur_bb, st_done)
 
         // Final suspend: `co_await promise.final_suspend()`
         let fs_fid = self.cu.find_coro_method(p_rec, "final_suspend", -1)
         if fs_fid >= 0 {
-            let (fs_aw, fs_ty) = self.coro_call_method(fs_fid, self.coro.promise_ptr, [], [])
+            let (fs_aw, fs_ty) = self.coro_call_method(fs_fid, cm.promise_ptr, [], [])
             let fs_rec = self.cu.type_of(fs_ty).rec_id
             let r_fid = self.cu.find_coro_method(fs_rec, "await_ready", -1)
-            let s_fid = self.cu.find_coro_method(fs_rec, "await_suspend", self.cu.tys.ty_void_ptr)
+            let s_fid = self.cu.find_coro_method(fs_rec, "await_suspend", self.cu.tys.ext.raw().ty_void_ptr)
             let (rdy, rdy_ty) = self.coro_call_method(r_fid, IrAddrId.from(fs_aw), [], [])
             let is_rdy = self.lower_to_bool_i64(rdy, rdy_ty)
             let destroy_bb = self.cur_f.add_block()
             let stay_bb = self.cur_f.add_block()
-            self.br(is_rdy, destroy_bb, stay_bb)
+            self.cur_f.br_in(self.cur_bb, is_rdy, destroy_bb, stay_bb)
 
             self.cur_bb = destroy_bb
             let dsym = self.coro.destroy_sym
-            let dfp = self.coro.frame_ptr.raw()
+            let dfp = cur_fp.raw()
             discard self.emit_call_or_invoke(dsym, [dfp], [IrTy.Ptr], [], false, true)
-            discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
+            discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Ret, IrTy.Void))
 
             self.cur_bb = stay_bb
-            self.emit_coro_await_suspend_call(s_fid, fs_aw, self.coro.frame_ptr, destroy_bb)
+            self.emit_coro_await_suspend_call(s_fid, fs_aw, cur_fp, destroy_bb)
         } else {
-            discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
+            discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Ret, IrTy.Void))
         }
     }
 
-    /// Complete lowering of a C++20 stackless coroutine function `fid` into entry + resume + destroy functions.
-    pub pure fn lower_coroutine_function(inout self, fid Int, promise_ty Int) {
-        let sf = self.cu.syms.funcs[fid]
-        let abi = self.fn_abis[fid]
-        let p_t = self.cu.type_of(promise_ty)
-        let p_rec = p_t.rec_id
-        let p_sz = if p_t.size > 0 { p_t.size } else { 8 }
-        let psz_v = if self.cu.opts.target.ptr_size == 4 { 4 } else { 8 }
-        let hdr_sz = spec.coro_frame_header_bytes(psz_v) // 24B on 64-bit, 12B on 32-bit
-        let resume_sym = f"__carve_coro_resume_{sf.mangled_name}"
-        let destroy_sym = f"__carve_coro_destroy_{sf.mangled_name}"
-
-        self.ensure_malloc_free_externs()
-
-        // 1. Compute persistent CoroFrame layout: header (24B) + promise + params + locals + RAII flags + awaiters
-        var cur_off = align_up_8(hdr_sz + p_sz, 8)
-        var param_offs List[Int] = []
-        var pi = 0
-        while pi < len(sf.param_types) {
-            let pt = self.cu.type_of(sf.param_types[pi])
-            let psz = if self.cu.is_ref(sf.param_types[pi]) {
-                self.cu.opts.target.ptr_size
-            } else if pt.size > 0 {
-                pt.size
-            } else {
-                8
-            }
-            let pal = if pt.align > 0 { pt.align } else { 8 }
-            cur_off = align_up_8(cur_off, pal)
-            param_offs.push(cur_off)
-            cur_off += if abi.param_abis[pi].class == layout.AbiClass.DirectPairInt && psz < 16 { 16 } else { psz }
-            pi += 1
-        }
-
-        var var_offs = collections.Map[Text, CoroFrameOff].new()
-        var flag_offs = collections.Map[Text, CoroFrameOff].new()
-        var awaiter_offs = collections.Map[Int, Int].new()
-        var raii_entries List[CoroRaiiEntry] = []
-        coro_scan_stmt_slots(self.cu, sf.body_stmt, cur_off, var_offs, flag_offs, awaiter_offs, raii_entries)
-        let total_frame_sz = align_up_8(cur_off, 16)
-
-        // 2. Emit `@__carve_coro_destroy_<mangled>(ptr frame)`
+    /// Emits `@__carve_coro_destroy_<mangled>(ptr frame)`.
+    pure fn lower_coro_destroy_fn(
+        inout self,
+        destroy_sym Text,
+        hdr_sz Int,
+        p_rec Int,
+        raii_entries List[CoroRaiiEntry]
+    ) {
         self.cur_f = IrFunc.new_def(destroy_sym, [IrTy.Ptr], [])
-        self.cur_f.is_local = true
+        self.cur_f.set_local(true)
         self.cur_bb = 0
         self.coro = CoroLowerState.empty()
         var dp = IrInst.new(0, IrOp.Param, IrTy.Ptr)
         dp.int_val = 0
-        let d_frame = self.emit(dp)
+        let d_frame = self.cur_f.emit_in(self.cur_bb, dp)
         self.emit_coro_destroy_all_locals(IrAddrId.from(d_frame), raii_entries)
         if self.cu.record_needs_dtor_call(p_rec) {
-            let pdf = self.cu.syms.funcs[self.cu.syms.records[p_rec].dtor_fn_id]
-            let p_addr = self.ptr_add_imm(d_frame, hdr_sz)
-            discard self.emit_call_or_invoke(pdf.mangled_name, [p_addr], [IrTy.Ptr], [], false, pdf.is_noexcept)
+            if p_rec >= 0 && p_rec < self.cu.syms.records.len() {
+                let d_fid = self.cu.syms.records[p_rec].dtor_fn_id
+                if d_fid >= 0 && d_fid < self.cu.syms.funcs.len() {
+                    let pdf = self.cu.syms.funcs[d_fid]
+                    let p_addr = self.cur_f.ptr_add_imm_in(self.cur_bb, d_frame, hdr_sz)
+                    discard self.emit_call_or_invoke(pdf.mangled_name, [p_addr], [IrTy.Ptr], [], false, pdf.is_noexcept)
+                }
+            }
         }
         var fc = IrInst.new(0, IrOp.Call, IrTy.Void)
         fc.sym_name = "free"
         fc.args = [d_frame]
         fc.arg_tys = [IrTy.Ptr]
-        discard self.emit(fc)
-        discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
+        discard self.cur_f.emit_in(self.cur_bb, fc)
+        discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Ret, IrTy.Void))
         self.mod.funcs.push(self.cur_f)
+    }
 
-        // 3. Emit `@__carve_coro_resume_<mangled>(ptr frame)`
+    /// Emits `@__carve_coro_resume_<mangled>(ptr frame)` including its state-machine switch block.
+    pure fn lower_coro_resume_fn(
+        inout self,
+        fid Int,
+        sf sema.SemaFunc,
+        resume_sym Text,
+        destroy_sym Text,
+        hdr_sz Int,
+        promise_ty Int,
+        p_rec Int,
+        param_offs List[Int],
+        var_offs sema.FastMap[Text, CoroFrameOff],
+        flag_offs sema.FastMap[Text, CoroFrameOff],
+        awaiter_offs sema.FastMap[Int, Int],
+        raii_entries List[CoroRaiiEntry]
+    ) {
         self.cur_f = IrFunc.new_def(resume_sym, [IrTy.Ptr], [])
-        self.cur_f.is_local = true
+        self.cur_f.set_local(true)
         self.cur_bb = 0
         self.cur_fn_idx = fid
         self.cur_ret_ty = self.cu.tys.ty_void
@@ -595,8 +614,8 @@ impl LowerCtx {
         self.local_scopes = []
         self.vla_scopes = []
         self.fn_alloca_slots = []
-        self.labels = collections.Map[Text, Int].new()
-        self.label_tag_syms = collections.Map[Text, Text].new()
+        self.labels = sema.FastMap[Text, Int].new()
+        self.label_tag_syms = sema.FastMap[Text, Text].new()
         self.label_tag_vals = []
         self.label_tag_bbs = []
         self.break_stack = []
@@ -604,7 +623,7 @@ impl LowerCtx {
         self.cont_stack = []
         self.cont_scope_depths = []
         self.switch_stack = []
-        self.stmt_case_bbs = collections.Map[Int, Int].new()
+        self.stmt_case_bbs = sema.FastMap[Int, Int].new()
         self.raii_scopes = []
         self.eh_frames = []
         self.in_catch_depth = 0
@@ -612,15 +631,14 @@ impl LowerCtx {
 
         var rp = IrInst.new(0, IrOp.Param, IrTy.Ptr)
         rp.int_val = 0
-        let r_frame = self.emit(rp)
-        let r_prom = self.ptr_add_imm(r_frame, hdr_sz)
+        let r_frame = self.cur_f.emit_in(self.cur_bb, rp)
+        let r_prom = self.cur_f.ptr_add_imm_in(self.cur_bb, r_frame, hdr_sz)
         let dispatch_bb = self.cur_f.add_block()
         let body_start_bb = self.cur_f.add_block()
 
-        // Bind parameters directly to their persistent CoroFrame offsets!
-        pi = 0
-        while pi < len(sf.param_types) {
-            let p_addr = self.ptr_add_imm(r_frame, param_offs[pi])
+        var pi = 0
+        while pi < sf.param_types.len() && pi < param_offs.len() && pi < sf.param_names.len() {
+            let p_addr = self.cur_f.ptr_add_imm_in(self.cur_bb, r_frame, param_offs[pi])
             if !sf.param_names[pi].is_empty() {
                 self.define_local(sf.param_names[pi], LocalSlot {
                         addr_val = IrAddrId.from(p_addr),
@@ -631,39 +649,41 @@ impl LowerCtx {
                         sym_name = "",
                 })
             }
-            pi += 1
+            pi = wrapping { pi + 1 }
         }
-        // Pre-emit ALL persistent frame local & awaiter address computations in entry `bb0`
-        // so every SSA pointer strictly dominates every suspension/resume block!
-        var var_addr_vals = collections.Map[Text, IrAddrId].new()
+        var var_addr_vals = sema.FastMap[Text, IrAddrId].new()
         let v_keys = var_offs.keys()
         var vki = 0
-        while vki < len(v_keys) {
+        while vki < v_keys.len() {
             let vk = v_keys[vki]
             let voff = var_offs.get(vk).unwrap_or(CoroFrameOff.from(0)).raw()
-            var_addr_vals.set(vk, IrAddrId.from(self.ptr_add_imm(r_frame, voff)))
-            vki += 1
+            var_addr_vals.set(vk, IrAddrId.from(self.cur_f.ptr_add_imm_in(self.cur_bb, r_frame, voff)))
+            vki = wrapping { vki + 1 }
         }
-        var awaiter_addrs = collections.Map[Int, IrAddrId].new()
+        var awaiter_addrs = sema.FastMap[Int, IrAddrId].new()
         let a_keys = awaiter_offs.keys()
         var aki = 0
-        while aki < len(a_keys) {
+        while aki < a_keys.len() {
             let ak = a_keys[aki]
             let aoff = awaiter_offs.get(ak).unwrap_or(0)
-            awaiter_addrs.set(ak, IrAddrId.from(self.ptr_add_imm(r_frame, aoff)))
-            aki += 1
+            awaiter_addrs.set(ak, IrAddrId.from(self.cur_f.ptr_add_imm_in(self.cur_bb, r_frame, aoff)))
+            aki = wrapping { aki + 1 }
         }
-        self.jmp(dispatch_bb)
+        self.cur_f.jmp_in(self.cur_bb, dispatch_bb)
 
         self.coro = CoroLowerState {
-            active = true,
-            frame_ptr = IrAddrId.from(r_frame),
-            promise_ptr = IrAddrId.from(r_prom),
-            promise_ty,
-            promise_rec_id = p_rec,
+            meta = CoroMetaHandle.from(
+                CoroMeta {
+                    active = true,
+                    frame_ptr = IrAddrId.from(r_frame),
+                    promise_ptr = IrAddrId.from(r_prom),
+                    promise_ty,
+                    promise_rec_id = p_rec,
+                    body_start_bb = IrBlockId.from(body_start_bb),
+                }
+            ),
             resume_sym,
             destroy_sym,
-            body_start_bb = IrBlockId.from(body_start_bb),
             suspend_bbs = [],
             var_offs,
             var_addr_vals,
@@ -682,44 +702,60 @@ impl LowerCtx {
         // Populate `dispatch_bb`: switch on `state = *(i64*)(r_frame + 16)` -> 0=body_start_bb, 1..K=suspend_bbs[k-1]
         self.cur_bb = dispatch_bb
         var ld_st = IrInst.new(0, IrOp.Load, IrTy.I64)
-        ld_st.a0 = self.ptr_add_imm(r_frame, 16); ld_st.aux = 8
-        let st_v = self.emit(ld_st)
+        ld_st.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, r_frame, 16); ld_st.aux = 8
+        let st_v = self.cur_f.emit_in(self.cur_bb, ld_st)
         let done_ret_bb = self.cur_f.add_block()
         var next_chk_bb = self.cur_f.add_block()
         var eq0 = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
-        eq0.a0 = st_v; eq0.a1 = self.const_i64(0)
-        let eq0_v = self.emit(eq0)
-        self.br(eq0_v, body_start_bb, next_chk_bb)
+        eq0.a0 = st_v; eq0.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
+        let eq0_v = self.cur_f.emit_in(self.cur_bb, eq0)
+        self.cur_f.br_in(self.cur_bb, eq0_v, body_start_bb, next_chk_bb)
 
         var si = 0
-        while si < len(self.coro.suspend_bbs) {
+        while si < self.coro.suspend_bbs.len() {
             self.cur_bb = next_chk_bb
-            let nxt = if si + 1 < len(self.coro.suspend_bbs) { self.cur_f.add_block() } else { done_ret_bb }
+            let nxt = if si + 1 < self.coro.suspend_bbs.len() { self.cur_f.add_block() } else { done_ret_bb }
             var eqs = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
-            eqs.a0 = st_v; eqs.a1 = self.const_i64(si + 1)
-            let eqs_v = self.emit(eqs)
-            self.br(eqs_v, self.coro.suspend_bbs[si].raw(), nxt)
+            eqs.a0 = st_v; eqs.a1 = self.cur_f.const_i64_in(self.cur_bb, wrapping { si + 1 })
+            let eqs_v = self.cur_f.emit_in(self.cur_bb, eqs)
+            self.cur_f.br_in(self.cur_bb, eqs_v, self.coro.suspend_bbs[si].raw(), nxt)
             next_chk_bb = nxt
-            si += 1
+            si = wrapping { si + 1 }
         }
-        if len(self.coro.suspend_bbs) == 0 {
+        if self.coro.suspend_bbs.len() == 0 {
             self.cur_bb = next_chk_bb
-            self.jmp(done_ret_bb)
+            self.cur_f.jmp_in(self.cur_bb, done_ret_bb)
         }
         self.cur_bb = done_ret_bb
-        discard self.emit(IrInst.new(0, IrOp.Ret, IrTy.Void))
+        discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Ret, IrTy.Void))
         self.mod.funcs.push(self.cur_f)
+    }
 
-        // 4. Emit entry function `@<mangled>(params...) -> RetType`
+    /// Emits coroutine entry function `@<mangled>(params...) -> RetType`.
+    pure fn lower_coro_entry_fn(
+        inout self,
+        fid Int,
+        sf sema.SemaFunc,
+        abi FnSigAbi,
+        resume_sym Text,
+        destroy_sym Text,
+        hdr_sz Int,
+        p_rec Int,
+        total_frame_sz Int,
+        param_offs List[Int]
+    ) {
         self.coro = CoroLowerState.empty()
         var ef = IrFunc.new_def(sf.mangled_name, abi.param_tys, abi.ret_tys)
         ef.param_attrs = abi.param_attrs
-        ef.is_local = sf.is_static
-        ef.is_weak = sf.is_weak
-        ef.is_hidden = sf.is_hidden || self.cu.opts.visibility == options.Visibility.Hidden
-        ef.is_stdcall = sf.is_stdcall
-        ef.is_noinline = sf.is_noinline
-        ef.is_always_inline = sf.is_always_inline
+        ef.set_attrs(
+            sf.is_static,
+            sf.is_weak,
+            sf.is_hidden || self.cu.opts.visibility == options.Visibility.Hidden,
+            sf.is_stdcall,
+            false,
+            sf.is_noinline,
+            sf.is_always_inline
+        )
         ef.section_name = sf.section_name
         self.cur_f = ef
         self.cur_bb = 0
@@ -737,37 +773,42 @@ impl LowerCtx {
         if abi.has_ret_slot() {
             var sp = IrInst.new(0, IrOp.Param, IrTy.Ptr)
             sp.int_val = 0
-            self.cur_sret_val = self.emit(sp)
+            self.cur_sret_val = self.cur_f.emit_in(self.cur_bb, sp)
         }
 
         // Allocate & zero-initialize CoroFrame via `malloc(total_frame_sz)`
         var mc = IrInst.new(0, IrOp.Call, IrTy.Ptr)
         mc.sym_name = "malloc"
-        mc.args = [self.const_i64(total_frame_sz)]
+        mc.args = [self.cur_f.const_i64_in(self.cur_bb, total_frame_sz)]
         mc.arg_tys = [IrTy.I64]
         mc.ret_tys = [IrTy.Ptr]
-        let e_frame = self.emit(mc)
+        let e_frame = self.cur_f.emit_in(self.cur_bb, mc)
         var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
-        ms.a0 = e_frame; ms.a1 = self.const_i64(0); ms.int_val = total_frame_sz
-        discard self.emit(ms)
+        ms.a0 = e_frame; ms.a1 = self.cur_f.const_i64_in(self.cur_bb, 0); ms.int_val = total_frame_sz
+        discard self.cur_f.emit_in(self.cur_bb, ms)
 
         // Initialize CoroFrame header: `[0]=resume_fn, [8]=destroy_fn, [16]=0`
+        var sr_sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64); sr_sa.sym_name = resume_sym
         var st_r = IrInst.new(0, IrOp.Store, IrTy.Void)
-        st_r.a0 = e_frame; st_r.a1 = self.sym_addr(resume_sym); st_r.aux = 8
-        discard self.emit(st_r)
+        st_r.a0 = e_frame; st_r.a1 = self.cur_f.emit_in(self.cur_bb, sr_sa); st_r.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st_r)
+        var sd_sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64); sd_sa.sym_name = destroy_sym
         var st_d = IrInst.new(0, IrOp.Store, IrTy.Void)
-        st_d.a0 = self.ptr_add_imm(e_frame, 8); st_d.a1 = self.sym_addr(destroy_sym); st_d.aux = 8
-        discard self.emit(st_d)
+        st_d.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, e_frame, 8)
+        st_d.a1 = self.cur_f.emit_in(self.cur_bb, sd_sa); st_d.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st_d)
 
-        // Copy incoming arguments directly into CoroFrame parameter slots (unified exact-byte ABI unpacking!)
-        pi = 0
-        while pi < len(sf.param_types) {
+        // Copy incoming arguments directly into CoroFrame parameter slots
+        var pi = 0
+        while pi < sf.param_types.len() && pi < abi.param_trs.len() && pi < abi.param_slot_starts.len()
+            && pi < param_offs.len()
+        {
             let pty = sf.param_types[pi]
             let ptr = abi.param_trs[pi]
             let pslot0 = abi.param_slot_starts[pi].raw()
             let pt = self.cu.type_of(pty)
             let sz = if self.cu.is_ref(pty) { self.cu.opts.target.ptr_size } else if pt.size > 0 { pt.size } else { 8 }
-            let slot = self.ptr_add_imm(e_frame, param_offs[pi])
+            let slot = self.cur_f.ptr_add_imm_in(self.cur_bb, e_frame, param_offs[pi])
             match ptr.kind {
                 AbiPassKind.Ignore => {}
                 AbiPassKind.CabiDecl | AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
@@ -778,8 +819,8 @@ impl LowerCtx {
                     }
                     var pp = IrInst.new(0, IrOp.Param, IrTy.I64); pp.int_val = pslot0
                     var mcp = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
-                    mcp.a0 = slot; mcp.a1 = self.emit(pp); mcp.int_val = sz
-                    discard self.emit(mcp)
+                    mcp.a0 = slot; mcp.a1 = self.cur_f.emit_in(self.cur_bb, pp); mcp.int_val = sz
+                    discard self.cur_f.emit_in(self.cur_bb, mcp)
                 }
                 AbiPassKind.Scalar => {
                     let prty = if ptr.scalar_ty == IrTy.F32 {
@@ -790,27 +831,26 @@ impl LowerCtx {
                         IrTy.I64
                     }
                     var pk = IrInst.new(0, IrOp.Param, prty); pk.int_val = pslot0
-                    let vk = self.emit(pk)
+                    let vk = self.cur_f.emit_in(self.cur_bb, pk)
                     var st = IrInst.new(0, IrOp.Store, IrTy.Void)
                     st.a0 = slot; st.a1 = vk
                     st.aux = if prty == IrTy.F32 { 4 } else if prty == IrTy.F64 { 8 } else if sz.match(1 | 2 | 4 |
                         8) { sz } else { 8 }
-                    discard self.emit(st)
+                    discard self.cur_f.emit_in(self.cur_bb, st)
                 }
             }
-            pi += 1
+            pi = wrapping { pi + 1 }
         }
 
         // Construct `promise` at `e_frame + 24` (if promise_type has a default constructor)
-        let e_prom = self.ptr_add_imm(e_frame, hdr_sz)
-        if p_rec >= 0 && p_rec < len(self.cu.syms.records) {
+        let e_prom = self.cur_f.ptr_add_imm_in(self.cur_bb, e_frame, hdr_sz)
+        if p_rec >= 0 && p_rec < self.cu.syms.records.len() {
             let p_ctor = self.cu.find_coro_method(p_rec, self.cu.syms.records[p_rec].name, -1)
-            if p_ctor >= 0 && len(self.cu.syms.funcs[p_ctor].param_types) == 1 {
+            if p_ctor >= 0 && p_ctor < self.cu.syms.funcs.len() && self.cu.syms.funcs[p_ctor].param_types.len() == 1 {
                 self.lower_call_ctor(IrAddrId.from(e_prom), p_ctor, [])
             }
         }
 
-        // Call `ret_obj = promise.get_return_object()`
         let gro_fid = self.cu.find_coro_method(p_rec, "get_return_object", -1)
         let (ret_val, _) = self.coro_call_method(gro_fid, IrAddrId.from(e_prom), [], [])
 
@@ -820,65 +860,125 @@ impl LowerCtx {
             let (is_aw, is_ty) = self.coro_call_method(is_fid, IrAddrId.from(e_prom), [], [])
             let is_rec = self.cu.type_of(is_ty).rec_id
             let ir_fid = self.cu.find_coro_method(is_rec, "await_ready", -1)
-            let isusp_fid = self.cu.find_coro_method(is_rec, "await_suspend", self.cu.tys.ty_void_ptr)
+            let isusp_fid = self.cu.find_coro_method(is_rec, "await_suspend", self.cu.tys.ext.raw().ty_void_ptr)
             let (irdy, irdy_ty) = self.coro_call_method(ir_fid, IrAddrId.from(is_aw), [], [])
             let is_eager = self.lower_to_bool_i64(irdy, irdy_ty)
             let eager_bb = self.cur_f.add_block()
             let lazy_bb = self.cur_f.add_block()
             let ret_entry_bb = self.cur_f.add_block()
-            self.br(is_eager, eager_bb, lazy_bb)
+            self.cur_f.br_in(self.cur_bb, is_eager, eager_bb, lazy_bb)
 
             self.cur_bb = eager_bb
             discard self.emit_call_or_invoke(resume_sym, [e_frame], [IrTy.Ptr], [], false, false)
-            self.jmp(ret_entry_bb)
+            self.cur_f.jmp_in(self.cur_bb, ret_entry_bb)
 
             self.cur_bb = lazy_bb
-            if isusp_fid >= 0 {
+            if isusp_fid >= 0 && isusp_fid < self.cu.syms.funcs.len() {
                 let sf_is = self.cu.syms.funcs[isusp_fid]
                 var ev List[Int] = []
                 var et List[IrTy] = []
-                if len(sf_is.param_types) >= 2 {
+                if sf_is.param_types.len() >= 2 {
                     self.coro_push_handle_arg(isusp_fid, IrAddrId.from(e_frame), ev, et)
                 }
                 if sf_is.is_variadic {
-                    ev.push(self.const_i64(0))
+                    ev.push(self.cur_f.const_i64_in(self.cur_bb, 0))
                     et.push(IrTy.Ptr)
                 }
                 discard self.coro_call_method(isusp_fid, IrAddrId.from(is_aw), ev, et)
             }
-            self.jmp(ret_entry_bb)
+            self.cur_f.jmp_in(self.cur_bb, ret_entry_bb)
 
             self.cur_bb = ret_entry_bb
         } else {
             discard self.emit_call_or_invoke(resume_sym, [e_frame], [IrTy.Ptr], [], false, false)
         }
 
-        // Return `ret_val` per unified target-exact C-ABI (`cabi_ret(@S)`, `sret`, or scalar — D-83!)
         var rvals List[Int] = []
         if abi.has_ret_slot() {
             var mc_ret = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
             mc_ret.a0 = self.cur_sret_val; mc_ret.a1 = ret_val; mc_ret.int_val = self.cu.type_of(sf.ret_type).size
-            discard self.emit(mc_ret)
+            discard self.cur_f.emit_in(self.cur_bb, mc_ret)
             if abi.sret_returns_ptr && self.cur_sret_val >= 0 {
                 rvals.push(self.cur_sret_val)
             }
         } else if abi.ret_tr.kind == AbiPassKind.Scalar {
             if abi.ret_tr.scalar_ty == IrTy.F32 {
                 var ftr = IrInst.new(0, IrOp.Ftrunc, IrTy.F32); ftr.a0 = ret_val
-                rvals.push(self.emit(ftr))
+                rvals.push(self.cur_f.emit_in(self.cur_bb, ftr))
             } else {
                 rvals.push(ret_val)
             }
         }
         var ret_i = IrInst.new(0, IrOp.Ret, IrTy.Void)
         ret_i.args = rvals
-        discard self.emit(ret_i)
+        discard self.cur_f.emit_in(self.cur_bb, ret_i)
         self.mod.funcs.push(self.cur_f)
+    }
+
+    /// Complete lowering of a C++20 stackless coroutine function `fid` into entry + resume + destroy functions.
+    pub pure fn lower_coroutine_function(inout self, fid Int, promise_ty Int) {
+        if fid < 0 || fid >= self.cu.syms.funcs.len() || fid >= self.fn_abis.len() { return }
+        let sf = self.cu.syms.funcs[fid]
+        let abi = self.fn_abis[fid]
+        let p_t = self.cu.type_of(promise_ty)
+        let p_rec = p_t.rec_id
+        let p_sz = if p_t.size > 0 { p_t.size } else { 8 }
+        let psz_v = if self.cu.opts.target.ptr_size == 4 { 4 } else { 8 }
+        let hdr_sz = spec.coro_frame_header_bytes(psz_v) // 24B on 64-bit, 12B on 32-bit
+        let resume_sym = f"__carve_coro_resume_{sf.mangled_name}"
+        let destroy_sym = f"__carve_coro_destroy_{sf.mangled_name}"
+
+        self.ensure_malloc_free_externs()
+
+        // 1. Compute persistent CoroFrame layout: header (24B) + promise + params + locals + RAII flags + awaiters
+        var cur_off = align_up_8(hdr_sz + p_sz, 8)
+        var param_offs List[Int] = []
+        var pi = 0
+        while pi < sf.param_types.len() && pi < abi.param_abis.len() {
+            let pt = self.cu.type_of(sf.param_types[pi])
+            let psz = if self.cu.is_ref(sf.param_types[pi]) {
+                self.cu.opts.target.ptr_size
+            } else if pt.size > 0 {
+                pt.size
+            } else {
+                8
+            }
+            let pal = if pt.align > 0 { pt.align } else { 8 }
+            cur_off = align_up_8(cur_off, pal)
+            param_offs.push(cur_off)
+            cur_off = wrapping { cur_off + if abi.param_abis[pi].class == layout.AbiClass.DirectPairInt && psz < 16 { 16 } else { psz } }
+            pi = wrapping { pi + 1 }
+        }
+
+        var var_offs = sema.FastMap[Text, CoroFrameOff].new()
+        var flag_offs = sema.FastMap[Text, CoroFrameOff].new()
+        var awaiter_offs = sema.FastMap[Int, Int].new()
+        var raii_entries List[CoroRaiiEntry] = []
+        coro_scan_stmt_slots(self.cu, sf.body_stmt, cur_off, var_offs, flag_offs, awaiter_offs, raii_entries)
+        let total_frame_sz = align_up_8(cur_off, 16)
+
+        self.lower_coro_destroy_fn(destroy_sym, hdr_sz, p_rec, raii_entries)
+        self.lower_coro_resume_fn(
+            fid,
+            sf,
+            resume_sym,
+            destroy_sym,
+            hdr_sz,
+            promise_ty,
+            p_rec,
+            param_offs,
+            var_offs,
+            flag_offs,
+            awaiter_offs,
+            raii_entries
+        )
+        self.lower_coro_entry_fn(fid, sf, abi, resume_sym, destroy_sym, hdr_sz, p_rec, total_frame_sz, param_offs)
     }
 
     /// Allocates a local variable's storage slot: persistent CoroFrame offset if inside a coroutine, else stack `alloca`.
     pub pure fn coro_or_stack_var_slot(inout self, stmt_id Int, di Int, sz Int, al Int) Int {
-        if self.coro.active {
+        let cm = self.coro.meta.raw()
+        if cm.active {
             let key = f"{stmt_id}:{di}"
             match self.coro.var_addr_vals.get(key) {
                 Some(addr) => { return addr.raw() }
@@ -886,15 +986,16 @@ impl LowerCtx {
             }
             let off = self.coro.var_offs.get(key).unwrap_or(NO_CORO_OFF).raw()
             if off >= 0 {
-                return self.ptr_add_imm(self.coro.frame_ptr.raw(), off)
+                return self.cur_f.ptr_add_imm_in(self.cur_bb, cm.frame_ptr.raw(), off)
             }
         }
-        self.alloca(sz, al)
+        self.cur_f.alloca_in(self.cur_bb, sz, al)
     }
 
     /// Registers a local variable for deterministic RAII destruction (with coroutine frame flag tracking when active).
     pub pure fn register_local_raii_with_coro(inout self, stmt_id Int, di Int, slot Int, ty_id Int) {
-        if !self.coro.active {
+        let cm = self.coro.meta.raw()
+        if !cm.active {
             self.register_local_raii(slot, ty_id)
             return
         }
@@ -902,10 +1003,10 @@ impl LowerCtx {
         let foff = self.coro.flag_offs.get(key).unwrap_or(NO_CORO_OFF)
         if foff.raw() >= 0 {
             var st = IrInst.new(0, IrOp.Store, IrTy.Void)
-            st.a0 = self.ptr_add_imm(self.coro.frame_ptr.raw(), foff.raw())
-            st.a1 = self.const_i64(1)
+            st.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, cm.frame_ptr.raw(), foff.raw())
+            st.a1 = self.cur_f.const_i64_in(self.cur_bb, 1)
             st.aux = 1
-            discard self.emit(st)
+            discard self.cur_f.emit_in(self.cur_bb, st)
             if len(self.raii_scopes) > 0 {
                 let dt = self.cu.resolve_cxx_dtor_target(ty_id)
                 if dt.dtor_fid >= 0 {
@@ -945,20 +1046,20 @@ impl LowerCtx {
         if name == "__carve_coro_done" && len(args) >= 1 {
             let (hv, _) = self.lower_expr(args[0])
             var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
-            ld.a0 = self.ptr_add_imm(hv, 16); ld.aux = 8
+            ld.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, hv, 16); ld.aux = 8
             var lt = IrInst.new(0, IrOp.CmpSlt, IrTy.I64)
-            lt.a0 = self.emit(ld); lt.a1 = self.const_i64(0)
-            return Some((self.emit(lt), self.cu.tys.ty_bool))
+            lt.a0 = self.cur_f.emit_in(self.cur_bb, ld); lt.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
+            return Some((self.cur_f.emit_in(self.cur_bb, lt), self.cu.tys.ty_bool))
         }
         if name == "__carve_coro_resume" && len(args) >= 1 {
             let (hv, _) = self.lower_expr(args[0])
             self.emit_coro_resume_indirect(IrAddrId.from(hv))
-            return Some((self.const_i64(0), self.cu.tys.ty_void))
+            return Some((self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_void))
         }
         if name == "__carve_coro_destroy" && len(args) >= 1 {
             let (hv, _) = self.lower_expr(args[0])
             self.emit_coro_destroy_indirect(IrAddrId.from(hv))
-            return Some((self.const_i64(0), self.cu.tys.ty_void))
+            return Some((self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_void))
         }
         None
     }

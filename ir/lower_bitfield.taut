@@ -1,0 +1,253 @@
+// ir/lower_bitfield.taut — Struct Bitfield Metadata Lookup, Read & Read-Modify-Write Lowering
+
+import front
+import sema
+
+impl LowerCtx {
+    /// Pure metadata lookup: checks if an expression targets a bitfield WITHOUT emitting any IR.
+    pure fn lookup_bitfield_meta(self, expr_id Int) Option[(Bool, Int, sema.SemaField)] {
+        if expr_id < 0 || expr_id >= self.cu.unit.exprs.len() { return None }
+        let e = self.cu.unit.exprs[expr_id]
+        if e.kind == front.ExprKind.Ident && self.cur_rec_id >= 0 {
+            match self.lookup_local(e.text_val) {
+                Some(_) => { return None }
+                None => {}
+            }
+            match self.cu.find_field(self.cur_rec_id, e.text_val) {
+                Some(f) if f.is_bitfield && f.bit_width > 0 => { return Some((true, self.cur_rec_id, f)) }
+                _ => { return None }
+            }
+        }
+        if e.kind != front.ExprKind.Member { return None }
+        let op_fid = self.cu.cxx.call_target_fn.get(expr_id) ?? -1
+        let a_ty = if e.a >= 0 && e.a < self.cu.cxx.expr_types.len() {
+            self.cu.cxx.expr_types[e.a]
+        } else {
+            self.cu.tys.ty_int
+        }
+        let bt = self.cu.type_of(self.cu.strip_ref(a_ty))
+        let rec_id = if op_fid >= 0 && op_fid < self.cu.syms.funcs.len() && e.op == "->" {
+            let rt = self.cu.type_of(self.cu.strip_ref(self.cu.syms.funcs[op_fid].ret_type))
+            if rt.inner >= 0 { self.cu.type_of(rt.inner).rec_id } else { -1 }
+        } else if e.op == "->" && (bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array) {
+            self.cu.type_of(bt.inner).rec_id
+        } else {
+            bt.rec_id
+        }
+        if rec_id < 0 { return None }
+        match self.cu.find_field(rec_id, e.text_val) {
+            Some(f) if f.is_bitfield && f.bit_width > 0 => Some((false, rec_id, f))
+            _ => None
+        }
+    }
+
+    /// Checks if an expression targets a struct bitfield; lowers base ONCE and ONLY if it IS a bitfield!
+    pure fn try_lower_bitfield_lval(inout self, expr_id Int) Option[(Int, sema.SemaField)] {
+        let (is_implicit_this, _, f) = match self.lookup_bitfield_meta(expr_id) {
+            Some(m) => m
+            None => { return None }
+        }
+        if is_implicit_this {
+            match self.lookup_local("this") {
+                Some(ts) => {
+                    let this_ptr = self.load_ty(ts.addr_val, ts.type_id)
+                    return Some((this_ptr, f))
+                }
+                None => { return None }
+            }
+        }
+        if expr_id < 0 || expr_id >= self.cu.unit.exprs.len() { return None }
+        let e = self.cu.unit.exprs[expr_id]
+        let op_fid = self.cu.cxx.call_target_fn.get(expr_id) ?? -1
+        let a_ty = if e.a >= 0 && e.a < self.cu.cxx.expr_types.len() {
+            self.cu.cxx.expr_types[e.a]
+        } else {
+            self.cu.tys.ty_int
+        }
+        let bt = self.cu.type_of(self.cu.strip_ref(a_ty))
+        let base_addr = if op_fid >= 0 && e.op == "->" {
+            let (pv, _) = self.lower_cxx_operator_expr(expr_id, op_fid, e.a, -1)
+            pv
+        } else if e.op == "->" && (bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array) {
+            let (pv, _) = self.lower_expr(e.a)
+            pv
+        } else {
+            self.lower_lval_addr(e.a)
+        }
+        Some((base_addr, f))
+    }
+
+    pure fn read_bitfield(inout self, base_addr IrAddrId, f sema.SemaField, is_vol Bool) Int {
+        let fty = self.cu.type_of(f.type_id)
+        let fv = is_vol || fty.is_volatile
+        let max_val_bits = if fty.kind == sema.SemaTypeKind.Bool {
+            1
+        } else if fty.kind == sema.SemaTypeKind.BitInt && fty.bit_width > 0 && fty.bit_width <= 64 {
+            fty.bit_width
+        } else if fty.size > 0 && fty.size <= 8 {
+            wrapping { fty.size * 8 }
+        } else {
+            64
+        }
+        let bw = if f.bit_width > max_val_bits { max_val_bits } else { f.bit_width }
+        if bw <= 0 { return self.cur_f.const_i64_in(self.cur_bb, 0) }
+
+        if wrapping { f.bit_offset + bw } > 64 {
+            let lo_bits = wrapping { 64 - f.bit_offset }
+            let hi_bits = wrapping { bw - lo_bits }
+            let raw_lo = self.pack_bytes_to_i64_vol(base_addr, f.byte_offset, 8, fv)
+            var sr = IrInst.new(0, IrOp.LShr, IrTy.I64)
+            sr.a0 = raw_lo; sr.a1 = self.cur_f.const_i64_in(self.cur_bb, f.bit_offset)
+            let lo_part = self.cur_f.emit_in(self.cur_bb, sr)
+            let raw_hi = self.pack_bytes_to_i64_vol(base_addr, wrapping { f.byte_offset + 8 }, 1, fv)
+            let hi_mask_v = if hi_bits >= 64 {
+                -1
+            } else if hi_bits <= 0 {
+                0
+            } else {
+                (1 << hi_bits).wrapping_sub(1)
+            }
+            let hi_mask = self.cur_f.const_i64_in(self.cur_bb, hi_mask_v)
+            var ha = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+            ha.a0 = raw_hi; ha.a1 = hi_mask
+            var hs = IrInst.new(0, IrOp.Shl, IrTy.I64)
+            hs.a0 = self.cur_f.emit_in(self.cur_bb, ha); hs.a1 = self.cur_f.const_i64_in(self.cur_bb, lo_bits)
+            var comb = IrInst.new(0, IrOp.BitOr, IrTy.I64)
+            comb.a0 = lo_part; comb.a1 = self.cur_f.emit_in(self.cur_bb, hs)
+            let v_raw = self.cur_f.emit_in(self.cur_bb, comb)
+            if bw < 64 {
+                return self.trunc_extend_i64(v_raw, bw, f.is_signed)
+            }
+            return v_raw
+        }
+
+        let w = wrapping { (f.bit_offset + bw + 7) / 8 }
+        let raw = self.pack_bytes_to_i64_vol(base_addr, f.byte_offset, w, fv)
+        if f.is_signed {
+            let shl_amt = wrapping { 64 - f.bit_offset - bw }
+            let v1 = if shl_amt > 0 {
+                var s1 = IrInst.new(0, IrOp.Shl, IrTy.I64)
+                s1.a0 = raw; s1.a1 = self.cur_f.const_i64_in(self.cur_bb, shl_amt)
+                self.cur_f.emit_in(self.cur_bb, s1)
+            } else {
+                raw
+            }
+            let rsh_amt = wrapping { 64 - bw }
+            if rsh_amt > 0 {
+                var s2 = IrInst.new(0, IrOp.AShr, IrTy.I64)
+                s2.a0 = v1; s2.a1 = self.cur_f.const_i64_in(self.cur_bb, rsh_amt)
+                return self.cur_f.emit_in(self.cur_bb, s2)
+            }
+            return v1
+        }
+        let shifted = if f.bit_offset > 0 {
+            let sh = self.cur_f.const_i64_in(self.cur_bb, f.bit_offset)
+            var sr = IrInst.new(0, IrOp.LShr, IrTy.I64)
+            sr.a0 = raw; sr.a1 = sh
+            self.cur_f.emit_in(self.cur_bb, sr)
+        } else {
+            raw
+        }
+        if bw >= 64 { return shifted }
+        let mv = self.cur_f.const_i64_in(self.cur_bb, (1 << bw).wrapping_sub(1))
+        var an = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+        an.a0 = shifted; an.a1 = mv
+        self.cur_f.emit_in(self.cur_bb, an)
+    }
+
+    pure fn write_bitfield(inout self, base_addr IrAddrId, f sema.SemaField, new_val Int, is_vol Bool) Int {
+        let fty = self.cu.type_of(f.type_id)
+        let fv = is_vol || fty.is_volatile
+        let max_val_bits = if fty.kind == sema.SemaTypeKind.Bool {
+            1
+        } else if fty.kind == sema.SemaTypeKind.BitInt && fty.bit_width > 0 && fty.bit_width <= 64 {
+            fty.bit_width
+        } else if fty.size > 0 && fty.size <= 8 {
+            wrapping { fty.size * 8 }
+        } else {
+            64
+        }
+        let bw = if f.bit_width > max_val_bits { max_val_bits } else { f.bit_width }
+        if bw <= 0 { return self.cur_f.const_i64_in(self.cur_bb, 0) }
+        let eff_new = if fty.kind == sema.SemaTypeKind.Bool {
+            var ne = IrInst.new(0, IrOp.CmpNe, IrTy.I64)
+            ne.a0 = new_val; ne.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
+            self.cur_f.emit_in(self.cur_bb, ne)
+        } else {
+            new_val
+        }
+
+        if wrapping { f.bit_offset + bw } > 64 {
+            let lo_bits = wrapping { 64 - f.bit_offset }
+            let hi_bits = wrapping { bw - lo_bits }
+            let old_lo = self.pack_bytes_to_i64_vol(base_addr, f.byte_offset, 8, fv)
+            let keep_lo_v = if f.bit_offset <= 0 {
+                0
+            } else if f.bit_offset >= 64 {
+                -1
+            } else {
+                (1 << f.bit_offset).wrapping_sub(1)
+            }
+            let keep_lo_mask = self.cur_f.const_i64_in(self.cur_bb, keep_lo_v)
+            var klo = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+            klo.a0 = old_lo; klo.a1 = keep_lo_mask
+            var sl = IrInst.new(0, IrOp.Shl, IrTy.I64)
+            sl.a0 = eff_new; sl.a1 = self.cur_f.const_i64_in(self.cur_bb, f.bit_offset)
+            var new_lo = IrInst.new(0, IrOp.BitOr, IrTy.I64)
+            new_lo.a0 = self.cur_f.emit_in(self.cur_bb, klo); new_lo.a1 = self.cur_f.emit_in(self.cur_bb, sl)
+            let new_lo_v = self.cur_f.emit_in(self.cur_bb, new_lo)
+            self.unpack_i64_to_bytes_vol(base_addr, f.byte_offset, new_lo_v, 8, fv)
+
+            let hi_off = wrapping { f.byte_offset + 8 }
+            let old_hi = self.pack_bytes_to_i64_vol(base_addr, hi_off, 1, fv)
+            let hi_mask_int = if hi_bits <= 0 {
+                0
+            } else if hi_bits >= 64 {
+                -1
+            } else {
+                (1 << hi_bits).wrapping_sub(1)
+            }
+            var khi = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+            khi.a0 = old_hi; khi.a1 = self.cur_f.const_i64_in(self.cur_bb, hi_mask_int ^ -1)
+            var sr = IrInst.new(0, IrOp.LShr, IrTy.I64)
+            sr.a0 = eff_new; sr.a1 = self.cur_f.const_i64_in(self.cur_bb, lo_bits)
+            var nh = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+            nh.a0 = self.cur_f.emit_in(self.cur_bb, sr); nh.a1 = self.cur_f.const_i64_in(self.cur_bb, hi_mask_int)
+            var new_hi = IrInst.new(0, IrOp.BitOr, IrTy.I64)
+            new_hi.a0 = self.cur_f.emit_in(self.cur_bb, khi); new_hi.a1 = self.cur_f.emit_in(self.cur_bb, nh)
+            let new_hi_v = self.cur_f.emit_in(self.cur_bb, new_hi)
+            self.unpack_i64_to_bytes_vol(base_addr, hi_off, new_hi_v, 1, fv)
+            return self.trunc_extend_i64(eff_new, bw, f.is_signed)
+        }
+
+        let w = wrapping { (f.bit_offset + bw + 7) / 8 }
+        let old = self.pack_bytes_to_i64_vol(base_addr, f.byte_offset, w, fv)
+
+        let mask = if bw >= 64 { -1 } else { (1 << bw).wrapping_sub(1) }
+        let clr_val = if f.bit_offset >= 0 && f.bit_offset < 64 { (mask << f.bit_offset) ^ -1 } else { -1 }
+        let clr_mask = self.cur_f.const_i64_in(self.cur_bb, clr_val)
+        var cleared = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+        cleared.a0 = old; cleared.a1 = clr_mask
+        let c_id = self.cur_f.emit_in(self.cur_bb, cleared)
+
+        let m_v = self.cur_f.const_i64_in(self.cur_bb, mask)
+        var masked_new = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+        masked_new.a0 = eff_new; masked_new.a1 = m_v
+        let mn_id = self.cur_f.emit_in(self.cur_bb, masked_new)
+
+        let shifted_new = if f.bit_offset > 0 {
+            let sh = self.cur_f.const_i64_in(self.cur_bb, f.bit_offset)
+            var sl = IrInst.new(0, IrOp.Shl, IrTy.I64)
+            sl.a0 = mn_id; sl.a1 = sh
+            self.cur_f.emit_in(self.cur_bb, sl)
+        } else {
+            mn_id
+        }
+        var combined = IrInst.new(0, IrOp.BitOr, IrTy.I64)
+        combined.a0 = c_id; combined.a1 = shifted_new
+        let u_id = self.cur_f.emit_in(self.cur_bb, combined)
+
+        self.unpack_i64_to_bytes_vol(base_addr, f.byte_offset, u_id, w, fv)
+        self.trunc_extend_i64(eff_new, bw, f.is_signed)
+    }
+}

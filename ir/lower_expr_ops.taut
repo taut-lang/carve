@@ -1,0 +1,504 @@
+// ir/lower_expr_ops.taut — Unary, Binary, Assignment, Checked Overflow & Varargs Expression Lowering
+
+import spec
+import front
+import sema
+
+// =========================================================================
+// Block 1: Signed Overflow Check, Varargs & Unary Expressions
+// =========================================================================
+impl LowerCtx {
+    pure fn lower_va_expr(inout self, e front.ExprNode, ty_id Int) (Int, Int) {
+        if e.kind == front.ExprKind.VaStart {
+            let ap_addr = self.lower_lval_addr(e.a)
+            let va_p = if self.aux.raw().cur_va_ptr.raw() >= 0 { self.aux.raw().cur_va_ptr.raw() } else { self.cur_f.const_i64_in(self.cur_bb, 0) }
+            var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st.a0 = ap_addr; st.a1 = va_p; st.aux = 8
+            discard self.cur_f.emit_in(self.cur_bb, st)
+            return (self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_void)
+        }
+        if e.kind == front.ExprKind.VaArg {
+            let ap_addr = self.lower_lval_addr(e.a)
+            var ld_p = IrInst.new(0, IrOp.Load, IrTy.I64)
+            ld_p.a0 = ap_addr; ld_p.aux = 8
+            let cur_p = self.cur_f.emit_in(self.cur_bb, ld_p)
+            let next_p = self.cur_f.ptr_add_imm_in(self.cur_bb, cur_p, 8)
+            var st_p = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_p.a0 = ap_addr; st_p.a1 = next_p; st_p.aux = 8
+            discard self.cur_f.emit_in(self.cur_bb, st_p)
+            if self.cu.is_aggregate(ty_id) {
+                var ld_agg = IrInst.new(0, IrOp.Load, IrTy.I64)
+                ld_agg.a0 = cur_p; ld_agg.aux = 8
+                return (self.cur_f.emit_in(self.cur_bb, ld_agg), ty_id)
+            }
+            return (self.load_ty(IrAddrId.from(cur_p), ty_id), ty_id)
+        }
+        let dst_addr = self.lower_lval_addr(e.a)
+        let src_addr = self.lower_lval_addr(e.b)
+        var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
+        ld.a0 = src_addr; ld.aux = 8
+        let pv = self.cur_f.emit_in(self.cur_bb, ld)
+        var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+        st.a0 = dst_addr; st.a1 = pv; st.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st)
+        (self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_void)
+    }
+
+    pure fn emit_signed_ovf64_flag(inout self, op Text, lv Int, rv Int, res64 Int) Int {
+        let zero = self.cur_f.const_i64_in(self.cur_bb, 0)
+        if op == "+" {
+            var x1 = IrInst.new(0, IrOp.BitXor, IrTy.I64)
+            x1.a0 = lv; x1.a1 = res64
+            let v1 = self.cur_f.emit_in(self.cur_bb, x1)
+            var x2 = IrInst.new(0, IrOp.BitXor, IrTy.I64)
+            x2.a0 = rv; x2.a1 = res64
+            let v2 = self.cur_f.emit_in(self.cur_bb, x2)
+            var an = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+            an.a0 = v1; an.a1 = v2
+            var cmp = IrInst.new(0, IrOp.CmpSlt, IrTy.I64)
+            cmp.a0 = self.cur_f.emit_in(self.cur_bb, an); cmp.a1 = zero
+            return self.cur_f.emit_in(self.cur_bb, cmp)
+        }
+        if op == "-" {
+            var x1 = IrInst.new(0, IrOp.BitXor, IrTy.I64)
+            x1.a0 = lv; x1.a1 = rv
+            let v1 = self.cur_f.emit_in(self.cur_bb, x1)
+            var x2 = IrInst.new(0, IrOp.BitXor, IrTy.I64)
+            x2.a0 = lv; x2.a1 = res64
+            let v2 = self.cur_f.emit_in(self.cur_bb, x2)
+            var an = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
+            an.a0 = v1; an.a1 = v2
+            var cmp = IrInst.new(0, IrOp.CmpSlt, IrTy.I64)
+            cmp.a0 = self.cur_f.emit_in(self.cur_bb, an); cmp.a1 = zero
+            return self.cur_f.emit_in(self.cur_bb, cmp)
+        }
+        self.cur_f.const_i64_in(self.cur_bb, 0)
+    }
+
+    /// Emits signed integer overflow check (`-fsanitize=undefined` / `-ftrapv` -> `trap 1`, vs `-fwrapv`).
+    pure fn emit_checked_int_binop(inout self, op Text, lv Int, rv Int, res_ty_id Int) Int {
+        let rt = self.cu.type_of(res_ty_id)
+        let raw_op = match op {
+            "+" => IrOp.Add
+            "-" => IrOp.Sub
+            _ => IrOp.Mul
+        }
+        var bin = IrInst.new(0, raw_op, IrTy.I64)
+        bin.a0 = lv; bin.a1 = rv
+        bin.aux = ir_allow_nsw(
+            rt.is_signed,
+            self.cu.opts.flags.raw().wrapv,
+            self.cu.opts.flags.raw().ubsan || self.cu.opts.flags.raw().trapv
+        )
+        let res64 = self.cur_f.emit_in(self.cur_bb, bin)
+
+        let check_ovf = (self.cu.opts.flags.raw().ubsan || self.cu.opts.flags.raw().trapv)
+            && !self.cu.opts.flags.raw().wrapv
+            && rt.is_signed
+        if check_ovf {
+            let trap_bb = self.cur_f.add_block()
+            let ok_bb = self.cur_f.add_block()
+            if rt.size <= 4 {
+                let min32 = self.cur_f.const_i64_in(self.cur_bb, -2147483648)
+                let max32 = self.cur_f.const_i64_in(self.cur_bb, 2147483647)
+                var c_lo = IrInst.new(0, IrOp.CmpSlt, IrTy.I64)
+                c_lo.a0 = res64; c_lo.a1 = min32
+                let lo_v = self.cur_f.emit_in(self.cur_bb, c_lo)
+                var c_hi = IrInst.new(0, IrOp.CmpSgt, IrTy.I64)
+                c_hi.a0 = res64; c_hi.a1 = max32
+                let hi_v = self.cur_f.emit_in(self.cur_bb, c_hi)
+                var bad = IrInst.new(0, IrOp.BitOr, IrTy.I64)
+                bad.a0 = lo_v; bad.a1 = hi_v
+                let bad_v = self.cur_f.emit_in(self.cur_bb, bad)
+                self.cur_f.br_in(self.cur_bb, bad_v, trap_bb, ok_bb)
+            } else {
+                let ovf_flag = self.emit_signed_ovf64_flag(op, lv, rv, res64)
+                self.cur_f.br_in(self.cur_bb, ovf_flag, trap_bb, ok_bb)
+            }
+            self.cur_bb = trap_bb
+            var tr = IrInst.new(0, IrOp.Trap, IrTy.Void)
+            tr.int_val = 1
+            discard self.cur_f.emit_in(self.cur_bb, tr)
+            self.cur_bb = ok_bb
+        }
+        self.lower_coerce(res64, self.cu.tys.ext.raw().ty_llong, res_ty_id)
+    }
+
+    pure fn lower_unary_inc_dec(inout self, e front.ExprNode) (Int, Int) {
+        let is_inc = e.op == "++pre" || e.op == "++post"
+        let is_post = e.op == "++post" || e.op == "--post"
+        let l_ty = self.cu.strip_ref(self.expr_ty(e.a))
+        let lt = self.cu.type_of(l_ty)
+        let step_amt = if lt.kind == sema.SemaTypeKind.Ptr {
+            let esz = self.cu.type_of(lt.inner).size
+            if esz > 0 { esz } else { 1 }
+        } else {
+            1
+        }
+        match self.try_lower_bitfield_lval(e.a) {
+            Some((base_addr, bf)) => {
+                let old_v = self.read_bitfield(IrAddrId.from(base_addr), bf, lt.is_volatile)
+                let delta = self.cur_f.const_i64_in(self.cur_bb, if is_inc { 1 } else { -1 })
+                var add = IrInst.new(0, IrOp.Add, IrTy.I64)
+                add.a0 = old_v; add.a1 = delta
+                let add_v = self.cur_f.emit_in(self.cur_bb, add)
+                let new_v = self.write_bitfield(IrAddrId.from(base_addr), bf, add_v, lt.is_volatile)
+                return (if is_post { old_v } else { new_v }, l_ty)
+            }
+            None => {}
+        }
+        let addr = self.lower_lval_addr(e.a)
+        if lt.is_atomic {
+            if lt.size.match(1 | 2 | 4 | 8) {
+                return self.lower_atomic_inc_dec(IrAddrId.from(addr), l_ty, step_amt, is_inc, is_post)
+            }
+            self.mod.lower_errors.push(
+                f"error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic inc/dec of unsupported size {lt.size}"
+            )
+            return (if self.cu.is_aggregate(l_ty) { addr } else { self.cur_f.const_i64_in(self.cur_bb, 0) }, l_ty)
+        }
+        if self.cu.is_int128(l_ty) {
+            return self.lower_inc_dec_int128(IrAddrId.from(addr), l_ty, is_inc, is_post)
+        }
+        if self.cu.is_complex(l_ty) {
+            return self.lower_inc_dec_complex(IrAddrId.from(addr), l_ty, is_inc, is_post)
+        }
+        let old_v = self.load_ty(IrAddrId.from(addr), l_ty)
+        let new_v = if self.cu.is_float(l_ty) {
+            let one = self.cur_f.const_f64_in(self.cur_bb, (1.0).to_bits())
+            var fop = IrInst.new(0, if is_inc { IrOp.FAdd } else { IrOp.FSub }, IrTy.F64)
+            fop.a0 = old_v; fop.a1 = one
+            self.cur_f.emit_in(self.cur_bb, fop)
+        } else if lt.kind == sema.SemaTypeKind.Ptr {
+            self.cur_f.ptr_add_imm_in(self.cur_bb, old_v, if is_inc { step_amt } else { wrapping { 0 - step_amt } })
+        } else {
+            let dv = self.cur_f.const_i64_in(self.cur_bb, step_amt)
+            self.emit_checked_int_binop(if is_inc { "+" } else { "-" }, old_v, dv, l_ty)
+        }
+        self.store_ty(IrAddrId.from(addr), new_v, l_ty, l_ty)
+        (if is_post { old_v } else { new_v }, l_ty)
+    }
+
+    pure fn lower_unary_expr(inout self, e front.ExprNode, ty_id Int) (Int, Int) {
+        if e.op == "&" { return (self.lower_lval_addr(e.a), ty_id) }
+        if e.op == "*" {
+            match self.try_lower_deref_post_incdec(e.a, ty_id) {
+                Some(res) => { return res }
+                None => {}
+            }
+            let (pv0, pty0) = self.lower_expr(e.a)
+            let pv = if spec.deref_ref_ptr_needs_load(if self.cu.is_ref(pty0) { 1 } else { 0 }) == 1 {
+                self.lower_deref_scalar_ref(pv0, pty0).0
+            } else {
+                pv0
+            }
+            let t = self.cu.type_of(ty_id)
+            if self.cu.is_aggregate(ty_id) || t.kind == sema.SemaTypeKind.Array || t.kind == sema.SemaTypeKind.Func {
+                return (pv, ty_id)
+            }
+            return (self.load_ty(IrAddrId.from(pv), ty_id), ty_id)
+        }
+        if e.op.match("++pre" | "--pre" | "++post" | "--post") {
+            return self.lower_unary_inc_dec(e)
+        }
+
+        let (v, vt) = self.lower_expr(e.a)
+        if e.op == "__real__" || e.op == "__imag__" || self.cu.is_complex(vt) || self.cu.is_complex(ty_id) {
+            return self.lower_unary_complex(e.op, v, vt, ty_id)
+        }
+        if self.cu.is_int128(vt) || self.cu.is_int128(ty_id) {
+            let cv = if self.cu.is_int128(ty_id) { self.lower_coerce_int128(v, vt, ty_id) } else { v }
+            return self.lower_unary_int128(e.op, cv, if self.cu.is_int128(ty_id) { ty_id } else { vt })
+        }
+        match e.op {
+            "+" => (self.lower_coerce(v, vt, ty_id), ty_id)
+            "-" => {
+                if self.cu.is_float(ty_id) {
+                    var fn_ins = IrInst.new(0, IrOp.FNeg, IrTy.F64)
+                    fn_ins.a0 = self.lower_coerce(v, vt, ty_id)
+                    return (self.cur_f.emit_in(self.cur_bb, fn_ins), ty_id)
+                }
+                let z = self.cur_f.const_i64_in(self.cur_bb, 0)
+                let cv = self.lower_coerce(v, vt, ty_id)
+                (self.emit_checked_int_binop("-", z, cv, ty_id), ty_id)
+            }
+            "~" => {
+                var bn = IrInst.new(0, IrOp.BitNot, IrTy.I64)
+                bn.a0 = self.lower_coerce(v, vt, ty_id)
+                let bn_v = self.cur_f.emit_in(self.cur_bb, bn)
+                (self.lower_coerce(bn_v, self.cu.tys.ext.raw().ty_llong, ty_id), ty_id)
+            }
+            "!" => {
+                let bv = self.lower_to_bool_i64(v, vt)
+                var ln = IrInst.new(0, IrOp.LogicNot, IrTy.I64)
+                ln.a0 = bv
+                (self.cur_f.emit_in(self.cur_bb, ln), ty_id)
+            }
+            _ => (v, ty_id)
+        }
+    }
+}
+
+// =========================================================================
+// Block 2: Binary & Assignment Expression Lowering
+// =========================================================================
+impl LowerCtx {
+    pure fn lower_binary_short_circuit(inout self, e front.ExprNode, ty_id Int) (Int, Int) {
+        let is_and = e.op == "&&"
+        let res_slot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
+        let (lv, lt) = self.lower_expr(e.a)
+        let lb = self.lower_to_bool_i64(lv, lt)
+        var st0 = IrInst.new(0, IrOp.Store, IrTy.Void)
+        st0.a0 = res_slot; st0.a1 = lb; st0.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st0)
+
+        let rhs_bb = self.cur_f.add_block()
+        let end_bb = self.cur_f.add_block()
+        let rhs_temps = self.cu.opts.is_cxx && self.in_call_temp_scope && !self.coro.is_active()
+        if rhs_temps { self.cond_pre_bbs.push(self.cur_bb) }
+        if is_and { self.cur_f.br_in(self.cur_bb, lb, rhs_bb, end_bb) } else { self.cur_f.br_in(self.cur_bb, lb, end_bb, rhs_bb) }
+
+        self.cur_bb = rhs_bb
+        let (rv, rt) = self.lower_expr(e.b)
+        let rb = self.lower_to_bool_i64(rv, rt)
+        var st1 = IrInst.new(0, IrOp.Store, IrTy.Void)
+        st1.a0 = res_slot; st1.a1 = rb; st1.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st1)
+        self.cur_f.jmp_in(self.cur_bb, end_bb)
+        if rhs_temps { discard self.cond_pre_bbs.pop() }
+
+        self.cur_bb = end_bb
+        var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
+        ld.a0 = res_slot; ld.aux = 8
+        (self.cur_f.emit_in(self.cur_bb, ld), ty_id)
+    }
+
+    pure fn lower_binary_ptr_arith(
+        inout self, op Text, lv_raw Int, lt Int, rv_raw Int, rt Int, l_is_ptr Bool, r_is_ptr Bool, ty_id Int
+    ) (Int, Int) {
+        if op == "-" && l_is_ptr && r_is_ptr {
+            var sub = IrInst.new(0, IrOp.Sub, IrTy.I64)
+            sub.a0 = lv_raw; sub.a1 = rv_raw
+            let diff = self.cur_f.emit_in(self.cur_bb, sub)
+            let esz = self.cu.type_of(self.cu.type_of(lt).inner).size
+            if esz > 1 {
+                let sv = self.cur_f.const_i64_in(self.cur_bb, esz)
+                var dv = IrInst.new(0, IrOp.SDiv, IrTy.I64)
+                dv.a0 = diff; dv.a1 = sv
+                return (self.cur_f.emit_in(self.cur_bb, dv), ty_id)
+            }
+            return (diff, ty_id)
+        }
+        let (pv, iv_raw, pty, ity) = if l_is_ptr { (lv_raw, rv_raw, lt, rt) } else { (rv_raw, lv_raw, rt, lt) }
+        let iv = if self.cu.is_int128(ity) {
+            if self.cu.type_of(ity).is_atomic {
+                self.mod.lower_errors.push(
+                    "error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic 128-bit pointer-offset operand is unsupported"
+                )
+            }
+            self.load128(IrAddrId.from(iv_raw)).0
+        } else {
+            iv_raw
+        }
+        let esz = self.cu.type_of(self.cu.type_of(pty).inner).size
+        let scaled = if esz > 1 {
+            let sv = self.cur_f.const_i64_in(self.cur_bb, esz)
+            var m = IrInst.new(0, IrOp.Mul, IrTy.I64)
+            m.a0 = iv; m.a1 = sv
+            self.cur_f.emit_in(self.cur_bb, m)
+        } else {
+            iv
+        }
+        let off = if op == "+" {
+            scaled
+        } else {
+            var neg = IrInst.new(0, IrOp.Sub, IrTy.I64)
+            neg.a0 = self.cur_f.const_i64_in(self.cur_bb, 0); neg.a1 = scaled
+            self.cur_f.emit_in(self.cur_bb, neg)
+        }
+        var pa = IrInst.new(0, IrOp.PtrAdd, IrTy.I64)
+        pa.a0 = pv; pa.a1 = off
+        (self.cur_f.emit_in(self.cur_bb, pa), ty_id)
+    }
+
+    pure fn lower_binary_cmp(
+        inout self, e front.ExprNode, lv_raw Int, lt Int, rv_raw Int, rt Int, l_is_ptr Bool, r_is_ptr Bool, ty_id Int
+    ) (Int, Int) {
+        let lt_p = self.cu.promote_expr_type(e.a, lt)
+        let rt_p = self.cu.promote_expr_type(e.b, rt)
+        let common = if l_is_ptr
+            || r_is_ptr { self.cu.tys.ext.raw().ty_ullong } else { self.cu.usual_arith_conv(lt_p, rt_p) }
+        let lv = self.lower_coerce(lv_raw, lt_p, common)
+        let rv = self.lower_coerce(rv_raw, rt_p, common)
+        if self.cu.is_float(common) {
+            let fop = match e.op {
+                "==" => IrOp.FCmpEq
+                "!=" => IrOp.FCmpNe
+                "<" => IrOp.FCmpLt
+                "<=" => IrOp.FCmpLe
+                ">" => IrOp.FCmpGt
+                _ => IrOp.FCmpGe
+            }
+            var fc = IrInst.new(0, fop, IrTy.I64)
+            fc.a0 = lv; fc.a1 = rv
+            return (self.cur_f.emit_in(self.cur_bb, fc), ty_id)
+        }
+        let is_s = self.cu.type_of(common).is_signed
+        let iop = match e.op {
+            "==" => IrOp.CmpEq
+            "!=" => IrOp.CmpNe
+            "<" => if is_s { IrOp.CmpSlt } else { IrOp.CmpUlt }
+            "<=" => if is_s { IrOp.CmpSle } else { IrOp.CmpUle }
+            ">" => if is_s { IrOp.CmpSgt } else { IrOp.CmpUgt }
+            _ => if is_s { IrOp.CmpSge } else { IrOp.CmpUge }
+        }
+        var ic = IrInst.new(0, iop, IrTy.I64)
+        ic.a0 = lv; ic.a1 = rv
+        (self.cur_f.emit_in(self.cur_bb, ic), ty_id)
+    }
+
+    pure fn lower_binary_expr(inout self, e front.ExprNode, ty_id Int) (Int, Int) {
+        if e.op == "&&" || e.op == "||" {
+            return self.lower_binary_short_circuit(e, ty_id)
+        }
+
+        let (lv0, lt0) = self.lower_expr(e.a)
+        let (rv0, rt0) = self.lower_expr(e.b)
+        let (lv_raw, lt_raw) = if spec.binary_ref_operand_needs_load(if self.cu.is_ref(lt0) { 1 } else { 0 }) == 1 {
+            self.lower_deref_scalar_ref(lv0, lt0)
+        } else {
+            (lv0, lt0)
+        }
+        let (rv_raw, rt_raw) = if spec.binary_ref_operand_needs_load(if self.cu.is_ref(rt0) { 1 } else { 0 }) == 1 {
+            self.lower_deref_scalar_ref(rv0, rt0)
+        } else {
+            (rv0, rt0)
+        }
+        let lt = self.cu.decay_type(lt_raw)
+        let rt = self.cu.decay_type(rt_raw)
+        let l_is_ptr = self.cu.type_of(lt).kind == sema.SemaTypeKind.Ptr
+        let r_is_ptr = self.cu.type_of(rt).kind == sema.SemaTypeKind.Ptr
+        if self.cu.is_complex(lt) || self.cu.is_complex(rt) || self.cu.is_complex(ty_id) {
+            return self.lower_binary_complex(e.op, lv_raw, lt, rv_raw, rt, ty_id)
+        }
+        if (e.op == "+" || e.op == "-") && (l_is_ptr || r_is_ptr) {
+            return self.lower_binary_ptr_arith(e.op, lv_raw, lt, rv_raw, rt, l_is_ptr, r_is_ptr, ty_id)
+        }
+
+        let any_fp = self.cu.is_float(lt) || self.cu.is_float(rt) || self.cu.is_float(ty_id)
+        if !any_fp && (self.cu.is_int128(lt) || self.cu.is_int128(rt) || self.cu.is_int128(ty_id)) {
+            return self.lower_binary_int128(e.op, lv_raw, lt, rv_raw, rt, ty_id)
+        }
+        if e.op.match("==" | "!=" | "<" | "<=" | ">" | ">=") {
+            return self.lower_binary_cmp(e, lv_raw, lt, rv_raw, rt, l_is_ptr, r_is_ptr, ty_id)
+        }
+
+        let lt_p = self.cu.promote_expr_type(e.a, lt)
+        let rt_p = self.cu.promote_expr_type(e.b, rt)
+        let common = if e.op == "<<" || e.op == ">>" { lt_p } else { ty_id }
+        let lv = self.lower_coerce(lv_raw, lt_p, common)
+        let rv = self.lower_coerce(
+            rv_raw,
+            rt_p,
+            if e.op == "<<" || e.op == ">>" { self.cu.tys.ext.raw().ty_llong } else { common }
+        )
+
+        if self.cu.is_float(common) {
+            let fop = match e.op {
+                "+" => IrOp.FAdd
+                "-" => IrOp.FSub
+                "*" => IrOp.FMul
+                _ => IrOp.FDiv
+            }
+            var fi = IrInst.new(0, fop, IrTy.F64)
+            fi.a0 = lv; fi.a1 = rv
+            return (self.cur_f.emit_in(self.cur_bb, fi), ty_id)
+        }
+        if e.op.match("+" | "-" | "*") {
+            return (self.emit_checked_int_binop(e.op, lv, rv, common), ty_id)
+        }
+
+        let is_s = self.cu.type_of(common).is_signed
+        if (e.op == "/" || e.op == "%") && self.cu.opts.flags.raw().ubsan {
+            let z = self.cur_f.const_i64_in(self.cur_bb, 0)
+            var cz = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
+            cz.a0 = rv; cz.a1 = z
+            let t_bb = self.cur_f.add_block()
+            let ok_bb = self.cur_f.add_block()
+            let cz_v = self.cur_f.emit_in(self.cur_bb, cz)
+            self.cur_f.br_in(self.cur_bb, cz_v, t_bb, ok_bb)
+            self.cur_bb = t_bb
+            var tr = IrInst.new(0, IrOp.Trap, IrTy.Void)
+            tr.int_val = 2
+            discard self.cur_f.emit_in(self.cur_bb, tr)
+            self.cur_bb = ok_bb
+        }
+
+        let iop = match e.op {
+            "/" => if is_s { IrOp.SDiv } else { IrOp.UDiv }
+            "%" => if is_s { IrOp.SRem } else { IrOp.URem }
+            "&" => IrOp.BitAnd
+            "|" => IrOp.BitOr
+            "^" => IrOp.BitXor
+            "<<" => IrOp.Shl
+            _ => if is_s { IrOp.AShr } else { IrOp.LShr }
+        }
+        var ins = IrInst.new(0, iop, IrTy.I64)
+        ins.a0 = lv; ins.a1 = rv
+        let raw = self.cur_f.emit_in(self.cur_bb, ins)
+        (self.lower_coerce(raw, self.cu.tys.ext.raw().ty_llong, ty_id), ty_id)
+    }
+
+    pure fn lower_assign_expr(inout self, e front.ExprNode, ty_id Int) (Int, Int) {
+        let l_ty = self.cu.strip_ref(self.expr_ty(e.a))
+        match self.try_lower_cxx_special_assign(e, l_ty) {
+            Some(res) => { return res }
+            None => {}
+        }
+        let (rv, rt) = self.lower_expr(e.b)
+        let rt_prom = self.cu.promote_expr_type(e.b, rt)
+
+        match self.try_lower_bitfield_lval(e.a) {
+            Some((base_addr, bf)) => {
+                let l_vol = self.cu.type_of(l_ty).is_volatile
+                let final_v = if e.op == "=" {
+                    self.lower_coerce(rv, rt, l_ty)
+                } else {
+                    let old_v = self.read_bitfield(IrAddrId.from(base_addr), bf, l_vol)
+                    let bf_prom = self.cu.promote_expr_type(e.a, l_ty)
+                    self.lower_compound_op_prom(e.op, old_v, l_ty, bf_prom, rv, rt_prom)
+                }
+                let written = self.write_bitfield(IrAddrId.from(base_addr), bf, final_v, l_vol)
+                return (written, l_ty)
+            }
+            None => {}
+        }
+
+        let addr = self.lower_lval_addr(e.a)
+        if e.op == "=" {
+            self.store_ty(IrAddrId.from(addr), rv, rt, l_ty)
+            return (if self.cu.is_aggregate(l_ty) { addr } else { self.lower_coerce(rv, rt, l_ty) }, l_ty)
+        }
+
+        if self.cu.is_complex(l_ty) {
+            let base_op = if e.op.len() >= 1 { e.op[0..e.op.len() - 1] } else { e.op }
+            let (nv, _) = self.lower_binary_complex(base_op, addr, l_ty, rv, rt, l_ty)
+            self.store_ty(IrAddrId.from(addr), nv, l_ty, l_ty)
+            return (addr, l_ty)
+        }
+        let lt = self.cu.type_of(l_ty)
+        if lt.is_atomic {
+            if lt.size.match(1 | 2 | 4 | 8) {
+                return self.lower_atomic_compound_assign(e.op, IrAddrId.from(addr), l_ty, rv, rt_prom)
+            }
+            self.mod.lower_errors.push(
+                f"error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic compound assign of unsupported size {lt.size}"
+            )
+            return (if self.cu.is_aggregate(l_ty) { addr } else { self.cur_f.const_i64_in(self.cur_bb, 0) }, l_ty)
+        }
+        let old_v = if self.cu.is_int128(l_ty) { addr } else { self.load_ty(IrAddrId.from(addr), l_ty) }
+        let new_v = self.lower_compound_op_prom(e.op, old_v, l_ty, self.cu.promote_integer(l_ty), rv, rt_prom)
+        self.store_ty(IrAddrId.from(addr), new_v, l_ty, l_ty)
+        (if self.cu.is_int128(l_ty) { addr } else { new_v }, l_ty)
+    }
+}

@@ -1,13 +1,9 @@
 // sema/cxx_lambdas.taut — C++11/14/20 Lambda Closure Synthesis & Checking
 //
 // Owns:
-//   - Single & multiple inheritance base offset calculation (`is_derived_from`)
-//   - Itanium C++ ABI vtable & secondary-vtable construction (`build_class_vtable`) + `this`-adjusting thunks
-//   - `override`, `final`, pure-virtual (`= 0`) abstract class & `= delete` enforcement
-//   - Implicit constructor / destructor synthesis for polymorphic / RAII classes
-//   - 3-tier C++ function / method / constructor / operator overload resolution
 //   - Lambda closure desugaring (`[]`, `[=]`, `[&]`, `[x, &y]`, generic `[](auto x)`)
 //   - RTTI (`typeid`, `dynamic_cast`) semantic validation
+//   - Inherited base-class static data member propagation
 
 import std.collections
 import spec
@@ -15,15 +11,22 @@ import layout
 import abi
 import front
 
-impl CheckedUnit {
-    /// Checks a C++11/14 `LambdaExpr`, synthesizing an anonymous closure class + `operator()`!
-    pub pure fn check_cxx_lambda(inout self, inout ctx CheckCtx, expr_id Int) Int {
-        let e = self.unit.exprs[expr_id]
-        let lid = self.cxx.lambda_counter.raw()
-        self.cxx.lambda_counter = LambdaId.from(lid + 1)
-        let lname = f"__carve_lambda_{lid}"
+pure fn ast_type_has_auto(u front.AstUnit, tid Int) Bool {
+    if tid < 0 || tid >= u.types.len() { return false }
+    let t = u.types[tid]
+    if t.kind == front.AstTypeKind.Auto { return true }
+    if t.inner >= 0 { return ast_type_has_auto(u, t.inner) }
+    false
+}
 
-        // 1. Collect captures (explicit + implicit `[=]` / `[&]`)
+impl CheckedUnit {
+    /// Collects explicit, implicit `[=]`/`[&]`, and outer-`this` captures for a lambda expression.
+    pure fn collect_lambda_captures(
+        inout self,
+        inout ctx CheckCtx,
+        expr_id Int,
+        e front.ExprNode
+    ) (List[LambdaCaptureInfo], Int) {
         var param_names_set = collections.Set[Text].new()
         var pi = 0
         while pi < e.lambda_params.len() {
@@ -51,7 +54,9 @@ impl CheckedUnit {
                     } else {
                         self.strip_ref(ity)
                     }
-                    cap_infos.push(LambdaCaptureInfo { name = cap.name, by_ref = cap.by_ref, ty_id = fty, init_expr = cap.init_expr })
+                    cap_infos.push(
+                        LambdaCaptureInfo { name = cap.name, by_ref = cap.by_ref, ty_id = fty, init_expr = cap.init_expr }
+                    )
                 } else {
                     match ctx.lookup_mark_used(cap.name) {
                         Some(lv) => {
@@ -60,7 +65,9 @@ impl CheckedUnit {
                             } else {
                                 self.strip_ref(lv.type_id)
                             }
-                            cap_infos.push(LambdaCaptureInfo { name = cap.name, by_ref = cap.by_ref, ty_id = fty, init_expr = -1 })
+                            cap_infos.push(
+                                LambdaCaptureInfo { name = cap.name, by_ref = cap.by_ref, ty_id = fty, init_expr = -1 }
+                            )
                         }
                         None => {}
                     }
@@ -101,7 +108,9 @@ impl CheckedUnit {
                             } else {
                                 self.strip_ref(lv.type_id)
                             }
-                            cap_infos.push(LambdaCaptureInfo { name = nm, by_ref = def_ref, ty_id = fty, init_expr = -1 })
+                            cap_infos.push(
+                                LambdaCaptureInfo { name = nm, by_ref = def_ref, ty_id = fty, init_expr = -1 }
+                            )
                         }
                         None => {}
                     }
@@ -137,8 +146,18 @@ impl CheckedUnit {
                 captured_outer_rec_id = eff_outer_rid
             }
         }
+        (cap_infos, captured_outer_rec_id)
+    }
 
-        // 2. Layout anonymous closure record
+    /// Computes closure record layout and registers the anonymous closure `SemaRecord`.
+    pure fn layout_lambda_closure_record(
+        inout self,
+        ctx CheckCtx,
+        lname Text,
+        is_mut Bool,
+        captured_outer_rec_id Int,
+        cap_infos List[LambdaCaptureInfo]
+    ) Int {
         let rid = self.ensure_record_slot(lname, false)
         var finputs List[layout.StructFieldInput] = []
         var ki = 0
@@ -166,12 +185,13 @@ impl CheckedUnit {
                     rsize = if rlay.size == 0 { 1 } else { rlay.size }
                     ralign = rlay.align
                     var j = 0
-                    while j < rlay.fields.len() {
+                    while j < rlay.fields.len() && j < cap_infos.len() {
                         let fo = rlay.fields[j]
-                        let ft = self.type_of(cap_infos[j].ty_id)
+                        let cap_j = cap_infos[j]
+                        let ft = self.type_of(cap_j.ty_id)
                         sfields.push(SemaField {
-                                name = cap_infos[j].name,
-                                type_id = cap_infos[j].ty_id,
+                                name = cap_j.name,
+                                type_id = cap_j.ty_id,
                                 byte_offset = fo.byte_offset,
                                 bit_offset = 0,
                                 bit_width = 0,
@@ -179,7 +199,7 @@ impl CheckedUnit {
                                 is_bitfield = false,
                                 is_signed = ft.is_signed,
                                 access = front.AccessSpec.Public,
-                                is_mutable = e.is_unsigned,
+                                is_mutable = is_mut,
                                 init_expr = -1,
                                 owner_rec_id = rid,
                                 vbase_idx = -1,
@@ -203,9 +223,171 @@ impl CheckedUnit {
         } else {
             self.effective_this_rec_id(ctx.cur_rec_id)
         }
-        self.syms.records[rid] = lrec
+        if rid >= 0 && rid < self.syms.records.len() {
+            self.syms.records[rid] = lrec
+        }
+        rid
+    }
+}
 
-        // 3. Detect generic lambda (`[](auto x)` or C++20 `[]<typename T>(T x)`) vs concrete lambda
+impl CheckedUnit {
+    pure fn replace_auto_with_tparam(inout self, tid Int, tp_name Text) Int {
+        if tid < 0 || tid >= self.unit.types.len() { return tid }
+        var t = self.unit.types[tid]
+        if t.kind == front.AstTypeKind.Auto {
+            t.kind = front.AstTypeKind.TemplateParamRef
+            t.tag_name = tp_name
+            return self.unit.add_type(t)
+        }
+        if t.inner >= 0 {
+            t.inner = self.replace_auto_with_tparam(t.inner, tp_name)
+            return self.unit.add_type(t)
+        }
+        tid
+    }
+
+    pure fn build_concrete_lambda_op_call(
+        inout self,
+        ctx CheckCtx,
+        expr_id Int,
+        e front.ExprNode,
+        lname Text,
+        rid Int,
+        has_exp_this Bool,
+        cap_infos List[LambdaCaptureInfo]
+    ) Int {
+        let rec_sty = self.make_record_sema_type(rid)
+        let this_ty = if has_exp_this { self.make_ref(rec_sty, false) } else { self.make_ptr(rec_sty) }
+        let self_name = if has_exp_this && e.lambda_params.len() > 0 && !e.lambda_params[0].name.is_empty() {
+            e.lambda_params[0].name
+        } else {
+            "this"
+        }
+        var ptys List[Int] = [this_ty]
+        var pnames List[Text] = [self_name]
+        var mangle_pcodes List[Text] = []
+        var pi = if has_exp_this { 1 } else { 0 }
+        while pi < e.lambda_params.len() {
+            let pt = self.resolve_ast_type(e.lambda_params[pi].type_id)
+            ptys.push(pt)
+            pnames.push(e.lambda_params[pi].name)
+            mangle_pcodes.push(self.mangle_type(pt))
+            pi += 1
+        }
+        let expl_ret = if e.type_id >= 0 { self.resolve_ast_type(e.type_id) } else { -1 }
+        let op_mangled = abi.mangle_itanium_fn([lname], "operator()", mangle_pcodes, !e.is_unsigned, false)
+        var op_fn = SemaFunc.empty(-1, "operator()", op_mangled)
+        op_fn.scopes = [lname]
+        op_fn.owner_rec_id = rid
+        op_fn.is_method = true
+        op_fn.has_explicit_this = has_exp_this
+        op_fn.is_const_method = !e.is_unsigned
+        op_fn.ret_type = if expl_ret >= 0 { expl_ret } else { self.tys.ty_int }
+        op_fn.param_types = ptys
+        op_fn.param_names = pnames
+        op_fn.has_body = true
+        op_fn.body_stmt = e.stmt_id
+        let op_fid = self.push_sema_func(op_fn)
+        self.register_method_overload(rid, "operator()", op_fid)
+
+        // Type-check lambda body immediately to deduce return type if unspecified!
+        var lctx = CheckCtx.new(op_fn.ret_type, rid, ctx.fn_scopes, ctx.using_ns)
+        lctx.push()
+        var k2 = 0
+        while k2 < pnames.len() && k2 < ptys.len() {
+            let pnm = pnames[k2]
+            if !pnm.is_empty() {
+                lctx.define(pnm, LocalVarInfo {
+                        type_id = ptys[k2],
+                        is_const = false,
+                        has_cval = false,
+                        cval = 0,
+                        used = true,
+                        name = pnm,
+                        file = e.file,
+                        line = e.line,
+                        col = e.col,
+                })
+            }
+            k2 += 1
+        }
+        self.check_stmt(lctx, e.stmt_id)
+        lctx.pop(self)
+
+        let final_ret = if expl_ret >= 0 {
+            expl_ret
+        } else if lctx.deduced_ret_ty >= 0 {
+            lctx.deduced_ret_ty
+        } else {
+            self.tys.ty_void
+        }
+        if op_fid >= 0 && op_fid < self.syms.funcs.len() {
+            var op_upd = self.syms.funcs[op_fid]
+            op_upd.ret_type = final_ret
+            if spec.odr_use_is_evaluated(
+                if self.tpl.in_sfinae_probe { 1 } else { 0 },
+                if self.tpl.ext.raw().in_unevaluated_expr > 0 { 1 } else { 0 }
+            ) == 1 {
+                op_upd.auto_ret_deduced = true
+            }
+            self.syms.funcs[op_fid] = op_upd
+        }
+
+        // Captureless lambda -> synthesize free function pointer trampoline!
+        var fp_fid = -1
+        if cap_infos.len() == 0 && !has_exp_this {
+            var fp_ptys List[Int] = []
+            var fp_pnames List[Text] = []
+            var q = 1
+            while q < ptys.len() && q < pnames.len() {
+                fp_ptys.push(ptys[q])
+                fp_pnames.push(pnames[q])
+                q += 1
+            }
+            let fp_name = f"{lname}__fn"
+            var fp_fn = SemaFunc.empty(-1, fp_name, fp_name)
+            fp_fn.ret_type = final_ret
+            fp_fn.param_types = fp_ptys
+            fp_fn.param_names = fp_pnames
+            fp_fn.has_body = true
+            fp_fn.body_stmt = e.stmt_id
+            fp_fn.is_synthesized = true
+            fp_fid = self.push_sema_func(fp_fn)
+            if rid >= 0 && rid < self.syms.records.len() {
+                var lr2 = self.syms.records[rid]
+                lr2.lambda_fn_ptr_fid = fp_fid
+                self.syms.records[rid] = lr2
+            }
+        }
+
+        self.cxx.lambda_infos.set(
+            expr_id,
+            LambdaSemaInfo {
+                rec_id = rid,
+                op_call_fid = op_fid,
+                fn_ptr_fid = fp_fid,
+                captures = cap_infos,
+                is_generic = false,
+            },
+        )
+        self.make_record_sema_type(rid)
+    }
+
+    /// Checks a C++11/14 `LambdaExpr`, synthesizing an anonymous closure class + `operator()`!
+    pub pure fn check_cxx_lambda(inout self, inout ctx CheckCtx, expr_id Int) Int {
+        if expr_id < 0 || expr_id >= self.unit.exprs.len() { return self.tys.ty_int }
+        let e = self.unit.exprs[expr_id]
+        let lid = self.cxx.flags.raw().lambda_counter.raw()
+        let next_lid = wrapping { lid + 1 }
+        if next_lid >= 0 {
+            self.cxx.set_lambda_counter(LambdaId.from(next_lid))
+        }
+        let lname = f"__carve_lambda_{lid}"
+
+        let (cap_infos, captured_outer_rec_id) = self.collect_lambda_captures(ctx, expr_id, e)
+        let rid = self.layout_lambda_closure_record(ctx, lname, e.is_unsigned, captured_outer_rec_id, cap_infos)
+
+        // Detect generic lambda (`[](auto x)` or C++20 `[]<typename T>(T x)`) vs concrete lambda
         let has_exp_this = e.lambda_params.len() > 0 && e.lambda_params[0].is_explicit_this
         var gp_tpl_params List[front.TemplateParam] = []
         var lti = 0
@@ -215,12 +397,12 @@ impl CheckedUnit {
         }
         var gp_params List[front.ParamItem] = []
         var auto_idx = 0
-        pi = if has_exp_this { 1 } else { 0 }
+        var pi = if has_exp_this { 1 } else { 0 }
         while pi < e.lambda_params.len() {
             let lp = e.lambda_params[pi]
             if lp.type_id >= 0 && lp.type_id < self.unit.types.len() && ast_type_has_auto(self.unit, lp.type_id) {
                 let tp_name = f"__auto_{auto_idx}"
-                auto_idx += 1
+                wrapping { auto_idx += 1 }
                 gp_tpl_params.push(front.TemplateParam {
                         name = tp_name,
                         is_type = true,
@@ -247,7 +429,7 @@ impl CheckedUnit {
             pi += 1
         }
         let n_exp_c = if e.lambda_tpl_params.len() > 64 { 64 } else { e.lambda_tpl_params.len() }
-        let n_auto_c = if auto_idx > 64 { 64 } else { auto_idx }
+        let n_auto_c = if auto_idx > 64 { 64 } else if auto_idx < 0 { 0 } else { auto_idx }
         let is_generic = spec.lambda_has_template_op_call(n_exp_c, n_auto_c) == 1
 
         if is_generic {
@@ -284,139 +466,7 @@ impl CheckedUnit {
             return self.make_record_sema_type(rid)
         }
 
-        // 4. Concrete lambda: build `operator()` method + optional captureless fn-ptr trampoline
-        let rec_sty = self.make_record_sema_type(rid)
-        let this_ty = if has_exp_this { self.make_ref(rec_sty, false) } else { self.make_ptr(rec_sty) }
-        let self_name = if has_exp_this
-            && !e.lambda_params[0].name.is_empty() { e.lambda_params[0].name } else { "this" }
-        var ptys List[Int] = [this_ty]
-        var pnames List[Text] = [self_name]
-        var mangle_pcodes List[Text] = []
-        pi = if has_exp_this { 1 } else { 0 }
-        while pi < e.lambda_params.len() {
-            let pt = self.resolve_ast_type(e.lambda_params[pi].type_id)
-            ptys.push(pt)
-            pnames.push(e.lambda_params[pi].name)
-            mangle_pcodes.push(self.mangle_type(pt))
-            pi += 1
-        }
-        let expl_ret = if e.type_id >= 0 { self.resolve_ast_type(e.type_id) } else { -1 }
-        let op_mangled = abi.mangle_itanium_fn([lname], "operator()", mangle_pcodes, !e.is_unsigned, false)
-        var op_fn = SemaFunc.empty(-1, "operator()", op_mangled)
-        op_fn.scopes = [lname]
-        op_fn.owner_rec_id = rid
-        op_fn.is_method = true
-        op_fn.has_explicit_this = has_exp_this
-        op_fn.is_const_method = !e.is_unsigned
-        op_fn.ret_type = if expl_ret >= 0 { expl_ret } else { self.tys.ty_int }
-        op_fn.param_types = ptys
-        op_fn.param_names = pnames
-        op_fn.has_body = true
-        op_fn.body_stmt = e.stmt_id
-        let op_fid = self.push_sema_func(op_fn)
-        self.register_method_overload(rid, "operator()", op_fid)
-
-        // Type-check lambda body immediately to deduce return type if unspecified!
-        var lctx = CheckCtx.new(op_fn.ret_type, rid, ctx.fn_scopes, ctx.using_ns)
-        lctx.push()
-        var k2 = 0
-        while k2 < pnames.len() {
-            if !pnames[k2].is_empty() {
-                lctx.define(pnames[k2], LocalVarInfo {
-                        type_id = ptys[k2],
-                        is_const = false,
-                        has_cval = false,
-                        cval = 0,
-                        used = true,
-                        name = pnames[k2],
-                        file = e.file,
-                        line = e.line,
-                        col = e.col,
-                })
-            }
-            k2 += 1
-        }
-        self.check_stmt(lctx, e.stmt_id)
-        lctx.pop(self)
-
-        let final_ret = if expl_ret >= 0 {
-            expl_ret
-        } else if lctx.deduced_ret_ty >= 0 {
-            lctx.deduced_ret_ty
-        } else {
-            self.tys.ty_void
-        }
-        var op_upd = self.syms.funcs[op_fid]
-        op_upd.ret_type = final_ret
-        if spec.odr_use_is_evaluated(
-            if self.tpl.in_sfinae_probe { 1 } else { 0 },
-            if self.tpl.in_unevaluated_expr > 0 { 1 } else { 0 }
-        ) == 1 {
-            op_upd.auto_ret_deduced = true
-        }
-        self.syms.funcs[op_fid] = op_upd
-
-        // Captureless lambda -> synthesize free function pointer trampoline!
-        var fp_fid = -1
-        if cap_infos.len() == 0 && !has_exp_this {
-            var fp_ptys List[Int] = []
-            var fp_pnames List[Text] = []
-            var q = 1
-            while q < ptys.len() {
-                fp_ptys.push(ptys[q])
-                fp_pnames.push(pnames[q])
-                q += 1
-            }
-            let fp_name = f"{lname}__fn"
-            var fp_fn = SemaFunc.empty(-1, fp_name, fp_name)
-            fp_fn.ret_type = final_ret
-            fp_fn.param_types = fp_ptys
-            fp_fn.param_names = fp_pnames
-            fp_fn.has_body = true
-            fp_fn.body_stmt = e.stmt_id
-            fp_fn.is_synthesized = true
-            fp_fid = self.push_sema_func(fp_fn)
-            var lr2 = self.syms.records[rid]
-            lr2.lambda_fn_ptr_fid = fp_fid
-            self.syms.records[rid] = lr2
-        }
-
-        self.cxx.lambda_infos.set(
-            expr_id,
-            LambdaSemaInfo {
-                rec_id = rid,
-                op_call_fid = op_fid,
-                fn_ptr_fid = fp_fid,
-                captures = cap_infos,
-                is_generic = false,
-            },
-        )
-        self.make_record_sema_type(rid)
-    }
-}
-
-pure fn ast_type_has_auto(u front.AstUnit, tid Int) Bool {
-    if tid < 0 || tid >= u.types.len() { return false }
-    let t = u.types[tid]
-    if t.kind == front.AstTypeKind.Auto { return true }
-    if t.inner >= 0 { return ast_type_has_auto(u, t.inner) }
-    false
-}
-
-impl CheckedUnit {
-    pure fn replace_auto_with_tparam(inout self, tid Int, tp_name Text) Int {
-        if tid < 0 || tid >= self.unit.types.len() { return tid }
-        var t = self.unit.types[tid]
-        if t.kind == front.AstTypeKind.Auto {
-            t.kind = front.AstTypeKind.TemplateParamRef
-            t.tag_name = tp_name
-            return self.unit.add_type(t)
-        }
-        if t.inner >= 0 {
-            t.inner = self.replace_auto_with_tparam(t.inner, tp_name)
-            return self.unit.add_type(t)
-        }
-        tid
+        self.build_concrete_lambda_op_call(ctx, expr_id, e, lname, rid, has_exp_this, cap_infos)
     }
 }
 
@@ -425,8 +475,9 @@ impl CheckedUnit {
 // =========================================================================
 impl CheckedUnit {
     pub pure fn check_cxx_typeid(inout self, inout ctx CheckCtx, expr_id Int) Int {
+        if expr_id < 0 || expr_id >= self.unit.exprs.len() { return self.tys.ty_int }
         let e = self.unit.exprs[expr_id]
-        self.cxx.uses_rtti = true
+        self.cxx.set_uses_rtti(true)
         let ti_rid = self.ensure_type_info_record()
         let ti_ty = self.make_record_sema_type(ti_rid)
         var ti_const = self.type_of(ti_ty)
@@ -452,8 +503,9 @@ impl CheckedUnit {
     }
 
     pub pure fn check_cxx_dynamic_cast(inout self, inout ctx CheckCtx, expr_id Int) Int {
+        if expr_id < 0 || expr_id >= self.unit.exprs.len() { return self.tys.ty_int }
         let e = self.unit.exprs[expr_id]
-        self.cxx.uses_rtti = true
+        self.cxx.set_uses_rtti(true)
         let src_raw = self.check_expr(ctx, e.a)
         let dst_ty = self.resolve_ast_type(e.type_id)
         let dt = self.type_of(dst_ty)
@@ -508,10 +560,12 @@ impl CheckedUnit {
                 var gi = 0
                 while gi < bgids.len() {
                     let bgid = bgids[gi]
-                    let qn = join_scopes(dscopes, self.syms.globals[bgid].name)
-                    if !self.syms.global_by_name.contains_key(qn) {
-                        self.syms.global_by_name.set(qn, bgid)
-                        static_gids.push(bgid)
+                    if bgid >= 0 && bgid < self.syms.globals.len() {
+                        let qn = join_scopes(dscopes, self.syms.globals[bgid].name)
+                        if !self.syms.global_by_name.contains_key(qn) {
+                            self.syms.global_by_name.set(qn, bgid)
+                            static_gids.push(bgid)
+                        }
                     }
                     gi += 1
                 }

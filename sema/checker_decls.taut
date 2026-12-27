@@ -15,19 +15,45 @@ import layout
 import abi
 import front
 
+record RecordLayoutEntry {
+    raw_type  Int
+    raw_name  Text
+    raw_meta  front.FieldItem
+    kind      Int // 0 = normal field, 1 = synthetic vptr, 2 = non-virtual base, 3 = virtual base
+    base_rid  Int
+    base_acc  front.AccessSpec
+    base_prim Bool
+}
+
+record RecordLayoutPrep {
+    inputs              List[layout.StructFieldInput]
+    entries             List[RecordLayoutEntry]
+    all_base_rids       List[Int]
+    static_gids         List[Int]
+    n_non_vbase_entries Int
+    has_vbases          Bool
+    is_poly             Bool
+}
+
+pure fn dummy_field_item() front.FieldItem {
+    front.FieldItem {
+        name = "",
+        type_id = -1,
+        is_bitfield = false,
+        bit_width_expr = -1,
+        align_expr = -1,
+        access = front.AccessSpec.Public,
+        is_static = false,
+        is_mutable = false,
+        is_no_unique_address = false,
+        init_expr = -1,
+    }
+}
+
 impl CheckedUnit {
-    /// Computes exact physical layout for a `DeclKind.Record` via `layout.compute_struct_layout`/`compute_union_layout`,
-    /// flattening any anonymous nested structs/unions, placing C++ base subobjects & primary `__vptr`,
-    /// and registering C++ `static` data members.
-    pure fn finalize_record_decl(inout self, d front.DeclNode, decl_id Int) {
-        let rid = self.ensure_scoped_record_slot(d.scopes, d.name, d.is_union)
-        if d.scopes.len() > 0 && self.syms.records[rid].scopes.len() == 0 {
-            var r0 = self.syms.records[rid]
-            r0.scopes = d.scopes
-            self.syms.records[rid] = r0
-        }
-        let prev_owner_rid = self.state.cur_owner_rec_id
-        self.state.cur_owner_rec_id = RecordId.from(rid)
+    /// Pre-registers member template aliases, member typedefs, `static constexpr` in-class fields,
+    /// and member enums prior to physical record layout computation.
+    pure fn preregister_record_members_for_layout(inout self, rid Int, d front.DeclNode) {
         var mai = 0
         while mai < d.member_tpl_aliases.len() {
             let ma_id = d.member_tpl_aliases[mai]
@@ -40,7 +66,7 @@ impl CheckedUnit {
         let pre_mtd_rec_n = self.syms.records.len()
         if d.member_typedefs.len() > 0 {
             let mtd_defer_mark = self.tpl.deferred_class_insts.len()
-            self.tpl.in_member_typedef_phase += 1
+            self.tpl.add_in_member_typedef_phase(1)
             var pre_mti = 0
             while pre_mti < d.member_typedefs.len() {
                 let mtd = d.member_typedefs[pre_mti]
@@ -48,7 +74,7 @@ impl CheckedUnit {
                 self.syms.member_typedefs.set(f"{rid}:{mtd.name}", rty)
                 pre_mti += 1
             }
-            self.tpl.in_member_typedef_phase -= 1
+            self.tpl.add_in_member_typedef_phase(-1)
             if self.tpl.deferred_class_insts.len() > mtd_defer_mark {
                 self.drain_deferred_class_insts_to(mtd_defer_mark)
             }
@@ -64,8 +90,7 @@ impl CheckedUnit {
             var pre_sfi = 0
             while pre_sfi < d.fields.len() {
                 let sfl = d.fields[pre_sfi]
-                if spec.static_constexpr_pre_typedef_ok(if sfl.is_static { 1 } else { 0 }, if sfl.init_expr >= 0 { 1 } else { 0 }) == 1
-                {
+                if spec.static_constexpr_pre_typedef_ok(if sfl.is_static { 1 } else { 0 }, if sfl.init_expr >= 0 { 1 } else { 0 }) == 1 {
                     let sscopes = append_text(d.scopes, d.name)
                     let sqn = join_scopes(sscopes, sfl.name)
                     if !self.syms.global_by_name.contains_key(sqn) {
@@ -147,7 +172,7 @@ impl CheckedUnit {
             // enclosing class `enum` or `static constexpr` constant not yet registered before drain.
             var needs_nested_refin = false
             var chk_rid = pre_mtd_rec_n
-            while chk_rid < self.syms.records.len() {
+            while chk_rid >= 0 && chk_rid < self.syms.records.len() {
                 let cr = self.syms.records[chk_rid]
                 if cr.enclosing_rec_id == rid && cr.has_flex_array && cr.decl_id >= 0
                     && cr.decl_id < self.unit.decls.len()
@@ -168,7 +193,7 @@ impl CheckedUnit {
             if needs_nested_refin {
                 let ref_end = self.syms.records.len()
                 var rf_rid = pre_mtd_rec_n
-                while rf_rid < ref_end {
+                while rf_rid >= 0 && rf_rid < ref_end && rf_rid < self.syms.records.len() {
                     let cr = self.syms.records[rf_rid]
                     if cr.enclosing_rec_id == rid && cr.decl_id >= 0 && cr.decl_id < self.unit.decls.len() {
                         let cr_d = self.unit.decls[cr.decl_id]
@@ -178,33 +203,17 @@ impl CheckedUnit {
                 }
             }
         }
-        var inputs List[layout.StructFieldInput] = []
-        var raw_types List[Int] = []
-        var raw_names List[Text] = []
-        var raw_meta List[front.FieldItem] = []
-        var entry_kind List[Int] = [] // 0 = normal field, 1 = synthetic vptr, 2 = base subobject
-        var entry_base_rid List[Int] = []
-        var entry_base_acc List[front.AccessSpec] = []
-        var entry_base_prim List[Bool] = []
-        let empty_c = collections.Map[Text, Int].new()
-        let dummy_fi = front.FieldItem {
-            name = "",
-            type_id = -1,
-            is_bitfield = false,
-            bit_width_expr = -1,
-            align_expr = -1,
-            access = front.AccessSpec.Public,
-            is_static = false,
-            is_mutable = false,
-            is_no_unique_address = false,
-            init_expr = -1,
-        }
+    }
+}
 
-        // 1. Resolve C++ base classes (distinguishing direct non-virtual bases vs unique transitive virtual bases!)
-        var direct_bases List[(Int, front.AccessSpec, Bool)] = []
-        var nonvirt_rids List[Int] = []
-        var nonvirt_accs List[front.AccessSpec] = []
-        var all_base_rids List[Int] = []
+impl CheckedUnit {
+    pure fn collect_record_layout_bases(
+        inout self,
+        d front.DeclNode,
+        inout direct_bases List[(Int, front.AccessSpec, Bool)],
+        inout nonvirt_bases List[(Int, front.AccessSpec)],
+        inout all_base_rids List[Int]
+    ) Int {
         var primary_base_idx = -1
         var bi = 0
         while bi < d.bases.len() {
@@ -230,33 +239,220 @@ impl CheckedUnit {
                 if self.tpl.deferred_class_rids.contains(brid) {
                     self.complete_deferred_class_inst(brid)
                 }
-                if self.syms.records[brid].is_final {
+                if brid < self.syms.records.len() {
+                    if self.syms.records[brid].is_final {
+                        self.diags.error(
+                            "E_CXX_FINAL_CLASS",
+                            d.file,
+                            d.line,
+                            d.col,
+                            f"cannot derive from `final` class `{self.syms.records[brid].name}`",
+                        )
+                    }
+                    direct_bases.push((brid, bs.access, bs.is_virtual))
+                    all_base_rids.push(brid)
+                    if !bs.is_virtual {
+                        if primary_base_idx < 0 && self.syms.records[brid].is_polymorphic {
+                            primary_base_idx = nonvirt_bases.len()
+                        }
+                        nonvirt_bases.push((brid, bs.access))
+                    }
+                }
+            }
+            bi = wrapping { bi + 1 }
+        }
+        primary_base_idx
+    }
+
+    pure fn register_record_static_field(
+        inout self,
+        rid Int,
+        d front.DeclNode,
+        fl front.FieldItem,
+        ft_id_in Int,
+        empty_c collections.Map[Text, Int]
+    ) Int {
+        var ft_id = ft_id_in
+        let is_auto_fl = if fl.type_id >= 0 && fl.type_id < self.unit.types.len()
+            && self.unit.types[fl.type_id].kind == front.AstTypeKind.Auto
+        {
+            1
+        } else {
+            0
+        }
+        if spec.static_member_auto_deduces_init(1, is_auto_fl, if fl.init_expr >= 0 { 1 } else { 0 }) == 1 {
+            let prev_sm_sc = self.state.cur_eval_scopes
+            self.state.cur_eval_scopes = d.scopes
+            let init_q = self.infer_expr_type_quick(fl.init_expr)
+            ft_id = self.deduce_array_or_auto_type(fl.type_id, ft_id, fl.init_expr, init_q)
+            self.state.cur_eval_scopes = prev_sm_sc
+        }
+        let sscopes = append_text(d.scopes, d.name)
+        let qn = join_scopes(sscopes, fl.name)
+        match self.syms.global_by_name.get(qn) {
+            Some(egid) => { return egid }
+            None => {}
+        }
+        let mangled = abi.mangle_itanium_var(sscopes, fl.name, false)
+        var has_cv = false
+        var cv = 0
+        if fl.init_expr >= 0 {
+            match self.eval_const_int(fl.init_expr, empty_c) {
+                Some(v) => {
+                    has_cv = true
+                    cv = v
+                }
+                None => {}
+            }
+        }
+        let gid = self.syms.globals.len()
+        self.syms.globals.push(SemaGlobal {
+                decl_id = -1,
+                name = fl.name,
+                mangled_name = mangled,
+                scopes = sscopes,
+                type_id = ft_id,
+                is_static = false,
+                is_extern = fl.init_expr < 0,
+                is_thread_local = false,
+                is_weak = fl.init_expr >= 0,
+                is_hidden = false,
+                is_tentative = false,
+                section_name = "",
+                is_const = self.type_of(ft_id).is_const,
+                is_constexpr = self.type_of(ft_id).is_const && has_cv,
+                init_expr = fl.init_expr,
+                has_const_val = has_cv,
+                const_val = cv,
+                align_override = 0,
+                owner_rec_id = rid,
+        })
+        self.syms.global_by_name.set(qn, gid)
+        gid
+    }
+
+    pure fn collect_record_nonstatic_field(
+        inout self,
+        d front.DeclNode,
+        fl front.FieldItem,
+        ft_id Int,
+        empty_c collections.Map[Text, Int],
+        inout inputs List[layout.StructFieldInput],
+        inout entries List[RecordLayoutEntry]
+    ) {
+        let ft = self.type_of(ft_id)
+        let is_flex = ft.kind == SemaTypeKind.Array && ft.array_len < 0
+        let raw_fsz = if ft.size >= 0 && ft.size <= layout.MAX_LAYOUT_SIZE { ft.size } else { 0 }
+        let is_nua_empty = fl.is_no_unique_address && ft.rec_id >= 0 && self.is_empty_cxx_record(ft.rec_id)
+        let fsz = spec.nua_empty_field_size(
+            if fl.is_no_unique_address { 1 } else { 0 },
+            if is_nua_empty { 1 } else { 0 },
+            raw_fsz
+        )
+        let fal = layout.normalize_pow2_align(if ft.align > 0 { ft.align } else { 1 })
+        var ex_al = 0
+        if fl.align_expr >= 0 {
+            match self.eval_const_int(fl.align_expr, empty_c) {
+                Some(v) => { if v >= 1 && v <= 128 { ex_al = v } }
+                None => {}
+            }
+        }
+        var bw = 0
+        var bf_fsz = fsz
+        var bf_fal = fal
+        if fl.is_bitfield {
+            let val_bits = if ft.kind == SemaTypeKind.Bool {
+                1
+            } else if ft.kind == SemaTypeKind.BitInt && ft.bit_width > 0 {
+                ft.bit_width
+            } else {
+                let usz = if fsz.match(1 | 2 | 4 | 8) { fsz } else { 4 }
+                usz * 8
+            }
+            match self.eval_const_int(fl.bit_width_expr, empty_c) {
+                Some(v) => {
+                    if v < 0 || v > 64 || (v == 0 && !fl.name.is_empty()) {
+                        self.diags.error("E_SEMA_BITFIELD", d.file, d.line, d.col, f"invalid bitfield width `{v}`")
+                    } else if !self.opts.is_cxx && v > val_bits {
+                        self.diags.error(
+                            "E_SEMA_BITFIELD",
+                            d.file,
+                            d.line,
+                            d.col,
+                            f"bitfield width `{v}` exceeds width of type ({val_bits} bits)",
+                        )
+                    } else {
+                        bw = v
+                        if self.opts.is_cxx && v > val_bits {
+                            self.diags.warning(
+                                self.opts,
+                                "W_BITFIELD_WIDTH",
+                                "bitfield-width",
+                                d.file,
+                                d.line,
+                                d.col,
+                                f"width of bit-field ({v} bits) exceeds width of its type ({val_bits} bits)",
+                            )
+                            if bw > fsz.wrapping_mul(8) {
+                                bf_fsz = if bw <= 16 { 2 } else if bw <= 32 { 4 } else { 8 }
+                                if bw >= 64 && bf_fal < 8 {
+                                    bf_fal = layout.normalize_pow2_align(8)
+                                } else if bw >= 32 && bf_fal < 4 {
+                                    bf_fal = layout.normalize_pow2_align(4)
+                                } else if bw >= 16 && bf_fal < 2 {
+                                    bf_fal = layout.normalize_pow2_align(2)
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
                     self.diags.error(
-                        "E_CXX_FINAL_CLASS",
+                        "E_SEMA_BITFIELD",
                         d.file,
                         d.line,
                         d.col,
-                        f"cannot derive from `final` class `{self.syms.records[brid].name}`",
+                        "bitfield width is not an integer constant expression"
                     )
                 }
-                direct_bases.push((brid, bs.access, bs.is_virtual))
-                all_base_rids.push(brid)
-                if !bs.is_virtual {
-                    if primary_base_idx < 0 && self.syms.records[brid].is_polymorphic {
-                        primary_base_idx = nonvirt_rids.len()
-                    }
-                    nonvirt_rids.push(brid)
-                    nonvirt_accs.push(bs.access)
-                }
             }
-            bi += 1
         }
+        inputs.push(layout.StructFieldInput {
+                size = bf_fsz,
+                align = bf_fal,
+                explicit_align = ex_al,
+                is_bitfield = fl.is_bitfield,
+                bit_width = bw,
+                is_signed = ft.is_signed,
+                is_flex_array = is_flex,
+        })
+        entries.push(RecordLayoutEntry {
+                raw_type = ft_id,
+                raw_name = fl.name,
+                raw_meta = fl,
+                kind = 0,
+                base_rid = -1,
+                base_acc = front.AccessSpec.Public,
+                base_prim = false,
+        })
+    }
+
+    /// Resolves C++ bases, synthetic `__vptr`, own non-static fields, and virtual bases into unified layout entries.
+    pure fn collect_record_layout_prep(inout self, rid Int, d front.DeclNode) RecordLayoutPrep {
+        var inputs List[layout.StructFieldInput] = []
+        var entries List[RecordLayoutEntry] = []
+        let empty_c = collections.Map[Text, Int].new()
+        let dummy_fi = dummy_field_item()
+
+        var direct_bases List[(Int, front.AccessSpec, Bool)] = []
+        var nonvirt_bases List[(Int, front.AccessSpec)] = []
+        var all_base_rids List[Int] = []
+        let primary_base_idx = self.collect_record_layout_bases(d, direct_bases, nonvirt_bases, all_base_rids)
         let unique_vbases = self.collect_unique_vbases(direct_bases)
         let is_poly = self.opts.is_cxx && !d.is_union
             && (unique_vbases.len() > 0 || self.record_decl_is_polymorphic(d, all_base_rids))
         let psz = self.opts.target.ptr_size
 
-        // 2. If polymorphic and NO non-virtual polymorphic primary base, prepend hidden `__vptr` at offset 0!
         if is_poly && primary_base_idx < 0 {
             inputs.push(layout.StructFieldInput {
                     size = psz,
@@ -267,50 +463,23 @@ impl CheckedUnit {
                     is_signed = false,
                     is_flex_array = false,
             })
-            raw_types.push(self.tys.ty_void_ptr)
-            raw_names.push("__vptr")
-            raw_meta.push(dummy_fi)
-            entry_kind.push(1)
-            entry_base_rid.push(-1)
-            entry_base_acc.push(front.AccessSpec.Public)
-            entry_base_prim.push(false)
+            entries.push(RecordLayoutEntry {
+                    raw_type = self.tys.ext.raw().ty_void_ptr,
+                    raw_name = "__vptr",
+                    raw_meta = dummy_fi,
+                    kind = 1,
+                    base_rid = -1,
+                    base_acc = front.AccessSpec.Public,
+                    base_prim = false,
+            })
         }
 
-        // 3. Place primary polymorphic non-virtual base first (using `non_vbase_size`!), then remaining non-virtual bases!
-        if primary_base_idx >= 0 {
-            let pbrid = nonvirt_rids[primary_base_idx]
-            let brec = self.syms.records[pbrid]
-            let raw_bsz = if brec.non_vbase_size > 0 { brec.non_vbase_size } else { brec.size }
-            let bsz = if raw_bsz > 0 && raw_bsz <= layout.MAX_LAYOUT_SIZE { raw_bsz } else { 1 }
-            let bal = layout.normalize_pow2_align(if brec.align > 0 { brec.align } else { 1 })
-            inputs.push(layout.StructFieldInput {
-                    size = bsz,
-                    align = bal,
-                    explicit_align = 0,
-                    is_bitfield = false,
-                    bit_width = 0,
-                    is_signed = false,
-                    is_flex_array = false,
-            })
-            raw_types.push(self.make_record_sema_type(pbrid))
-            raw_names.push(f"__base_{brec.name}")
-            raw_meta.push(dummy_fi)
-            entry_kind.push(2)
-            entry_base_rid.push(pbrid)
-            entry_base_acc.push(nonvirt_accs[primary_base_idx])
-            entry_base_prim.push(true)
-        }
-        var seen_empty_bases = collections.Set[Int].new()
-        bi = 0
-        while bi < nonvirt_rids.len() {
-            if bi != primary_base_idx {
-                let brid = nonvirt_rids[bi]
-                let brec = self.syms.records[brid]
+        if primary_base_idx >= 0 && primary_base_idx < nonvirt_bases.len() {
+            let (pbrid, pbacc) = nonvirt_bases[primary_base_idx]
+            if pbrid >= 0 && pbrid < self.syms.records.len() {
+                let brec = self.syms.records[pbrid]
                 let raw_bsz = if brec.non_vbase_size > 0 { brec.non_vbase_size } else { brec.size }
-                let bsz0 = if raw_bsz > 0 && raw_bsz <= layout.MAX_LAYOUT_SIZE { raw_bsz } else { 1 }
-                let is_ebo = self.is_empty_cxx_record(brid) && !seen_empty_bases.contains(brid)
-                if is_ebo { seen_empty_bases.insert(brid) }
-                let bsz = spec.nua_empty_field_size(1, if is_ebo { 1 } else { 0 }, bsz0)
+                let bsz = if raw_bsz > 0 && raw_bsz <= layout.MAX_LAYOUT_SIZE { raw_bsz } else { 1 }
                 let bal = layout.normalize_pow2_align(if brec.align > 0 { brec.align } else { 1 })
                 inputs.push(layout.StructFieldInput {
                         size = bsz,
@@ -321,213 +490,415 @@ impl CheckedUnit {
                         is_signed = false,
                         is_flex_array = false,
                 })
-                raw_types.push(self.make_record_sema_type(brid))
-                raw_names.push(f"__base_{brec.name}")
-                raw_meta.push(dummy_fi)
-                entry_kind.push(2)
-                entry_base_rid.push(brid)
-                entry_base_acc.push(nonvirt_accs[bi])
-                entry_base_prim.push(false)
+                entries.push(RecordLayoutEntry {
+                        raw_type = self.make_record_sema_type(pbrid),
+                        raw_name = f"__base_{brec.name}",
+                        raw_meta = dummy_fi,
+                        kind = 2,
+                        base_rid = pbrid,
+                        base_acc = pbacc,
+                        base_prim = true,
+                })
             }
-            bi += 1
+        }
+        var seen_empty_bases = collections.Set[Int].new()
+        var bi = 0
+        while bi < nonvirt_bases.len() {
+            if bi != primary_base_idx {
+                let (brid, bacc) = nonvirt_bases[bi]
+                if brid >= 0 && brid < self.syms.records.len() {
+                    let brec = self.syms.records[brid]
+                    let raw_bsz = if brec.non_vbase_size > 0 { brec.non_vbase_size } else { brec.size }
+                    let bsz0 = if raw_bsz > 0 && raw_bsz <= layout.MAX_LAYOUT_SIZE { raw_bsz } else { 1 }
+                    let is_ebo = self.is_empty_cxx_record(brid) && !seen_empty_bases.contains(brid)
+                    if is_ebo { seen_empty_bases.insert(brid) }
+                    let bsz = spec.nua_empty_field_size(1, if is_ebo { 1 } else { 0 }, bsz0)
+                    let bal = layout.normalize_pow2_align(if brec.align > 0 { brec.align } else { 1 })
+                    inputs.push(layout.StructFieldInput {
+                            size = bsz,
+                            align = bal,
+                            explicit_align = 0,
+                            is_bitfield = false,
+                            bit_width = 0,
+                            is_signed = false,
+                            is_flex_array = false,
+                    })
+                    entries.push(RecordLayoutEntry {
+                            raw_type = self.make_record_sema_type(brid),
+                            raw_name = f"__base_{brec.name}",
+                            raw_meta = dummy_fi,
+                            kind = 2,
+                            base_rid = brid,
+                            base_acc = bacc,
+                            base_prim = false,
+                    })
+                }
+            }
+            bi = wrapping { bi + 1 }
         }
 
-        // 4. Own non-static fields (static fields become SemaGlobals!)
         var static_gids List[Int] = []
         var fi = 0
         while fi < d.fields.len() {
             let fl = d.fields[fi]
-            var ft_id = self.resolve_ast_type(fl.type_id)
+            let ft_id = self.resolve_ast_type(fl.type_id)
             if fl.is_static && self.opts.is_cxx {
-                let is_auto_fl = if fl.type_id >= 0 && fl.type_id < self.unit.types.len()
-                    && self.unit.types[fl.type_id].kind == front.AstTypeKind.Auto
-                {
-                    1
-                } else {
-                    0
-                }
-                if spec.static_member_auto_deduces_init(1, is_auto_fl, if fl.init_expr >= 0 { 1 } else { 0 }) == 1 {
-                    let prev_sm_sc = self.state.cur_eval_scopes
-                    self.state.cur_eval_scopes = d.scopes
-                    let init_q = self.infer_expr_type_quick(fl.init_expr)
-                    ft_id = self.deduce_array_or_auto_type(fl.type_id, ft_id, fl.init_expr, init_q)
-                    self.state.cur_eval_scopes = prev_sm_sc
-                }
-                let sscopes = append_text(d.scopes, d.name)
-                let qn = join_scopes(sscopes, fl.name)
-                match self.syms.global_by_name.get(qn) {
-                    Some(egid) => {
-                        static_gids.push(egid)
-                        fi += 1
-                        continue
-                    }
-                    None => {}
-                }
-                let mangled = abi.mangle_itanium_var(sscopes, fl.name, false)
-                var has_cv = false
-                var cv = 0
-                if fl.init_expr >= 0 {
-                    match self.eval_const_int(fl.init_expr, empty_c) {
-                        Some(v) => {
-                            has_cv = true
-                            cv = v
-                        }
-                        None => {}
-                    }
-                }
-                let gid = self.syms.globals.len()
-                self.syms.globals.push(SemaGlobal {
-                        decl_id = -1,
-                        name = fl.name,
-                        mangled_name = mangled,
-                        scopes = sscopes,
-                        type_id = ft_id,
-                        is_static = false,
-                        is_extern = fl.init_expr < 0,
-                        is_thread_local = false,
-                        is_weak = fl.init_expr >= 0,
-                        is_hidden = false,
-                        is_tentative = false,
-                        section_name = "",
-                        is_const = self.type_of(ft_id).is_const,
-                        is_constexpr = self.type_of(ft_id).is_const && has_cv,
-                        init_expr = fl.init_expr,
-                        has_const_val = has_cv,
-                        const_val = cv,
-                        align_override = 0,
-                        owner_rec_id = rid,
-                })
-                self.syms.global_by_name.set(qn, gid)
-                static_gids.push(gid)
-                fi += 1
-                continue
+                static_gids.push(self.register_record_static_field(rid, d, fl, ft_id, empty_c))
+            } else {
+                self.collect_record_nonstatic_field(d, fl, ft_id, empty_c, inputs, entries)
             }
-            let ft = self.type_of(ft_id)
-            let is_flex = ft.kind == SemaTypeKind.Array && ft.array_len < 0
-            let raw_fsz = if ft.size >= 0 && ft.size <= layout.MAX_LAYOUT_SIZE { ft.size } else { 0 }
-            let is_nua_empty = fl.is_no_unique_address && ft.rec_id >= 0 && self.is_empty_cxx_record(ft.rec_id)
-            let fsz = spec.nua_empty_field_size(
-                if fl.is_no_unique_address { 1 } else { 0 },
-                if is_nua_empty { 1 } else { 0 },
-                raw_fsz
-            )
-            let fal = layout.normalize_pow2_align(if ft.align > 0 { ft.align } else { 1 })
-            var ex_al = 0
-            if fl.align_expr >= 0 {
-                match self.eval_const_int(fl.align_expr, empty_c) {
-                    Some(v) => { if v >= 1 && v <= 128 { ex_al = v } }
-                    None => {}
-                }
-            }
-            var bw = 0
-            var bf_fsz = fsz
-            var bf_fal = fal
-            if fl.is_bitfield {
-                // Actual value-bit width: `_Bool` has 1 bit (ISO C 6.7.2.1p4), `_BitInt(N)` has N bits (P2-05).
-                let val_bits = if ft.kind == SemaTypeKind.Bool {
-                    1
-                } else if ft.kind == SemaTypeKind.BitInt && ft.bit_width > 0 {
-                    ft.bit_width
-                } else {
-                    let usz = if fsz.match(1 | 2 | 4 | 8) { fsz } else { 4 }
-                    usz * 8
-                }
-                match self.eval_const_int(fl.bit_width_expr, empty_c) {
-                    Some(v) => {
-                        if v < 0 || v > 64 || (v == 0 && !fl.name.is_empty()) {
-                            self.diags.error("E_SEMA_BITFIELD", d.file, d.line, d.col, f"invalid bitfield width `{v}`")
-                        } else if !self.opts.is_cxx && v > val_bits {
-                            self.diags.error(
-                                "E_SEMA_BITFIELD",
-                                d.file,
-                                d.line,
-                                d.col,
-                                f"bitfield width `{v}` exceeds width of type ({val_bits} bits)",
-                            )
-                        } else {
-                            bw = v
-                            if self.opts.is_cxx && v > val_bits {
-                                // Legal C++ [class.bit] oversized bitfield: warn & apply Itanium ABI storage-unit sizing
-                                self.diags.warning(
-                                    self.opts,
-                                    "W_BITFIELD_WIDTH",
-                                    "bitfield-width",
-                                    d.file,
-                                    d.line,
-                                    d.col,
-                                    f"width of bit-field ({v} bits) exceeds width of its type ({val_bits} bits)",
-                                )
-                                if bw > fsz * 8 {
-                                    bf_fsz = if bw <= 16 { 2 } else if bw <= 32 { 4 } else { 8 }
-                                    if bw >= 64 && bf_fal < 8 {
-                                        bf_fal = layout.normalize_pow2_align(8)
-                                    } else if bw >= 32 && bf_fal < 4 {
-                                        bf_fal = layout.normalize_pow2_align(4)
-                                    } else if bw >= 16 && bf_fal < 2 {
-                                        bf_fal = layout.normalize_pow2_align(2)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        self.diags.error(
-                            "E_SEMA_BITFIELD",
-                            d.file,
-                            d.line,
-                            d.col,
-                            "bitfield width is not an integer constant expression"
-                        )
-                    }
-                }
-            }
-            inputs.push(layout.StructFieldInput {
-                    size = bf_fsz,
-                    align = bf_fal,
-                    explicit_align = ex_al,
-                    is_bitfield = fl.is_bitfield,
-                    bit_width = bw,
-                    is_signed = ft.is_signed,
-                    is_flex_array = is_flex,
-            })
-            raw_types.push(ft_id)
-            raw_names.push(fl.name)
-            raw_meta.push(fl)
-            entry_kind.push(0)
-            entry_base_rid.push(-1)
-            entry_base_acc.push(front.AccessSpec.Public)
-            entry_base_prim.push(false)
-            fi += 1
+            fi = wrapping { fi + 1 }
         }
 
         let n_non_vbase_entries = inputs.len()
-        // 4.5 Append unique transitive virtual bases ONCE at the tail of the complete object!
         var vbi = 0
         while vbi < unique_vbases.len() {
             let (vbrid, vbacc) = unique_vbases[vbi]
-            let vbrec = self.syms.records[vbrid]
-            let raw_vsz = if vbrec.non_vbase_size > 0 { vbrec.non_vbase_size } else { vbrec.size }
-            let vsz = if raw_vsz > 0 && raw_vsz <= layout.MAX_LAYOUT_SIZE { raw_vsz } else { 1 }
-            let val = layout.normalize_pow2_align(if vbrec.align > 0 { vbrec.align } else { 1 })
-            inputs.push(layout.StructFieldInput {
-                    size = vsz,
-                    align = val,
-                    explicit_align = 0,
-                    is_bitfield = false,
-                    bit_width = 0,
-                    is_signed = false,
-                    is_flex_array = false,
-            })
-            raw_types.push(self.make_record_sema_type(vbrid))
-            raw_names.push(f"__vbase_{vbrec.name}")
-            raw_meta.push(dummy_fi)
-            entry_kind.push(3)
-            entry_base_rid.push(vbrid)
-            entry_base_acc.push(vbacc)
-            entry_base_prim.push(false)
-            vbi += 1
+            if vbrid >= 0 && vbrid < self.syms.records.len() {
+                let vbrec = self.syms.records[vbrid]
+                let raw_vsz = if vbrec.non_vbase_size > 0 { vbrec.non_vbase_size } else { vbrec.size }
+                let vsz = if raw_vsz > 0 && raw_vsz <= layout.MAX_LAYOUT_SIZE { raw_vsz } else { 1 }
+                let val = layout.normalize_pow2_align(if vbrec.align > 0 { vbrec.align } else { 1 })
+                inputs.push(layout.StructFieldInput {
+                        size = vsz,
+                        align = val,
+                        explicit_align = 0,
+                        is_bitfield = false,
+                        bit_width = 0,
+                        is_signed = false,
+                        is_flex_array = false,
+                })
+                entries.push(RecordLayoutEntry {
+                        raw_type = self.make_record_sema_type(vbrid),
+                        raw_name = f"__vbase_{vbrec.name}",
+                        raw_meta = dummy_fi,
+                        kind = 3,
+                        base_rid = vbrid,
+                        base_acc = vbacc,
+                        base_prim = false,
+                })
+            }
+            vbi = wrapping { vbi + 1 }
         }
 
+        RecordLayoutPrep {
+            inputs,
+            entries,
+            all_base_rids,
+            static_gids,
+            n_non_vbase_entries,
+            has_vbases = unique_vbases.len() > 0,
+            is_poly,
+        }
+    }
+}
+
+impl CheckedUnit {
+    /// Materializes flattened `SemaField`s, `BaseSubobj`s, HFA metadata, and propagates record size/align updates.
+    pure fn apply_record_layout_result(
+        inout self,
+        rid Int,
+        d front.DeclNode,
+        decl_id Int,
+        prep RecordLayoutPrep,
+        rlay layout.RecordLayout,
+        nv_size Int,
+        prev_owner_rid RecordId,
+    ) {
+        var sfields List[SemaField] = []
+        var sub_bases List[BaseSubobj] = []
+        var sub_vbases List[BaseSubobj] = []
+        var own_names = collections.Set[Text].new()
+        var ek0 = 0
+        while ek0 < prep.entries.len() {
+            let ent0 = prep.entries[ek0]
+            if ent0.kind == 0 && !ent0.raw_name.is_empty() {
+                own_names.insert(ent0.raw_name)
+            }
+            ek0 += 1
+        }
+
+        var k = 0
+        while k < rlay.fields.len() && k < prep.entries.len() {
+            let fo = rlay.fields[k]
+            let ent = prep.entries[k]
+            let fnm = ent.raw_name
+            let ft_id = ent.raw_type
+            let ft = self.type_of(ft_id)
+            let meta = ent.raw_meta
+            if ent.kind == 1 {
+                // Synthetic __vptr field
+                sfields.push(SemaField {
+                        name = "__vptr",
+                        type_id = self.tys.ext.raw().ty_void_ptr,
+                        byte_offset = fo.byte_offset,
+                        bit_offset = 0,
+                        bit_width = 0,
+                        storage_size = fo.storage_size,
+                        is_bitfield = false,
+                        is_signed = false,
+                        access = front.AccessSpec.Public,
+                        is_mutable = false,
+                        init_expr = -1,
+                        owner_rec_id = rid,
+                        vbase_idx = -1,
+                        vbase_field_off = 0,
+                        in_union = false,
+                })
+            } else if ent.kind == 2 {
+                // Non-virtual base class subobject: flatten non-vbase fields!
+                let brid = ent.base_rid
+                sub_bases.push(BaseSubobj {
+                        base_rec_id = brid,
+                        byte_offset = fo.byte_offset,
+                        access = ent.base_acc,
+                        is_primary = ent.base_prim,
+                        is_virtual = false,
+                        secondary_vt_idx = -1,
+                })
+                if brid >= 0 && brid < self.syms.records.len() {
+                    let bfs = self.syms.records[brid].fields
+                    var bfi = 0
+                    while bfi < bfs.len() {
+                        let bf = bfs[bfi]
+                        if bf.name != "__vptr" && bf.vbase_idx < 0 && !own_names.contains(bf.name) {
+                            sfields.push(SemaField {
+                                    name = bf.name,
+                                    type_id = bf.type_id,
+                                    byte_offset = fo.byte_offset.wrapping_add(bf.byte_offset),
+                                    bit_offset = bf.bit_offset,
+                                    bit_width = bf.bit_width,
+                                    storage_size = bf.storage_size,
+                                    is_bitfield = bf.is_bitfield,
+                                    is_signed = bf.is_signed,
+                                    access = bf.access,
+                                    is_mutable = bf.is_mutable,
+                                    init_expr = -1,
+                                    owner_rec_id = bf.owner_rec_id,
+                                    vbase_idx = -1,
+                                    vbase_field_off = 0,
+                                    in_union = bf.in_union,
+                            })
+                        }
+                        bfi += 1
+                    }
+                }
+            } else if ent.kind == 3 {
+                // Virtual base subobject placed ONCE at tail: flatten fields with dynamic `vbase_idx`!
+                let vbrid = ent.base_rid
+                let vb_slot_idx = sub_vbases.len()
+                sub_vbases.push(BaseSubobj {
+                        base_rec_id = vbrid,
+                        byte_offset = fo.byte_offset,
+                        access = ent.base_acc,
+                        is_primary = false,
+                        is_virtual = true,
+                        secondary_vt_idx = -1,
+                })
+                if vbrid >= 0 && vbrid < self.syms.records.len() {
+                    let bfs = self.syms.records[vbrid].fields
+                    var bfi = 0
+                    while bfi < bfs.len() {
+                        let bf = bfs[bfi]
+                        if bf.name != "__vptr" && !own_names.contains(bf.name) {
+                            sfields.push(SemaField {
+                                    name = bf.name,
+                                    type_id = bf.type_id,
+                                    byte_offset = fo.byte_offset.wrapping_add(bf.byte_offset),
+                                    bit_offset = bf.bit_offset,
+                                    bit_width = bf.bit_width,
+                                    storage_size = bf.storage_size,
+                                    is_bitfield = bf.is_bitfield,
+                                    is_signed = bf.is_signed,
+                                    access = bf.access,
+                                    is_mutable = bf.is_mutable,
+                                    init_expr = -1,
+                                    owner_rec_id = bf.owner_rec_id,
+                                    vbase_idx = vb_slot_idx,
+                                    vbase_field_off = bf.byte_offset,
+                                    in_union = bf.in_union,
+                            })
+                        }
+                        bfi += 1
+                    }
+                }
+            } else if fnm.is_empty() && !fo.is_bitfield
+                && (ft.kind == SemaTypeKind.Struct || ft.kind == SemaTypeKind.Union)
+                && ft.rec_id >= 0 && ft.rec_id < self.syms.records.len()
+            {
+                if !self.opts.is_cxx && self.opts.std_year < 2011
+                    && !self.opts.flags.raw().gnu_extensions && !self.opts.flags.raw().ms_extensions
+                {
+                    self.diags.pedantic_ext(
+                        self.opts,
+                        "E_C11_ANON_RECORD",
+                        d.file,
+                        d.line,
+                        d.col,
+                        "anonymous structs/unions require C11 or `-fms-extensions`",
+                    )
+                }
+                let inner_fs = self.syms.records[ft.rec_id].fields
+                var ik = 0
+                while ik < inner_fs.len() {
+                    let inf = inner_fs[ik]
+                    sfields.push(SemaField {
+                            name = inf.name,
+                            type_id = inf.type_id,
+                            byte_offset = fo.byte_offset.wrapping_add(inf.byte_offset),
+                            bit_offset = inf.bit_offset,
+                            bit_width = inf.bit_width,
+                            storage_size = inf.storage_size,
+                            is_bitfield = inf.is_bitfield,
+                            is_signed = inf.is_signed,
+                            access = inf.access,
+                            is_mutable = inf.is_mutable,
+                            init_expr = -1,
+                            owner_rec_id = rid,
+                            vbase_idx = -1,
+                            vbase_field_off = 0,
+                            in_union = d.is_union || ft.kind == SemaTypeKind.Union || inf.in_union,
+                    })
+                    ik += 1
+                }
+            } else {
+                let f_off = if meta.is_no_unique_address && fo.storage_size == 0
+                    && fo.byte_offset > 0 && fo.byte_offset >= rlay.size
+                {
+                    0
+                } else {
+                    fo.byte_offset
+                }
+                sfields.push(SemaField {
+                        name = fnm,
+                        type_id = ft_id,
+                        byte_offset = f_off,
+                        bit_offset = fo.bit_offset,
+                        bit_width = fo.bit_width,
+                        storage_size = fo.storage_size,
+                        is_bitfield = fo.is_bitfield,
+                        is_signed = fo.is_signed,
+                        access = meta.access,
+                        is_mutable = meta.is_mutable,
+                        init_expr = meta.init_expr,
+                        owner_rec_id = rid,
+                        vbase_idx = -1,
+                        vbase_field_off = 0,
+                        in_union = d.is_union,
+                })
+            }
+            k += 1
+        }
+        let final_sz = if self.opts.is_cxx && rlay.size == 0 { 1 } else { rlay.size }
+        let (is_hfa, hfa_lanes, hfa_lb) = if prep.is_poly || sub_bases.len() > 0 || sub_vbases.len() > 0 {
+            (false, 0, 0)
+        } else {
+            self.detect_hfa(sfields, d.is_union, final_sz)
+        }
+        var static_gids = prep.static_gids
+        self.inherit_base_static_members(d.scopes, d.name, prep.all_base_rids, static_gids)
+        if rid >= 0 && rid < self.syms.records.len() {
+            var rec = self.syms.records[rid]
+            rec.name = d.name
+            rec.scopes = d.scopes
+            rec.is_union = d.is_union
+            rec.is_class = d.is_class
+            rec.is_complete = true
+            rec.is_final = d.is_final_class
+            rec.size = final_sz
+            rec.non_vbase_size = if nv_size > 0 { nv_size } else { final_sz }
+            rec.align = rlay.align
+            rec.has_flex_array = rlay.has_flex_array
+            rec.is_transparent_union = d.is_transparent_union
+            rec.fields = sfields
+            rec.bases = sub_bases
+            rec.vbases = sub_vbases
+            rec.is_polymorphic = prep.is_poly
+            rec.vptr_offset = if prep.is_poly { 0 } else { -1 }
+            rec.is_hfa = is_hfa
+            rec.hfa_lanes = hfa_lanes
+            rec.hfa_lane_bytes = hfa_lb
+            rec.friend_names = d.friend_names
+            rec.has_inherited_ctors = d.has_inherited_ctors
+            rec.static_field_gids = static_gids
+            rec.decl_id = decl_id
+            self.syms.records[rid] = rec
+        }
+        // Re-resolve member typedefs in case they refer to `Self`
+        var mti = 0
+        while mti < d.member_typedefs.len() {
+            let mtd = d.member_typedefs[mti]
+            let rty = self.resolve_ast_type(mtd.type_id)
+            self.syms.member_typedefs.set(f"{rid}:{mtd.name}", rty)
+            mti += 1
+        }
+        self.state.cur_owner_rec_id = prev_owner_rid
+        self.propagate_record_layout_sizes(rid, final_sz, rlay.align)
+    }
+
+    pure fn propagate_record_layout_sizes(inout self, rid Int, final_sz Int, final_align Int) {
+        let r_tids = self.tys.rec_type_ids.get(rid) ?? []
+        var any_rec_ty_changed = false
+        var rti = 0
+        while rti < r_tids.len() {
+            let ti = r_tids[rti]
+            if ti >= 0 && ti < self.tys.types.len() {
+                var updated = self.tys.types[ti]
+                if updated.size != final_sz || updated.align != final_align {
+                    updated.size = final_sz
+                    updated.align = final_align
+                    self.tys.types[ti] = updated
+                    any_rec_ty_changed = true
+                }
+            }
+            rti += 1
+        }
+        if any_rec_ty_changed && self.tys.array_type_ids.len() > 0 {
+            var pass = 0
+            while pass < 3 {
+                var changed = false
+                var ati = 0
+                while ati < self.tys.array_type_ids.len() {
+                    let ti = self.tys.array_type_ids[ati]
+                    if ti >= 0 && ti < self.tys.types.len() {
+                        let ct = self.tys.types[ti]
+                        if ct.inner >= 0 && ct.inner < self.tys.types.len() {
+                            let et = self.tys.types[ct.inner]
+                            let nsz = if ct.array_len >= 0 { ct.array_len.wrapping_mul(et.size) } else { 0 }
+                            if ct.size != nsz || ct.align != et.align {
+                                var updated = ct
+                                updated.size = nsz
+                                updated.align = et.align
+                                self.tys.types[ti] = updated
+                                changed = true
+                            }
+                        }
+                    }
+                    ati += 1
+                }
+                if !changed { break }
+                pass += 1
+            }
+        }
+    }
+
+    /// Computes exact physical layout for a `DeclKind.Record` via `layout.compute_struct_layout`/`compute_union_layout`,
+    /// flattening any anonymous nested structs/unions, placing C++ base subobjects & primary `__vptr`,
+    /// and registering C++ `static` data members.
+    pure fn finalize_record_decl(inout self, d front.DeclNode, decl_id Int) {
+        let rid = self.ensure_scoped_record_slot(d.scopes, d.name, d.is_union)
+        if rid < 0 || rid >= self.syms.records.len() { return }
+        if d.scopes.len() > 0 && self.syms.records[rid].scopes.len() == 0 {
+            var r0 = self.syms.records[rid]
+            r0.scopes = d.scopes
+            self.syms.records[rid] = r0
+        }
+        let prev_owner_rid = self.state.cur_owner_rec_id
+        self.state.cur_owner_rec_id = RecordId.from(rid)
+        self.preregister_record_members_for_layout(rid, d)
+        let prep = self.collect_record_layout_prep(rid, d)
+
+        let empty_c = collections.Map[Text, Int].new()
         let pk_raw = d.pack_align.raw()
         let pk = if pk_raw >= 0 && pk_raw <= 128 { pk_raw } else { 0 }
         var rec_al = 0
@@ -540,11 +911,11 @@ impl CheckedUnit {
 
         // Compute `non_vbase_size` before virtual base subobjects!
         var nv_size = 0
-        if unique_vbases.len() > 0 && !d.is_union {
+        if prep.has_vbases && !d.is_union {
             var nv_inputs List[layout.StructFieldInput] = []
             var nvi = 0
-            while nvi < n_non_vbase_entries {
-                nv_inputs.push(inputs[nvi])
+            while nvi < prep.n_non_vbase_entries && nvi < prep.inputs.len() {
+                nv_inputs.push(prep.inputs[nvi])
                 nvi += 1
             }
             match layout.compute_struct_layout(nv_inputs, pk, rec_al) {
@@ -554,278 +925,23 @@ impl CheckedUnit {
         }
 
         let lay_res = if d.is_union {
-            layout.compute_union_layout(inputs, pk, rec_al)
+            layout.compute_union_layout(prep.inputs, pk, rec_al)
         } else {
-            layout.compute_struct_layout(inputs, pk, rec_al)
+            layout.compute_struct_layout(prep.inputs, pk, rec_al)
         }
 
         match lay_res {
             Ok(rlay) => {
-                var sfields List[SemaField] = []
-                var sub_bases List[BaseSubobj] = []
-                var sub_vbases List[BaseSubobj] = []
-                var own_names = collections.Set[Text].new()
-                var ek0 = 0
-                while ek0 < entry_kind.len() {
-                    if entry_kind[ek0] == 0 && !raw_names[ek0].is_empty() {
-                        own_names.insert(raw_names[ek0])
-                    }
-                    ek0 += 1
-                }
-
-                var k = 0
-                while k < rlay.fields.len() {
-                    let fo = rlay.fields[k]
-                    let fnm = raw_names[k]
-                    let ft_id = raw_types[k]
-                    let ft = self.type_of(ft_id)
-                    let meta = raw_meta[k]
-                    if entry_kind[k] == 1 {
-                        // Synthetic __vptr field
-                        sfields.push(SemaField {
-                                name = "__vptr",
-                                type_id = self.tys.ty_void_ptr,
-                                byte_offset = fo.byte_offset,
-                                bit_offset = 0,
-                                bit_width = 0,
-                                storage_size = fo.storage_size,
-                                is_bitfield = false,
-                                is_signed = false,
-                                access = front.AccessSpec.Public,
-                                is_mutable = false,
-                                init_expr = -1,
-                                owner_rec_id = rid,
-                                vbase_idx = -1,
-                                vbase_field_off = 0,
-                                in_union = false,
-                        })
-                    } else if entry_kind[k] == 2 {
-                        // Non-virtual base class subobject: flatten non-vbase fields!
-                        let brid = entry_base_rid[k]
-                        sub_bases.push(BaseSubobj {
-                                base_rec_id = brid,
-                                byte_offset = fo.byte_offset,
-                                access = entry_base_acc[k],
-                                is_primary = entry_base_prim[k],
-                                is_virtual = false,
-                                secondary_vt_idx = -1,
-                        })
-                        let bfs = self.syms.records[brid].fields
-                        var bfi = 0
-                        while bfi < bfs.len() {
-                            let bf = bfs[bfi]
-                            if bf.name != "__vptr" && bf.vbase_idx < 0 && !own_names.contains(bf.name) {
-                                sfields.push(SemaField {
-                                        name = bf.name,
-                                        type_id = bf.type_id,
-                                        byte_offset = fo.byte_offset + bf.byte_offset,
-                                        bit_offset = bf.bit_offset,
-                                        bit_width = bf.bit_width,
-                                        storage_size = bf.storage_size,
-                                        is_bitfield = bf.is_bitfield,
-                                        is_signed = bf.is_signed,
-                                        access = bf.access,
-                                        is_mutable = bf.is_mutable,
-                                        init_expr = -1,
-                                        owner_rec_id = bf.owner_rec_id,
-                                        vbase_idx = -1,
-                                        vbase_field_off = 0,
-                                        in_union = bf.in_union,
-                                })
-                            }
-                            bfi += 1
-                        }
-                    } else if entry_kind[k] == 3 {
-                        // Virtual base subobject placed ONCE at tail: flatten fields with dynamic `vbase_idx`!
-                        let vbrid = entry_base_rid[k]
-                        let vb_slot_idx = sub_vbases.len()
-                        sub_vbases.push(BaseSubobj {
-                                base_rec_id = vbrid,
-                                byte_offset = fo.byte_offset,
-                                access = entry_base_acc[k],
-                                is_primary = false,
-                                is_virtual = true,
-                                secondary_vt_idx = -1,
-                        })
-                        let bfs = self.syms.records[vbrid].fields
-                        var bfi = 0
-                        while bfi < bfs.len() {
-                            let bf = bfs[bfi]
-                            if bf.name != "__vptr" && !own_names.contains(bf.name) {
-                                sfields.push(SemaField {
-                                        name = bf.name,
-                                        type_id = bf.type_id,
-                                        byte_offset = fo.byte_offset + bf.byte_offset,
-                                        bit_offset = bf.bit_offset,
-                                        bit_width = bf.bit_width,
-                                        storage_size = bf.storage_size,
-                                        is_bitfield = bf.is_bitfield,
-                                        is_signed = bf.is_signed,
-                                        access = bf.access,
-                                        is_mutable = bf.is_mutable,
-                                        init_expr = -1,
-                                        owner_rec_id = bf.owner_rec_id,
-                                        vbase_idx = vb_slot_idx,
-                                        vbase_field_off = bf.byte_offset,
-                                        in_union = bf.in_union,
-                                })
-                            }
-                            bfi += 1
-                        }
-                    } else if fnm.is_empty() && !fo.is_bitfield
-                        && (ft.kind == SemaTypeKind.Struct || ft.kind == SemaTypeKind.Union)
-                        && ft.rec_id >= 0 && ft.rec_id < self.syms.records.len()
-                    {
-                        if !self.opts.is_cxx && self.opts.std_year < 2011
-                            && !self.opts.gnu_extensions && !self.opts.ms_extensions
-                        {
-                            self.diags.pedantic_ext(
-                                self.opts,
-                                "E_C11_ANON_RECORD",
-                                d.file,
-                                d.line,
-                                d.col,
-                                "anonymous structs/unions require C11 or `-fms-extensions`",
-                            )
-                        }
-                        let inner_fs = self.syms.records[ft.rec_id].fields
-                        var ik = 0
-                        while ik < inner_fs.len() {
-                            let inf = inner_fs[ik]
-                            sfields.push(SemaField {
-                                    name = inf.name,
-                                    type_id = inf.type_id,
-                                    byte_offset = fo.byte_offset + inf.byte_offset,
-                                    bit_offset = inf.bit_offset,
-                                    bit_width = inf.bit_width,
-                                    storage_size = inf.storage_size,
-                                    is_bitfield = inf.is_bitfield,
-                                    is_signed = inf.is_signed,
-                                    access = inf.access,
-                                    is_mutable = inf.is_mutable,
-                                    init_expr = -1,
-                                    owner_rec_id = rid,
-                                    vbase_idx = -1,
-                                    vbase_field_off = 0,
-                                    in_union = d.is_union || ft.kind == SemaTypeKind.Union || inf.in_union,
-                            })
-                            ik += 1
-                        }
-                    } else {
-                        let f_off = if meta.is_no_unique_address && fo.storage_size == 0
-                            && fo.byte_offset > 0 && fo.byte_offset >= rlay.size
-                        {
-                            0
-                        } else {
-                            fo.byte_offset
-                        }
-                        sfields.push(SemaField {
-                                name = fnm,
-                                type_id = ft_id,
-                                byte_offset = f_off,
-                                bit_offset = fo.bit_offset,
-                                bit_width = fo.bit_width,
-                                storage_size = fo.storage_size,
-                                is_bitfield = fo.is_bitfield,
-                                is_signed = fo.is_signed,
-                                access = meta.access,
-                                is_mutable = meta.is_mutable,
-                                init_expr = meta.init_expr,
-                                owner_rec_id = rid,
-                                vbase_idx = -1,
-                                vbase_field_off = 0,
-                                in_union = d.is_union,
-                        })
-                    }
-                    k += 1
-                }
-                let final_sz = if self.opts.is_cxx && rlay.size == 0 { 1 } else { rlay.size }
-                let (is_hfa, hfa_lanes, hfa_lb) = if is_poly || sub_bases.len() > 0 || sub_vbases.len() > 0 {
-                    (false, 0, 0)
-                } else {
-                    self.detect_hfa(sfields, d.is_union, final_sz)
-                }
-                var rec = self.syms.records[rid]
-                rec.name = d.name
-                rec.scopes = d.scopes
-                rec.is_union = d.is_union
-                rec.is_class = d.is_class
-                rec.is_complete = true
-                rec.is_final = d.is_final_class
-                rec.size = final_sz
-                rec.non_vbase_size = if nv_size > 0 { nv_size } else { final_sz }
-                rec.align = rlay.align
-                rec.has_flex_array = rlay.has_flex_array
-                rec.is_transparent_union = d.is_transparent_union
-                rec.fields = sfields
-                rec.bases = sub_bases
-                rec.vbases = sub_vbases
-                rec.is_polymorphic = is_poly
-                rec.vptr_offset = if is_poly { 0 } else { -1 }
-                rec.is_hfa = is_hfa
-                rec.hfa_lanes = hfa_lanes
-                rec.hfa_lane_bytes = hfa_lb
-                rec.friend_names = d.friend_names
-                rec.has_inherited_ctors = d.has_inherited_ctors
-                self.inherit_base_static_members(d.scopes, d.name, all_base_rids, static_gids)
-                rec.static_field_gids = static_gids
-                rec.decl_id = decl_id
-                self.syms.records[rid] = rec
-                // Re-resolve member typedefs in case they refer to `Self`
-                var mti = 0
-                while mti < d.member_typedefs.len() {
-                    let mtd = d.member_typedefs[mti]
-                    let rty = self.resolve_ast_type(mtd.type_id)
-                    self.syms.member_typedefs.set(f"{rid}:{mtd.name}", rty)
-                    mti += 1
-                }
-                self.state.cur_owner_rec_id = prev_owner_rid
-                let r_tids = self.tys.rec_type_ids.get(rid) ?? []
-                var any_rec_ty_changed = false
-                var rti = 0
-                while rti < r_tids.len() {
-                    let ti = r_tids[rti]
-                    var updated = self.tys.types[ti]
-                    if updated.size != final_sz || updated.align != rlay.align {
-                        updated.size = final_sz
-                        updated.align = rlay.align
-                        self.tys.types[ti] = updated
-                        any_rec_ty_changed = true
-                    }
-                    rti += 1
-                }
-                if any_rec_ty_changed && self.tys.array_type_ids.len() > 0 {
-                    var pass = 0
-                    while pass < 3 {
-                        var changed = false
-                        var ati = 0
-                        while ati < self.tys.array_type_ids.len() {
-                            let ti = self.tys.array_type_ids[ati]
-                            let ct = self.tys.types[ti]
-                            if ct.inner >= 0 && ct.inner < self.tys.types.len() {
-                                let et = self.tys.types[ct.inner]
-                                let nsz = if ct.array_len >= 0 { ct.array_len * et.size } else { 0 }
-                                if ct.size != nsz || ct.align != et.align {
-                                    var updated = ct
-                                    updated.size = nsz
-                                    updated.align = et.align
-                                    self.tys.types[ti] = updated
-                                    changed = true
-                                }
-                            }
-                            ati += 1
-                        }
-                        if !changed { break }
-                        pass += 1
-                    }
-                }
+                self.apply_record_layout_result(rid, d, decl_id, prep, rlay, nv_size, prev_owner_rid)
             }
             Err(msg) => {
                 self.diags.error("E_SEMA_LAYOUT", d.file, d.line, d.col, msg)
             }
         }
     }
+}
 
+impl CheckedUnit {
     pure fn finalize_enum_decl(inout self, d front.DeclNode) {
         let empty_c = collections.Map[Text, Int].new()
         var vals = collections.Map[Text, Int].new()
@@ -900,7 +1016,14 @@ impl CheckedUnit {
         } else {
             4
         }
-        let elay = layout.compute_enum_layout(min_v, max_v, has_fixed, fixed_sz, fixed_signed, self.opts.short_enums)
+        let elay = layout.compute_enum_layout(
+            min_v,
+            max_v,
+            has_fixed,
+            fixed_sz,
+            fixed_signed,
+            self.opts.flags.raw().short_enums
+        )
         let eid = self.syms.enums.len()
         self.syms.enums.push(SemaEnum {
                 name = d.name,
@@ -1077,7 +1200,7 @@ impl CheckedUnit {
                     && self.unit.types[rdt].expr_id >= 0
                 {
                     rg.type_id = self.resolve_ast_type(rdt)
-                    self.syms.globals[rgi] = rg
+                    if rgi < self.syms.globals.len() { self.syms.globals[rgi] = rg }
                 }
             }
             if rg.init_expr >= 0 && self.is_integer(rg.type_id) {
@@ -1092,7 +1215,7 @@ impl CheckedUnit {
                         let norm = v_raw.cast_to(self.type_of(rg.type_id))
                         rg.has_const_val = true
                         rg.const_val = norm.int_val
-                        self.syms.globals[rgi] = rg
+                        if rgi < self.syms.globals.len() { self.syms.globals[rgi] = rg }
                         if rg.is_constexpr {
                             let rqn = join_scopes(rg.scopes, rg.name)
                             self.syms.enumerator_vals.set(rqn, norm.int_val)

@@ -1,0 +1,175 @@
+// sema/checker_stmt_range.taut — C++11/20 Range-Based `for` Statement Type Checking & Iterator Resolution
+
+import spec
+import front
+
+impl CheckedUnit {
+    pure fn resolve_range_for_iter_cmp(
+        inout self,
+        b_ret_ty Int,
+        e_ret_ty Int,
+        file Text,
+        line Int,
+        col Int
+    ) (Int, Int) {
+        let (ne0, _) = self.resolve_operator_overload("operator!=", b_ret_ty, e_ret_ty, true, true, false, false)
+        let ne_fid = if ne0 >= 0 {
+            ne0
+        } else {
+            self.try_resolve_template_binary_op("operator!=", b_ret_ty, e_ret_ty, true, true, false, file, line, col).0
+        }
+        var eq_fid = -1
+        var rev_eq_fid = -1
+        if ne_fid < 0 && self.opts.flags.raw().cxx_spaceship {
+            let (eq0, _) = self.resolve_operator_overload("operator==", b_ret_ty, e_ret_ty, true, true, false, false)
+            eq_fid = if eq0 >= 0 {
+                eq0
+            } else {
+                self.try_resolve_template_binary_op(
+                    "operator==",
+                    b_ret_ty,
+                    e_ret_ty,
+                    true,
+                    true,
+                    false,
+                    file,
+                    line,
+                    col
+                ).0
+            }
+            if eq_fid < 0 {
+                let (req0, _) = self.resolve_operator_overload("operator==", e_ret_ty, b_ret_ty, true, true, false, false)
+                rev_eq_fid = if req0 >= 0 {
+                    req0
+                } else {
+                    self.try_resolve_template_binary_op(
+                        "operator==",
+                        e_ret_ty,
+                        b_ret_ty,
+                        true,
+                        true,
+                        false,
+                        file,
+                        line,
+                        col
+                    ).0
+                }
+            }
+        }
+        let cmp_mode = spec.range_for_iter_cmp_mode(
+            if ne_fid >= 0 { 1 } else { 0 },
+            if eq_fid >= 0 { 1 } else { 0 },
+            if rev_eq_fid >= 0 { 1 } else { 0 }
+        )
+        let nef = if cmp_mode == 1 {
+            ne_fid
+        } else if cmp_mode == 2 {
+            eq_fid
+        } else if cmp_mode == 3 {
+            rev_eq_fid
+        } else {
+            -1
+        }
+        (nef, cmp_mode)
+    }
+
+    pure fn resolve_range_for_class_iter(
+        inout self,
+        stmt_id Int,
+        rt SemaType,
+        s front.StmtNode
+    ) (Int, Int, Int) {
+        let bcands = self.collect_method_candidates_mut(rt.rec_id, "begin")
+        let ecands = self.collect_method_candidates_mut(rt.rec_id, "end")
+        let (bf, _) = self.resolve_overload(bcands, [], [], [], rt.is_const)
+        let (ef, _) = self.resolve_overload(ecands, [], [], [], rt.is_const)
+        var elem_ty = self.tys.ty_int
+        if bf >= 0 && bf < self.syms.funcs.len() {
+            self.ensure_auto_ret_deduced(bf)
+            if ef >= 0 { self.ensure_auto_ret_deduced(ef) }
+            let b_ret_ty = if bf < self.syms.funcs.len() { self.syms.funcs[bf].ret_type } else { self.tys.ty_int }
+            self.mark_type_dtor_odr_used(b_ret_ty)
+            let b_ret = self.type_of(b_ret_ty)
+            if b_ret.kind == SemaTypeKind.Ptr && b_ret.inner >= 0 {
+                elem_ty = b_ret.inner
+            } else if b_ret.rec_id >= 0 {
+                let e_ret_ty = if ef >= 0
+                    && ef < self.syms.funcs.len() { self.syms.funcs[ef].ret_type } else { b_ret_ty }
+                self.mark_type_dtor_odr_used(e_ret_ty)
+                let dcands = self.collect_method_candidates_mut(b_ret.rec_id, "operator*")
+                let icands = self.collect_method_candidates_mut(b_ret.rec_id, "operator++")
+                let (df, _) = self.resolve_overload(dcands, [], [], [], b_ret.is_const)
+                let (incf, _) = self.resolve_overload(icands, [], [], [], false)
+                if df >= 0 { self.ensure_auto_ret_deduced(df) }
+                if incf >= 0 { self.ensure_auto_ret_deduced(incf) }
+                let (nef, cmp_mode) = self.resolve_range_for_iter_cmp(b_ret_ty, e_ret_ty, s.file, s.line, s.col)
+                if df >= 0 && df < self.syms.funcs.len() && incf >= 0 && nef >= 0 {
+                    elem_ty = self.strip_ref(self.syms.funcs[df].ret_type)
+                    self.mark_func_odr_used(df)
+                    self.mark_func_odr_used(incf)
+                    self.mark_func_odr_used(nef)
+                    self.cxx.range_for_iter_ops.set(stmt_id, [df, incf, nef, cmp_mode])
+                }
+            }
+        }
+        (elem_ty, bf, ef)
+    }
+
+    pure fn check_stmt_range_for(inout self, inout ctx CheckCtx, stmt_id Int, s front.StmtNode) {
+        ctx.push()
+        if s.init_stmt >= 0 {
+            self.check_stmt(ctx, s.init_stmt)
+        }
+        let range_raw = self.check_expr(ctx, s.expr_a)
+        let range_ty = self.strip_ref(range_raw)
+        self.ensure_record_complete(range_ty)
+        self.mark_type_dtor_odr_used(range_raw)
+        let rt = self.type_of(range_ty)
+        var elem_ty = self.tys.ty_int
+        var begin_fid = -1
+        var end_fid = -1
+        if rt.kind == SemaTypeKind.Array && rt.inner >= 0 {
+            elem_ty = rt.inner
+        } else if rt.rec_id >= 0 {
+            let (et, bf, ef) = self.resolve_range_for_class_iter(stmt_id, rt, s)
+            elem_ty = et
+            begin_fid = bf
+            end_fid = ef
+        }
+        self.mark_func_odr_used(begin_fid)
+        self.mark_func_odr_used(end_fid)
+        self.cxx.range_for_elem_ty.set(stmt_id, elem_ty)
+        self.cxx.range_for_begin_fn.set(stmt_id, begin_fid)
+        self.cxx.range_for_end_fn.set(stmt_id, end_fid)
+
+        if s.decls.len() > 0 {
+            let lv = s.decls[0]
+            var vty = self.resolve_ast_type(lv.type_id)
+            if lv.type_id >= 0 && lv.type_id < self.unit.types.len() {
+                let lat = self.unit.types[lv.type_id]
+                if lat.kind == front.AstTypeKind.Auto {
+                    vty = elem_ty
+                } else if (lat.kind == front.AstTypeKind.Ref || lat.kind == front.AstTypeKind.RValueRef)
+                    && lat.inner >= 0 && lat.inner < self.unit.types.len()
+                    && self.unit.types[lat.inner].kind == front.AstTypeKind.Auto
+                {
+                    vty = self.make_ref(elem_ty, false)
+                }
+            }
+            self.cxx.local_var_types.set(f"{stmt_id}:0", vty)
+            ctx.define(lv.name, LocalVarInfo {
+                    type_id = vty,
+                    is_const = lv.is_const,
+                    has_cval = false,
+                    cval = 0,
+                    used = true,
+                    name = lv.name,
+                    file = s.file,
+                    line = s.line,
+                    col = s.col,
+            })
+        }
+        self.check_stmt(ctx, s.stmt_a)
+        ctx.pop(self)
+    }
+}

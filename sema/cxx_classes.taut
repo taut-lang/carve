@@ -220,12 +220,12 @@ impl CheckedUnit {
 
     /// Ensures synthetic `std::type_info` record exists for `typeid(...)` expressions.
     pub pure fn ensure_type_info_record(inout self) Int {
-        if self.syms.type_info_rec_id.raw() >= 0 {
-            return self.syms.type_info_rec_id.raw()
+        if self.syms.meta.raw().type_info_rec_id.raw() >= 0 {
+            return self.syms.meta.raw().type_info_rec_id.raw()
         }
         match self.syms.rec_by_name.get("type_info") {
             Some(rid) => {
-                self.syms.type_info_rec_id = RecordId.from(rid)
+                self.syms.set_type_info_rec_id(RecordId.from(rid))
                 return rid
             }
             None => {}
@@ -240,7 +240,7 @@ impl CheckedUnit {
         rec.fields = [
             SemaField {
                 name = "__vptr",
-                type_id = self.tys.ty_void_ptr,
+                type_id = self.tys.ext.raw().ty_void_ptr,
                 byte_offset = 0,
                 bit_offset = 0,
                 bit_width = 0,
@@ -257,7 +257,7 @@ impl CheckedUnit {
             },
             SemaField {
                 name = "__name",
-                type_id = self.tys.ty_char_ptr,
+                type_id = self.tys.ext.raw().ty_char_ptr,
                 byte_offset = psz,
                 bit_offset = 0,
                 bit_width = 0,
@@ -274,7 +274,7 @@ impl CheckedUnit {
             },
         ]
         self.syms.records[rid] = rec
-        self.syms.type_info_rec_id = RecordId.from(rid)
+        self.syms.set_type_info_rec_id(RecordId.from(rid))
         rid
     }
 }
@@ -645,12 +645,22 @@ impl CheckedUnit {
 
 }
 
+record SecVtableBuf {
+    base_rec_id   Int
+    base_offset   Int
+    vbase_offsets List[Int]
+    slots         List[abi.VtableSlot]
+}
+
 // =========================================================================
 // 4. Itanium Vtable Builder, `override`/`final`/Abstract Checks & Special Members
 // =========================================================================
 impl CheckedUnit {
     /// Returns true if two member functions have the same virtual signature (name + param types after `this`).
     pure fn same_virtual_sig(self, a_fid Int, b_fid Int) Bool {
+        if a_fid < 0 || a_fid >= self.syms.funcs.len() || b_fid < 0 || b_fid >= self.syms.funcs.len() {
+            return false
+        }
         let fa = self.syms.funcs[a_fid]
         let fb = self.syms.funcs[b_fid]
         if fa.is_dtor && fb.is_dtor { return true }
@@ -659,7 +669,7 @@ impl CheckedUnit {
         let nb = fb.param_types.len()
         if na != nb { return false }
         var i = 1 // skip `this`
-        while i < na {
+        while i < na && i < fb.param_types.len() {
             if !self.types_equal_unqual(fa.param_types[i], fb.param_types[i]) {
                 return false
             }
@@ -693,6 +703,7 @@ impl CheckedUnit {
         ret_adj Int,
         ret_is_ptr Bool
     ) Text {
+        if target_fid < 0 || target_fid >= self.syms.funcs.len() { return "" }
         let tf = self.syms.funcs[target_fid]
         let thunk_sym = if ret_adj != 0 {
             abi.mangle_covariant_thunk(base_offset, ret_adj, tf.mangled_name)
@@ -712,7 +723,7 @@ impl CheckedUnit {
         th.has_body = true
         th.is_synthesized = true
         th.thunk_target_id = target_fid
-        th.thunk_this_adj = abi.ThisAdjBytes.from(0 - base_offset)
+        th.thunk_this_adj = abi.ThisAdjBytes.from(0.wrapping_sub(base_offset))
         th.thunk_ret_adj = ret_adj
         th.thunk_ret_is_ptr = ret_is_ptr
         let fid = self.push_sema_func(th)
@@ -722,115 +733,87 @@ impl CheckedUnit {
 
     /// Creates a `this`-adjusting thunk function `_ZThn<off>_<target>` for multiple-inheritance overrides.
     pure fn create_this_adj_thunk(inout self, target_fid Int, base_offset Int) Text {
+        if target_fid < 0 || target_fid >= self.syms.funcs.len() { return "" }
         let tf = self.syms.funcs[target_fid]
         self.create_covariant_or_this_thunk(target_fid, base_offset, tf.ret_type, 0, false)
     }
 
-    /// Builds the complete Itanium C++ ABI vtable & RTTI symbols for record `rid`.
-    /// Enforces `override`, `final`, and pure virtual (`= 0`) abstract class rules.
-    pub pure fn build_class_vtable_and_specials(inout self, rid Int) {
+    pure fn synthesize_implicit_dtor_if_needed(inout self, rid Int, rec_name Text) {
         if rid < 0 || rid >= self.syms.records.len() { return }
-        if self.state.in_pass1_types || self.state.in_pass2_funcs || self.tpl.template_depth.raw() > 1 {
-            self.state.pending_vtable_rids.push(rid)
-            return
+        if self.syms.records[rid].dtor_fn_id >= 0 || !self.class_needs_implicit_dtor(rid) { return }
+        let rec_ty = self.make_record_sema_type(rid)
+        let this_ty = self.make_ptr(rec_ty)
+        let d_scopes = if rid < self.syms.records.len() {
+            append_text(self.syms.records[rid].scopes, rec_name)
+        } else {
+            [rec_name]
         }
-        let rec0 = self.syms.records[rid]
-        if !rec0.is_complete || rec0.is_union || !rec0.vtable_sym.is_empty() { return }
-        // Guard against any recursive base cycles before recursing into base vtables!
-        var r_mark = self.syms.records[rid]
-        r_mark.vtable_sym = "__carve_vtable_in_progress"
-        self.syms.records[rid] = r_mark
-
-        // Ensure all complete non-union direct & virtual base classes have their vtables built FIRST
-        // (essential when a derived class template is instantiated in Pass 2 before Pass 2.5 visits non-template bases!).
-        var pre_bi = 0
-        while pre_bi < rec0.bases.len() {
-            let brid = rec0.bases[pre_bi].base_rec_id
-            if brid >= 0 && brid != rid && brid < self.syms.records.len()
-                && self.syms.records[brid].is_complete && !self.syms.records[brid].is_union
-                && self.syms.records[brid].vtable_sym.is_empty()
-            {
-                self.build_class_vtable_and_specials(brid)
-            }
-            pre_bi += 1
-        }
-        var pre_vbi = 0
-        while pre_vbi < rec0.vbases.len() {
-            let vbrid = rec0.vbases[pre_vbi].base_rec_id
-            if vbrid >= 0 && vbrid != rid && vbrid < self.syms.records.len()
-                && self.syms.records[vbrid].is_complete && !self.syms.records[vbrid].is_union
-                && self.syms.records[vbrid].vtable_sym.is_empty()
-            {
-                self.build_class_vtable_and_specials(vbrid)
-            }
-            pre_vbi += 1
-        }
-        let rec = self.syms.records[rid]
-        if !rec.vtable_sym.is_empty() && rec.vtable_sym != "__carve_vtable_in_progress" { return }
-
-        // Set Itanium vtable & RTTI symbol names for EVERY complete C++ class/struct
-        var qparts = rec.scopes
-        qparts.push(rec.name)
-        var r_upd = self.syms.records[rid]
-        r_upd.vtable_sym = abi.mangle_vtable_sym(qparts)
-        r_upd.rtti_sym = abi.mangle_typeinfo_sym(qparts)
-        r_upd.rtti_name_sym = abi.mangle_typeinfo_name_sym(qparts)
-        r_upd.rtti_id = abi.RttiTypeId.from(rid + 100)
-        self.syms.records[rid] = r_upd
-
-        // Synthesize implicit destructor BEFORE vtable slot override resolution so a derived class
-        // inheriting `virtual ~Base()` automatically overrides the virtual destructor vtable slot
-        // and sets `df.is_virtual = true` (consistently for both `delete base_ptr` and `__has_virtual_destructor`)!
-        if self.syms.records[rid].dtor_fn_id < 0 && self.class_needs_implicit_dtor(rid) {
-            let rec_ty = self.make_record_sema_type(rid)
-            let this_ty = self.make_ptr(rec_ty)
-            let d_scopes = append_text(self.syms.records[rid].scopes, rec.name)
-            let mangled = abi.mangle_itanium_fn(d_scopes, "<dtor>", [], false, false)
-            var df = SemaFunc.empty(-1, "<dtor>", mangled)
-            df.scopes = d_scopes
-            df.owner_rec_id = rid
-            df.is_method = true
-            df.is_dtor = true
-            df.is_noexcept = true
-            df.ret_type = self.tys.ty_void
-            df.param_types = [this_ty]
-            df.param_names = ["this"]
-            df.has_body = true
-            df.is_inline = true
-            df.is_synthesized = true
-            let dfid = self.push_sema_func(df)
-            self.register_method_overload(rid, "<dtor>", dfid)
+        let mangled = abi.mangle_itanium_fn(d_scopes, "<dtor>", [], false, false)
+        var df = SemaFunc.empty(-1, "<dtor>", mangled)
+        df.scopes = d_scopes
+        df.owner_rec_id = rid
+        df.is_method = true
+        df.is_dtor = true
+        df.is_noexcept = true
+        df.ret_type = self.tys.ty_void
+        df.param_types = [this_ty]
+        df.param_names = ["this"]
+        df.has_body = true
+        df.is_inline = true
+        df.is_synthesized = true
+        let dfid = self.push_sema_func(df)
+        self.register_method_overload(rid, "<dtor>", dfid)
+        if rid < self.syms.records.len() {
             var r3 = self.syms.records[rid]
             r3.dtor_fn_id = dfid
             self.syms.records[rid] = r3
         }
+    }
 
-        let rec_mids = if rid >= 0 && rid < self.syms.rec_method_ids.len() { self.syms.rec_method_ids[rid] } else { [] }
-        if self.try_finish_nonpoly_vtable_and_specials(rid, rec, rec_mids) { return }
-
-        // Collect all methods owned directly by `rid` via O(deg) per-record index
-        var own_methods List[Int] = []
-        var mi = 0
-        while mi < rec_mids.len() {
-            let fi = rec_mids[mi]
-            if self.syms.funcs[fi].is_method && !self.syms.funcs[fi].is_ctor {
-                own_methods.push(fi)
-            }
-            mi += 1
+    pure fn synthesize_implicit_ctor_if_needed(inout self, rid Int, rec_name Text) {
+        if rid < 0 || rid >= self.syms.records.len() { return }
+        if self.syms.records[rid].ctor_ids.len() != 0 || !self.class_needs_implicit_ctor(rid) { return }
+        let rec_ty = self.make_record_sema_type(rid)
+        let this_ty = self.make_ptr(rec_ty)
+        let c_scopes = if rid < self.syms.records.len() {
+            append_text(self.syms.records[rid].scopes, rec_name)
+        } else {
+            [rec_name]
         }
+        let mangled = abi.mangle_itanium_fn(c_scopes, "<ctor>", [], false, false)
+        var cf = SemaFunc.empty(-1, "<ctor>", mangled)
+        cf.scopes = c_scopes
+        cf.owner_rec_id = rid
+        cf.is_method = true
+        cf.is_ctor = true
+        cf.ret_type = self.tys.ty_void
+        cf.param_types = [this_ty]
+        cf.param_names = ["this"]
+        cf.has_body = true
+        cf.is_inline = true
+        cf.is_synthesized = true
+        let cfid = self.push_sema_func(cf)
+        self.register_method_overload(rid, "<ctor>", cfid)
+        if rid < self.syms.records.len() {
+            var r4 = self.syms.records[rid]
+            r4.ctor_fn_id = cfid
+            r4.ctor_ids.push(cfid)
+            self.syms.records[rid] = r4
+        }
+    }
+}
 
-        // Inherit primary base's vtable slots + build secondary vtables using flat parallel arrays
-        var primary_slots List[abi.VtableSlot] = []
-        var primary_fids List[Int] = []
-        var sec_base_rids List[Int] = []
-        var sec_base_offs List[Int] = []
-        var sec_vbase_offs List[List[Int]] = []
-        var sec_slot_lists List[List[abi.VtableSlot]] = []
-        var sec_slot_fids List[List[Int]] = []
-        var upd_bases List[BaseSubobj] = []
-        var upd_vbases List[BaseSubobj] = []
+impl CheckedUnit {
+    /// Inherits primary & secondary vtable slots from direct and virtual bases.
+    pure fn inherit_base_vtable_plans(
+        inout self,
+        rec SemaRecord,
+        inout primary_slots List[abi.VtableSlot],
+        inout sec_bufs List[SecVtableBuf],
+        inout upd_bases List[BaseSubobj],
+        inout upd_vbases List[BaseSubobj],
+    ) Bool {
         var any_base_poly = false
-
         var bi = 0
         while bi < rec.bases.len() {
             let b = rec.bases[bi]
@@ -844,33 +827,35 @@ impl CheckedUnit {
                         var si = 0
                         while si < bslots.len() {
                             primary_slots.push(bslots[si])
-                            primary_fids.push(bslots[si].fn_id)
                             si += 1
                         }
                     } else {
                         var s_slots List[abi.VtableSlot] = []
-                        var s_fids List[Int] = []
                         var si = 0
                         while si < bslots.len() {
                             s_slots.push(bslots[si])
-                            s_fids.push(bslots[si].fn_id)
                             si += 1
                         }
-                        b_sv_idx = sec_base_rids.len()
+                        b_sv_idx = sec_bufs.len()
                         var sv_vboffs List[Int] = []
                         var bvbi = 0
                         while bvbi < brec.vbases.len() {
                             let target_vbrid = brec.vbases[bvbi].base_rec_id
                             let vidx = rec.find_vbase_index(target_vbrid)
-                            let rel_off = if vidx >= 0 { rec.vbases[vidx].byte_offset - b.byte_offset } else { 0 }
+                            let rel_off = if vidx >= 0 && vidx < rec.vbases.len() {
+                                rec.vbases[vidx].byte_offset.wrapping_sub(b.byte_offset)
+                            } else {
+                                0
+                            }
                             sv_vboffs.push(rel_off)
                             bvbi += 1
                         }
-                        sec_base_rids.push(b.base_rec_id)
-                        sec_base_offs.push(b.byte_offset)
-                        sec_vbase_offs.push(sv_vboffs)
-                        sec_slot_lists.push(s_slots)
-                        sec_slot_fids.push(s_fids)
+                        sec_bufs.push(SecVtableBuf {
+                                base_rec_id = b.base_rec_id,
+                                base_offset = b.byte_offset,
+                                vbase_offsets = sv_vboffs,
+                                slots = s_slots,
+                        })
                     }
                 }
             }
@@ -895,22 +880,22 @@ impl CheckedUnit {
                     any_base_poly = true
                     let bslots = vbrec.vtable_plan.primary_slots
                     var s_slots List[abi.VtableSlot] = []
-                    var s_fids List[Int] = []
                     var si = 0
                     while si < bslots.len() {
                         s_slots.push(bslots[si])
-                        s_fids.push(bslots[si].fn_id)
                         si += 1
                     }
-                    vb_sv_idx = sec_base_rids.len()
+                    vb_sv_idx = sec_bufs.len()
                     var pi_v = 0
-                    while pi_v < s_fids.len() {
+                    while pi_v < s_slots.len() {
+                        let cur_sfid = s_slots[pi_v].fn_id
                         var pk = 0
-                        while pk < primary_fids.len() {
-                            if s_fids[pi_v] >= 0 && primary_fids[pk] >= 0 && primary_fids[pk] != s_fids[pi_v]
-                                && self.same_virtual_sig(primary_fids[pk], s_fids[pi_v])
+                        while pk < primary_slots.len() {
+                            let ov_fid = primary_slots[pk].fn_id
+                            if cur_sfid >= 0 && ov_fid >= 0 && ov_fid != cur_sfid
+                                && self.same_virtual_sig(ov_fid, cur_sfid)
+                                && ov_fid < self.syms.funcs.len()
                             {
-                                let ov_fid = primary_fids[pk]
                                 let ovf = self.syms.funcs[ov_fid]
                                 let th_sym = if vb.byte_offset != 0 {
                                     self.create_this_adj_thunk(ov_fid, vb.byte_offset)
@@ -925,21 +910,20 @@ impl CheckedUnit {
                                     is_pure = ovf.is_pure_virtual,
                                     is_final = ovf.is_final,
                                     is_dtor = ovf.is_dtor,
-                                    this_adj = abi.ThisAdjBytes.from(0 - vb.byte_offset),
+                                    this_adj = abi.ThisAdjBytes.from(0.wrapping_sub(vb.byte_offset)),
                                 }
-                                s_fids[pi_v] = ov_fid
                                 break
                             }
                             pk += 1
                         }
                         pi_v += 1
                     }
-                    let empty_vboffs List[Int] = []
-                    sec_base_rids.push(vb.base_rec_id)
-                    sec_base_offs.push(vb.byte_offset)
-                    sec_vbase_offs.push(empty_vboffs)
-                    sec_slot_lists.push(s_slots)
-                    sec_slot_fids.push(s_fids)
+                    sec_bufs.push(SecVtableBuf {
+                            base_rec_id = vb.base_rec_id,
+                            base_offset = vb.byte_offset,
+                            vbase_offsets = [],
+                            slots = s_slots,
+                    })
                 }
             }
             upd_vbases.push(BaseSubobj {
@@ -952,21 +936,34 @@ impl CheckedUnit {
             })
             vbi += 1
         }
+        any_base_poly
+    }
 
-        // Check every own method for overrides & new virtual slots
+    /// Checks every own method for overrides, `override`/`final` violations, and new virtual slots.
+    pure fn apply_own_virtual_overrides(
+        inout self,
+        rec_name Text,
+        own_methods List[Int],
+        inout primary_slots List[abi.VtableSlot],
+        inout sec_bufs List[SecVtableBuf],
+    ) Bool {
         var any_own_virt = false
         var mi = 0
         while mi < own_methods.len() {
             let mfid = own_methods[mi]
+            if mfid < 0 || mfid >= self.syms.funcs.len() {
+                mi += 1
+                continue
+            }
             let mf = self.syms.funcs[mfid]
             var matched_primary = -1
             var matched_any = false
             var violated_final = false
 
             var pi = 0
-            while pi < primary_fids.len() {
-                let bfid = primary_fids[pi]
-                if bfid >= 0 && self.same_virtual_sig(mfid, bfid) {
+            while pi < primary_slots.len() {
+                let bfid = primary_slots[pi].fn_id
+                if bfid >= 0 && bfid < self.syms.funcs.len() && self.same_virtual_sig(mfid, bfid) {
                     matched_primary = pi
                     matched_any = true
                     if self.syms.funcs[bfid].is_final { violated_final = true }
@@ -977,14 +974,16 @@ impl CheckedUnit {
 
             // Also check secondary vtables (multiple & virtual inheritance!)
             var svi = 0
-            while svi < sec_base_rids.len() {
+            while svi < sec_bufs.len() {
+                var sb = sec_bufs[svi]
                 var ssi = 0
-                while ssi < sec_slot_fids[svi].len() {
-                    let bfid = sec_slot_fids[svi][ssi]
-                    if bfid >= 0 && self.same_virtual_sig(mfid, bfid) {
+                var sb_changed = false
+                while ssi < sb.slots.len() {
+                    let bfid = sb.slots[ssi].fn_id
+                    if bfid >= 0 && bfid < self.syms.funcs.len() && self.same_virtual_sig(mfid, bfid) {
                         matched_any = true
                         if self.syms.funcs[bfid].is_final { violated_final = true }
-                        let boff = sec_base_offs[svi]
+                        let boff = sb.base_offset
                         let bret = self.syms.funcs[bfid].ret_type
                         let (ret_adj, ret_ptr) = self.covariant_return_offset(mf.ret_type, bret)
                         let thunk_sym = if boff != 0 || ret_adj != 0 {
@@ -992,8 +991,7 @@ impl CheckedUnit {
                         } else {
                             mf.mangled_name
                         }
-                        var ssl = sec_slot_lists[svi]
-                        ssl[ssi] = abi.VtableSlot {
+                        sb.slots[ssi] = abi.VtableSlot {
                             method_name = mf.name,
                             sig_key = mf.name,
                             fn_id = mfid,
@@ -1001,44 +999,56 @@ impl CheckedUnit {
                             is_pure = mf.is_pure_virtual,
                             is_final = mf.is_final,
                             is_dtor = mf.is_dtor,
-                            this_adj = abi.ThisAdjBytes.from(0 - boff),
+                            this_adj = abi.ThisAdjBytes.from(0.wrapping_sub(boff)),
                         }
-                        sec_slot_lists[svi] = ssl
-                        var sfids = sec_slot_fids[svi]
-                        sfids[ssi] = mfid
-                        sec_slot_fids[svi] = sfids
+                        sb_changed = true
                     }
                     ssi += 1
+                }
+                if sb_changed {
+                    sec_bufs[svi] = sb
                 }
                 svi += 1
             }
 
             // Enforce `override` & `final` diagnostics strictly!
             if mf.is_override && !matched_any {
-                let dd = if mf.decl_id >= 0 { self.unit.decls[mf.decl_id] } else { front.DeclNode.empty(front.DeclKind.Func, self.unit.filename, 1, 1) }
+                let dd = if mf.decl_id >= 0 && mf.decl_id < self.unit.decls.len() {
+                    self.unit.decls[mf.decl_id]
+                } else {
+                    front.DeclNode.empty(front.DeclKind.Func, self.unit.filename, 1, 1)
+                }
                 self.diags.error(
                     "E_CXX_OVERRIDE",
                     dd.file,
                     dd.line,
                     dd.col,
-                    f"method `{rec.name}::{mf.name}` marked `override` does not override any base virtual function",
+                    f"method `{rec_name}::{mf.name}` marked `override` does not override any base virtual function",
                 )
             }
             if violated_final {
-                let dd = if mf.decl_id >= 0 { self.unit.decls[mf.decl_id] } else { front.DeclNode.empty(front.DeclKind.Func, self.unit.filename, 1, 1) }
+                let dd = if mf.decl_id >= 0 && mf.decl_id < self.unit.decls.len() {
+                    self.unit.decls[mf.decl_id]
+                } else {
+                    front.DeclNode.empty(front.DeclKind.Func, self.unit.filename, 1, 1)
+                }
                 self.diags.error(
                     "E_CXX_FINAL_OVERRIDE",
                     dd.file,
                     dd.line,
                     dd.col,
-                    f"method `{rec.name}::{mf.name}` cannot override a `final` virtual function",
+                    f"method `{rec_name}::{mf.name}` cannot override a `final` virtual function",
                 )
             }
 
-            if matched_primary >= 0 {
+            if matched_primary >= 0 && matched_primary < primary_slots.len() {
                 any_own_virt = true
-                let p_bfid = primary_fids[matched_primary]
-                let p_bret = if p_bfid >= 0 { self.syms.funcs[p_bfid].ret_type } else { mf.ret_type }
+                let p_bfid = primary_slots[matched_primary].fn_id
+                let p_bret = if p_bfid >= 0 && p_bfid < self.syms.funcs.len() {
+                    self.syms.funcs[p_bfid].ret_type
+                } else {
+                    mf.ret_type
+                }
                 let (p_radj, p_rptr) = self.covariant_return_offset(mf.ret_type, p_bret)
                 let p_sym = if mf.is_pure_virtual {
                     "__cxa_pure_virtual"
@@ -1058,17 +1068,18 @@ impl CheckedUnit {
                     this_adj = abi.ZERO_THIS_ADJ,
                 }
                 primary_slots[matched_primary] = ov_slot
-                primary_fids[matched_primary] = mfid
-                if mf.is_dtor && !self.opts.target.is_windows && matched_primary + 1 < primary_slots.len()
-                    && primary_slots[matched_primary + 1].is_dtor
+                let next_p = matched_primary.wrapping_add(1)
+                if mf.is_dtor && !self.opts.target.is_windows && next_p >= 0 && next_p < primary_slots.len()
+                    && primary_slots[next_p].is_dtor
                 {
-                    primary_slots[matched_primary + 1] = ov_slot
-                    primary_fids[matched_primary + 1] = mfid
+                    primary_slots[next_p] = ov_slot
                 }
-                var f_upd = self.syms.funcs[mfid]
-                f_upd.is_virtual = true
-                f_upd.vtable_slot = matched_primary
-                self.syms.funcs[mfid] = f_upd
+                if mfid < self.syms.funcs.len() {
+                    var f_upd = self.syms.funcs[mfid]
+                    f_upd.is_virtual = true
+                    f_upd.vtable_slot = matched_primary
+                    self.syms.funcs[mfid] = f_upd
+                }
             } else if mf.is_virtual || mf.is_pure_virtual || matched_any {
                 any_own_virt = true
                 let slot_idx = primary_slots.len()
@@ -1083,19 +1094,97 @@ impl CheckedUnit {
                     this_adj = abi.ZERO_THIS_ADJ,
                 }
                 primary_slots.push(new_slot)
-                primary_fids.push(mfid)
                 // Itanium C++ ABI §2.5.2: virtual destructor occupies 2 slots (D1 complete + D0 deleting).
                 if mf.is_dtor && !self.opts.target.is_windows {
                     primary_slots.push(new_slot)
-                    primary_fids.push(mfid)
                 }
-                var f_upd = self.syms.funcs[mfid]
-                f_upd.is_virtual = true
-                f_upd.vtable_slot = slot_idx
-                self.syms.funcs[mfid] = f_upd
+                if mfid < self.syms.funcs.len() {
+                    var f_upd = self.syms.funcs[mfid]
+                    f_upd.is_virtual = true
+                    f_upd.vtable_slot = slot_idx
+                    self.syms.funcs[mfid] = f_upd
+                }
             }
             mi += 1
         }
+        any_own_virt
+    }
+
+    /// Builds the complete Itanium C++ ABI vtable & RTTI symbols for record `rid`.
+    /// Enforces `override`, `final`, and pure virtual (`= 0`) abstract class rules.
+    pub pure fn build_class_vtable_and_specials(inout self, rid Int) {
+        if rid < 0 || rid >= self.syms.records.len() { return }
+        if self.state.ext.raw().in_pass1_types || self.state.ext.raw().in_pass2_funcs
+            || self.tpl.ext.raw().template_depth.raw() > 1 {
+            self.state.pending_vtable_rids.push(rid)
+            return
+        }
+        let rec0 = self.syms.records[rid]
+        if !rec0.is_complete || rec0.is_union || !rec0.vtable_sym.is_empty() { return }
+        // Guard against any recursive base cycles before recursing into base vtables!
+        var r_mark = self.syms.records[rid]
+        r_mark.vtable_sym = "__carve_vtable_in_progress"
+        self.syms.records[rid] = r_mark
+
+        // Ensure all complete non-union direct & virtual base classes have their vtables built FIRST
+        var pre_bi = 0
+        while pre_bi < rec0.bases.len() {
+            let brid = rec0.bases[pre_bi].base_rec_id
+            if brid >= 0 && brid != rid && brid < self.syms.records.len()
+                && self.syms.records[brid].is_complete && !self.syms.records[brid].is_union
+                && self.syms.records[brid].vtable_sym.is_empty()
+            {
+                self.build_class_vtable_and_specials(brid)
+            }
+            pre_bi += 1
+        }
+        var pre_vbi = 0
+        while pre_vbi < rec0.vbases.len() {
+            let vbrid = rec0.vbases[pre_vbi].base_rec_id
+            if vbrid >= 0 && vbrid != rid && vbrid < self.syms.records.len()
+                && self.syms.records[vbrid].is_complete && !self.syms.records[vbrid].is_union
+                && self.syms.records[vbrid].vtable_sym.is_empty()
+            {
+                self.build_class_vtable_and_specials(vbrid)
+            }
+            pre_vbi += 1
+        }
+        if rid >= self.syms.records.len() { return }
+        let rec = self.syms.records[rid]
+        if !rec.vtable_sym.is_empty() && rec.vtable_sym != "__carve_vtable_in_progress" { return }
+
+        // Set Itanium vtable & RTTI symbol names for EVERY complete C++ class/struct
+        var qparts = rec.scopes
+        qparts.push(rec.name)
+        var r_upd = self.syms.records[rid]
+        r_upd.vtable_sym = abi.mangle_vtable_sym(qparts)
+        r_upd.rtti_sym = abi.mangle_typeinfo_sym(qparts)
+        r_upd.rtti_name_sym = abi.mangle_typeinfo_name_sym(qparts)
+        r_upd.rtti_id = abi.RttiTypeId.from(rid.wrapping_add(100))
+        self.syms.records[rid] = r_upd
+
+        self.synthesize_implicit_dtor_if_needed(rid, rec.name)
+
+        let rec_mids = if rid >= 0 && rid < self.syms.rec_method_ids.len() { self.syms.rec_method_ids[rid] } else { [] }
+        if self.try_finish_nonpoly_vtable_and_specials(rid, rec, rec_mids) { return }
+
+        // Collect all methods owned directly by `rid` via O(deg) per-record index
+        var own_methods List[Int] = []
+        var mi = 0
+        while mi < rec_mids.len() {
+            let fi = rec_mids[mi]
+            if fi >= 0 && fi < self.syms.funcs.len() && self.syms.funcs[fi].is_method && !self.syms.funcs[fi].is_ctor {
+                own_methods.push(fi)
+            }
+            mi += 1
+        }
+
+        var primary_slots List[abi.VtableSlot] = []
+        var sec_bufs List[SecVtableBuf] = []
+        var upd_bases List[BaseSubobj] = []
+        var upd_vbases List[BaseSubobj] = []
+        let any_base_poly = self.inherit_base_vtable_plans(rec, primary_slots, sec_bufs, upd_bases, upd_vbases)
+        let any_own_virt = self.apply_own_virtual_overrides(rec.name, own_methods, primary_slots, sec_bufs)
 
         // Check if any pure virtual slot remains -> abstract class!
         var is_abs = false
@@ -1105,85 +1194,63 @@ impl CheckedUnit {
             si += 1
         }
         var svi2 = 0
-        while svi2 < sec_slot_lists.len() {
+        while svi2 < sec_bufs.len() {
+            let sbs = sec_bufs[svi2].slots
             var ssi2 = 0
-            while ssi2 < sec_slot_lists[svi2].len() {
-                if sec_slot_lists[svi2][ssi2].is_pure { is_abs = true }
+            while ssi2 < sbs.len() {
+                if sbs[ssi2].is_pure { is_abs = true }
                 ssi2 += 1
             }
             svi2 += 1
         }
 
         let is_poly = any_base_poly || any_own_virt || rec.is_polymorphic
-        var r_fin = self.syms.records[rid]
-        r_fin.bases = upd_bases
-        r_fin.vbases = upd_vbases
-        r_fin.is_polymorphic = is_poly
-        r_fin.is_abstract = is_abs
-        if is_poly {
-            var prim_vboffs List[Int] = []
-            var pvi = 0
-            while pvi < r_fin.vbases.len() {
-                prim_vboffs.push(r_fin.vbases[pvi].byte_offset)
-                pvi += 1
+        if rid < self.syms.records.len() {
+            var r_fin = self.syms.records[rid]
+            r_fin.bases = upd_bases
+            r_fin.vbases = upd_vbases
+            r_fin.is_polymorphic = is_poly
+            r_fin.is_abstract = is_abs
+            if is_poly {
+                var prim_vboffs List[Int] = []
+                var pvi = 0
+                while pvi < r_fin.vbases.len() {
+                    prim_vboffs.push(r_fin.vbases[pvi].byte_offset)
+                    pvi += 1
+                }
+                var cur_w = prim_vboffs.len().wrapping_add(2).wrapping_add(primary_slots.len())
+                var sec_vtables List[abi.SecondaryVtable] = []
+                var swi = 0
+                while swi < sec_bufs.len() {
+                    let sb = sec_bufs[swi]
+                    let w_off = cur_w
+                    cur_w = cur_w.wrapping_add(sb.vbase_offsets.len().wrapping_add(2).wrapping_add(sb.slots.len()))
+                    sec_vtables.push(abi.SecondaryVtable {
+                            base_rec_id = sb.base_rec_id,
+                            base_offset = sb.base_offset,
+                            vtable_word_off = abi.VtableWordOff.from(w_off),
+                            vbase_offsets = sb.vbase_offsets,
+                            slots = sb.slots,
+                    })
+                    swi += 1
+                }
+                r_fin.vptr_offset = 0
+                r_fin.vtable_plan = abi.ClassVtablePlan {
+                    rec_id = rid,
+                    vtable_sym = r_fin.vtable_sym,
+                    rtti_sym = r_fin.rtti_sym,
+                    rtti_name_sym = r_fin.rtti_name_sym,
+                    rtti_name_str = abi.mangle_record_type(qparts),
+                    vbase_offsets = prim_vboffs,
+                    primary_slots,
+                    secondary_tables = sec_vtables,
+                    total_words = cur_w,
+                }
             }
-            var cur_w = prim_vboffs.len() + 2 + primary_slots.len()
-            var sec_vtables List[abi.SecondaryVtable] = []
-            var swi = 0
-            while swi < sec_base_rids.len() {
-                let vbo = sec_vbase_offs[swi]
-                let ssl = sec_slot_lists[swi]
-                let w_off = cur_w
-                cur_w += vbo.len() + 2 + ssl.len()
-                sec_vtables.push(abi.SecondaryVtable {
-                        base_rec_id = sec_base_rids[swi],
-                        base_offset = sec_base_offs[swi],
-                        vtable_word_off = abi.VtableWordOff.from(w_off),
-                        vbase_offsets = vbo,
-                        slots = ssl,
-                })
-                swi += 1
-            }
-            r_fin.vptr_offset = 0
-            r_fin.vtable_plan = abi.ClassVtablePlan {
-                rec_id = rid,
-                vtable_sym = r_fin.vtable_sym,
-                rtti_sym = r_fin.rtti_sym,
-                rtti_name_sym = r_fin.rtti_name_sym,
-                rtti_name_str = abi.mangle_record_type(qparts),
-                vbase_offsets = prim_vboffs,
-                primary_slots,
-                secondary_tables = sec_vtables,
-                total_words = cur_w,
-            }
+            self.syms.records[rid] = r_fin
         }
-        self.syms.records[rid] = r_fin
 
-        // Synthesize implicit default constructor when polymorphic, or base has ctor, or fields have default init/ctor,
-        // and NO user constructor was declared!
-        if self.syms.records[rid].ctor_ids.len() == 0 && self.class_needs_implicit_ctor(rid) {
-            let rec_ty = self.make_record_sema_type(rid)
-            let this_ty = self.make_ptr(rec_ty)
-            let c_scopes = append_text(self.syms.records[rid].scopes, rec.name)
-            let mangled = abi.mangle_itanium_fn(c_scopes, "<ctor>", [], false, false)
-            var cf = SemaFunc.empty(-1, "<ctor>", mangled)
-            cf.scopes = c_scopes
-            cf.owner_rec_id = rid
-            cf.is_method = true
-            cf.is_ctor = true
-            cf.ret_type = self.tys.ty_void
-            cf.param_types = [this_ty]
-            cf.param_names = ["this"]
-            cf.has_body = true
-            cf.is_inline = true
-            cf.is_synthesized = true
-            let cfid = self.push_sema_func(cf)
-            self.register_method_overload(rid, "<ctor>", cfid)
-            var r4 = self.syms.records[rid]
-            r4.ctor_fn_id = cfid
-            r4.ctor_ids.push(cfid)
-            self.syms.records[rid] = r4
-        }
+        self.synthesize_implicit_ctor_if_needed(rid, rec.name)
         self.finalize_cxx20_defaulted_cmp(rid)
     }
 
@@ -1228,7 +1295,8 @@ impl CheckedUnit {
 
 impl CheckedUnit {
     pub pure fn drain_pending_vtables(inout self) {
-        if self.state.in_pass1_types || self.state.in_pass2_funcs || self.tpl.template_depth.raw() > 0 {
+        if self.state.ext.raw().in_pass1_types || self.state.ext.raw().in_pass2_funcs
+            || self.tpl.ext.raw().template_depth.raw() > 0 {
             return
         }
         var i = 0
@@ -1239,74 +1307,4 @@ impl CheckedUnit {
         }
         self.state.pending_vtable_rids = []
     }
-
-    /// ISO C++ `[temp.expl.spec]`: matches explicit specialization `cand.spec_targs` against
-    /// `key_codes`, automatically filling omitted trailing default arguments from `prim_tparams`.
-    pub pure fn explicit_spec_matches_key_codes(
-        inout self,
-        cand front.DeclNode,
-        prim_tparams List[front.TemplateParam],
-        key_codes List[Text]
-    ) Bool {
-        if !cand.is_template_spec || cand.template_params.len() != 0 || cand.spec_targs.len() > key_codes.len() {
-            return false
-        }
-        let prev_sc = self.state.cur_eval_scopes
-        self.state.cur_eval_scopes = cand.scopes
-        var match_all = true
-        var k = 0
-        while k < cand.spec_targs.len() {
-            let st = cand.spec_targs[k]
-            var arg_ok = 1
-            let scode = if st.is_type {
-                let resolved = self.resolve_ast_type(st.type_id)
-                arg_ok = self.spec_targ_type_resolved_ok(st.type_id, resolved)
-                self.mangle_tpl_type_arg(resolved)
-            } else {
-                let cv = self.eval_const_int(st.expr_id, collections.Map[Text, Int].new()) ?? 0
-                abi.mangle_nontype_int_arg(cv)
-            }
-            if spec.explicit_spec_arg_matches(arg_ok, if scode == key_codes[k] { 1 } else { 0 }) == 0 {
-                match_all = false
-                break
-            }
-            k += 1
-        }
-        while match_all && k < key_codes.len() {
-            if k >= prim_tparams.len() {
-                match_all = false
-                break
-            }
-            let ptp = prim_tparams[k]
-            if ptp.is_type && ptp.default_ty >= 0 {
-                let resolved = self.resolve_ast_type(ptp.default_ty)
-                let scode = self.mangle_tpl_type_arg(resolved)
-                if scode != key_codes[k] { match_all = false }
-            } else if !ptp.is_type && ptp.default_expr >= 0 {
-                let cv = self.eval_const_int(ptp.default_expr, collections.Map[Text, Int].new()) ?? 0
-                if abi.mangle_nontype_int_arg(cv) != key_codes[k] { match_all = false }
-            } else {
-                match_all = false
-            }
-            k += 1
-        }
-        self.state.cur_eval_scopes = prev_sc
-        match_all
-    }
-}
-
-pure fn replace_colons_dunder(s Text) Text {
-    var out = ""
-    let n = s.len()
-    var i = 0
-    while i < n {
-        if i + 1 < n && s.byte_at(i) == 58 && s.byte_at(i + 1) == 58 {
-            out = f"{out}__"
-            i += 2
-        } else {
-            out = f"{out}{s[i..i + 1]}"
-            i += 1
-        }
-    }
-    out
 }
