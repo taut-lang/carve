@@ -154,10 +154,19 @@ impl IrFunc {
         var bb0_consts = collections.Map[Int, Int].new()
         var bb0_prepend List[Int] = []
 
-        // 1. Constant-fold pure `ConstInt op ConstInt` + reassociate `PtrAddImm` / `Mul` chains in-place
+        // 1. Constant-fold pure `ConstInt op ConstInt` + reassociate `PtrAdd`/`PtrAddImm`/`Mul` chains in-place
         var i = 0
         while i < self.insts.len() {
-            let ins = self.insts[i]
+            var ins = self.insts[i]
+            if ins.op == IrOp.PtrAdd && ins.a0 >= 0 {
+                let (ok_c, cv) = self.is_const_int(ins.a1)
+                if ok_c && cv >= -1073741824 && cv <= 1073741824 {
+                    ins.op = IrOp.PtrAddImm
+                    ins.a1 = -1
+                    ins.int_val = cv
+                    self.insts[i] = ins
+                }
+            }
             if ins.op == IrOp.PtrAddImm && ins.a0 >= 0 && ins.a0 < self.insts.len() {
                 let base = self.insts[ins.a0]
                 if base.op == IrOp.PtrAddImm && base.a0 >= 0
@@ -451,6 +460,311 @@ impl IrFunc {
             self.compact_reachable_blocks()
         }
         self.simplify_jump_chains()
+        self.merge_linear_jump_blocks()
+        self.promote_single_store_scalar_slots(ptr_size)
+    }
+
+    /// Merges unconditional single-predecessor jump chains (`A: ...; jmp B` where `B != A`, `B != 0`,
+    /// `B` has 0 block params, is not a landing pad, and `pred_cnt[B] == 1`) into a single basic block.
+    pure fn merge_linear_jump_blocks(inout self) {
+        let nb = self.blocks.len()
+        if nb <= 1 || nb > 512 { return }
+        var any_merged = false
+        var pass = 0
+        while pass < 8 {
+            let cur_nb = self.blocks.len()
+            if cur_nb <= 1 { break }
+            var pred_cnt = List.filled(cur_nb, 0)
+            var bi = 0
+            while bi < cur_nb {
+                let tid = block_term_inst(self, bi)
+                if tid >= 0 {
+                    let t = self.insts[tid]
+                    if t.op == IrOp.Jump && t.a0 >= 0 && t.a0 < cur_nb {
+                        pred_cnt[t.a0] = pred_cnt[t.a0] + 1
+                    } else if t.op == IrOp.Branch {
+                        if t.a1 >= 0 && t.a1 < cur_nb { pred_cnt[t.a1] = pred_cnt[t.a1] + 1 }
+                        if t.aux >= 0 && t.aux < cur_nb { pred_cnt[t.aux] = pred_cnt[t.aux] + 1 }
+                    } else if t.op.match(IrOp.Invoke | IrOp.InvokeIndirect) {
+                        if t.a0 >= 0 && t.a0 < cur_nb { pred_cnt[t.a0] = pred_cnt[t.a0] + 1 }
+                        if t.a1 >= 0 && t.a1 < cur_nb { pred_cnt[t.a1] = pred_cnt[t.a1] + 1 }
+                    } else if t.op == IrOp.Switch {
+                        if t.a1 >= 0 && t.a1 < cur_nb { pred_cnt[t.a1] = pred_cnt[t.a1] + 1 }
+                        for _, sb in t.sw_bbs {
+                            if sb >= 0 && sb < cur_nb { pred_cnt[sb] = pred_cnt[sb] + 1 }
+                        }
+                    }
+                }
+                bi += 1
+            }
+
+            var merged_round = false
+            bi = 0
+            while bi < cur_nb {
+                let ids = self.blocks[bi].insts
+                if ids.len() > 0 {
+                    let tid = block_term_inst(self, bi)
+                    if tid >= 0 && self.insts[tid].op == IrOp.Jump && self.insts[tid].args.len() == 0 {
+                        let dst = self.insts[tid].a0
+                        if dst > 0 && dst < cur_nb && dst != bi && pred_cnt[dst] == 1
+                            && self.blocks[dst].param_ids.len() == 0
+                        {
+                            // Preserve canonical loop latches (`dst: ...; jmp loop_hdr` where `pred_cnt[hdr] > 1`).
+                            let d_tid = block_term_inst(self, dst)
+                            let dst_is_latch = d_tid >= 0 && self.insts[d_tid].op == IrOp.Jump
+                                && self.insts[d_tid].a0 >= 0 && self.insts[d_tid].a0 < cur_nb
+                                && (pred_cnt[self.insts[d_tid].a0] > 1 || self.insts[d_tid].a0 == bi
+                                || self.insts[d_tid].a0 == dst)
+                            var dst_is_lpad = dst_is_latch
+                            for _, did in self.blocks[dst].insts {
+                                if did >= 0 && did < self.insts.len() && self.insts[did].op == IrOp.LandingPad {
+                                    dst_is_lpad = true
+                                    break
+                                }
+                            }
+                            if !dst_is_lpad {
+                                var new_ids List[Int] = []
+                                for _, oid in ids {
+                                    if oid != tid { new_ids.push(oid) }
+                                }
+                                var dead_j = self.insts[tid]
+                                dead_j.op = IrOp.Nop
+                                dead_j.a0 = -1; dead_j.a1 = -1; dead_j.args = []
+                                self.insts[tid] = dead_j
+                                for _, did in self.blocks[dst].insts {
+                                    new_ids.push(did)
+                                }
+                                var b_a = self.blocks[bi]
+                                b_a.insts = new_ids
+                                self.blocks[bi] = b_a
+                                var b_d = self.blocks[dst]
+                                b_d.insts = []
+                                self.blocks[dst] = b_d
+                                pred_cnt[dst] = 0
+                                merged_round = true
+                                any_merged = true
+                                break
+                            }
+                        }
+                    }
+                }
+                bi += 1
+            }
+            if !merged_round { break }
+            self.compact_reachable_blocks()
+            pass += 1
+        }
+        if any_merged {
+            self.reassociate_and_cse_ptr_adds()
+        }
+    }
+
+    /// Promotes unescaped single-store full-width scalar `Alloca` slots whose single store
+    /// dominates all loads (e.g. flattened ternary temporaries from `r < 4 ? _ext[r] : 0`
+    /// or single-assignment local scalars) directly to the stored SSA value.
+    @deny(wildcard_match)
+    pure fn promote_single_store_scalar_slots(inout self, ptr_size Int) {
+        let nb = self.blocks.len()
+        let n = self.insts.len()
+        if nb == 0 || nb > 512 || n == 0 { return }
+
+        var def_bb = List.filled(n, -1)
+        var def_pos = List.filled(n, -1)
+        var bi = 0
+        while bi < nb {
+            for _, pid in self.blocks[bi].param_ids {
+                if pid >= 0 && pid < n {
+                    def_bb[pid] = bi
+                    def_pos[pid] = -1
+                }
+            }
+            var pos = 0
+            while pos < self.blocks[bi].insts.len() {
+                let iid = self.blocks[bi].insts[pos]
+                if iid >= 0 && iid < n {
+                    def_bb[iid] = bi
+                    def_pos[iid] = pos
+                }
+                pos += 1
+            }
+            bi += 1
+        }
+
+        var store_cnt = collections.Map[Int, Int].new()
+        var store_id = collections.Map[Int, Int].new()
+        var escaped = collections.Set[Int].new()
+        var loads_by_slot = collections.Map[Int, List[Int]].new()
+
+        bi = 0
+        while bi < nb {
+            for _, iid in self.blocks[bi].insts {
+                if iid < 0 || iid >= n { continue }
+                let ins = self.insts[iid]
+                match ins.op {
+                    IrOp.Store => {
+                        if ins.a1 >= 0 { escaped.insert(ins.a1) }
+                        if ins.a0 >= 0 && ins.a0 < n && self.insts[ins.a0].op == IrOp.Alloca {
+                            let sk = ins.a0
+                            if !ins.mem.may_opt_elide() {
+                                escaped.insert(sk)
+                            }
+                            let prev = store_cnt.get(sk) ?? 0
+                            store_cnt.set(sk, prev + 1)
+                            if prev == 0 {
+                                store_id.set(sk, iid)
+                            } else {
+                                escaped.insert(sk)
+                            }
+                        }
+                    }
+                    IrOp.Load => {
+                        if ins.a0 >= 0 && ins.a0 < n && self.insts[ins.a0].op == IrOp.Alloca {
+                            let sk = ins.a0
+                            if !ins.mem.may_opt_elide() {
+                                escaped.insert(sk)
+                            }
+                            var lst = loads_by_slot.get(sk) ?? []
+                            lst.push(iid)
+                            loads_by_slot.set(sk, lst)
+                        }
+                    }
+                    IrOp.Jump | IrOp.Nop | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat
+                        | IrOp.SymAddr | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Trap
+                        | IrOp.Unreachable | IrOp.AtomicFence | IrOp.BlockParam => {}
+                    IrOp.PtrAdd | IrOp.PtrAddImm | IrOp.Memcpy | IrOp.Memset | IrOp.Add | IrOp.Sub
+                        | IrOp.Mul | IrOp.SDiv | IrOp.UDiv | IrOp.SRem | IrOp.URem | IrOp.Neg
+                        | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr | IrOp.LShr
+                        | IrOp.BitNot | IrOp.LogicNot | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt
+                        | IrOp.CmpSle | IrOp.CmpSgt | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle
+                        | IrOp.CmpUgt | IrOp.CmpUge | IrOp.FAdd | IrOp.FSub | IrOp.FMul | IrOp.FDiv
+                        | IrOp.FNeg | IrOp.FCmpEq | IrOp.FCmpNe | IrOp.FCmpLt | IrOp.FCmpLe
+                        | IrOp.FCmpGt | IrOp.FCmpGe | IrOp.Sitofp | IrOp.Uitofp | IrOp.Fptosi
+                        | IrOp.Fptoui | IrOp.Fext | IrOp.Ftrunc | IrOp.Call | IrOp.CallIndirect
+                        | IrOp.RetVal | IrOp.Branch | IrOp.Switch | IrOp.Ret | IrOp.AtomicLoad
+                        | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg | IrOp.AtomicAnd
+                        | IrOp.AtomicOr | IrOp.AtomicCas | IrOp.IntrinClz | IrOp.IntrinCtz
+                        | IrOp.IntrinPopcnt | IrOp.IntrinBswap | IrOp.IntrinMemcpyDyn
+                        | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
+                        | IrOp.Invoke | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
+                        | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
+                        | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
+                        if ins.a0 >= 0 && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect {
+                            escaped.insert(ins.a0)
+                        }
+                        if ins.a1 >= 0 && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke
+                            && ins.op != IrOp.InvokeIndirect && ins.op != IrOp.Load
+                        {
+                            escaped.insert(ins.a1)
+                        }
+                        if ins.op == IrOp.InvokeIndirect && ins.int_val >= 0 {
+                            escaped.insert(ins.int_val)
+                        }
+                        if ins.op == IrOp.Branch {
+                            for _, sv in ins.sw_vals {
+                                if sv >= 0 { escaped.insert(sv) }
+                            }
+                        }
+                        for _, av in ins.args {
+                            if av >= 0 { escaped.insert(av) }
+                        }
+                    }
+                }
+            }
+            bi += 1
+        }
+
+        // Promote unescaped single-store full-width scalar allocas whose store & all loads live in the
+        // exact same basic block (`st_bb == ld_bb && st_pos < ld_pos`, e.g. flattened ternary temps).
+        var cands List[Int] = []
+        var si = 0
+        while si < n {
+            if self.insts[si].op == IrOp.Alloca && !escaped.contains(si)
+                && (store_cnt.get(si) ?? 0) == 1
+            {
+                let lds = loads_by_slot.get(si) ?? []
+                if lds.len() > 0 { cands.push(si) }
+            }
+            si += 1
+        }
+        if cands.len() == 0 { return }
+
+        var repl = List.filled(n, -1)
+        var dead_ids = collections.Set[Int].new()
+        var any_repl = false
+
+        for _, slot in cands {
+            let st_iid = store_id.get(slot) ?? -1
+            if st_iid < 0 || st_iid >= n { continue }
+            let st = self.insts[st_iid]
+            let val_id = st.a1
+            if val_id < 0 || val_id >= n || val_id == slot { continue }
+            let val_ins = self.insts[val_id]
+            if val_ins.op == IrOp.Nop { continue }
+            let st_bb = def_bb[st_iid]
+            let st_pos = def_pos[st_iid]
+            if st_bb < 0 { continue }
+
+            let lds = loads_by_slot.get(slot) ?? []
+            var all_ok = true
+            for _, ld_id in lds {
+                if ld_id == val_id || ld_id < 0 || ld_id >= n {
+                    all_ok = false
+                    break
+                }
+                let ld = self.insts[ld_id]
+                let ld_bb = def_bb[ld_id]
+                let ld_pos = def_pos[ld_id]
+                let same_blk_after = ld_bb == st_bb && st_pos < ld_pos
+                let ty_ok = (val_ins.res_ty == IrTy.F64 && ld.res_ty == IrTy.F64 && st.aux == 8 && ld.aux == 8)
+                    || (val_ins.res_ty == IrTy.F32 && ld.res_ty == IrTy.F32 && st.aux == 4 && ld.aux == 4)
+                    || (val_ins.res_ty == IrTy.I64 && ld.res_ty == IrTy.I64 && st.aux == 8 && ld.aux == 8)
+                    || (val_ins.res_ty == IrTy.Ptr && ld.res_ty == IrTy.I64 && st.aux == ptr_size
+                    && ld.aux == ptr_size)
+                if !same_blk_after || !ty_ok {
+                    all_ok = false
+                    break
+                }
+            }
+            if all_ok {
+                for _, ld_id in lds {
+                    repl[ld_id] = val_id
+                    dead_ids.insert(ld_id)
+                }
+                dead_ids.insert(st_iid)
+                dead_ids.insert(slot)
+                any_repl = true
+            }
+        }
+
+        if any_repl {
+            // Chase transitive chains (e.g. promoted slot A -> promoted slot B)
+            var ri = 0
+            while ri < n {
+                if repl[ri] >= 0 {
+                    var cur = repl[ri]
+                    var hops = 0
+                    while hops < 16 && cur >= 0 && cur < n && repl[cur] >= 0 {
+                        cur = repl[cur]
+                        hops += 1
+                    }
+                    repl[ri] = cur
+                }
+                ri += 1
+            }
+            self.rewrite_inst_uses_flat(repl)
+            var di = 0
+            while di < n {
+                if dead_ids.contains(di) {
+                    var ni = self.insts[di]
+                    ni.op = IrOp.Nop
+                    ni.a0 = -1; ni.a1 = -1; ni.args = []
+                    self.insts[di] = ni
+                }
+                di += 1
+            }
+            self.reassociate_and_cse_ptr_adds()
+            self.dce_pure_insts()
+        }
     }
 
     /// Reassociates `PtrAdd(base, Add/Sub(idx, const_c))` into `PtrAddImm(PtrAdd(base, idx), ±const_c)`
