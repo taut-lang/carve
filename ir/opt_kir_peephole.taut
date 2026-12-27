@@ -718,7 +718,7 @@ impl IrFunc {
                 let ty_ok = (val_ins.res_ty == IrTy.F64 && ld.res_ty == IrTy.F64 && st.aux == 8 && ld.aux == 8)
                     || (val_ins.res_ty == IrTy.F32 && ld.res_ty == IrTy.F32 && st.aux == 4 && ld.aux == 4)
                     || (val_ins.res_ty == IrTy.I64 && ld.res_ty == IrTy.I64 && st.aux == 8 && ld.aux == 8)
-                    || (val_ins.res_ty == IrTy.Ptr && ld.res_ty == IrTy.I64 && st.aux == ptr_size
+                    || (val_ins.res_ty == IrTy.Ptr && ld.res_ty == IrTy.Ptr && st.aux == ptr_size
                     && ld.aux == ptr_size)
                 if !same_blk_after || !ty_ok {
                     all_ok = false
@@ -764,6 +764,97 @@ impl IrFunc {
             }
             self.reassociate_and_cse_ptr_adds()
             self.dce_pure_insts()
+        }
+    }
+
+    /// Re-clamps non-atomic scalar `Load`/`Store` alignment to `1` when peephole folding
+    /// (`PtrAdd`/`PtrAddImm` / single-store promotion) newly exposes a lower-aligned
+    /// `Alloca` or `SymAddr` base (mirroring `lower_abi.taut:known_addr_align`, DEF-299).
+    pure fn reclamp_folded_mem_aligns(inout self, glob_aligns collections.Map[Text, Int]) {
+        let n = self.insts.len()
+        var c_known = List.filled(n, false)
+        var c_vals = List.filled(n, 0)
+        var ci = 0
+        while ci < n {
+            let ins = self.insts[ci]
+            if ins.op == IrOp.ConstInt {
+                c_known[ci] = true
+                c_vals[ci] = ins.int_val
+            } else if ins.op == IrOp.Add && ins.a0 >= 0 && ins.a0 < ci && ins.a1 >= 0 && ins.a1 < ci
+                && c_known[ins.a0] && c_known[ins.a1]
+            {
+                c_known[ci] = true
+                c_vals[ci] = c_vals[ins.a0].wrapping_add(c_vals[ins.a1])
+            } else if ins.op == IrOp.Sub && ins.a0 >= 0 && ins.a0 < ci && ins.a1 >= 0 && ins.a1 < ci
+                && c_known[ins.a0] && c_known[ins.a1]
+            {
+                c_known[ci] = true
+                c_vals[ci] = c_vals[ins.a0].wrapping_sub(c_vals[ins.a1])
+            } else if ins.op == IrOp.Mul && ins.a0 >= 0 && ins.a0 < ci && ins.a1 >= 0 && ins.a1 < ci
+                && c_known[ins.a0] && c_known[ins.a1]
+            {
+                c_known[ci] = true
+                c_vals[ci] = c_vals[ins.a0].wrapping_mul(c_vals[ins.a1])
+            }
+            ci += 1
+        }
+        var i = 0
+        while i < n {
+            var ins = self.insts[i]
+            if ins.op.match(IrOp.Load | IrOp.Store) && !ins.mem.is_atomic() {
+                let eff_w = if ins.res_ty == IrTy.F32 {
+                    4
+                } else if ins.res_ty == IrTy.F64 {
+                    8
+                } else {
+                    ins.aux
+                }
+                let req_al = ins.mem.effective_align(eff_w)
+                if req_al > 1 && ins.a0 >= 0 && ins.a0 < n {
+                    var cur = ins.a0
+                    var off = 0
+                    var steps = 0
+                    var unaligned = false
+                    while cur >= 0 && cur < n && steps < 16 {
+                        let p = self.insts[cur]
+                        if p.op == IrOp.PtrAddImm {
+                            off = off.wrapping_add(p.int_val)
+                            cur = p.a0
+                        } else if p.op == IrOp.PtrAdd {
+                            if p.a0 >= 0 && p.a0 < n && p.a1 >= 0 && p.a1 < n && c_known[p.a1] {
+                                off = off.wrapping_add(c_vals[p.a1])
+                                cur = p.a0
+                            } else if p.a0 >= 0 && p.a0 < n && p.a1 >= 0 && p.a1 < n && c_known[p.a0] {
+                                off = off.wrapping_add(c_vals[p.a0])
+                                cur = p.a1
+                            } else {
+                                break
+                            }
+                        } else if p.op == IrOp.Alloca {
+                            let bal = if p.aux > 0 { p.aux } else { 1 }
+                            if bal < req_al || (off & (req_al - 1)) != 0 { unaligned = true }
+                            break
+                        } else if p.op == IrOp.SymAddr {
+                            match glob_aligns.get(p.sym_name) {
+                                Some(gal) => {
+                                    let bal = if gal > 0 { gal } else { 1 }
+                                    if bal < req_al || (off & (req_al - 1)) != 0 { unaligned = true }
+                                }
+                                None => {}
+                            }
+                            break
+                        } else {
+                            break
+                        }
+                        steps += 1
+                    }
+                    if unaligned {
+                        ins.mem.align = 1
+                        self.insts[i] = ins
+                    }
+                }
+            }
+            i += 1
         }
     }
 
