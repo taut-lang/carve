@@ -10,6 +10,7 @@ import std.os.fs
 import std.os.io
 import std.os.path
 import std.text
+import std.time
 import layout
 import options
 import preproc
@@ -33,8 +34,13 @@ fn print_help() {
     io.println("USAGE:")
     io.println("  carve   [options] <file.c> ... [-o <out>]")
     io.println("  carve++ [options] <file.cpp> ... [-o <out>]")
+    io.println("  carve   run [options] <file.c|cpp> [args...]   (compile, cache & execute)")
     io.println("")
     io.println("KEY OPTIONS:")
+    io.println("  --time                Print exact per-phase compile timings (pp/lex/parse/sema/ir/kova/link)")
+    io.println("  --diff-opt            Compile & run -O0 vs -O2/-O3 to detect UB/optimizer drift")
+    io.println("  --no-run-cache        Bypass content-addressed executable cache in `carve run`")
+    io.println("  --run-cache-dir <dir> Directory for `carve run` content-addressed executable cache")
     io.println("  -std=<std>            c89..c23/c2y, gnu89..gnu2y, c++98..c++26, gnu++98..gnu++26")
     io.println("  -ansi                 Strict ISO C89 (carve) or ISO C++98 (carve++)")
     io.println("  -x <lang>             c | c++ | c-header | c++-header | none")
@@ -117,105 +123,6 @@ fn emit_depfile_if_requested(
             Err(e) => Err(f"carve: error writing dependency file `{df}`: {e.message()}\n")
         }
     }
-}
-
-record CompiledUnit {
-    kir_text       Text
-    kbc_bytes      Bytes
-    has_kbc        Bool
-    ir_mod         ir.IrModule
-    has_externs    Bool
-    needs_obj_link Bool
-    deps           List[Text]
-}
-
-pure fn make_empty_ir_mod(in_path Text, opts options.LangOptions) ir.IrModule {
-    ir.IrModule {
-        name = in_path,
-        target = opts.target,
-        emit_data_reloc = false,
-        fast_math = opts.fast_math,
-        fp_contract_fast = opts.allow_fp_contract_fast(),
-        has_tls = false,
-        has_weak = false,
-        has_custom_section = false,
-        uses_cxx_eh = false,
-        uses_rtti_abi = false,
-        ext_data_syms = [],
-        lower_errors = [],
-        cabi_structs = [],
-        cabi_sigs = [],
-        globals = [],
-        funcs = [],
-        externs = [],
-    }
-}
-
-fn stage_preproc_and_lex(
-    in_path Text,
-    opts options.LangOptions,
-    inout pcm_map collections.Map[Text, Text]
-) Result[(List[front.Token], options.DiagBag, List[Text]), Text] {
-    let src = match fs.read(in_path) {
-        Ok(s) => s
-        Err(e) => { return Err(f"cannot open `{in_path}`: {e.message()}") }
-    }
-    let pp = preproc.preprocess_source(in_path, src, opts)
-    if pp.diags.has_errors() {
-        return Err(pp.diags.format_all())
-    }
-    let (eff_src, _, _) = match prepare_cxx20_module_source(pp.output, opts, pcm_map) {
-        Ok(v) => v
-        Err(msg) => { return Err(f"carve: module error in `{in_path}`: {msg}\n") }
-    }
-    var diags = pp.diags
-    let toks = front.lex_c_tokens(eff_src, in_path, opts, diags)
-    if diags.has_errors() {
-        return Err(diags.format_all())
-    }
-    Ok((toks, diags, pp.deps))
-}
-
-fn stage_parse_unit(
-    in_path Text,
-    opts options.LangOptions,
-    inout pcm_map collections.Map[Text, Text]
-) Result[(front.AstUnit, options.DiagBag, List[Text]), Text] {
-    let (toks, diags, deps) = stage_preproc_and_lex(in_path, opts, pcm_map)?
-    let (ast_u, p_diags) = front.parse_translation_unit(in_path, toks, opts, diags)
-    if p_diags.has_errors() {
-        return Err(p_diags.format_all())
-    }
-    Ok((ast_u, p_diags, deps))
-}
-
-fn stage_check_and_lower(
-    in_path Text,
-    opts options.LangOptions,
-    emit_data_reloc Bool,
-    inout pcm_map collections.Map[Text, Text]
-) Result[(ir.IrModule, List[Text]), Text] {
-    let (checked, deps) = stage_parse_and_check_with_pch(in_path, opts, pcm_map)?
-    if checked.diags.has_errors() {
-        return Err(checked.diags.format_all())
-    }
-    if checked.diags.has_warnings() {
-        io.eprint(checked.diags.format_all())
-    }
-    if opts.stop_stage == options.PipelineStop.SyntaxOnly {
-        return Ok((make_empty_ir_mod(in_path, opts), deps))
-    }
-    let ir_mod = ir.lower_unit(checked, emit_data_reloc)
-    if ir_mod.lower_errors.len() > 0 {
-        var emsg = ""
-        var ei = 0
-        while ei < ir_mod.lower_errors.len() {
-            emsg = f"{emsg}{ir_mod.lower_errors[ei]}\n"
-            ei += 1
-        }
-        return Err(emsg)
-    }
-    Ok((ir_mod, deps))
 }
 
 /// Splits `p` into `(parent_dir, file_name)` at its last `/` WITHOUT collapsing `..` first,
@@ -305,110 +212,6 @@ pure fn ir_mod_needs_cxx_runtime_link(m ir.IrModule) Bool {
         }
     }
     false
-}
-
-fn compile_single_unit(
-    in_path Text,
-    raw_opts options.LangOptions,
-    auto_cxx_isystems List[Text],
-    emit_data_reloc Bool,
-    keep_ir_mod Bool,
-    allow_kbc_direct Bool,
-    is_multi_tu Bool,
-    inout pcm_map collections.Map[Text, Text]
-) Result[CompiledUnit, Text] {
-    // P2-08: resolve per-source-file effective language & default standard when `-x`/`-std=` not forced!
-    let opts = effective_unit_opts(raw_opts, in_path, auto_cxx_isystems)
-    let empty_mod = make_empty_ir_mod(in_path, opts)
-    if opts.stop_stage == options.PipelineStop.Preprocess {
-        let src = match fs.read(in_path) {
-            Ok(s) => s
-            Err(e) => { return Err(f"cannot open `{in_path}`: {e.message()}") }
-        }
-        let pp = preproc.preprocess_source(in_path, src, opts)
-        if pp.diags.has_errors() {
-            return Err(pp.diags.format_all())
-        }
-        return Ok(CompiledUnit {
-                kir_text = pp.output,
-                kbc_bytes = Bytes.new(0),
-                has_kbc = false,
-                ir_mod = empty_mod,
-                has_externs = false,
-                needs_obj_link = false,
-                deps = pp.deps,
-        })
-    }
-
-    // Staged pipeline: `src`, `pp`, `toks`, `ast_u`, and `checked` are freed by Perceus between stages!
-    var (ir_mod, deps) = stage_check_and_lower(in_path, opts, emit_data_reloc, pcm_map)?
-    if opts.stop_stage == options.PipelineStop.SyntaxOnly {
-        return Ok(CompiledUnit {
-                kir_text = "",
-                kbc_bytes = Bytes.new(0),
-                has_kbc = false,
-                ir_mod = empty_mod,
-                has_externs = false,
-                needs_obj_link = false,
-                deps,
-        })
-    }
-
-    match ir_mod.verify() {
-        Ok(_) => {}
-        Err(verrs) => {
-            var emsg = f"carve: internal MIR verification failed (pre-opt, {len(verrs)} error(s)):\n"
-            var vi = 0
-            while vi < verrs.len() && vi < 25 {
-                emsg = f"{emsg}  - {verrs[vi]}\n"
-                vi += 1
-            }
-            return Err(emsg)
-        }
-    }
-    let single_tu_exe = !emit_data_reloc && opts.stop_stage == options.PipelineStop.LinkExe && !opts.shared_lib
-    ir_mod.optimize(single_tu_exe)
-    ir_mod.prune_unused_cabi_tables()
-    if opts.opt_level != options.OptLevel.O0 {
-        ir_mod.inline_tiny_leaf_funcs(single_tu_exe)
-        ir_mod.prune_dead_after_inline(single_tu_exe)
-        ir_mod.run_alias_and_assume_passes()
-        ir_mod.optimize_loops()
-    }
-    ir_mod.reclamp_folded_mem_aligns()
-    match ir_mod.verify() {
-        Ok(_) => {}
-        Err(verrs) => {
-            var emsg = f"carve: internal MIR verification failed (post-opt, {len(verrs)} error(s)):\n"
-            var vi = 0
-            while vi < verrs.len() && vi < 25 {
-                emsg = f"{emsg}  - {verrs[vi]}\n"
-                vi += 1
-            }
-            return Err(emsg)
-        }
-    }
-    let has_externs = ir_mod.externs.len() > 0
-    let needs_obj_link = ir_mod.has_tls || ir_mod.has_weak || ir_mod.has_custom_section
-        || ir_mod.uses_cxx_eh || ir_mod.uses_rtti_abi || ir_mod.ext_data_syms.len() > 0
-        || ir_mod_needs_cxx_runtime_link(ir_mod)
-    let want_kir_text = opts.stop_stage == options.PipelineStop.EmitKir || !opts.emit_kir_path.is_empty()
-        || !allow_kbc_direct
-    let kbc_bytes = match kova.try_emit_kbc_module(ir_mod) {
-        Ok(kb) => kb
-        Err(msg) => { return Err(f"carve: binary KBC emission failed: {msg}\n") }
-    }
-    let has_kbc = true
-    let kir_text = if want_kir_text {
-        match kova.disassemble_kbc_to_kir(kbc_bytes) {
-            Ok(k) => k
-            Err(msg) => { return Err(f"carve: internal KBC -> KIR disassembly failed: {msg}\n") }
-        }
-    } else {
-        ""
-    }
-    let out_mod = if keep_ir_mod { ir_mod } else { empty_mod }
-    Ok(CompiledUnit { kir_text, kbc_bytes, has_kbc, ir_mod = out_mod, has_externs, needs_obj_link, deps })
 }
 
 /// On Windows PE-COFF (where COFF weak externals require aux records), resolves multi-TU weak
@@ -717,6 +520,9 @@ pub fn main() Int {
         }
     }
 
+    let t_total0 = time.monotonic_ns()
+    var prof = PhaseProfile.new(opts.show_time)
+    var mem_pch = PchMemCache.new()
     let primary = src_files[0]
     let out_path = if !opts.output_path.is_empty() {
         opts.output_path
@@ -795,6 +601,20 @@ pub fn main() Int {
 
     src_files = order_cxx20_module_sources(src_files, opts)
 
+    // Handle `carve --diff-opt` (-O0 vs -O2/-O3 differential execution check)
+    if opts.diff_opt_mode {
+        return run_carve_diff_opt_driver(
+            src_files, obj_files, any_cxx_input, opts, auto_cxx_isystems, pcm_map, mem_pch, prof, t_total0
+        )
+    }
+
+    // Handle `carve run [flags] <file.c|cpp> [args...]` (content-addressed executable cache + run)
+    if opts.run_mode {
+        return run_carve_run_driver(
+            src_files, obj_files, any_cxx_input, opts, auto_cxx_isystems, pcm_map, mem_pch, prof, t_total0
+        )
+    }
+
     // Handle `--verify-c` (pre-optimization pure-C UB & contract verification directly on typed AST/Sema!)
     if opts.verify_c_mode {
         let v_opts = effective_unit_opts(opts, primary, auto_cxx_isystems)
@@ -831,7 +651,18 @@ pub fn main() Int {
 
     // Handle `-E` / `-M` / `-MM`
     if opts.stop_stage == options.PipelineStop.Preprocess {
-        let cu0 = match compile_single_unit(primary, opts, auto_cxx_isystems, false, false, false, false, pcm_map) {
+        let cu0 = match compile_single_unit(
+            primary,
+            opts,
+            auto_cxx_isystems,
+            false,
+            false,
+            false,
+            false,
+            pcm_map,
+            mem_pch,
+            prof
+        ) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)
@@ -895,7 +726,18 @@ pub fn main() Int {
         }
         var si = 0
         while si < src_files.len() {
-            match compile_single_unit(src_files[si], opts, auto_cxx_isystems, false, false, false, false, pcm_map) {
+            match compile_single_unit(
+                src_files[si],
+                opts,
+                auto_cxx_isystems,
+                false,
+                false,
+                false,
+                false,
+                pcm_map,
+                mem_pch,
+                prof
+            ) {
                 Ok(cu_s) => {
                     let dep_out = if src_files.len() > 1 && opts.output_path.is_empty() {
                         f"{strip_ext(src_files[si])}.o"
@@ -917,6 +759,7 @@ pub fn main() Int {
             }
             si += 1
         }
+        prof.print_report(primary, opts, time.monotonic_ns() - t_total0)
         return 0
     }
 
@@ -984,7 +827,9 @@ pub fn main() Int {
                 false,
                 allow_kbc_direct,
                 true,
-                pcm_map
+                pcm_map,
+                mem_pch,
+                prof
             ) {
                 Ok(v) => v
                 Err(msg) => {
@@ -1030,6 +875,10 @@ pub fn main() Int {
             }
             si += 1
         }
+        prof.kova_codegen_ns = drv.total_codegen_ns
+        prof.link_ns = drv.total_link_ns
+        prof.used_kova_exe = drv.used_kova_exe
+        prof.print_report(primary, opts, time.monotonic_ns() - t_total0)
         return 0
     }
 
@@ -1046,7 +895,9 @@ pub fn main() Int {
             need_win_weak,
             allow_kbc_direct && !need_win_weak,
             is_multi_tu,
-            pcm_map
+            pcm_map,
+            mem_pch,
+            prof
         ) {
             Ok(v) => v
             Err(msg) => {
@@ -1166,13 +1017,18 @@ pub fn main() Int {
     // Direct binary `.kbc` v1 compile path (eliminates KIR text serialization & re-parse round-trips!)
     let use_direct_kbc = primary_cu.has_kbc && allow_kbc_direct
     if is_obj && use_direct_kbc {
-        return match drv.compile_kbc_object(primary_cu.kbc_bytes, opts.emit_kbc_path, out_path, opts) {
+        let rc_obj = match drv.compile_kbc_object(primary_cu.kbc_bytes, opts.emit_kbc_path, out_path, opts) {
             Ok(_) => 0
             Err(msg) => {
                 io.eprintln(f"carve: object compile (kbc) failed:\n{msg}")
                 1
             }
         }
+        prof.kova_codegen_ns = drv.total_codegen_ns
+        prof.link_ns = drv.total_link_ns
+        prof.used_kova_exe = drv.used_kova_exe
+        prof.print_report(primary, opts, time.monotonic_ns() - t_total0)
+        return rc_obj
     }
 
     let link_opts = if any_cxx_input && !opts.is_cxx {
@@ -1304,5 +1160,9 @@ pub fn main() Int {
     for _, tobj in temp_objs {
         discard fs.remove_file(tobj)
     }
+    prof.kova_codegen_ns = drv.total_codegen_ns
+    prof.link_ns = drv.total_link_ns
+    prof.used_kova_exe = drv.used_kova_exe
+    prof.print_report(primary, opts, time.monotonic_ns() - t_total0)
     link_rc
 }

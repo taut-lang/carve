@@ -252,6 +252,14 @@ impl IrFunc {
                         ni.a1 = -1
                         self.insts[i] = ni
                     }
+                } else if ins.op == IrOp.Mul && ((ok1 && v1 == 0) || (ok0 && v0 == 0)) {
+                    var ni = ins
+                    ni.op = IrOp.ConstInt
+                    ni.res_ty = IrTy.I64
+                    ni.int_val = 0
+                    ni.a0 = -1
+                    ni.a1 = -1
+                    self.insts[i] = ni
                 } else if ins.op == IrOp.Mul && self.blocks.len() > 0 {
                     // Fold `mul(mul(x, c1), c2)` -> `mul(x, c1 * c2)`!
                     let (inner_id, c2_ok, c2) = if ok1 {
@@ -455,6 +463,9 @@ impl IrFunc {
             i += 1
         }
         self.reassociate_and_cse_ptr_adds()
+        if self.forward_local_alloca_stores(ptr_size) {
+            discard self.forward_local_alloca_stores(ptr_size)
+        }
         self.dce_pure_insts()
         if self.blocks.len() > 1 {
             self.compact_reachable_blocks()
@@ -717,13 +728,14 @@ impl IrFunc {
                 let ld = self.insts[ld_id]
                 let ld_bb = def_bb[ld_id]
                 let ld_pos = def_pos[ld_id]
-                let same_blk_after = ld_bb == st_bb && st_pos < ld_pos
+                // Single-store non-escaping slot in entry block `bb0` strictly dominates all `ld_bb > 0`.
+                let dom_ok = (ld_bb == st_bb && st_pos < ld_pos) || (st_bb == 0 && ld_bb > 0)
                 let ty_ok = (val_ins.res_ty == IrTy.F64 && ld.res_ty == IrTy.F64 && st.aux == 8 && ld.aux == 8)
                     || (val_ins.res_ty == IrTy.F32 && ld.res_ty == IrTy.F32 && st.aux == 4 && ld.aux == 4)
                     || (val_ins.res_ty == IrTy.I64 && ld.res_ty == IrTy.I64 && st.aux == 8 && ld.aux == 8)
                     || (val_ins.res_ty == IrTy.Ptr && ld.res_ty == IrTy.Ptr && st.aux == ptr_size
                     && ld.aux == ptr_size)
-                if !same_blk_after || !ty_ok {
+                if !dom_ok || !ty_ok {
                     all_ok = false
                     break
                 }
@@ -770,95 +782,216 @@ impl IrFunc {
         }
     }
 
-    /// Re-clamps non-atomic scalar `Load`/`Store` alignment to `1` when peephole folding
-    /// (`PtrAdd`/`PtrAddImm` / single-store promotion) newly exposes a lower-aligned
-    /// `Alloca` or `SymAddr` base (mirroring `lower_abi.taut:known_addr_align`, DEF-299).
-    pure fn reclamp_folded_mem_aligns(inout self, glob_aligns collections.Map[Text, Int]) {
+    /// Computes exact `(root_alloca, byte_offset)` derivations and the set of escaping `Alloca` IDs
+    /// for intra-block store-to-load forwarding & dead non-escaping store elimination.
+    pure fn collect_alloca_offsets_and_escapes(self) (collections.Map[Int, (Int, Int)], collections.Set[Int]) {
         let n = self.insts.len()
-        var c_known = List.filled(n, false)
-        var c_vals = List.filled(n, 0)
-        var ci = 0
-        while ci < n {
-            let ins = self.insts[ci]
-            if ins.op == IrOp.ConstInt {
-                c_known[ci] = true
-                c_vals[ci] = ins.int_val
-            } else if ins.op == IrOp.Add && ins.a0 >= 0 && ins.a0 < ci && ins.a1 >= 0 && ins.a1 < ci
-                && c_known[ins.a0] && c_known[ins.a1]
-            {
-                c_known[ci] = true
-                c_vals[ci] = c_vals[ins.a0].wrapping_add(c_vals[ins.a1])
-            } else if ins.op == IrOp.Sub && ins.a0 >= 0 && ins.a0 < ci && ins.a1 >= 0 && ins.a1 < ci
-                && c_known[ins.a0] && c_known[ins.a1]
-            {
-                c_known[ci] = true
-                c_vals[ci] = c_vals[ins.a0].wrapping_sub(c_vals[ins.a1])
-            } else if ins.op == IrOp.Mul && ins.a0 >= 0 && ins.a0 < ci && ins.a1 >= 0 && ins.a1 < ci
-                && c_known[ins.a0] && c_known[ins.a1]
-            {
-                c_known[ci] = true
-                c_vals[ci] = c_vals[ins.a0].wrapping_mul(c_vals[ins.a1])
-            }
-            ci += 1
-        }
-        var i = 0
-        while i < n {
-            var ins = self.insts[i]
-            if ins.op.match(IrOp.Load | IrOp.Store) && !ins.mem.is_atomic() {
-                let eff_w = if ins.res_ty == IrTy.F32 {
-                    4
-                } else if ins.res_ty == IrTy.F64 {
-                    8
-                } else {
-                    ins.aux
+        var aoff = collections.Map[Int, (Int, Int)].new()
+        var escaped = collections.Set[Int].new()
+        var ii = 0
+        while ii < n {
+            let ins = self.insts[ii]
+            if ins.op == IrOp.Alloca {
+                aoff.set(ii, (ii, 0))
+            } else if ins.op == IrOp.PtrAddImm {
+                match aoff.get(ins.a0) {
+                    Some((rt, bo)) => { aoff.set(ii, (rt, bo + ins.int_val)) }
+                    None => {}
                 }
-                let req_al = ins.mem.effective_align(eff_w)
-                if req_al > 1 && ins.a0 >= 0 && ins.a0 < n {
-                    var cur = ins.a0
-                    var off = 0
-                    var steps = 0
-                    var unaligned = false
-                    while cur >= 0 && cur < n && steps < 16 {
-                        let p = self.insts[cur]
-                        if p.op == IrOp.PtrAddImm {
-                            off = off.wrapping_add(p.int_val)
-                            cur = p.a0
-                        } else if p.op == IrOp.PtrAdd {
-                            if p.a0 >= 0 && p.a0 < n && p.a1 >= 0 && p.a1 < n && c_known[p.a1] {
-                                off = off.wrapping_add(c_vals[p.a1])
-                                cur = p.a0
-                            } else if p.a0 >= 0 && p.a0 < n && p.a1 >= 0 && p.a1 < n && c_known[p.a0] {
-                                off = off.wrapping_add(c_vals[p.a0])
-                                cur = p.a1
-                            } else {
-                                break
-                            }
-                        } else if p.op == IrOp.Alloca {
-                            let bal = if p.aux > 0 { p.aux } else { 1 }
-                            if bal < req_al || (off & (req_al - 1)) != 0 { unaligned = true }
-                            break
-                        } else if p.op == IrOp.SymAddr {
-                            match glob_aligns.get(p.sym_name) {
-                                Some(gal) => {
-                                    let bal = if gal > 0 { gal } else { 1 }
-                                    if bal < req_al || (off & (req_al - 1)) != 0 { unaligned = true }
-                                }
-                                None => {}
-                            }
-                            break
+            } else if ins.op == IrOp.PtrAdd {
+                match aoff.get(ins.a0) {
+                    Some((rt, bo)) => {
+                        let (ok_c, cv) = self.is_const_int(ins.a1)
+                        if ok_c {
+                            aoff.set(ii, (rt, bo + cv))
                         } else {
-                            break
+                            escaped.insert(rt)
                         }
-                        steps += 1
                     }
-                    if unaligned {
-                        ins.mem.align = 1
-                        self.insts[i] = ins
-                    }
+                    None => {}
                 }
             }
-            i += 1
+            ii += 1
         }
+        ii = 0
+        while ii < n {
+            let ins = self.insts[ii]
+            if ins.op == IrOp.Nop {
+                ii += 1
+                continue
+            }
+            if ins.a0 >= 0 && !ins.op.match(IrOp.Jump | IrOp.Invoke | IrOp.InvokeIndirect) {
+                match aoff.get(ins.a0) {
+                    Some((rt, _)) => {
+                        if !ins.op.match(IrOp.Load | IrOp.Store | IrOp.PtrAddImm | IrOp.PtrAdd)
+                            || ((ins.op == IrOp.Load || ins.op == IrOp.Store) && !ins.mem.may_opt_elide())
+                        {
+                            escaped.insert(rt)
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if ins.a1 >= 0 && !ins.op.match(IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Load) {
+                match aoff.get(ins.a1) {
+                    Some((rt, _)) => { escaped.insert(rt) }
+                    None => {}
+                }
+            }
+            var ak = 0
+            while ak < ins.args.len() {
+                match aoff.get(ins.args[ak]) {
+                    Some((rt, _)) => { escaped.insert(rt) }
+                    None => {}
+                }
+                ak += 1
+            }
+            ii += 1
+        }
+        (aoff, escaped)
+    }
+
+    /// Intra-block exact `(alloca, const_offset)` store-to-load forwarding + dead non-escaping
+    /// alloca store elimination (collapses C++ lambda capture closures & short-lived value slots
+    /// into pure SSA registers without violating escaped-alloca aliasing!).
+    pure fn forward_local_alloca_stores(inout self, ptr_size Int) Bool {
+        let n = self.insts.len()
+        if n == 0 || self.blocks.len() == 0 || self.blocks.len() > 512 { return false }
+        let (aoff, escaped) = self.collect_alloca_offsets_and_escapes()
+        if aoff.is_empty() { return false }
+
+        var repl = List.filled(n, -1)
+        var dead_ids = collections.Set[Int].new()
+        var any_fwd = false
+
+        var bi = 0
+        while bi < self.blocks.len() {
+            var active = collections.Map[Int, List[(Int, Int, Int, IrTy)]].new()
+            var active_roots List[Int] = []
+            for _, iid in self.blocks[bi].insts {
+                if iid < 0 || iid >= n { continue }
+                let ins = self.insts[iid]
+                if ins.op == IrOp.Store {
+                    if !ins.mem.may_opt_elide() {
+                        active = collections.Map[Int, List[(Int, Int, Int, IrTy)]].new()
+                        active_roots = []
+                        continue
+                    }
+                    match aoff.get(ins.a0) {
+                        Some((rt, off)) => {
+                            let w = ins.aux
+                            var prev_ent = active.get(rt) ?? []
+                            if prev_ent.len() == 0 { active_roots.push(rt) }
+                            var next_ent List[(Int, Int, Int, IrTy)] = []
+                            for _, ent in prev_ent {
+                                let (eo, ew, ev, et) = ent
+                                if eo + ew <= off || off + w <= eo { next_ent.push((eo, ew, ev, et)) }
+                            }
+                            if ins.a1 >= 0 && ins.a1 < n && w > 0 {
+                                next_ent.push((off, w, ins.a1, self.insts[ins.a1].res_ty))
+                            }
+                            active.set(rt, next_ent)
+                        }
+                        None => {
+                            var kept List[Int] = []
+                            for _, rt in active_roots {
+                                if escaped.contains(rt) { discard active.remove(rt) } else { kept.push(rt) }
+                            }
+                            active_roots = kept
+                        }
+                    }
+                } else if ins.op == IrOp.Load && ins.mem.may_opt_elide() {
+                    match aoff.get(ins.a0) {
+                        Some((rt, off)) => {
+                            for _, ent in active.get(rt) ?? [] {
+                                let (eo, ew, ev, et) = ent
+                                if eo == off && ew == ins.aux && ev != iid {
+                                    let ty_ok = (et == IrTy.Ptr && ins.res_ty == IrTy.Ptr && ew == ptr_size)
+                                        || (et == IrTy.I64 && ins.res_ty == IrTy.I64 && ew == 8)
+                                        || (et == IrTy.F64 && ins.res_ty == IrTy.F64 && ew == 8)
+                                        || (et == IrTy.F32 && ins.res_ty == IrTy.F32 && ew == 4)
+                                        || (et == IrTy.Ptr && ins.res_ty == IrTy.I64 && ew == ptr_size)
+                                        || (et == IrTy.I64 && ins.res_ty == IrTy.Ptr && ew == ptr_size)
+                                    if ty_ok {
+                                        repl[iid] = ev
+                                        dead_ids.insert(iid)
+                                        any_fwd = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                } else if ins.op.match(
+                    IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect
+                    | IrOp.Memcpy | IrOp.Memset | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn
+                    | IrOp.IntrinMemsetDyn | IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd
+                    | IrOp.AtomicXchg | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas | IrOp.AtomicFence
+                ) {
+                    var kept List[Int] = []
+                    for _, rt in active_roots {
+                        if escaped.contains(rt) { discard active.remove(rt) } else { kept.push(rt) }
+                    }
+                    active_roots = kept
+                }
+            }
+            bi += 1
+        }
+        if any_fwd {
+            var fi = 0
+            while fi < n {
+                if repl[fi] >= 0 {
+                    var cur = repl[fi]
+                    var hops = 0
+                    while hops < 16 && cur >= 0 && cur < n && repl[cur] >= 0 {
+                        cur = repl[cur]
+                        hops += 1
+                    }
+                    repl[fi] = cur
+                }
+                fi += 1
+            }
+            self.rewrite_inst_uses_flat(repl)
+        }
+        var loaded_roots = collections.Set[Int].new()
+        var ii = 0
+        while ii < n {
+            if self.insts[ii].op == IrOp.Load && !dead_ids.contains(ii) {
+                match aoff.get(self.insts[ii].a0) {
+                    Some((rt, _)) => { loaded_roots.insert(rt) }
+                    None => {}
+                }
+            }
+            ii += 1
+        }
+        ii = 0
+        while ii < n {
+            let ins = self.insts[ii]
+            if ins.op == IrOp.Store && ins.mem.may_opt_elide() {
+                match aoff.get(ins.a0) {
+                    Some((rt, _)) if !escaped.contains(rt) && !loaded_roots.contains(rt) => {
+                        dead_ids.insert(ii)
+                        any_fwd = true
+                    }
+                    _ => {}
+                }
+            }
+            ii += 1
+        }
+        if any_fwd && !dead_ids.is_empty() {
+            var di = 0
+            while di < n {
+                if dead_ids.contains(di) {
+                    var dn = self.insts[di]
+                    dn.op = IrOp.Nop
+                    dn.a0 = -1; dn.a1 = -1; dn.args = []
+                    self.insts[di] = dn
+                }
+                di += 1
+            }
+        }
+        any_fwd
     }
 
     /// Reassociates `PtrAdd(base, Add/Sub(idx, const_c))` into `PtrAddImm(PtrAdd(base, idx), ±const_c)`

@@ -715,8 +715,18 @@ impl CheckedUnit {
         let canon_tpl_key = join_scopes(prim.scopes, prim.name)
         let inst_key = f"{canon_tpl_key}::{abi.mangle_template_args(key_codes)}"
 
+        let defer_cls = spec.cxx_member_typedef_defers_ptr_tpl(
+            if self.tpl.in_member_typedef_phase > 0 { 1 } else { 0 },
+            if self.tpl.in_alias_arg_bind > 0 { 1 } else { 0 },
+            if self.tpl.in_sfinae_probe { 1 } else { 0 }
+        ) == 1 || self.tpl.in_ptr_ref_pass2 > 0
         match self.tpl.instantiated_records.get(inst_key) {
-            Some(rid) => { return self.make_record_sema_type(rid) }
+            Some(rid) => {
+                if !defer_cls && self.tpl.deferred_class_rids.contains(rid) {
+                    self.complete_deferred_class_inst(rid)
+                }
+                return self.make_record_sema_type(rid)
+            }
             None => {}
         }
         let type_only_sig = tpl_nontype_sibling_sig(key_codes, arg_is_ty)
@@ -826,159 +836,33 @@ impl CheckedUnit {
             self.syms.records[rid] = r_init
         }
 
-        // Register injected-class-name (`span` -> `span__IiE`) & enclosing class injected-class-names!
-        var self_td = front.AstType.simple(front.AstTypeKind.TypedefRef)
-        self_td.tag_name = conc_name
-        self_td.scopes = chosen.scopes
-        let self_ast_id = self.unit.add_type(self_td)
-        use_sm.type_map.set(base_leaf, self_ast_id)
-        match self.tpl.member_tpl_leaf_name.get(name) {
-            Some(leaf_nm) => { use_sm.type_map.set(leaf_nm, self_ast_id) }
-            None => {}
-        }
-        self.bind_enclosing_injected_class_names(base_leaf, use_sm)
-
-        // Clone & substitute record fields & bases
-        var nr = chosen
-        nr.name = conc_name
-        nr.template_params = []
-        nr.spec_targs = []
-        nr.is_template_spec = false
-        nr.align_expr = self.subst_ast_expr(chosen.align_expr, use_sm)
-        var nfields List[front.FieldItem] = []
-        var fi = 0
-        while fi < chosen.fields.len() {
-            let fl = chosen.fields[fi]
-            nfields.push(front.FieldItem {
-                    name = fl.name,
-                    type_id = self.subst_ast_type(fl.type_id, use_sm),
-                    is_bitfield = fl.is_bitfield,
-                    bit_width_expr = self.subst_ast_expr(fl.bit_width_expr, use_sm),
-                    align_expr = self.subst_ast_expr(fl.align_expr, use_sm),
-                    access = fl.access,
-                    is_static = fl.is_static,
-                    is_mutable = fl.is_mutable,
-                    is_no_unique_address = fl.is_no_unique_address,
-                    init_expr = self.subst_ast_expr(fl.init_expr, use_sm),
-            })
-            fi += 1
-        }
-        nr.fields = nfields
-        nr.bases = self.subst_base_specs(chosen.bases, use_sm)
-        // Substitute member typedefs (`using type = T;` inside `enable_if`/`remove_reference`/`conditional`!)
-        var n_mtds List[front.MemberTypedefItem] = []
-        var mti = 0
-        while mti < chosen.member_typedefs.len() {
-            let mtd = chosen.member_typedefs[mti]
-            n_mtds.push(front.MemberTypedefItem {
-                    name = mtd.name,
-                    type_id = self.subst_ast_type(mtd.type_id, use_sm),
-            })
-            mti += 1
-        }
-        nr.member_typedefs = n_mtds
-        nr.member_enum_decls = self.subst_member_enum_decls(chosen.member_enum_decls, use_sm, chosen.scopes, conc_name)
-        nr.member_tpl_aliases = self.subst_member_tpl_aliases(
-            chosen.member_tpl_aliases,
-            use_sm,
-            chosen.scopes,
-            conc_name
-        )
-
-        // Clone methods BEFORE finalizing so `record_decl_is_polymorphic` sees virtual methods!
-        var conc_mdecl_ids List[Int] = []
-        var mi = 0
-        while mi < chosen.method_decls.len() {
-            let orig_md = self.unit.decls[chosen.method_decls[mi]]
-            // Check if method has its OWN extra template params beyond class template params!
-            let n_cls_tp = chosen.template_params.len()
-            if orig_md.template_params.len() > n_cls_tp {
-                var own_tps List[front.TemplateParam] = []
-                var k = n_cls_tp
-                while k < orig_md.template_params.len() {
-                    own_tps.push(self.subst_template_param(orig_md.template_params[k], use_sm))
-                    k += 1
-                }
-                var msub = self.subst_func_decl(orig_md, use_sm)
-                msub.template_params = own_tps
-                if spec.friend_tpl_in_ns_scope(if orig_md.is_friend { 1 } else { 0 }) == 1 {
-                    msub.owner_record = if spec.friend_tpl_preserves_owner_scope(1, if !conc_name.is_empty() { 1 } else { 0 }) == 1 {
-                        conc_name
-                    } else {
-                        ""
-                    }
-                    msub.scopes = chosen.scopes
-                    let mid = self.unit.add_decl(msub)
-                    let fqn = join_scopes(chosen.scopes, msub.name)
-                    var flst = self.tpl.template_funcs.get(fqn) ?? []
-                    flst.push(mid)
-                    self.tpl.template_funcs.set(fqn, flst)
-                    if fqn != msub.name {
-                        var blst = self.tpl.template_funcs.get(msub.name) ?? []
-                        blst.push(mid)
-                        self.tpl.template_funcs.set(msub.name, blst)
-                    }
-                } else {
-                    msub.owner_record = conc_name
-                    msub.scopes = append_text(chosen.scopes, conc_name)
-                    let mid = self.unit.add_decl(msub)
-                    let mkey = f"{rid}:{msub.name}"
-                    var mlst = self.tpl.template_methods.get(mkey) ?? []
-                    mlst.push(mid)
-                    self.tpl.template_methods.set(mkey, mlst)
-                }
-            } else {
-                var msub = self.subst_func_decl(orig_md, use_sm)
-                msub.owner_record = conc_name
-                msub.scopes = if orig_md.is_friend { chosen.scopes } else { append_text(chosen.scopes, conc_name) }
-                let mid = self.unit.add_decl(msub)
-                conc_mdecl_ids.push(mid)
-            }
-            mi += 1
-        }
-        self.attach_out_of_line_tpl_methods(
-            chosen,
+        let dci = DeferredClassInst {
             rid,
+            nr_id = -1,
+            chosen_id,
             conc_name,
+            canon_tpl_key,
+            type_only_sig,
+            base_leaf,
+            lookup_name = name,
+            use_sm,
+            conc_mdecl_ids = [],
             arg_is_ty,
             arg_sema_tys,
             arg_vals,
             arg_ttp_asts,
-            conc_mdecl_ids
-        )
-        nr.method_decls = conc_mdecl_ids
-        let nr_id = self.unit.add_decl(nr)
-
-        if spec.cxx_member_typedef_defers_ptr_tpl(
-            if self.tpl.in_member_typedef_phase > 0 { 1 } else { 0 },
-            if self.tpl.in_alias_arg_bind > 0 { 1 } else { 0 },
-            if self.tpl.in_sfinae_probe { 1 } else { 0 }
-        ) == 1 {
-            self.tpl.deferred_class_insts.push(DeferredClassInst {
-                    rid,
-                    nr_id,
-                    chosen_id,
-                    conc_name,
-                    canon_tpl_key,
-                    type_only_sig,
-                    use_sm,
-                    conc_mdecl_ids,
-            })
+            found_full_spec,
+            prim_tparams,
+            key_codes,
+        }
+        if defer_cls {
+            self.tpl.deferred_class_insts.push(dci)
             self.tpl.deferred_class_rids.insert(rid)
             self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() - 1)
             return self.make_record_sema_type(rid)
         }
 
-        self.complete_class_tpl_body(
-            rid,
-            nr_id,
-            chosen_id,
-            conc_name,
-            canon_tpl_key,
-            type_only_sig,
-            use_sm,
-            conc_mdecl_ids
-        )
+        self.clone_and_complete_class_tpl(name, dci)
         self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() - 1)
         if self.tpl.template_depth.raw() == 0 { self.drain_pending_vtables() }
 
@@ -1151,6 +1035,27 @@ impl CheckedUnit {
             return -1
         }
 
+        let use_call_cache = explicit_targs.len() == 0 && !self.tpl.in_sfinae_probe
+        let call_cache_key = if use_call_cache {
+            build_func_tpl_resolve_key(
+                self.tpl.concept_cache_epoch,
+                owner_rec_id,
+                this_is_const,
+                decl_ids,
+                arg_tys,
+                arg_lvals,
+                arg_xvals
+            )
+        } else {
+            ""
+        }
+        if use_call_cache {
+            match self.tpl.func_tpl_resolve_cache.get(call_cache_key) {
+                Some(cached_fid) => { return cached_fid }
+                None => {}
+            }
+        }
+
         // Probe ALL non-specialization template overloads under SFINAE & pick lowest-score viable match!
         let prev_probe_orid = self.state.cur_owner_rec_id
         if owner_rec_id >= 0 { self.state.cur_owner_rec_id = RecordId.from(owner_rec_id) }
@@ -1193,7 +1098,10 @@ impl CheckedUnit {
         let targ_mangle = abi.mangle_template_args(key_codes)
         let inst_key = f"{owner_rec_id}:{best_did}:{join_scopes(prim.scopes, prim.name)}:{targ_mangle}"
         match self.tpl.instantiated_funcs.get(inst_key) {
-            Some(fid) => { return fid }
+            Some(fid) => {
+                if use_call_cache { self.tpl.func_tpl_resolve_cache.set(call_cache_key, fid) }
+                return fid
+            }
             None => {}
         }
 
@@ -1379,6 +1287,7 @@ impl CheckedUnit {
             }
         }
 
+        if use_call_cache { self.tpl.func_tpl_resolve_cache.set(call_cache_key, fid) }
         self.tpl.template_depth = TemplateDepth.from(self.tpl.template_depth.raw() - 1)
         fid
     }

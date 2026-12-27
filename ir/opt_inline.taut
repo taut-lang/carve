@@ -7,17 +7,71 @@
 
 import std.collections
 
+/// Returns `true` iff `f` has any ABI parameter attribute that blocks direct SSA inlining.
+/// Unused `CabiVal` parameters (e.g. empty C++ tag structs like `std::index_sequence<0, 1>` or
+/// `std::in_place_t` whose `Param` SSA value has zero uses in `f`) are safely ignored!
+pure fn callee_has_blocking_abi_attrs(f IrFunc) Bool {
+    if !f.has_abi_param_attrs() { return false }
+    var unused_cabi_pidxs = collections.Set[Int].new()
+    var pi = 0
+    while pi < f.param_attrs.len() {
+        let pa = f.param_attrs[pi]
+        if pa.kind == IrParamAttrKind.None {
+            pi += 1
+            continue
+        }
+        if pa.kind != IrParamAttrKind.CabiVal { return true }
+        unused_cabi_pidxs.insert(pi)
+        pi += 1
+    }
+    var cabi_param_ids = collections.Set[Int].new()
+    var i = 0
+    while i < f.insts.len() {
+        let ins = f.insts[i]
+        if ins.op == IrOp.Param && unused_cabi_pidxs.contains(ins.int_val) {
+            cabi_param_ids.insert(i)
+        }
+        i += 1
+    }
+    if cabi_param_ids.is_empty() { return false }
+    i = 0
+    while i < f.insts.len() {
+        let ins = f.insts[i]
+        if ins.op == IrOp.Nop {
+            i += 1
+            continue
+        }
+        if ins.a0 >= 0 && !ins.op.match(IrOp.Jump | IrOp.Invoke | IrOp.InvokeIndirect)
+            && cabi_param_ids.contains(ins.a0)
+        {
+            return true
+        }
+        if ins.a1 >= 0 && !ins.op.match(IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Load)
+            && cabi_param_ids.contains(ins.a1)
+        {
+            return true
+        }
+        var ak = 0
+        while ak < ins.args.len() {
+            if cabi_param_ids.contains(ins.args[ak]) { return true }
+            ak += 1
+        }
+        i += 1
+    }
+    false
+}
+
 pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool) Bool {
-    if f.name == "main" || f.is_noinline || f.is_ctor || !f.section_name.is_empty()
-        || !f.personality_sym.is_empty()
-    {
+    // Note: body scan below already forbids all calls & EH ops (`Invoke`/`LandingPad`/`Resume`),
+    // so a stale pre-`opt_alias` `personality_sym` on a pure leaf cannot throw or unwind.
+    if f.name == "main" || f.is_noinline || f.is_ctor || !f.section_name.is_empty() {
         return false
     }
     if !whole_prog && !f.is_local && !f.is_weak && !f.is_cxx_inline {
         return false
     }
     let nb = f.blocks.len()
-    if f.fixed_param_count >= 0 || nb == 0 || nb > 6 || f.ret_tys.len() > 1 || f.has_abi_param_attrs() {
+    if f.fixed_param_count >= 0 || nb == 0 || nb > 6 || f.ret_tys.len() > 1 || callee_has_blocking_abi_attrs(f) {
         return false
     }
     var pi = 0
@@ -29,8 +83,9 @@ pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool) Bool {
         pi += 1
     }
     let is_multi = nb > 1
-    let max_live = if is_multi { 32 } else { 40 }
-    let max_allocas = if is_multi { 2 } else { 4 }
+    let max_live = if is_multi { 32 } else { 120 }
+    let max_allocas = if is_multi { 2 } else { 8 }
+    let max_alloca_sz = if is_multi { 16 } else { 64 }
     var live_cnt = 0
     var alloca_cnt = 0
     var ret_cnt = 0
@@ -65,9 +120,10 @@ pure fn is_inlinable_leaf_callee(f IrFunc, whole_prog Bool) Bool {
                     saw_term = true
                 }
                 IrOp.Alloca => {
-                    // Single-block allows up to 4 small scalar allocas; multi-block allows up to 2 entry-block allocas.
+                    // Single-block allows up to 8 small allocas (<=64B); multi-block allows up to 2 entry-block allocas (<=16B).
                     alloca_cnt += 1
-                    if (is_multi && bi > 0) || alloca_cnt > max_allocas || ins.int_val <= 0 || ins.int_val > 16 {
+                    if (is_multi && bi > 0) || alloca_cnt > max_allocas || ins.int_val <= 0
+                        || ins.int_val > max_alloca_sz {
                         return false
                     }
                 }
@@ -518,12 +574,250 @@ impl IrFunc {
     }
 }
 
+pure fn read_le_int_from_bytes(data Bytes, off Int, width Int, is_signed Bool) Option[Int] {
+    if off < 0 || width <= 0 || off + width > data.len() { return None }
+    if width == 1 {
+        let u = data.get(off).as(Int)
+        return Some(if is_signed && u >= 128 { u - 256 } else { u })
+    }
+    if width == 2 {
+        let u = data.get(off).as(Int) + data.get(off + 1).as(Int) * 256
+        return Some(if is_signed && u >= 32768 { u - 65536 } else { u })
+    }
+    if width == 4 {
+        let u = data.read_u32_le(off).as(Int)
+        return Some(if is_signed && u >= 2147483648 { u - 4294967296 } else { u })
+    }
+    if width == 8 {
+        return Some(data.read_u64_le(off).wrapping_as(Int))
+    }
+    None
+}
+
 impl IrModule {
-    /// Runs up to 4 rounds of tiny leaf inlining across reachable functions
-    /// (with per-caller peephole cleanup on touched callers) before Kova KIR emission.
+    /// Computes the set of reachable function names in whole-program mode so dead inlined callees
+    /// do not keep stale escape references on proven-immutable local globals.
+    pure fn reachable_fn_names_for_fold(self) collections.Set[Text] {
+        var reach = collections.Set[Text].new()
+        var idx_by_name = collections.Map[Text, Int].new()
+        var work List[Text] = []
+        var fi = 0
+        while fi < self.funcs.len() {
+            let f = self.funcs[fi]
+            idx_by_name.set(f.name, fi)
+            if f.name == "main" || !f.is_local || f.is_ctor || !f.section_name.is_empty() {
+                if !reach.contains(f.name) {
+                    reach.insert(f.name)
+                    work.push(f.name)
+                }
+            }
+            fi += 1
+        }
+        var gi = 0
+        while gi < self.globals.len() {
+            for _, rel in self.globals[gi].relocs {
+                if !reach.contains(rel.sym_name) {
+                    reach.insert(rel.sym_name)
+                    work.push(rel.sym_name)
+                }
+            }
+            gi += 1
+        }
+        var wi = 0
+        while wi < work.len() {
+            match idx_by_name.get(work[wi]) {
+                Some(idx) => {
+                    for _, ins in self.funcs[idx].insts {
+                        if ins.op.match(IrOp.Call | IrOp.Invoke | IrOp.SymAddr)
+                            && !ins.sym_name.is_empty() && !reach.contains(ins.sym_name)
+                        {
+                            reach.insert(ins.sym_name)
+                            work.push(ins.sym_name)
+                        }
+                    }
+                }
+                None => {}
+            }
+            wi += 1
+        }
+        reach
+    }
+
+    /// Constant-folds non-volatile integer `Load`s from proven-immutable globals (`Rodata`, or
+    /// `local Data` globals with zero relocations whose addresses never escape or receive stores),
+    /// enabling dead-branch elimination on C++ `constexpr` tables (such as `libc++` `<mdspan>`
+    /// `__static_values_` vs `dynamic_extent`).
+    pure fn fold_readonly_global_loads(inout self, whole_prog Bool) {
+        var cand_idx = collections.Map[Text, Int].new()
+        var mutable_cands = collections.Set[Text].new()
+        var gi = 0
+        while gi < self.globals.len() {
+            let g = self.globals[gi]
+            if g.relocs.len() == 0 && g.size > 0 && g.data.len() >= g.size
+                && (g.kind == IrGlobalKind.Rodata || (g.is_local && g.kind == IrGlobalKind.Data))
+            {
+                cand_idx.set(g.name, gi)
+                if g.kind != IrGlobalKind.Rodata { mutable_cands.insert(g.name) }
+            }
+            gi += 1
+        }
+        if cand_idx.is_empty() { return }
+
+        // Reject any `local Data` global referenced by another global's relocation table.
+        if !mutable_cands.is_empty() {
+            gi = 0
+            while gi < self.globals.len() {
+                for _, rel in self.globals[gi].relocs {
+                    discard mutable_cands.remove(rel.sym_name)
+                    if cand_idx.contains_key(rel.sym_name)
+                        && self.globals[cand_idx.get(rel.sym_name) ?? 0].kind != IrGlobalKind.Rodata {
+                        discard cand_idx.remove(rel.sym_name)
+                    }
+                }
+                gi += 1
+            }
+        }
+
+        // Verify no `local Data` candidate escapes or is stored to anywhere in reachable functions.
+        if !mutable_cands.is_empty() {
+            let reach_fns = if whole_prog { self.reachable_fn_names_for_fold() } else { collections.Set[Text].new() }
+            var escaped = collections.Set[Text].new()
+            var fi = 0
+            while fi < self.funcs.len() {
+                let f = self.funcs[fi]
+                if whole_prog && !reach_fns.contains(f.name) {
+                    fi += 1
+                    continue
+                }
+                var ptr_sym = collections.Map[Int, Text].new()
+                var ii = 0
+                while ii < f.insts.len() {
+                    let ins = f.insts[ii]
+                    if ins.op == IrOp.SymAddr && mutable_cands.contains(ins.sym_name) {
+                        ptr_sym.set(ii, ins.sym_name)
+                    } else if (ins.op == IrOp.PtrAddImm || ins.op == IrOp.PtrAdd) && ins.a0 >= 0 {
+                        match ptr_sym.get(ins.a0) {
+                            Some(sn) => { ptr_sym.set(ii, sn) }
+                            None => {}
+                        }
+                    }
+                    ii += 1
+                }
+                if !ptr_sym.is_empty() {
+                    ii = 0
+                    while ii < f.insts.len() {
+                        let ins = f.insts[ii]
+                        if ins.op == IrOp.Nop {
+                            ii += 1
+                            continue
+                        }
+                        if ins.a0 >= 0 && !ins.op.match(IrOp.Jump | IrOp.Invoke | IrOp.InvokeIndirect) {
+                            match ptr_sym.get(ins.a0) {
+                                Some(sn) => {
+                                    if !ins.op.match(IrOp.Load | IrOp.PtrAddImm | IrOp.PtrAdd) {
+                                        escaped.insert(sn)
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        if ins.a1 >= 0
+                            && !ins.op.match(IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Load) {
+                            match ptr_sym.get(ins.a1) {
+                                Some(sn) => { escaped.insert(sn) }
+                                None => {}
+                            }
+                        }
+                        var ak = 0
+                        while ak < ins.args.len() {
+                            match ptr_sym.get(ins.args[ak]) {
+                                Some(sn) => { escaped.insert(sn) }
+                                None => {}
+                            }
+                            ak += 1
+                        }
+                        ii += 1
+                    }
+                }
+                fi += 1
+            }
+            gi = 0
+            while gi < self.globals.len() {
+                if escaped.contains(self.globals[gi].name) {
+                    discard cand_idx.remove(self.globals[gi].name)
+                }
+                gi += 1
+            }
+        }
+        if cand_idx.is_empty() { return }
+
+        // Fold constant-offset integer loads from verified immutable globals and re-run peephole + CFG merge!
+        var fi = 0
+        while fi < self.funcs.len() {
+            var f = self.funcs[fi]
+            var ptr_g = collections.Map[Int, (Int, Int)].new()
+            var folded = false
+            var ii = 0
+            while ii < f.insts.len() {
+                let ins = f.insts[ii]
+                if ins.op == IrOp.SymAddr {
+                    match cand_idx.get(ins.sym_name) {
+                        Some(gidx) => { ptr_g.set(ii, (gidx, 0)) }
+                        None => {}
+                    }
+                } else if ins.op == IrOp.PtrAddImm {
+                    match ptr_g.get(ins.a0) {
+                        Some((gidx, boff)) => { ptr_g.set(ii, (gidx, boff + ins.int_val)) }
+                        None => {}
+                    }
+                } else if ins.op == IrOp.PtrAdd {
+                    match ptr_g.get(ins.a0) {
+                        Some((gidx, boff)) => {
+                            let (ok_c, c_off) = f.is_const_int(ins.a1)
+                            if ok_c { ptr_g.set(ii, (gidx, boff + c_off)) }
+                        }
+                        None => {}
+                    }
+                } else if ins.op == IrOp.Load && !ins.mem.is_volatile
+                    && ins.res_ty == IrTy.I64 && ins.aux.match(1 | 2 | 4 | 8)
+                {
+                    match ptr_g.get(ins.a0) {
+                        Some((gidx, off)) => {
+                            let g = self.globals[gidx]
+                            match read_le_int_from_bytes(g.data, off, ins.aux, ins.int_val != 0) {
+                                Some(cv) => {
+                                    var nc = IrInst.new(ii, IrOp.ConstInt, IrTy.I64)
+                                    nc.int_val = cv
+                                    f.insts[ii] = nc
+                                    folded = true
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                ii += 1
+            }
+            if folded {
+                self.funcs[fi] = IrFunc.new_def("", [], [])
+                var pp_r = 0
+                while pp_r < 4 {
+                    f.peephole_func(self.target.ptr_size)
+                    pp_r += 1
+                }
+                self.funcs[fi] = f
+            }
+            fi += 1
+        }
+    }
+
+    /// Runs up to 10 fixed-point rounds of immutable-global load folding and tiny leaf inlining
+    /// (exiting early as soon as no calls inline) before Kova KIR emission.
     pub pure fn inline_tiny_leaf_funcs(inout self, whole_prog Bool) {
         var round = 0
-        while round < 4 {
+        while round < 10 {
+            self.fold_readonly_global_loads(whole_prog)
             var callees List[IrFunc] = []
             var callee_idx = collections.Map[Text, Int].new()
             var fi = 0
@@ -541,6 +835,7 @@ impl IrModule {
                 var f = self.funcs[fi]
                 self.funcs[fi] = IrFunc.new_def("", [], [])
                 if f.inline_leaf_calls_from(callees, callee_idx) {
+                    f.peephole_func(self.target.ptr_size)
                     f.peephole_func(self.target.ptr_size)
                     any_changed = true
                 }

@@ -10,6 +10,7 @@
 //   6. `state` (`SemaCheckState`):   active checker traversal state, lexical constexpr/typedef stacks & recursion guards
 
 import std.collections
+import spec
 import options
 import abi
 import front
@@ -166,8 +167,12 @@ pub record SemaSymbols {
     fn_overloads         collections.Map[Text, List[Int]]
     method_overloads     collections.Map[Text, List[Int]]
     member_typedefs      collections.Map[Text, Int]
-    pub using_namespaces List[List[Text]]
-    inline_ns_paths      List[List[Text]]
+    pub using_namespaces      List[List[Text]]
+    using_namespaces_seen     collections.Set[Text]
+    lazy_free_fn_decls        collections.Map[Text, List[Int]]
+    lazy_spec_ool_methods     collections.Map[Text, List[Int]]
+    pch_decl_count_active     Int
+    inline_ns_paths           List[List[Text]]
     inline_ns_seen       collections.Set[Text]
     ns_alias_map         collections.Map[Text, List[Text]]
     ns_alias_paths       List[List[Text]]
@@ -210,6 +215,10 @@ impl SemaSymbols {
             method_overloads = collections.Map[Text, List[Int]].new(),
             member_typedefs = collections.Map[Text, Int].new(),
             using_namespaces = [],
+            using_namespaces_seen = collections.Set[Text].new(),
+            lazy_free_fn_decls = collections.Map[Text, List[Int]].new(),
+            lazy_spec_ool_methods = collections.Map[Text, List[Int]].new(),
+            pch_decl_count_active = 0,
             inline_ns_paths = [],
             inline_ns_seen = collections.Set[Text].new(),
             ns_alias_map = collections.Map[Text, List[Text]].new(),
@@ -224,17 +233,27 @@ impl SemaSymbols {
     }
 }
 
-/// Deferred class-template body finalization queued while resolving an enclosing class's `member_typedefs`
-/// (ISO C++ `[temp.inst]/2`, e.g. `__rebind_pointer_t<void*, __list_node<T, void*>>`).
+/// Deferred class-template instantiation queued while resolving `member_typedefs`, alias args,
+/// SFINAE probes, or Pass-2 pointer/reference signatures (ISO C++ `[temp.inst]/1–2`).
+/// When `nr_id < 0`, AST cloning itself is deferred until the class is actually completed on demand!
 pub record DeferredClassInst {
-    pub rid            Int
-    pub nr_id          Int
-    pub chosen_id      Int
-    pub conc_name      Text
-    pub canon_tpl_key  Text
-    pub type_only_sig  Text
-    pub use_sm         SubstMap
-    pub conc_mdecl_ids List[Int]
+    pub rid             Int
+    pub nr_id           Int
+    pub chosen_id       Int
+    pub conc_name       Text
+    pub canon_tpl_key   Text
+    pub type_only_sig   Text
+    pub base_leaf       Text
+    pub lookup_name     Text
+    pub use_sm          SubstMap
+    pub conc_mdecl_ids  List[Int]
+    pub arg_is_ty       List[Bool]
+    pub arg_sema_tys    List[Int]
+    pub arg_vals        List[Int]
+    pub arg_ttp_asts    List[Int]
+    pub found_full_spec Bool
+    pub prim_tparams    List[front.TemplateParam]
+    pub key_codes       List[Text]
 }
 
 /// C++ template declarations, specializations, instantiations, concepts, SFINAE, CTAD & consteval.
@@ -270,6 +289,8 @@ pub record SemaTemplates {
     in_consteval_fn            Bool
     in_member_typedef_phase    Int
     in_alias_arg_bind          Int
+    in_ptr_ref_pass2           Int
+    func_tpl_resolve_cache     collections.Map[Text, Int]
     deferred_class_insts       List[DeferredClassInst]
     deferred_class_rids        collections.Set[Int]
     nested_tpl_outer_sm        collections.Map[Text, SubstMap]
@@ -311,6 +332,8 @@ impl SemaTemplates {
             in_consteval_fn = false,
             in_member_typedef_phase = 0,
             in_alias_arg_bind = 0,
+            in_ptr_ref_pass2 = 0,
+            func_tpl_resolve_cache = collections.Map[Text, Int].new(),
             deferred_class_insts = [],
             deferred_class_rids = collections.Set[Int].new(),
             nested_tpl_outer_sm = collections.Map[Text, SubstMap].new(),
@@ -507,5 +530,252 @@ impl CheckedUnit {
         let meta = SemaReflection.new()
         let state = SemaCheckState.new()
         CheckedUnit { unit, opts, diags, tys, syms, tpl, cxx, meta, state }
+    }
+
+    /// Records the active verified PCH prefix count before Pass 2/3 so lazily materialized
+    /// header declarations also inherit `spec.pch_decl_body_skippable` lazy body checking.
+    pub pure fn set_pch_decl_count(inout self, pch_decl_count Int) {
+        self.syms.pch_decl_count_active = pch_decl_count
+    }
+
+    /// Materializes any Pass-2 deferred header free-function declarations matching bare `name`.
+    pub pure fn ensure_lazy_free_fns(inout self, name Text) {
+        if self.syms.lazy_free_fn_decls.is_empty() { return }
+        let dids = match self.syms.lazy_free_fn_decls.get(name) {
+            Some(lst) => lst
+            None => { return }
+        }
+        discard self.syms.lazy_free_fn_decls.remove(name)
+        var i = 0
+        while i < dids.len() {
+            let di = dids[i]
+            let prev_fn_n = self.syms.funcs.len()
+            let fdecl = self.unit.decls[di]
+            self.register_func_decl(fdecl, di)
+            let pch_n = if self.syms.pch_decl_count_active > 0 && self.syms.pch_decl_count_active <= 1048576 {
+                self.syms.pch_decl_count_active
+            } else {
+                0
+            }
+            if pch_n > 0 && self.syms.funcs.len() > prev_fn_n {
+                let fid = self.syms.funcs.len() - 1
+                let f = self.syms.funcs[fid]
+                let is_im = if (f.is_inline || f.is_static || f.is_method || (self.opts.is_cxx && f.is_constexpr))
+                    && !f.is_virtual && !f.is_synthesized && !f.is_defaulted
+                    && !f.name.starts_with("operator ") && f.name != "operator==" && f.name != "operator<=>"
+                    && f.has_body && !f.is_deleted && !f.is_pure_virtual && f.name != "main"
+                {
+                    1
+                } else {
+                    0
+                }
+                let did = if f.decl_id >= -1 && f.decl_id <= 1048576 { f.decl_id } else { -1 }
+                if spec.pch_decl_body_skippable(did, pch_n, is_im, 0) == 1 {
+                    self.tpl.lazy_class_tpl_methods.insert(fid)
+                }
+            }
+            i += 1
+        }
+    }
+
+    /// Completes any Pass-2 deferred class template referenced by `ty_id` on demand.
+    pub pure fn ensure_record_complete(inout self, ty_id Int) {
+        if self.tpl.deferred_class_rids.is_empty() || ty_id < 0 { return }
+        let rid = self.type_of(self.strip_ref(ty_id)).rec_id
+        if rid >= 0 && self.tpl.deferred_class_rids.contains(rid) {
+            self.complete_deferred_class_inst(rid)
+        }
+    }
+
+    /// Pass 1: Two-phase type, template, inline-namespace & namespace-alias registration.
+    pub pure fn run_pass1_types_phase(inout self) {
+        self.state.in_pass1_types = true
+        self.run_pass1_types()
+        self.state.in_pass1_types = false
+    }
+
+    pure fn register_pass2_global_decl(inout self, d front.DeclNode, di Int, empty_c collections.Map[Text, Int]) {
+        if d.template_params.len() > 0 && !d.owner_record.is_empty() { return }
+        let prev_gsc = self.state.cur_eval_scopes
+        self.state.cur_eval_scopes = d.scopes
+        var gty = if d.type_id >= 0 && d.type_id < self.unit.types.len() && self.unit.types[d.type_id].is_ctad {
+            var tmp_ctx = CheckCtx.new(self.tys.ty_int, -1, [], [])
+            tmp_ctx.push()
+            self.deduce_ctad_record_type(tmp_ctx, d.type_id, d.init_expr)
+        } else {
+            self.resolve_ast_type(d.type_id)
+        }
+        if d.is_constinit {
+            self.check_constinit_init(empty_c, d.init_expr, d.file, d.line, d.col)
+        }
+        if d.init_expr >= 0 {
+            let it = self.infer_expr_type_quick(d.init_expr)
+            gty = self.deduce_array_or_auto_type(d.type_id, gty, d.init_expr, it)
+        }
+        var has_cv = false
+        var cv = 0
+        if d.init_expr >= 0 && self.is_integer(gty) {
+            match self.eval_const_val(d.init_expr, empty_c) {
+                Some(v_raw) => {
+                    let norm = v_raw.cast_to(self.type_of(gty))
+                    has_cv = true
+                    cv = norm.int_val
+                }
+                None => {}
+            }
+        }
+        var al_ov = 0
+        if d.align_expr >= 0 {
+            match self.eval_const_int(d.align_expr, empty_c) {
+                Some(v) => { if v > 0 { al_ov = v } }
+                None => {}
+            }
+        }
+        self.state.cur_eval_scopes = prev_gsc
+        let qn = join_scopes(d.scopes, d.name)
+        if d.is_constexpr && has_cv {
+            self.syms.enumerator_vals.set(qn, cv)
+            if d.scopes.len() == 0 { self.syms.enumerator_vals.set(d.name, cv) }
+        }
+        let mangled = if self.opts.is_cxx && !d.is_extern_c {
+            abi.mangle_itanium_var(d.scopes, d.name, false)
+        } else {
+            d.name
+        }
+        let is_tent = !d.is_extern && !d.is_static && d.init_expr < 0 && !d.is_thread_local
+        let existing_g = self.syms.global_by_name.get(qn) ?? -1
+        if existing_g >= 0 {
+            var eg = self.syms.globals[existing_g]
+            if !d.is_extern {
+                eg.is_extern = false
+                if d.init_expr >= 0 {
+                    eg.init_expr = d.init_expr
+                    eg.is_tentative = false
+                    eg.has_const_val = has_cv
+                    eg.const_val = cv
+                }
+                if self.type_of(gty).size > self.type_of(eg.type_id).size {
+                    eg.type_id = gty
+                }
+            }
+            if d.is_weak || d.is_inline { eg.is_weak = true }
+            if d.is_hidden { eg.is_hidden = true }
+            if d.is_thread_local { eg.is_thread_local = true }
+            if !d.section_name.is_empty() { eg.section_name = d.section_name }
+            if al_ov > eg.align_override { eg.align_override = al_ov }
+            self.syms.globals[existing_g] = eg
+        } else {
+            let gid = self.syms.globals.len()
+            self.syms.globals.push(SemaGlobal {
+                    decl_id = di,
+                    name = d.name,
+                    mangled_name = mangled,
+                    scopes = d.scopes,
+                    type_id = gty,
+                    is_static = d.is_static
+                    || (self.opts.is_cxx && (d.is_const || d.is_constexpr) && !d.is_extern && !d.is_inline),
+                    is_extern = d.is_extern,
+                    is_thread_local = d.is_thread_local,
+                    is_weak = d.is_weak || d.is_inline,
+                    is_hidden = d.is_hidden,
+                    is_tentative = is_tent,
+                    section_name = d.section_name,
+                    is_const = d.is_const,
+                    is_constexpr = d.is_constexpr,
+                    init_expr = d.init_expr,
+                    has_const_val = has_cv,
+                    const_val = cv,
+                    align_override = al_ov,
+                    owner_rec_id = -1,
+            })
+            self.syms.global_by_name.set(qn, gid)
+            if d.scopes.len() == 0 {
+                self.syms.global_by_name.set(d.name, gid)
+            }
+        }
+    }
+
+    /// Pass 2: Globals, functions, C++ methods, vtables/specials & top-level `static_assert`.
+    pub pure fn run_pass2_decls_and_vtables(inout self) {
+        let empty_c = collections.Map[Text, Int].new()
+        self.state.in_pass2_funcs = true
+        let initial_decl_count = self.unit.decls.len()
+        var di = 0
+        while di < initial_decl_count {
+            let d = self.unit.decls[di]
+            match d.kind {
+                front.DeclKind.GlobalVar => self.register_pass2_global_decl(d, di, empty_c)
+                front.DeclKind.Func => {
+                    if !self.state.tpl_record_mids.contains(di) {
+                        let pch_n = self.syms.pch_decl_count_active
+                        let from_hdr = if d.file != self.unit.filename || (pch_n > 0 && di < pch_n) { 1 } else { 0 }
+                        let is_non_mem = if !d.is_method && d.owner_record.is_empty() { 1 } else { 0 }
+                        let is_inl_decl = if d.is_inline || d.is_constexpr || d.is_static || d.is_extern
+                            || !d.has_body { 1 } else { 0 }
+                        let is_spec_ent = if d.is_friend || d.is_extern_c || d.is_deduction_guide || d.has_explicit_this
+                            || d.template_params.len() > 0 || d.is_template_spec
+                            || d.name == "main" || !d.section_name.is_empty()
+                        {
+                            1
+                        } else {
+                            0
+                        }
+                        if self.opts.is_cxx
+                            && spec.lazy_header_free_fn_ok(from_hdr, is_non_mem, is_inl_decl, is_spec_ent) == 1 {
+                            var dl = self.syms.lazy_free_fn_decls.get(d.name) ?? []
+                            dl.push(di)
+                            self.syms.lazy_free_fn_decls.set(d.name, dl)
+                        } else if self.opts.is_cxx && from_hdr == 1 && d.template_params.len() == 0
+                            && !d.is_template_spec && d.spec_targs.len() > 0 && !d.owner_record.is_empty()
+                            && is_inl_decl == 1
+                        {
+                            var sl = self.syms.lazy_spec_ool_methods.get(d.owner_record) ?? []
+                            sl.push(di)
+                            self.syms.lazy_spec_ool_methods.set(d.owner_record, sl)
+                        } else {
+                            self.register_func_decl(d, di)
+                        }
+                    }
+                }
+                front.DeclKind.UsingDir if !d.name.is_empty() => self.apply_using_symbol_decl(d)
+                front.DeclKind.Record | front.DeclKind.Enum | front.DeclKind.Typedef
+                    | front.DeclKind.StaticAssert | front.DeclKind.UsingDir | front.DeclKind.UsingAlias
+                    | front.DeclKind.Concept | front.DeclKind.UsingEnum | front.DeclKind.ModuleDecl
+                    | front.DeclKind.ImportDecl | front.DeclKind.NsAlias => {}
+            }
+            di += 1
+        }
+        self.state.in_pass2_funcs = false
+        if self.opts.is_cxx {
+            self.state.pending_vtable_rids = []
+            var rid = 0
+            while rid < self.syms.records.len() {
+                self.build_class_vtable_and_specials(rid)
+                rid += 1
+            }
+            self.refresh_cxx_const_globals(empty_c)
+        }
+        di = 0
+        while di < initial_decl_count {
+            let d = self.unit.decls[di]
+            if d.kind == front.DeclKind.StaticAssert {
+                self.check_top_level_static_assert(d, empty_c)
+            }
+            di += 1
+        }
+    }
+
+    /// Pass 3: Global initializers, lazy PCH filtering & concrete/instantiated function body checking.
+    pub pure fn run_pass3_bodies_and_inits(inout self, pch_decl_count Int) {
+        self.tpl.concept_cache_epoch = 1
+        self.tpl.concept_eval_cache = collections.Map[Text, Int].new()
+        if pch_decl_count > 0 { self.mark_pch_lazy_funcs(pch_decl_count) }
+        self.check_initial_global_inits()
+        self.check_all_function_bodies()
+    }
+
+    /// Returns `(instantiated_class_templates, instantiated_func_templates)` telemetry counters.
+    pub pure fn tpl_inst_counts(self) (Int, Int) {
+        (self.tpl.instantiated_records.len(), self.tpl.instantiated_funcs.len())
     }
 }

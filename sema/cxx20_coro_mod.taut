@@ -540,55 +540,6 @@ impl CheckedUnit {
         self.rebuild_inline_ns_cache()
     }
 
-    /// Expands `base_scopes` via cached fixed-point BFS over `inline namespace` splices (verified by
-    /// `spec.inline_ns_splice_ok`) and scoped C++ namespace aliases (`namespace views = ranges::views;`).
-    pub pure fn expand_inline_ns_candidates(self, base_scopes List[Text]) List[List[Text]] {
-        let blen = base_scopes.len()
-        if blen == 0 || (self.syms.inline_ns_paths.len() == 0 && self.syms.ns_alias_map.is_empty()) {
-            return [base_scopes]
-        }
-        if !self.syms.inline_ns_roots.contains(base_scopes[0]) {
-            return [base_scopes]
-        }
-        let key = join_scopes(base_scopes, "")
-        match self.syms.inline_ns_cache.get(key) {
-            Some(v) => v
-            None => {
-                // Fast exact check: skip BFS if no prefix triggers an alias or an unspliced inline-ns parent.
-                let has_aliases = !self.syms.ns_alias_map.is_empty()
-                var need_bfs = false
-                var rk = base_scopes[0]
-                var k = 1
-                while k <= blen {
-                    if has_aliases && self.syms.ns_alias_map.contains_key(rk) {
-                        need_bfs = true
-                        break
-                    }
-                    if self.syms.inline_ns_parent_keys.contains(f"{rk}::") {
-                        if k == blen {
-                            need_bfs = true
-                            break
-                        }
-                        let next_rk = f"{rk}::{base_scopes[k]}"
-                        if !self.syms.inline_ns_seen.contains(f"{next_rk}::") {
-                            need_bfs = true
-                            break
-                        }
-                        rk = next_rk
-                    } else if k < blen {
-                        rk = f"{rk}::{base_scopes[k]}"
-                    }
-                    k += 1
-                }
-                if need_bfs {
-                    self.expand_inline_ns_candidates_uncached(base_scopes)
-                } else {
-                    [base_scopes]
-                }
-            }
-        }
-    }
-
     /// Returns true if `AstType` contains a `TemplateSpec` or `DependentMemberType` (eligible for lazy `[temp.inst]/1` alias resolution).
     pure fn ast_type_has_tpl_spec(self, ast_tid Int, depth Int) Bool {
         if depth > 12 || ast_tid < 0 || ast_tid >= self.unit.types.len() { return false }
@@ -933,7 +884,11 @@ impl CheckedUnit {
                 }
                 front.DeclKind.UsingDir => {
                     if d.name.is_empty() {
-                        self.syms.using_namespaces.push(d.using_ns)
+                        let uk = join_scopes(d.using_ns, "")
+                        if !self.syms.using_namespaces_seen.contains(uk) {
+                            self.syms.using_namespaces_seen.insert(uk)
+                            self.syms.using_namespaces.push(d.using_ns)
+                        }
                         if d.is_inline {
                             self.register_inline_ns(d.using_ns)
                         }
@@ -1034,10 +989,16 @@ impl CheckedUnit {
                         self.state.cur_eval_scopes = prev_sc
                     }
                 }
-                front.DeclKind.Typedef => self.register_typedef_or_alias(d)
+                front.DeclKind.Typedef => {
+                    if self.opts.is_cxx { self.tpl.in_member_typedef_phase += 1 }
+                    self.register_typedef_or_alias(d)
+                    if self.opts.is_cxx { self.tpl.in_member_typedef_phase -= 1 }
+                }
                 front.DeclKind.UsingAlias => {
                     if d.template_params.len() == 0 {
+                        if self.opts.is_cxx { self.tpl.in_member_typedef_phase += 1 }
                         self.register_typedef_or_alias(d)
+                        if self.opts.is_cxx { self.tpl.in_member_typedef_phase -= 1 }
                     }
                 }
                 front.DeclKind.UsingEnum => self.apply_using_enum_global(d)
@@ -1069,6 +1030,7 @@ impl CheckedUnit {
         let src_qn = join_scopes(d.using_ns, d.name)
         let dst_qn = join_scopes(d.scopes, d.name)
         if src_qn == dst_qn { return }
+        self.ensure_lazy_free_fns(d.name)
         match self.syms.fn_overloads.get(src_qn) {
             Some(fids) => {
                 var i = 0

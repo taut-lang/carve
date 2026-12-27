@@ -422,4 +422,314 @@ impl CheckedUnit {
             self.state.last_var_tpl_f64_bits = Some(bits)
         }
     }
+
+    /// Collects all visible non-template function overload candidates for unqualified `name`
+    /// (materializing any Pass-2 deferred header free functions matching `name` first).
+    pub pure fn collect_visible_fn_cands(inout self, ctx CheckCtx, name Text) List[(Int, Int)] {
+        self.ensure_lazy_free_fns(name)
+        var out List[(Int, Int)] = []
+        var seen = collections.Set[Int].new()
+        self.append_enclosing_ns_fn_cands(ctx.fn_scopes, name, seen, out)
+        if ctx.cur_rec_id >= 0 {
+            let eff_rid = self.effective_this_rec_id(ctx.cur_rec_id)
+            var search_rids List[Int] = [ctx.cur_rec_id]
+            if eff_rid >= 0 && eff_rid != ctx.cur_rec_id {
+                search_rids.push(eff_rid)
+            }
+            var sri = 0
+            while sri < search_rids.len() {
+                let mcands = self.collect_method_candidates(search_rids[sri], name)
+                var mi = 0
+                while mi < mcands.len() {
+                    let (mfid, madj) = mcands[mi]
+                    if !seen.contains(mfid) {
+                        seen.insert(mfid)
+                        out.push((mfid, madj))
+                    }
+                    mi += 1
+                }
+                sri += 1
+            }
+        }
+        match self.syms.fn_overloads.get(name) {
+            Some(lst) => {
+                var i = 0
+                while i < lst.len() {
+                    if !seen.contains(lst[i]) {
+                        seen.insert(lst[i])
+                        out.push((lst[i], 0))
+                    }
+                    i += 1
+                }
+            }
+            None => {}
+        }
+        var ui = 0
+        while ui < ctx.using_ns.len() {
+            let qn = join_scopes(ctx.using_ns[ui], name)
+            match self.syms.fn_overloads.get(qn) {
+                Some(lst) => {
+                    var i = 0
+                    while i < lst.len() {
+                        if !seen.contains(lst[i]) {
+                            seen.insert(lst[i])
+                            out.push((lst[i], 0))
+                        }
+                        i += 1
+                    }
+                }
+                None => {}
+            }
+            ui += 1
+        }
+        out
+    }
+
+    /// Resolves a scoped function or function-template name across inline namespaces,
+    /// enclosing `ctx.fn_scopes` prefixes, and active `using namespace` directives.
+    pub pure fn resolve_scoped_fn_qname(inout self, ctx CheckCtx, scopes List[Text], name Text) Text {
+        self.ensure_lazy_free_fns(name)
+        let direct = join_scopes(scopes, name)
+        if self.syms.fn_overloads.contains_key(direct) || self.tpl.template_funcs.contains_key(direct) {
+            return direct
+        }
+        var cand_scopes = self.expand_inline_ns_candidates(scopes)
+        var plen = ctx.fn_scopes.len()
+        while plen > 0 {
+            var pref List[Text] = []
+            var pi = 0
+            while pi < plen {
+                pref.push(ctx.fn_scopes[pi])
+                pi += 1
+            }
+            var si = 0
+            while si < scopes.len() {
+                pref.push(scopes[si])
+                si += 1
+            }
+            let exp = self.expand_inline_ns_candidates(pref)
+            var ei = 0
+            while ei < exp.len() {
+                cand_scopes.push(exp[ei])
+                ei += 1
+            }
+            plen -= 1
+        }
+        var ui = 0
+        while ui < ctx.using_ns.len() {
+            var combined = ctx.using_ns[ui]
+            var si = 0
+            while si < scopes.len() {
+                combined.push(scopes[si])
+                si += 1
+            }
+            cand_scopes.push(combined)
+            ui += 1
+        }
+        var ci = 1
+        while ci < cand_scopes.len() {
+            let cand_qn = join_scopes(cand_scopes[ci], name)
+            if self.syms.fn_overloads.contains_key(cand_qn) || self.tpl.template_funcs.contains_key(cand_qn) {
+                return cand_qn
+            }
+            ci += 1
+        }
+        direct
+    }
+
+    /// Resolves an overloaded non-template C++ operator (member first, then free function).
+    /// Materializes Pass-2 deferred operator free functions & completes Pass-2 deferred operand records on demand.
+    pub pure fn resolve_operator_overload_with_score(
+        inout self,
+        op_name Text,
+        lhs_ty Int,
+        rhs_ty Int,
+        lhs_lval Bool,
+        rhs_lval Bool,
+        rhs_xval Bool,
+        is_unary Bool
+    ) (Int, Bool, Int) {
+        self.ensure_record_complete(lhs_ty)
+        if !is_unary { self.ensure_record_complete(rhs_ty) }
+        let lt = self.type_of(self.strip_ref(lhs_ty))
+        if lt.rec_id >= 0 {
+            let mcands = self.collect_method_candidates(lt.rec_id, op_name)
+            if mcands.len() > 0 {
+                let atys = if is_unary { [] } else { [rhs_ty] }
+                let alvs = if is_unary { [] } else { [rhs_lval] }
+                let axvs = if is_unary { [] } else { [rhs_xval] }
+                let (mfid, _, mscore) = self.resolve_overload_with_score(mcands, atys, alvs, axvs, lt.is_const)
+                if mfid >= 0 {
+                    return (mfid, true, mscore)
+                }
+            }
+        }
+        self.ensure_lazy_free_fns(op_name)
+        var fcands List[(Int, Int)] = []
+        var fseen = collections.Set[Int].new()
+        match self.syms.fn_overloads.get(op_name) {
+            Some(flst) => {
+                var i = 0
+                while i < flst.len() {
+                    fseen.insert(flst[i])
+                    fcands.push((flst[i], 0))
+                    i += 1
+                }
+            }
+            None => {}
+        }
+        let atys = if is_unary { [lhs_ty] } else { [lhs_ty, rhs_ty] }
+        let alvs = if is_unary { [lhs_lval] } else { [lhs_lval, rhs_lval] }
+        let axvs = if is_unary { [false] } else { [false, rhs_xval] }
+        self.append_adl_fn_cands(op_name, atys, fseen, fcands)
+        if fcands.len() > 0 {
+            let (ffid, _, fscore) = self.resolve_overload_with_score(fcands, atys, alvs, axvs, false)
+            if ffid >= 0 {
+                return (ffid, false, fscore)
+            }
+        }
+        (-1, false, 999999)
+    }
+
+    /// Resolves an overloaded C++ operator (member first, then free function).
+    pub pure fn resolve_operator_overload(
+        inout self,
+        op_name Text,
+        lhs_ty Int,
+        rhs_ty Int,
+        lhs_lval Bool,
+        rhs_lval Bool,
+        rhs_xval Bool,
+        is_unary Bool
+    ) (Int, Bool) {
+        let (fid, is_mem, _) = self.resolve_operator_overload_with_score(
+            op_name, lhs_ty, rhs_ty, lhs_lval, rhs_lval, rhs_xval, is_unary
+        )
+        (fid, is_mem)
+    }
+
+    /// Resolves the base record type for `.` / `->` member access (handling smart-pointer `operator->`
+    /// and completing any Pass-2 deferred class template on demand).
+    pub pure fn resolve_member_base_record(
+        inout self,
+        arrow_expr_id Int,
+        op Text,
+        bt Int,
+        allow_array_arrow Bool
+    ) SemaType {
+        self.ensure_record_complete(bt)
+        var base_t = self.type_of(bt)
+        if self.opts.is_cxx && op == "->" && base_t.rec_id >= 0 {
+            let (op_fid, _) = self.resolve_operator_overload("operator->", bt, self.tys.ty_int, true, false, false, true)
+            if op_fid >= 0 {
+                self.set_call_target(arrow_expr_id, op_fid)
+                self.cxx.expr_is_member_op.set(arrow_expr_id, true)
+                base_t = self.type_of(self.syms.funcs[op_fid].ret_type)
+            }
+        }
+        if op == "->" && (base_t.kind == SemaTypeKind.Ptr || (allow_array_arrow && base_t.kind == SemaTypeKind.Array)) {
+            self.ensure_record_complete(base_t.inner)
+            self.type_of(base_t.inner)
+        } else {
+            base_t
+        }
+    }
+
+    /// Expands `base_scopes` via cached fixed-point BFS over `inline namespace` splices (verified by
+    /// `spec.inline_ns_splice_ok`) and scoped C++ namespace aliases (`namespace views = ranges::views;`).
+    pub pure fn expand_inline_ns_candidates(self, base_scopes List[Text]) List[List[Text]] {
+        let blen = base_scopes.len()
+        let nip = self.syms.inline_ns_paths.len()
+        let has_aliases = !self.syms.ns_alias_map.is_empty()
+        if blen == 0 || (nip == 0 && !has_aliases) {
+            return [base_scopes]
+        }
+        // Zero-allocation O(1) fast-path for single inline namespace (e.g. `std::__1` in LLVM libc++)!
+        if nip == 1 && !has_aliases {
+            let u = self.syms.inline_ns_paths[0]
+            if u.len() == 2 {
+                if base_scopes[0] != u[0] { return [base_scopes] }
+                if blen >= 2 && base_scopes[1] == u[1] { return [base_scopes] }
+                var spliced List[Text] = [u[0], u[1]]
+                var si = 1
+                while si < blen {
+                    spliced.push(base_scopes[si])
+                    si += 1
+                }
+                return [base_scopes, spliced]
+            }
+        }
+        if !self.syms.inline_ns_roots.contains(base_scopes[0]) {
+            return [base_scopes]
+        }
+        let key = join_scopes(base_scopes, "")
+        match self.syms.inline_ns_cache.get(key) {
+            Some(v) => v
+            None => {
+                // Fast exact check: skip BFS if no prefix triggers an alias or an unspliced inline-ns parent.
+                var need_bfs = false
+                var rk = base_scopes[0]
+                var k = 1
+                while k <= blen {
+                    if has_aliases && self.syms.ns_alias_map.contains_key(rk) {
+                        need_bfs = true
+                        break
+                    }
+                    if self.syms.inline_ns_parent_keys.contains(f"{rk}::") {
+                        if k == blen {
+                            need_bfs = true
+                            break
+                        }
+                        let next_rk = f"{rk}::{base_scopes[k]}"
+                        if !self.syms.inline_ns_seen.contains(f"{next_rk}::") {
+                            need_bfs = true
+                            break
+                        }
+                        rk = next_rk
+                    } else if k < blen {
+                        rk = f"{rk}::{base_scopes[k]}"
+                    }
+                    k += 1
+                }
+                if need_bfs {
+                    self.expand_inline_ns_candidates_uncached(base_scopes)
+                } else {
+                    [base_scopes]
+                }
+            }
+        }
+    }
+}
+
+/// Compact deterministic call-site cache key for zero-explicit-arg function template overload resolution.
+pure fn build_func_tpl_resolve_key(
+    epoch Int,
+    owner_rec_id Int,
+    this_is_const Bool,
+    decl_ids List[Int],
+    arg_tys List[Int],
+    arg_lvals List[Bool],
+    arg_xvals List[Bool]
+) Text {
+    let tb = text.TextBuilder.new()
+    tb.push(Text.from_int(epoch))
+    tb.push(":")
+    tb.push(Text.from_int(owner_rec_id))
+    tb.push(if this_is_const { ":c:" } else { ":m:" })
+    var i = 0
+    while i < decl_ids.len() {
+        if i > 0 { tb.push(",") }
+        tb.push(Text.from_int(decl_ids[i]))
+        i += 1
+    }
+    tb.push("|")
+    i = 0
+    while i < arg_tys.len() {
+        if i > 0 { tb.push(",") }
+        tb.push(Text.from_int(arg_tys[i]))
+        if i < arg_lvals.len() && arg_lvals[i] { tb.push("L") }
+        if i < arg_xvals.len() && arg_xvals[i] { tb.push("X") }
+        i += 1
+    }
+    tb.finish()
 }

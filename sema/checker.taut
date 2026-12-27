@@ -276,15 +276,24 @@ impl CheckedUnit {
                 }
             }
             front.AstTypeKind.Ptr => {
+                let inc_pr = (self.state.in_pass1_types || self.state.in_pass2_funcs) && self.opts.is_cxx
+                if inc_pr { self.tpl.in_ptr_ref_pass2 += 1 }
                 let inner = self.resolve_ast_type(at.inner)
+                if inc_pr { self.tpl.in_ptr_ref_pass2 -= 1 }
                 self.make_ptr(inner)
             }
             front.AstTypeKind.Ref => {
+                let inc_pr = (self.state.in_pass1_types || self.state.in_pass2_funcs) && self.opts.is_cxx
+                if inc_pr { self.tpl.in_ptr_ref_pass2 += 1 }
                 let inner = self.resolve_ast_type(at.inner)
+                if inc_pr { self.tpl.in_ptr_ref_pass2 -= 1 }
                 self.make_ref(inner, false)
             }
             front.AstTypeKind.RValueRef => {
+                let inc_pr = (self.state.in_pass1_types || self.state.in_pass2_funcs) && self.opts.is_cxx
+                if inc_pr { self.tpl.in_ptr_ref_pass2 += 1 }
                 let inner = self.resolve_ast_type(at.inner)
+                if inc_pr { self.tpl.in_ptr_ref_pass2 -= 1 }
                 self.make_ref(inner, true)
             }
             front.AstTypeKind.TemplateSpec => self.resolve_template_spec_ast_type(at)
@@ -562,6 +571,13 @@ impl CheckedUnit {
             }
         }
 
+        if self.opts.is_cxx && self.tpl.in_ptr_ref_pass2 == 0
+            && self.tpl.in_member_typedef_phase == 0 && self.tpl.in_alias_arg_bind == 0
+            && !at.kind.match(front.AstTypeKind.Ptr | front.AstTypeKind.Ref | front.AstTypeKind.RValueRef |
+            front.AstTypeKind.Func)
+        {
+            self.ensure_record_complete(res_id)
+        }
         let base_t = self.type_of(res_id)
         let need_cv = spec.resolve_ast_type_preserves_cv(
             if at.is_const && !base_t.is_const { 1 } else { 0 },
@@ -1274,166 +1290,9 @@ pub pure fn check_unit_with_pch(
     pch_decl_count Int
 ) CheckedUnit {
     var cu = CheckedUnit.new(unit, opts, initial_diags)
-    let empty_c = collections.Map[Text, Int].new()
-
-    // Pass 1: Two-phase type, template, inline-namespace & namespace-alias registration
-    cu.state.in_pass1_types = true
-    cu.run_pass1_types()
-    cu.state.in_pass1_types = false
-
-    // Pass 2: Globals, functions, C++ methods & top-level `static_assert`
-    cu.state.in_pass2_funcs = true
-    let initial_decl_count = cu.unit.decls.len()
-    var di = 0
-    while di < initial_decl_count {
-        let d = cu.unit.decls[di]
-        match d.kind {
-            front.DeclKind.GlobalVar => {
-                if d.template_params.len() > 0 && !d.owner_record.is_empty() {
-                    di += 1
-                    continue
-                }
-                let prev_gsc = cu.state.cur_eval_scopes
-                cu.state.cur_eval_scopes = d.scopes
-                var gty = if d.type_id >= 0 && d.type_id < cu.unit.types.len() && cu.unit.types[d.type_id].is_ctad {
-                    var tmp_ctx = CheckCtx.new(cu.tys.ty_int, -1, [], [])
-                    tmp_ctx.push()
-                    cu.deduce_ctad_record_type(tmp_ctx, d.type_id, d.init_expr)
-                } else {
-                    cu.resolve_ast_type(d.type_id)
-                }
-                if d.is_constinit {
-                    cu.check_constinit_init(empty_c, d.init_expr, d.file, d.line, d.col)
-                }
-                if d.init_expr >= 0 {
-                    let it = cu.infer_expr_type_quick(d.init_expr)
-                    gty = cu.deduce_array_or_auto_type(d.type_id, gty, d.init_expr, it)
-                }
-                var has_cv = false
-                var cv = 0
-                if d.init_expr >= 0 && cu.is_integer(gty) {
-                    match cu.eval_const_val(d.init_expr, empty_c) {
-                        Some(v_raw) => {
-                            let norm = v_raw.cast_to(cu.type_of(gty))
-                            has_cv = true
-                            cv = norm.int_val
-                        }
-                        None => {}
-                    }
-                }
-                var al_ov = 0
-                if d.align_expr >= 0 {
-                    match cu.eval_const_int(d.align_expr, empty_c) {
-                        Some(v) => { if v > 0 { al_ov = v } }
-                        None => {}
-                    }
-                }
-                cu.state.cur_eval_scopes = prev_gsc
-                let qn = join_scopes(d.scopes, d.name)
-                if d.is_constexpr && has_cv {
-                    cu.syms.enumerator_vals.set(qn, cv)
-                    if d.scopes.len() == 0 { cu.syms.enumerator_vals.set(d.name, cv) }
-                }
-                let mangled = if opts.is_cxx && !d.is_extern_c {
-                    abi.mangle_itanium_var(d.scopes, d.name, false)
-                } else {
-                    d.name
-                }
-                let is_tent = !d.is_extern && !d.is_static && d.init_expr < 0 && !d.is_thread_local
-                let existing_g = cu.syms.global_by_name.get(qn) ?? -1
-                if existing_g >= 0 {
-                    var eg = cu.syms.globals[existing_g]
-                    if !d.is_extern {
-                        eg.is_extern = false
-                        if d.init_expr >= 0 {
-                            eg.init_expr = d.init_expr
-                            eg.is_tentative = false
-                            eg.has_const_val = has_cv
-                            eg.const_val = cv
-                        }
-                        if cu.type_of(gty).size > cu.type_of(eg.type_id).size {
-                            eg.type_id = gty
-                        }
-                    }
-                    if d.is_weak || d.is_inline { eg.is_weak = true }
-                    if d.is_hidden { eg.is_hidden = true }
-                    if d.is_thread_local { eg.is_thread_local = true }
-                    if !d.section_name.is_empty() { eg.section_name = d.section_name }
-                    if al_ov > eg.align_override { eg.align_override = al_ov }
-                    cu.syms.globals[existing_g] = eg
-                } else {
-                    let gid = cu.syms.globals.len()
-                    cu.syms.globals.push(SemaGlobal {
-                            decl_id = di,
-                            name = d.name,
-                            mangled_name = mangled,
-                            scopes = d.scopes,
-                            type_id = gty,
-                            is_static = d.is_static
-                            || (opts.is_cxx && (d.is_const || d.is_constexpr) && !d.is_extern && !d.is_inline),
-                            is_extern = d.is_extern,
-                            is_thread_local = d.is_thread_local,
-                            is_weak = d.is_weak || d.is_inline,
-                            is_hidden = d.is_hidden,
-                            is_tentative = is_tent,
-                            section_name = d.section_name,
-                            is_const = d.is_const,
-                            is_constexpr = d.is_constexpr,
-                            init_expr = d.init_expr,
-                            has_const_val = has_cv,
-                            const_val = cv,
-                            align_override = al_ov,
-                            owner_rec_id = -1,
-                    })
-                    cu.syms.global_by_name.set(qn, gid)
-                    if d.scopes.len() == 0 {
-                        cu.syms.global_by_name.set(d.name, gid)
-                    }
-                }
-            }
-            front.DeclKind.Func => {
-                if !cu.state.tpl_record_mids.contains(di) { cu.register_func_decl(d, di) }
-            }
-            front.DeclKind.UsingDir if !d.name.is_empty() => cu.apply_using_symbol_decl(d)
-            front.DeclKind.Record | front.DeclKind.Enum | front.DeclKind.Typedef
-                | front.DeclKind.StaticAssert | front.DeclKind.UsingDir | front.DeclKind.UsingAlias
-                | front.DeclKind.Concept | front.DeclKind.UsingEnum | front.DeclKind.ModuleDecl
-                | front.DeclKind.ImportDecl | front.DeclKind.NsAlias => {}
-        }
-        di += 1
-    }
-
-    // Pass 2.5: Build Itanium vtables, check `override`/`final`/abstract, synthesize implicit ctor/dtor!
-    cu.state.in_pass2_funcs = false
-    if opts.is_cxx {
-        cu.state.pending_vtable_rids = []
-        var rid = 0
-        while rid < cu.syms.records.len() {
-            cu.build_class_vtable_and_specials(rid)
-            rid += 1
-        }
-        // Pass 2.6: Refresh global integer `const`/`constexpr` initializers AFTER vtable/abstract-ness
-        // and implicit special members are finalized (so e.g. `const bool can = __is_constructible(D, D&&)`
-        // never observes stale pre-vtable `rec.is_abstract == false`!).
-        cu.refresh_cxx_const_globals(empty_c)
-    }
-
-    // Pass 2.75: Top-level & class-body `static_assert` (runs AFTER constexpr functions & vtables are registered!)
-    di = 0
-    while di < initial_decl_count {
-        let d = cu.unit.decls[di]
-        if d.kind == front.DeclKind.StaticAssert {
-            cu.check_top_level_static_assert(d, empty_c)
-        }
-        di += 1
-    }
-
-    // Pass 3: Check global initializers, default member initializers & function bodies
-    // Advance concept-eval cache epoch so incomplete Pass-2 probes cannot poison Pass-3!
-    cu.tpl.concept_cache_epoch = 1
-    cu.tpl.concept_eval_cache = collections.Map[Text, Int].new()
-    if pch_decl_count > 0 { cu.mark_pch_lazy_funcs(pch_decl_count) }
-    cu.check_initial_global_inits()
-    cu.check_all_function_bodies()
+    cu.set_pch_decl_count(pch_decl_count)
+    cu.run_pass1_types_phase()
+    cu.run_pass2_decls_and_vtables()
+    cu.run_pass3_bodies_and_inits(pch_decl_count)
     cu
 }

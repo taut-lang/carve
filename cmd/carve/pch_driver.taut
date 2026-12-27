@@ -38,6 +38,18 @@ record LoadedPch {
     pch_decl_count Int
 }
 
+/// Process-local in-memory PCH cache shared across all translation units in a single
+/// multi-TU `carve` / `carve++` invocation (zero redundant disk I/O, dep hashing, or AST decode!).
+record PchMemCache {
+    entries collections.Map[Text, LoadedPch]
+}
+
+impl PchMemCache {
+    pure fn new() PchMemCache {
+        PchMemCache { entries = collections.Map[Text, LoadedPch].new() }
+    }
+}
+
 /// Content digest of the running Carve compiler binary so any compiler rebuild automatically
 /// invalidates stale `.pch` files fail-closed (zero stale AST across compiler upgrades).
 fn pch_compiler_fingerprint() Text {
@@ -110,7 +122,12 @@ fn verify_pch_deps_live(deps List[preproc.PchDepEntry]) Bool {
 }
 
 /// Loads and cryptographically validates a `CARVE-PCH-V1` file fail-closed via `spec.pch_cache_entry_valid`.
-fn load_and_validate_pch(pch_path Text, expected_flags_hash Text) Result[LoadedPch, Text] {
+fn load_and_validate_pch(
+    pch_path Text,
+    expected_flags_hash Text,
+    inout prof PhaseProfile
+) Result[LoadedPch, Text] {
+    let t_rh0 = if prof.enabled { time.monotonic_ns() } else { 0 }
     let raw = match fs.read_bytes(pch_path) {
         Ok(b) => b
         Err(e) => { return Err(f"cannot read PCH `{pch_path}`: {e.message()}") }
@@ -130,6 +147,7 @@ fn load_and_validate_pch(pch_path Text, expected_flags_hash Text) Result[LoadedP
     var stored_dig = Bytes.with_capacity(32)
     stored_dig.append_range(raw, 16, 32)
     let payload_hash_ok = if actual_dig == stored_dig.to_text() { 1 } else { 0 }
+    if prof.enabled { prof.pch_read_hash_ns += time.monotonic_ns() - t_rh0 }
 
     if spec.pch_cache_entry_valid(magic_ok, schema_ok, 1, 1, payload_hash_ok) != 1 {
         return Err(
@@ -137,6 +155,7 @@ fn load_and_validate_pch(pch_path Text, expected_flags_hash Text) Result[LoadedP
         )
     }
 
+    let t_dec0 = if prof.enabled { time.monotonic_ns() } else { 0 }
     var pos = 0
     if pos + 4 > payload.len() { return Err(f"malformed PCH `{pch_path}`: missing flags hash") }
     let flen = payload.read_u32_le(pos).as(Int)
@@ -157,15 +176,21 @@ fn load_and_validate_pch(pch_path Text, expected_flags_hash Text) Result[LoadedP
         Ok(s) => s
         Err(msg) => { return Err(f"PCH `{pch_path}` PpSnapshot decode failed: {msg}") }
     }
+    if prof.enabled { prof.pch_decode_ns += time.monotonic_ns() - t_dec0 }
+
+    let t_dep0 = if prof.enabled { time.monotonic_ns() } else { 0 }
     let deps_ok = if verify_pch_deps_live(pp_snap.dep_entries) { 1 } else { 0 }
+    if prof.enabled { prof.pch_deps_ns += time.monotonic_ns() - t_dep0 }
     if spec.pch_cache_entry_valid(magic_ok, schema_ok, flags_hash_ok, deps_ok, payload_hash_ok) != 1 {
         return Err(f"PCH `{pch_path}` is stale (one or more included header files changed on disk)")
     }
 
+    let t_dec1 = if prof.enabled { time.monotonic_ns() } else { 0 }
     let (parser_snap, ast_unit) = match front.decode_pch_ast_and_parser(payload, pos) {
         Ok(v) => v
         Err(msg) => { return Err(f"PCH `{pch_path}` AST decode failed: {msg}") }
     }
+    if prof.enabled { prof.pch_decode_ns += time.monotonic_ns() - t_dec1 }
     let decl_count = ast_unit.decls.len()
     Ok(LoadedPch { pp_snap, parser_snap, ast_unit, pch_decl_count = decl_count })
 }
@@ -217,12 +242,41 @@ pure fn rest_may_use_cxx20_modules(rest Text) Bool {
         || rest.starts_with("module ") || rest.starts_with("import ")
 }
 
+fn run_from_loaded_pch(
+    in_path Text,
+    src Text,
+    start_line Int,
+    opts options.LangOptions,
+    loaded LoadedPch,
+    inout prof PhaseProfile
+) Result[(sema.CheckedUnit, List[Text]), Text] {
+    let t_pp = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let pp = preproc.preprocess_from_snapshot(in_path, src, start_line, opts, loaded.pp_snap)
+    if prof.enabled { prof.preprocess_ns += time.monotonic_ns() - t_pp }
+    if pp.diags.has_errors() { return Err(pp.diags.format_all()) }
+    var diags = pp.diags
+    let t_lx = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let toks = front.lex_c_tokens(pp.output, in_path, opts, diags)
+    if prof.enabled { prof.lex_ns += time.monotonic_ns() - t_lx }
+    if diags.has_errors() { return Err(diags.format_all()) }
+    let t_pa = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let (ast_u, p_diags) = front.parse_translation_unit_from_snapshot(
+        in_path, toks, opts, diags, loaded.ast_unit, loaded.parser_snap
+    )
+    if prof.enabled { prof.parse_ns += time.monotonic_ns() - t_pa }
+    if p_diags.has_errors() { return Err(p_diags.format_all()) }
+    let checked = run_sema_checked_profiled(ast_u, opts, p_diags, loaded.pch_decl_count, prof)
+    Ok((checked, pp.deps))
+}
+
 /// Checks a translation unit using explicit `-include-pch`, automatic content-addressed
-/// system-header preamble cache, or standard direct compilation when ineligible.
+/// system-header preamble cache (with in-memory multi-TU sharing), or direct compilation.
 fn stage_parse_and_check_with_pch(
     in_path Text,
     opts options.LangOptions,
-    inout pcm_map collections.Map[Text, Text]
+    inout pcm_map collections.Map[Text, Text],
+    inout mem_pch PchMemCache,
+    inout prof PhaseProfile
 ) Result[(sema.CheckedUnit, List[Text]), Text] {
     let src = match fs.read(in_path) {
         Ok(s) => s
@@ -231,21 +285,25 @@ fn stage_parse_and_check_with_pch(
 
     // 1. Explicit `-include-pch <file>`: strictly fail-closed on invalid/stale/mismatched PCH!
     if !opts.include_pch.is_empty() {
-        let loaded = match load_and_validate_pch(opts.include_pch, pch_flags_sha256(opts)) {
-            Ok(v) => v
-            Err(msg) => { return Err(f"carve: error: {msg}\n") }
+        let flags_h = pch_flags_sha256(opts)
+        let mem_k = f"explicit:{flags_h}:{opts.include_pch}"
+        let loaded = match mem_pch.entries.get(mem_k) {
+            Some(v) => {
+                prof.mem_pch_hits += 1
+                prof.pch_hits += 1
+                v
+            }
+            None => {
+                let lv = match load_and_validate_pch(opts.include_pch, flags_h, prof) {
+                    Ok(v) => v
+                    Err(msg) => { return Err(f"carve: error: {msg}\n") }
+                }
+                mem_pch.entries.set(mem_k, lv)
+                prof.pch_hits += 1
+                lv
+            }
         }
-        let pp = preproc.preprocess_from_snapshot(in_path, src, 1, opts, loaded.pp_snap)
-        if pp.diags.has_errors() { return Err(pp.diags.format_all()) }
-        var diags = pp.diags
-        let toks = front.lex_c_tokens(pp.output, in_path, opts, diags)
-        if diags.has_errors() { return Err(diags.format_all()) }
-        let (ast_u, p_diags) = front.parse_translation_unit_from_snapshot(
-            in_path, toks, opts, diags, loaded.ast_unit, loaded.parser_snap
-        )
-        if p_diags.has_errors() { return Err(p_diags.format_all()) }
-        let checked = sema.check_unit_with_pch(ast_u, opts, p_diags, loaded.pch_decl_count)
-        return Ok((checked, pp.deps))
+        return run_from_loaded_pch(in_path, src, 1, opts, loaded, prof)
     }
 
     // 2. Automatic content-addressed system-header preamble cache (eligible iff leading `#include <...>` preamble
@@ -257,54 +315,64 @@ fn stage_parse_and_check_with_pch(
         if eligible && !rest_may_use_cxx20_modules(rest) {
             let flags_h = pch_flags_sha256(opts)
             let cache_key = crypto.crypto_sha256_hex(f"{flags_h}|{preamble}")
+
+            // 2a. Multi-TU in-memory PCH hit (zero disk I/O, zero dep re-hash, zero AST decode!)
+            match mem_pch.entries.get(cache_key) {
+                Some(loaded) => {
+                    prof.mem_pch_hits += 1
+                    prof.pch_hits += 1
+                    return run_from_loaded_pch(in_path, rest, rest_line, opts, loaded, prof)
+                }
+                None => {}
+            }
+
             let cache_dir = resolve_pch_cache_dir(opts)
             let cache_path = f"{cache_dir}/{cache_key}.pch"
 
-            // 2a. Warm cache hit (cryptographically validated against EVERY live header on disk!)
-            match load_and_validate_pch(cache_path, flags_h) {
+            // 2b. Warm disk cache hit (cryptographically validated against EVERY live header on disk!)
+            match load_and_validate_pch(cache_path, flags_h, prof) {
                 Ok(loaded) => {
-                    let pp = preproc.preprocess_from_snapshot(in_path, rest, rest_line, opts, loaded.pp_snap)
-                    if pp.diags.has_errors() { return Err(pp.diags.format_all()) }
-                    var diags = pp.diags
-                    let toks = front.lex_c_tokens(pp.output, in_path, opts, diags)
-                    if diags.has_errors() { return Err(diags.format_all()) }
-                    let (ast_u, p_diags) = front.parse_translation_unit_from_snapshot(
-                        in_path, toks, opts, diags, loaded.ast_unit, loaded.parser_snap
-                    )
-                    if p_diags.has_errors() { return Err(p_diags.format_all()) }
-                    let checked = sema.check_unit_with_pch(ast_u, opts, p_diags, loaded.pch_decl_count)
-                    return Ok((checked, pp.deps))
+                    mem_pch.entries.set(cache_key, loaded)
+                    prof.pch_hits += 1
+                    return run_from_loaded_pch(in_path, rest, rest_line, opts, loaded, prof)
                 }
                 Err(_) => {}
             }
 
-            // 2b. Cold cache miss (or invalidated): build preamble snapshot ONCE, finish full TU compile with
-            //     full `sema.check_unit`, and atomically populate cache ONLY if the TU compiled cleanly!
+            // 2c. Cold cache miss (or invalidated): build preamble snapshot ONCE, finish TU compile,
+            //     and populate BOTH in-memory multi-TU cache AND atomic on-disk cache iff TU succeeds!
+            let t_pp1 = if prof.enabled { time.monotonic_ns() } else { 0 }
             let (pre_pp, pp_snap) = preproc.preprocess_source_with_snapshot(in_path, preamble, opts, false)
+            if prof.enabled { prof.preprocess_ns += time.monotonic_ns() - t_pp1 }
             if !pre_pp.diags.has_errors() {
                 var pre_diags = pre_pp.diags
+                let t_lx1 = if prof.enabled { time.monotonic_ns() } else { 0 }
                 let pre_toks = front.lex_c_tokens(pre_pp.output, in_path, opts, pre_diags)
+                if prof.enabled { prof.lex_ns += time.monotonic_ns() - t_lx1 }
                 if !pre_diags.has_errors() {
+                    let t_pa1 = if prof.enabled { time.monotonic_ns() } else { 0 }
                     let (pre_ast, p_snap, p_diags) = front.parse_translation_unit_with_snapshot(
                         in_path, pre_toks, opts, pre_diags
                     )
+                    if prof.enabled { prof.parse_ns += time.monotonic_ns() - t_pa1 }
                     if !p_diags.has_errors() {
-                        let pch_bytes = encode_pch_container(flags_h, pp_snap, p_snap, pre_ast)
-                        let rest_pp = preproc.preprocess_from_snapshot(in_path, rest, rest_line, opts, pp_snap)
-                        if rest_pp.diags.has_errors() { return Err(rest_pp.diags.format_all()) }
-                        var r_diags = rest_pp.diags
-                        let rest_toks = front.lex_c_tokens(rest_pp.output, in_path, opts, r_diags)
-                        if r_diags.has_errors() { return Err(r_diags.format_all()) }
-                        let (full_ast, full_diags) = front.parse_translation_unit_from_snapshot(
-                            in_path, rest_toks, opts, r_diags, pre_ast, p_snap
-                        )
-                        if full_diags.has_errors() { return Err(full_diags.format_all()) }
-                        let checked = sema.check_unit(full_ast, opts, full_diags)
+                        let pre_decl_n = pre_ast.decls.len()
+                        let loaded = LoadedPch {
+                            pp_snap,
+                            parser_snap = p_snap,
+                            ast_unit = pre_ast,
+                            pch_decl_count = pre_decl_n,
+                        }
+                        let (checked, deps) = run_from_loaded_pch(in_path, rest, rest_line, opts, loaded, prof)?
                         if !checked.diags.has_errors() {
+                            mem_pch.entries.set(cache_key, loaded)
+                            let t_sv = if prof.enabled { time.monotonic_ns() } else { 0 }
+                            let pch_bytes = encode_pch_container(flags_h, pp_snap, p_snap, pre_ast)
                             discard fs.mkdir_all(cache_dir)
                             discard write_pch_atomic(cache_path, pch_bytes)
+                            if prof.enabled { prof.pch_save_ns += time.monotonic_ns() - t_sv }
                         }
-                        return Ok((checked, rest_pp.deps))
+                        return Ok((checked, deps))
                     }
                 }
             }
@@ -312,8 +380,8 @@ fn stage_parse_and_check_with_pch(
     }
 
     // 3. Direct non-PCH compilation path (standard fallback)
-    let (ast_u, p_diags, deps) = stage_parse_unit(in_path, opts, pcm_map)?
-    let checked = sema.check_unit(ast_u, opts, p_diags)
+    let (ast_u, p_diags, deps) = stage_parse_unit(in_path, opts, pcm_map, prof)?
+    let checked = run_sema_checked_profiled(ast_u, opts, p_diags, 0, prof)
     Ok((checked, deps))
 }
 

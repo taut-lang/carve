@@ -1,0 +1,472 @@
+// cmd/carve/run_diff_driver.taut — Content-Addressed `carve run` Cache & `--diff-opt` Driver
+//
+// Provides two zero-friction developer productivity workflows:
+//   1. `carve run [flags] <file.c|cpp> [args...]`: compiles & executes in one step using a
+//      fail-closed content-addressed executable cache (`CARVE-RUN-V1`, verified via
+//      `spec.run_cache_entry_valid`) that skips recompilation whenever sources, transitive
+//      included headers, flags, and compiler binary are unchanged.
+//   2. `carve --diff-opt [flags] <file.c|cpp> [args...]`: compiles & runs the program at
+//      `-O0` vs `-O2` (or `-O3` when requested), verifying bit-exact exit code + stdout + stderr
+//      parity via `spec.diff_opt_verdict_ok` to catch UB or optimizer drift in one command!
+
+import std.collections
+import std.crypto
+import std.os.env
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+import std.time
+import spec
+import options
+import preproc
+import ir
+import backend.kova
+
+const RUN_CACHE_MAGIC Text = "CARVE-RUN-V1"
+const RUN_CACHE_SCHEMA_VER Int = 1
+
+fn resolve_run_cache_dir(opts options.LangOptions) Text {
+    if !opts.run_cache_dir.is_empty() { return opts.run_cache_dir }
+    let env_d = env.Env.get("CARVE_RUN_CACHE_DIR") ?? ""
+    if !env_d.is_empty() { return env_d }
+    // @allow(hardcoded_posix_path: POSIX fallback only when TMPDIR/TEMP/TMP env vars are all unset)
+    let tmp = env.Env.get("TMPDIR") ?? (env.Env.get("TEMP") ?? (env.Env.get("TMP") ?? "/tmp"))
+    let clean = if tmp.ends_with("/") && tmp.len() > 1 { tmp[0..tmp.len() - 1] } else { tmp }
+    f"{clean}/carve_run_cache_v1"
+}
+
+fn run_cache_flags_sha256(opts options.LangOptions) Text {
+    crypto.crypto_sha256_hex(f"carve-run-{pch_compiler_fingerprint()}|{opts.run_cache_flags_fingerprint()}")
+}
+
+/// Computes a deterministic content digest covering every input source & object file path, byte length,
+/// and 128-bit content hash (fail-closed if any input file cannot be read).
+fn compute_run_inputs_sig(src_files List[Text], obj_files List[Text]) Result[Text, Text] {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < src_files.len() {
+        let p = src_files[i]
+        let b = match fs.read_bytes(p) {
+            Ok(v) => v
+            Err(e) => { return Err(f"cannot open `{p}`: {e.message()}") }
+        }
+        tb.push(f"S:{p}:{b.len()}:{preproc.pch_hash128_bytes(b)}\n")
+        i += 1
+    }
+    i = 0
+    while i < obj_files.len() {
+        let p = obj_files[i]
+        let b = match fs.read_bytes(p) {
+            Ok(v) => v
+            Err(e) => { return Err(f"cannot open `{p}`: {e.message()}") }
+        }
+        tb.push(f"O:{p}:{b.len()}:{preproc.pch_hash128_bytes(b)}\n")
+        i += 1
+    }
+    Ok(crypto.crypto_sha256_hex(tb.finish()))
+}
+
+pure fn parse_run_dep_len(raw Text) Int {
+    if raw.is_empty() { return -1 }
+    var acc = 0
+    var i = 0
+    while i < raw.len() {
+        let b = raw.byte_at(i)
+        if b < 48 || b > 57 { return -1 }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    acc
+}
+
+/// Validates a cached `CARVE-RUN-V1` `.meta` + `.exe` pair fail-closed via `spec.run_cache_entry_valid`.
+fn validate_run_cache_entry(
+    meta_path Text,
+    exe_path Text,
+    expected_flags_h Text,
+    expected_inputs_sig Text
+) Bool {
+    let exe_exists = if fs.exists(exe_path) { 1 } else { 0 }
+    if exe_exists == 0 { return false }
+    let meta = match fs.read(meta_path) {
+        Ok(s) => s
+        // @allow(silent_err_swallow: cache miss when run-cache metadata file does not exist)
+        Err(_) => { return false }
+    }
+    let lines = meta.split("\n")
+    if lines.len() < 4 { return false }
+    let magic_ok = if lines[0] == RUN_CACHE_MAGIC { 1 } else { 0 }
+    let schema_ok = if lines[1] == Text.from_int(RUN_CACHE_SCHEMA_VER) { 1 } else { 0 }
+    let flags_ok = if lines[2] == expected_flags_h { 1 } else { 0 }
+    let src_ok = if lines[3] == expected_inputs_sig { 1 } else { 0 }
+    if spec.run_cache_entry_valid(magic_ok, schema_ok, flags_ok, src_ok, 1, exe_exists) != 1 {
+        return false
+    }
+    var deps_ok_b = true
+    var li = 4
+    while li < lines.len() {
+        let line = lines[li]
+        if !line.is_empty() {
+            let parts = line.split("\t")
+            if parts.len() != 3 {
+                deps_ok_b = false
+                break
+            }
+            let exp_len = parse_run_dep_len(parts[0])
+            let exp_h = parts[1]
+            let dep_p = parts[2]
+            match fs.read_bytes(dep_p) {
+                Ok(live) => {
+                    if live.len() != exp_len || preproc.pch_hash128_bytes(live) != exp_h {
+                        deps_ok_b = false
+                        break
+                    }
+                }
+                // @allow(silent_err_swallow: fail-closed invalidation when tracked header is deleted or unreadable)
+                Err(_) => {
+                    deps_ok_b = false
+                    break
+                }
+            }
+        }
+        li += 1
+    }
+    let deps_ok = if deps_ok_b { 1 } else { 0 }
+    spec.run_cache_entry_valid(magic_ok, schema_ok, flags_ok, src_ok, deps_ok, exe_exists) == 1
+}
+
+/// Atomically writes `CARVE-RUN-V1` metadata recording every transitive disk header dependency.
+fn write_run_cache_meta(
+    meta_path Text,
+    flags_h Text,
+    inputs_sig Text,
+    deps List[Text]
+) {
+    let tb = text.TextBuilder.new()
+    tb.push(RUN_CACHE_MAGIC)
+    tb.push("\n")
+    tb.push(Text.from_int(RUN_CACHE_SCHEMA_VER))
+    tb.push("\n")
+    tb.push(flags_h)
+    tb.push("\n")
+    tb.push(inputs_sig)
+    tb.push("\n")
+    var seen = collections.Set[Text].new()
+    var i = 0
+    while i < deps.len() {
+        let dp = deps[i]
+        if !dp.is_empty() && !seen.contains(dp) {
+            seen.insert(dp)
+            match fs.read_bytes(dp) {
+                Ok(b) => {
+                    tb.push(f"{b.len()}\t{preproc.pch_hash128_bytes(b)}\t{dp}\n")
+                }
+                // @allow(silent_err_swallow: skip virtual built-in header markers not present on disk)
+                Err(_) => {}
+            }
+        }
+        i += 1
+    }
+    let tmp_p = f"{meta_path}.tmp.{time.monotonic_ns()}"
+    match fs.write(tmp_p, tb.finish()) {
+        Ok(_) => {
+            if !fs.rename(tmp_p, meta_path) {
+                discard fs.remove_file(tmp_p)
+            }
+        }
+        // @allow(silent_err_swallow: best-effort run-cache metadata persistence)
+        Err(_) => {}
+    }
+}
+
+/// Compiles `src_files` + `obj_files` and links a native executable at `out_path`, returning the
+/// collected transitive disk header dependency paths for run-cache tracking.
+fn compile_and_link_exe_to_path(
+    src_files List[Text],
+    in_obj_files List[Text],
+    any_cxx_input Bool,
+    out_path Text,
+    opts options.LangOptions,
+    auto_cxx_isystems List[Text],
+    inout pcm_map collections.Map[Text, Text],
+    inout mem_pch PchMemCache,
+    inout prof PhaseProfile
+) Result[List[Text], Text] {
+    var drv = kova.KovaDriver.discover()?
+    let is_multi_tu = src_files.len() > 1 || in_obj_files.len() > 0
+    let force_kir = (env.Env.get("CARVE_BACKEND") ?? "") == "kir"
+    let allow_kbc_direct = !force_kir && !opts.debug_info && !opts.pic && !opts.verify_mode
+        && opts.emit_kir_path.is_empty()
+    let need_win_weak = opts.target.is_windows && src_files.len() > 1
+
+    var compiled List[CompiledUnit] = []
+    var all_deps List[Text] = []
+    var si = 0
+    while si < src_files.len() {
+        let cu_i = compile_single_unit(
+            src_files[si],
+            opts,
+            auto_cxx_isystems,
+            is_multi_tu,
+            need_win_weak,
+            allow_kbc_direct && !need_win_weak,
+            is_multi_tu,
+            pcm_map,
+            mem_pch,
+            prof
+        )?
+        var di = 0
+        while di < cu_i.deps.len() {
+            all_deps.push(cu_i.deps[di])
+            di += 1
+        }
+        compiled.push(cu_i)
+        si += 1
+    }
+    if opts.target.is_windows && compiled.len() > 1 {
+        var mods List[ir.IrModule] = []
+        var mi = 0
+        while mi < compiled.len() {
+            mods.push(compiled[mi].ir_mod)
+            mi += 1
+        }
+        resolve_windows_multitu_weak(mods)
+        mi = 0
+        while mi < compiled.len() {
+            var c = compiled[mi]
+            c.ir_mod = mods[mi]
+            c.kbc_bytes = kova.try_emit_kbc_module(mods[mi])?
+            c.has_kbc = true
+            compiled[mi] = c
+            mi += 1
+        }
+    }
+
+    var obj_files = in_obj_files
+    var temp_objs List[Text] = []
+    var extra_si = 1
+    while extra_si < compiled.len() {
+        let ecu = compiled[extra_si]
+        let eobj_ext = if opts.target.is_windows { "obj" } else { "o" }
+        let eobj_p = f"{out_path}.tu{extra_si}.{eobj_ext}"
+        match drv.compile_kbc_object(ecu.kbc_bytes, "", eobj_p, opts) {
+            Ok(_) => {
+                obj_files.push(eobj_p)
+                temp_objs.push(eobj_p)
+            }
+            Err(msg) => {
+                for _, tobj in temp_objs { discard fs.remove_file(tobj) }
+                return Err(f"carve: multi-TU compile failed:\n{msg}\n")
+            }
+        }
+        extra_si += 1
+    }
+
+    let primary_cu = compiled[0]
+    let link_opts = if any_cxx_input && !opts.is_cxx { opts.with_cxx_linking() } else { opts }
+    let lres = if primary_cu.has_kbc && allow_kbc_direct {
+        drv.build_executable_kbc(
+            primary_cu.kbc_bytes,
+            "",
+            out_path,
+            primary_cu.has_externs,
+            primary_cu.needs_obj_link,
+            obj_files,
+            link_opts
+        )
+    } else {
+        let tmp_kir = f"{out_path}.carve.kir"
+        match fs.write(tmp_kir, primary_cu.kir_text) {
+            Ok(_) => {}
+            Err(e) => {
+                for _, tobj in temp_objs { discard fs.remove_file(tobj) }
+                return Err(f"carve: error writing `{tmp_kir}`: {e.message()}\n")
+            }
+        }
+        let lr = drv.build_executable(
+            primary_cu.kir_text,
+            tmp_kir,
+            out_path,
+            primary_cu.has_externs,
+            primary_cu.needs_obj_link,
+            obj_files,
+            link_opts
+        )
+        discard fs.remove_file(tmp_kir)
+        lr
+    }
+    for _, tobj in temp_objs { discard fs.remove_file(tobj) }
+    prof.kova_codegen_ns += drv.total_codegen_ns
+    prof.link_ns += drv.total_link_ns
+    prof.used_kova_exe = drv.used_kova_exe
+    match lres {
+        Ok(_) => Ok(all_deps)
+        Err(msg) => Err(f"carve: link failed:\n{msg}\n")
+    }
+}
+
+/// Executes `carve run [flags] <file.c|cpp> [args...]` with content-addressed executable caching.
+fn run_carve_run_driver(
+    src_files List[Text],
+    obj_files List[Text],
+    any_cxx_input Bool,
+    opts options.LangOptions,
+    auto_cxx_isystems List[Text],
+    inout pcm_map collections.Map[Text, Text],
+    inout mem_pch PchMemCache,
+    inout prof PhaseProfile,
+    t_total0 Int
+) Int {
+    let inputs_sig = match compute_run_inputs_sig(src_files, obj_files) {
+        Ok(s) => s
+        Err(msg) => {
+            io.eprintln(f"carve run: {msg}")
+            return 1
+        }
+    }
+    let flags_h = run_cache_flags_sha256(opts)
+    let cache_dir = resolve_run_cache_dir(opts)
+    let cache_key = crypto.crypto_sha256_hex(f"{flags_h}|{inputs_sig}")
+    let exe_ext = if host_is_windows() { ".exe" } else { "" }
+    let cached_exe = f"{cache_dir}/{cache_key}{exe_ext}"
+    let cached_meta = f"{cache_dir}/{cache_key}.meta"
+
+    var run_exe = cached_exe
+    var cleanup_tmp = false
+    var cache_hit = false
+    if opts.run_cache_enabled && validate_run_cache_entry(cached_meta, cached_exe, flags_h, inputs_sig) {
+        cache_hit = true
+    } else {
+        discard fs.mkdir_all(cache_dir)
+        let tmp_exe = f"{cache_dir}/{cache_key}.tmp.{time.monotonic_ns()}{exe_ext}"
+        let deps = match compile_and_link_exe_to_path(
+            src_files, obj_files, any_cxx_input, tmp_exe, opts, auto_cxx_isystems, pcm_map, mem_pch, prof
+        ) {
+            Ok(d) => d
+            Err(msg) => {
+                discard fs.remove_file(tmp_exe)
+                io.eprint(msg)
+                return 1
+            }
+        }
+        if opts.run_cache_enabled {
+            if fs.rename(tmp_exe, cached_exe) {
+                write_run_cache_meta(cached_meta, flags_h, inputs_sig, deps)
+                run_exe = cached_exe
+            } else {
+                run_exe = tmp_exe
+                cleanup_tmp = true
+            }
+        } else {
+            run_exe = tmp_exe
+            cleanup_tmp = true
+        }
+    }
+
+    if prof.enabled {
+        let dt_ms = (time.monotonic_ns() - t_total0).as(Float) / 1000000.0
+        if cache_hit {
+            io.eprintln(f"carve --time  run-cache HIT ({dt_ms:.2f} ms, key={cache_key[..12]})")
+        } else {
+            prof.print_report(src_files[0], opts, time.monotonic_ns() - t_total0)
+        }
+    }
+
+    let res = process.Process.spawn_capture(run_exe, opts.run_args)
+    if cleanup_tmp { discard fs.remove_file(run_exe) }
+    if !res.stdout.is_empty() { io.print(res.stdout) }
+    if !res.stderr.is_empty() { io.eprint(res.stderr) }
+    res.exit_code
+}
+
+/// Executes `carve --diff-opt [flags] <file.c|cpp> [args...]`, compiling & running at `-O0` vs
+/// `-O2` (or `-O3`) and verifying bit-exact exit code + stdout + stderr parity via `spec.diff_opt_verdict_ok`.
+fn run_carve_diff_opt_driver(
+    src_files List[Text],
+    obj_files List[Text],
+    any_cxx_input Bool,
+    opts options.LangOptions,
+    auto_cxx_isystems List[Text],
+    inout pcm_map collections.Map[Text, Text],
+    inout mem_pch PchMemCache,
+    inout prof PhaseProfile,
+    t_total0 Int
+) Int {
+    let hi_opt = if opts.opt_level == options.OptLevel.O3 {
+        options.OptLevel.O3
+    } else {
+        options.OptLevel.O2
+    }
+    let hi_label = if hi_opt == options.OptLevel.O3 { "-O3" } else { "-O2" }
+    var opts_o0 = opts
+    opts_o0.opt_level = options.OptLevel.O0
+    opts_o0.diff_opt_mode = false
+    opts_o0.run_mode = false
+    var opts_hi = opts
+    opts_hi.opt_level = hi_opt
+    opts_hi.diff_opt_mode = false
+    opts_hi.run_mode = false
+
+    let cache_dir = resolve_run_cache_dir(opts)
+    discard fs.mkdir_all(cache_dir)
+    let stamp = time.monotonic_ns()
+    let exe_ext = if host_is_windows() { ".exe" } else { "" }
+    let exe_o0 = f"{cache_dir}/diffopt_o0_{stamp}{exe_ext}"
+    let exe_hi = f"{cache_dir}/diffopt_hi_{stamp}{exe_ext}"
+
+    match compile_and_link_exe_to_path(
+        src_files, obj_files, any_cxx_input, exe_o0, opts_o0, auto_cxx_isystems, pcm_map, mem_pch, prof
+    ) {
+        Ok(_) => {}
+        Err(msg) => {
+            discard fs.remove_file(exe_o0)
+            io.eprintln(f"carve --diff-opt: -O0 build failed:\n{msg}")
+            return 1
+        }
+    }
+    match compile_and_link_exe_to_path(
+        src_files, obj_files, any_cxx_input, exe_hi, opts_hi, auto_cxx_isystems, pcm_map, mem_pch, prof
+    ) {
+        Ok(_) => {}
+        Err(msg) => {
+            discard fs.remove_file(exe_o0)
+            discard fs.remove_file(exe_hi)
+            io.eprintln(f"carve --diff-opt: {hi_label} build failed:\n{msg}")
+            return 1
+        }
+    }
+
+    let r0 = process.Process.spawn_capture(exe_o0, opts.run_args)
+    let r2 = process.Process.spawn_capture(exe_hi, opts.run_args)
+    discard fs.remove_file(exe_o0)
+    discard fs.remove_file(exe_hi)
+
+    let out_eq = if r0.stdout == r2.stdout { 1 } else { 0 }
+    let err_eq = if r0.stderr == r2.stderr { 1 } else { 0 }
+    let e0_clamped = if r0.exit_code < -1000000 { -1000000 } else if r0.exit_code > 1000000 { 1000000 } else { r0.exit_code }
+    let e2_clamped = if r2.exit_code < -1000000 { -1000000 } else if r2.exit_code > 1000000 { 1000000 } else { r2.exit_code }
+    let ok = r0.exit_code == r2.exit_code
+        && spec.diff_opt_verdict_ok(e0_clamped, e2_clamped, out_eq, err_eq) == 1
+    if prof.enabled {
+        prof.print_report(src_files[0], opts_hi, time.monotonic_ns() - t_total0)
+    }
+    if ok {
+        io.eprintln(
+            f"carve --diff-opt: PASS (-O0 == {hi_label}, exit={r0.exit_code}, stdout={r0.stdout.len()}B, stderr={r0.stderr.len()}B)"
+        )
+        0
+    } else {
+        io.eprintln(f"carve --diff-opt: DRIFT DETECTED (-O0 vs {hi_label})!")
+        io.eprintln(f"  exit_code: -O0={r0.exit_code} vs {hi_label}={r2.exit_code}")
+        if out_eq == 0 {
+            io.eprintln(f"  stdout -O0 ({r0.stdout.len()}B): {r0.stdout}")
+            io.eprintln(f"  stdout {hi_label} ({r2.stdout.len()}B): {r2.stdout}")
+        }
+        if err_eq == 0 {
+            io.eprintln(f"  stderr -O0 ({r0.stderr.len()}B): {r0.stderr}")
+            io.eprintln(f"  stderr {hi_label} ({r2.stderr.len()}B): {r2.stderr}")
+        }
+        1
+    }
+}

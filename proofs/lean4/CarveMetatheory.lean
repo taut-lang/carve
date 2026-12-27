@@ -2299,6 +2299,54 @@ theorem bit_rotate_neg_shift_duality (s : Int) (w : Int) :
   have h2 : (-s) % w = (0 % w - s % w) % w := by rw [← Int.sub_emod, Int.zero_sub]
   rw [h1, h2, Int.emod_self, Int.zero_emod, Int.emod_emod]
 
+/-- Lazy Pass-2 header free-function deferral gate (fail-closed on TU decls, member fns,
+    non-inline definitions, and special entry points like `main`/`operator*`). -/
+def lazyHeaderFreeFnOk (fromHeader isNonMember isInlineOrDecl isSpecialEntry : Bool) : Bool :=
+  fromHeader && isNonMember && isInlineOrDecl && !isSpecialEntry
+
+theorem lazy_header_free_fn_ok_iff (fh nm id sp : Bool) :
+    lazyHeaderFreeFnOk fh nm id sp = true ↔
+      (fh = true ∧ nm = true ∧ id = true ∧ sp = false) := by
+  cases fh <;> cases nm <;> cases id <;> cases sp <;> decide
+
+theorem lazy_header_free_fn_tu_or_special_never_deferred (fh nm id : Bool) :
+    lazyHeaderFreeFnOk false nm id false = false ∧
+    lazyHeaderFreeFnOk fh nm id true = false := by
+  cases fh <;> cases nm <;> cases id <;> decide
+
+/-- Content-addressed `carve run` executable cache fail-closed 6-way admission predicate. -/
+def runCacheEntryValid (magicOk schemaOk flagsOk srcOk depsOk exeExists : Bool) : Bool :=
+  magicOk && schemaOk && flagsOk && srcOk && depsOk && exeExists
+
+theorem run_cache_entry_valid_iff (m s f src d e : Bool) :
+    runCacheEntryValid m s f src d e = true ↔
+      (m = true ∧ s = true ∧ f = true ∧ src = true ∧ d = true ∧ e = true) := by
+  cases m <;> cases s <;> cases f <;> cases src <;> cases d <;> cases e <;> decide
+
+theorem run_cache_stale_dep_or_missing_exe_rejects (m s f src d e : Bool) :
+    runCacheEntryValid m s f src false e = false ∧
+    runCacheEntryValid m s f src d false = false := by
+  cases m <;> cases s <;> cases f <;> cases src <;> cases d <;> cases e <;> decide
+
+/-- Differential `--diff-opt` (`-O0` vs `-O2`/`-O3`) fail-closed equivalence verdict predicate. -/
+def diffOptVerdictOk (o0Exit optExit : Int) (stdoutEq stderrEq : Bool) : Bool :=
+  decide (o0Exit = optExit) && stdoutEq && stderrEq
+
+theorem diff_opt_verdict_ok_iff (e0 e2 : Int) (outEq errEq : Bool) :
+    diffOptVerdictOk e0 e2 outEq errEq = true ↔
+      (e0 = e2 ∧ outEq = true ∧ errEq = true) := by
+  unfold diffOptVerdictOk
+  cases outEq <;> cases errEq <;> simp
+
+theorem diff_opt_drift_always_rejects (e0 e2 : Int) (outEq errEq : Bool)
+    (hdrift : e0 ≠ e2 ∨ outEq = false ∨ errEq = false) :
+    diffOptVerdictOk e0 e2 outEq errEq = false := by
+  unfold diffOptVerdictOk
+  rcases hdrift with hne | rfl | rfl
+  · simp [hne]
+  · simp
+  · simp
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -2508,5 +2556,11 @@ theorem bit_rotate_neg_shift_duality (s : Int) (w : Int) :
 #print axioms bit_intrin_zero_fallback_elidable_iff
 #print axioms bit_rotate_shift_effective_range
 #print axioms bit_rotate_neg_shift_duality
+#print axioms lazy_header_free_fn_ok_iff
+#print axioms lazy_header_free_fn_tu_or_special_never_deferred
+#print axioms run_cache_entry_valid_iff
+#print axioms run_cache_stale_dep_or_missing_exe_rejects
+#print axioms diff_opt_verdict_ok_iff
+#print axioms diff_opt_drift_always_rejects
 
 end CarveMetatheory
