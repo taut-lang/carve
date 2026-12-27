@@ -2248,6 +2248,57 @@ theorem svcomp_loop_inv_discharged_iff (b u p : Bool) :
     svcompLoopInvDischarged b u p = true ↔ (b = true ∧ u = true ∧ p = true) := by
   cases b <;> cases u <;> cases p <;> decide
 
+/-- A-11 OPT-01 / DEF-295: Fail-closed hardware FP intrinsic lowering gate. -/
+def fpIntrinLoweringAllowed (opKind : Nat) (mathErrno argNonneg singleRoundFma nativeFminmax : Bool) : Bool :=
+  if opKind == 0 then true
+  else if opKind == 1 then (!mathErrno) || argNonneg
+  else if opKind == 2 then singleRoundFma && (!mathErrno)
+  else nativeFminmax
+
+theorem fp_intrin_lowering_allowed_iff (opKind : Nat) (me an sr nf : Bool) :
+    (opKind = 0 → fpIntrinLoweringAllowed opKind me an sr nf = true) ∧
+    (opKind = 1 → (fpIntrinLoweringAllowed opKind me an sr nf = true ↔ (me = false ∨ an = true))) ∧
+    (opKind = 2 → (fpIntrinLoweringAllowed opKind me an sr nf = true ↔ (sr = true ∧ me = false))) ∧
+    (opKind = 3 → (fpIntrinLoweringAllowed opKind me an sr nf = true ↔ nf = true)) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro h; subst h; rfl
+  · intro h; subst h; simp [fpIntrinLoweringAllowed]
+  · intro h; subst h; simp [fpIntrinLoweringAllowed]
+  · intro h; subst h; simp [fpIntrinLoweringAllowed]
+
+theorem fp_fma_never_double_rounds (me an nf : Bool) :
+    fpIntrinLoweringAllowed 2 me an false nf = false := by
+  simp [fpIntrinLoweringAllowed]
+
+theorem fp_sqrt_preserves_errno_unless_nonneg_or_disabled (sr nf : Bool) :
+    fpIntrinLoweringAllowed 1 true false sr nf = false := by
+  rfl
+
+/-- A-11 OPT-02: Branchless zero-fallback elision for Kova `clz`/`ctz` (`clz(0) == width`). -/
+def bitIntrinZeroFallbackElidable (widthBits : Int) (hasConstFb : Bool) (fbVal : Int) : Bool :=
+  hasConstFb && decide (fbVal = widthBits)
+
+theorem bit_intrin_zero_fallback_elidable_iff (w : Int) (h : Bool) (fb : Int) :
+    bitIntrinZeroFallbackElidable w h fb = true ↔ (h = true ∧ fb = w) := by
+  unfold bitIntrinZeroFallbackElidable
+  cases h <;> simp
+
+/-- A-11 OPT-02: ISO C++20 `[bit.rotate]` modulo-width reduction & negative-shift duality. -/
+def bitRotateShiftEffective (s : Int) (w : Int) : Int :=
+  s % w
+
+theorem bit_rotate_shift_effective_range (s : Int) (w : Int) (hw : 0 < w) :
+    0 ≤ bitRotateShiftEffective s w ∧ bitRotateShiftEffective s w < w := by
+  unfold bitRotateShiftEffective
+  exact ⟨Int.emod_nonneg s (by omega), Int.emod_lt_of_pos s hw⟩
+
+theorem bit_rotate_neg_shift_duality (s : Int) (w : Int) :
+    bitRotateShiftEffective (-s) w = (w - bitRotateShiftEffective s w) % w := by
+  unfold bitRotateShiftEffective
+  have h1 : (w - s % w) % w = (w % w - (s % w) % w) % w := Int.sub_emod w (s % w) w
+  have h2 : (-s) % w = (0 % w - s % w) % w := by rw [← Int.sub_emod, Int.zero_sub]
+  rw [h1, h2, Int.emod_self, Int.zero_emod, Int.emod_emod]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -2451,5 +2502,11 @@ theorem svcomp_loop_inv_discharged_iff (b u p : Bool) :
 #print axioms svcomp_verdict_unknown_never_true
 #print axioms svcomp_verdict_all_true_iff
 #print axioms svcomp_loop_inv_discharged_iff
+#print axioms fp_intrin_lowering_allowed_iff
+#print axioms fp_fma_never_double_rounds
+#print axioms fp_sqrt_preserves_errno_unless_nonneg_or_disabled
+#print axioms bit_intrin_zero_fallback_elidable_iff
+#print axioms bit_rotate_shift_effective_range
+#print axioms bit_rotate_neg_shift_duality
 
 end CarveMetatheory

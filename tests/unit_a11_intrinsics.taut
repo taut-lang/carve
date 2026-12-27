@@ -1,0 +1,263 @@
+// tests/unit_a11_intrinsics.taut — A-11 Hardware FP (`OPT-01`) & Bitmanip (`OPT-02`) Intrinsic Lowering Tests
+//
+// Locks permanent compiler-level unit + KIR + negative-control verification for:
+//   - Formal `@verify.checkfree` spec kernels (`fp_intrin_lowering_allowed`, `bit_intrin_zero_fallback_elidable`,
+//     `bit_rotate_shift_effective`) positive + negative controls
+//   - CLI `-fmath-errno` / `-fno-math-errno` / `-ffast-math` target defaults (macOS vs Linux/Windows)
+//   - `OPT-01` IEEE-754 hardware FP intrinsics (`fsqrt`, `fabs`, `ffloor`, `fceil`, `ftrunc`, `fma`, `fmin`, `fmax`)
+//     across `<math.h>`, `<cmath>`, and `__builtin_*` with ZERO opaque `libm` calls, PLUS negative controls:
+//       * `-fmath-errno` keeps `call @sqrt`/`call @fma` on unknown-sign inputs while lowering `fabs`/`floor`/`ceil`/
+//         `trunc`/`fmin`/`fmax` and syntactically proved non-negative `sqrt(x * x + fabs(x))`
+//       * `DEF-295`: `x86_64` lowers `fmaf` (`f32`) to `intrin.fma` while failing closed on `fma` (`f64` -> `call @fma`);
+//         `wasm32` fails closed on `fma`/`fmaf`/`fmin`/`fmax`
+//       * Ordinary `a * b + c` WITHOUT `-ffp-contract=fast` NEVER contracts to `intrin.fma`
+//   - `OPT-02` Hardware bitmanip & byte-swap intrinsics (`popcnt`, `clz`, `ctz`, `bswap`, `rotl`, `rotr`) across
+//     8/16/32/64-bit widths, C++20/23 `<bit>` (`constexpr` `static_assert`s + runtime), and branchless 2-arg
+//     `__builtin_{clz,ctz}g(x, width)` vs branch-preserving `__builtin_{clz,ctz}g(x, custom)`!
+
+import spec
+import layout
+import options
+import preproc
+import front
+import sema
+import ir
+import backend.kova
+import taut_kit.kova_sdk as ksdk
+
+fn must_a11_opts(prog Text, args List[Text]) options.LangOptions {
+    match options.parse_cli_args(prog, args) {
+        Ok(o) => o
+        Err(msg) => {
+            assert false, msg
+            options.LangOptions.for_std(options.LangStd.C17, layout.TargetSpec.host())
+        }
+    }
+}
+
+fn compile_to_kir(name Text, src Text, opts options.LangOptions) Text {
+    let pp = preproc.preprocess_source(name, src, opts)
+    assert !pp.diags.has_errors()
+    var dg = pp.diags
+    let toks = front.lex_c_tokens(pp.output, name, opts, dg)
+    assert !dg.has_errors()
+    let (ast_u, pd) = front.parse_translation_unit(name, toks, opts, dg)
+    assert !pd.has_errors()
+    let chk = sema.check_unit(ast_u, opts, pd)
+    assert !chk.diags.has_errors()
+    var m = ir.lower_unit(chk, false)
+    assert m.lower_errors.len() == 0
+    assert m.verify().is_ok()
+    m.optimize(true)
+    assert m.verify().is_ok()
+    match kova.try_emit_kir_module(m) {
+        Ok(kir) => kir
+        Err(msg) => {
+            assert false, msg
+            ""
+        }
+    }
+}
+
+@test
+fn test_a11_spec_kernels_and_cli_math_errno() {
+    // 1. `fp_intrin_lowering_allowed` positive + negative controls
+    // Total FP ops (`op_kind=0`: fabs/floor/ceil/trunc) always lower even with `-fmath-errno`
+    assert spec.fp_intrin_lowering_allowed(0, 1, 0, 0, 0) == 1
+    // `sqrt` (`op_kind=1`): requires `-fno-math-errno` OR proved non-negative argument
+    assert spec.fp_intrin_lowering_allowed(1, 0, 0, 0, 0) == 1
+    assert spec.fp_intrin_lowering_allowed(1, 1, 1, 0, 0) == 1
+    assert spec.fp_intrin_lowering_allowed(1, 1, 0, 0, 0) == 0
+    // `fma` (`op_kind=2`): DEF-295 forbids lowering without single-round target support (even with -fno-math-errno!)
+    assert spec.fp_intrin_lowering_allowed(2, 0, 0, 1, 0) == 1
+    assert spec.fp_intrin_lowering_allowed(2, 0, 0, 0, 0) == 0
+    assert spec.fp_intrin_lowering_allowed(2, 1, 0, 1, 0) == 0
+    // `fmin`/`fmax` (`op_kind=3`): requires native IEEE minNum/maxNum
+    assert spec.fp_intrin_lowering_allowed(3, 1, 0, 0, 1) == 1
+    assert spec.fp_intrin_lowering_allowed(3, 0, 0, 0, 0) == 0
+
+    // 2. `bit_intrin_zero_fallback_elidable` positive + negative controls
+    assert spec.bit_intrin_zero_fallback_elidable(8, 1, 8) == 1
+    assert spec.bit_intrin_zero_fallback_elidable(16, 1, 16) == 1
+    assert spec.bit_intrin_zero_fallback_elidable(32, 1, 32) == 1
+    assert spec.bit_intrin_zero_fallback_elidable(64, 1, 64) == 1
+    assert spec.bit_intrin_zero_fallback_elidable(32, 1, 99) == 0
+    assert spec.bit_intrin_zero_fallback_elidable(32, 0, 32) == 0
+    assert spec.bit_intrin_zero_fallback_elidable(64, 1, 32) == 0
+
+    // 3. `bit_rotate_shift_effective` positive + negative shifts
+    assert spec.bit_rotate_shift_effective(0, 32) == 0
+    assert spec.bit_rotate_shift_effective(33, 32) == 1
+    assert spec.bit_rotate_shift_effective(-1, 32) == 31
+    assert spec.bit_rotate_shift_effective(-33, 32) == 31
+    assert spec.bit_rotate_shift_effective(-1, 8) == 7
+    assert spec.bit_rotate_shift_effective(-1, 16) == 15
+    assert spec.bit_rotate_shift_effective(-1, 64) == 63
+
+    // 4. CLI `-fmath-errno` / `-fno-math-errno` defaults & overrides
+    let darwin_def = must_a11_opts("carve", ["--target", "darwin-arm64", "a.c"])
+    assert !darwin_def.math_errno
+    let darwin_on = must_a11_opts("carve", ["--target", "darwin-arm64", "-fmath-errno", "a.c"])
+    assert darwin_on.math_errno
+    let linux_def = must_a11_opts("carve", ["--target", "linux-arm64", "a.c"])
+    assert linux_def.math_errno
+    let linux_off = must_a11_opts("carve", ["--target", "linux-arm64", "-fno-math-errno", "a.c"])
+    assert !linux_off.math_errno
+    let linux_fast = must_a11_opts("carve", ["--target", "linux-arm64", "-ffast-math", "a.c"])
+    assert !linux_fast.math_errno
+    let linux_fast_errno = must_a11_opts("carve", ["--target", "linux-arm64", "-ffast-math", "-fmath-errno", "a.c"])
+    assert linux_fast_errno.math_errno
+
+    // 5. KBC intrinsic helper mappings (positive + negative)
+    assert kova.kbc_fp_intrin_id(ir.IrOp.IntrinFsqrt) == Ok(ksdk.K_INTRIN_FSQRT)
+    assert kova.kbc_fp_intrin_id(ir.IrOp.IntrinFabs) == Ok(ksdk.K_INTRIN_FABS)
+    assert kova.kbc_fp_intrin_id(ir.IrOp.IntrinFfloor) == Ok(ksdk.K_INTRIN_FFLOOR)
+    assert kova.kbc_fp_intrin_id(ir.IrOp.IntrinFceil) == Ok(ksdk.K_INTRIN_FCEIL)
+    assert kova.kbc_fp_intrin_id(ir.IrOp.IntrinFtrunc) == Ok(ksdk.K_INTRIN_FTRUNC)
+    assert kova.kbc_fp_intrin_id(ir.IrOp.IntrinFma) == Ok(ksdk.K_INTRIN_FMA)
+    assert kova.kbc_fp_intrin_id(ir.IrOp.IntrinFmin) == Ok(ksdk.K_INTRIN_FMIN)
+    assert kova.kbc_fp_intrin_id(ir.IrOp.IntrinFmax) == Ok(ksdk.K_INTRIN_FMAX)
+    assert kova.kbc_fp_intrin_id(ir.IrOp.FAdd).is_err()
+    assert kova.kbc_bit_intrin_id(ir.IrOp.IntrinRotl) == Ok(ksdk.K_INTRIN_ROTL)
+    assert kova.kbc_bit_intrin_id(ir.IrOp.IntrinRotr) == Ok(ksdk.K_INTRIN_ROTR)
+}
+
+@test
+fn test_a11_opt01_fp_intrinsics_kir_and_negative_controls() {
+    let fp_src = "#include <math.h>\n"
+        ++ "double k_sqrt(double x) { return sqrt(x); }\n"
+        ++ "float  k_sqrtf(float x) { return sqrtf(x); }\n"
+        ++ "double k_fabs(double x) { return fabs(x); }\n"
+        ++ "double k_floor(double x) { return floor(x); }\n"
+        ++ "double k_ceil(double x) { return ceil(x); }\n"
+        ++ "double k_trunc(double x) { return trunc(x); }\n"
+        ++ "double k_fma(double a, double b, double c) { return fma(a, b, c); }\n"
+        ++ "float  k_fmaf(float a, float b, float c) { return fmaf(a, b, c); }\n"
+        ++ "double k_fmin(double a, double b) { return fmin(a, b); }\n"
+        ++ "double k_fmax(double a, double b) { return fmax(a, b); }\n"
+        ++ "double k_nonneg(double x) { return sqrt(x * x + fabs(x)); }\n"
+        ++ "double k_nocontract(double a, double b, double c) { return a * b + c; }\n"
+
+    // 1. DarwinArm64 default (`-fno-math-errno`): ALL 8 FP intrinsics lower directly with ZERO libm calls!
+    let arm_opts = must_a11_opts("carve", ["-std=c17", "-O2", "--target", "darwin-arm64", "fp.c"])
+    let arm_kir = compile_to_kir("fp.c", fp_src, arm_opts)
+    assert arm_kir.contains("intrin.fsqrt.f64")
+    assert arm_kir.contains("intrin.fsqrt.f32")
+    assert arm_kir.contains("intrin.fabs.f64")
+    assert arm_kir.contains("intrin.ffloor.f64")
+    assert arm_kir.contains("intrin.fceil.f64")
+    assert arm_kir.contains("intrin.ftrunc.f64")
+    assert arm_kir.contains("intrin.fma.f64")
+    assert arm_kir.contains("intrin.fma.f32")
+    assert arm_kir.contains("intrin.fmin.f64")
+    assert arm_kir.contains("intrin.fmax.f64")
+    assert !arm_kir.contains("call.f64 @sqrt")
+    assert !arm_kir.contains("call.f32 @sqrtf")
+    assert !arm_kir.contains("call.f64 @fabs")
+    assert !arm_kir.contains("call.f64 @floor")
+    assert !arm_kir.contains("call.f64 @ceil")
+    assert !arm_kir.contains("call.f64 @trunc")
+    assert !arm_kir.contains("call.f64 @fma")
+    assert !arm_kir.contains("call.f32 @fmaf")
+    assert !arm_kir.contains("call.f64 @fmin")
+    assert !arm_kir.contains("call.f64 @fmax")
+
+    // 2. Negative control: `-fmath-errno` preserves libm `call.f64 @sqrt` / `call.f64 @fma`, while `sqrt(x*x+fabs(x))`
+    //    and `fabs`/`floor`/`ceil`/`trunc`/`fmin`/`fmax` STILL lower directly to hardware intrinsics!
+    let errno_opts = must_a11_opts("carve", ["-std=c17", "-O2", "--target", "darwin-arm64", "-fmath-errno", "fp.c"])
+    let errno_kir = compile_to_kir("fp_errno.c", fp_src, errno_opts)
+    assert errno_kir.contains("call.f64 @sqrt(")
+    assert errno_kir.contains("call.f64 @fma(")
+    assert errno_kir.contains("intrin.fsqrt.f64")
+    assert errno_kir.contains("intrin.fabs.f64")
+    assert errno_kir.contains("intrin.ffloor.f64")
+    assert errno_kir.contains("intrin.fceil.f64")
+    assert errno_kir.contains("intrin.ftrunc.f64")
+    assert !errno_kir.contains("intrin.fma.")
+
+    // 3. Negative control (`DEF-295`): `linux-amd64 -fno-math-errno` lowers `fmaf` (single-round Boldo-Melquiond)
+    //    to `intrin.fma.f32`, while FAILING CLOSED on `fma` (`f64` -> `call.f64 @fma`) to NEVER double-round!
+    let x64_opts = must_a11_opts("carve", ["-std=c17", "-O2", "--target", "linux-amd64", "-fno-math-errno", "fp.c"])
+    let x64_kir = compile_to_kir("fp_x64.c", fp_src, x64_opts)
+    assert x64_kir.contains("intrin.fma.f32")
+    assert !x64_kir.contains("intrin.fma.f64")
+    assert x64_kir.contains("call.f64 @fma(")
+
+    // 4. Negative control (`wasm32 -fno-math-errno`): fails closed on `fma`/`fmaf`/`fmin`/`fmax`
+    let wasm_opts = must_a11_opts("carve", ["-std=c17", "-O2", "--target", "wasm32", "-fno-math-errno", "fp.c"])
+    let wasm_kir = compile_to_kir("fp_wasm.c", fp_src, wasm_opts)
+    assert wasm_kir.contains("intrin.fsqrt.f64")
+    assert wasm_kir.contains("intrin.fabs.f64")
+    assert !wasm_kir.contains("intrin.fma.")
+    assert !wasm_kir.contains("intrin.fmin.")
+    assert !wasm_kir.contains("intrin.fmax.")
+
+    // 5. Negative control: ordinary `a * b + c` without `-ffp-contract=fast` NEVER emits `intrin.fma`
+    let noc_src = "double f(double a, double b, double c) { return a * b + c; }\n"
+    let noc_kir = compile_to_kir("noc.c", noc_src, arm_opts)
+    assert !noc_kir.contains("intrin.fma")
+    assert noc_kir.contains("fmul.f64")
+    assert noc_kir.contains("fadd.f64")
+}
+
+@test
+fn test_a11_opt02_bitmanip_cxx23_kir_and_constexpr() {
+    let bit_src = "#include <bit>\n#include <cmath>\n#include <cstdint>\n"
+        ++ "static_assert(std::popcount(0u) == 0);\n"
+        ++ "static_assert(std::popcount(0xFFFFFFFFu) == 32);\n"
+        ++ "static_assert(std::countl_zero(uint8_t(0)) == 8);\n"
+        ++ "static_assert(std::countl_zero(uint32_t(0)) == 32);\n"
+        ++ "static_assert(std::countr_zero(uint64_t(0)) == 64);\n"
+        ++ "static_assert(std::byteswap(uint16_t(0x1234u)) == uint16_t(0x3412u));\n"
+        ++ "static_assert(std::byteswap(uint64_t(0x0102030405060708ULL)) == 0x0807060504030201ULL);\n"
+        ++ "static_assert(std::rotl(uint32_t(0x80000001u), 1) == 0x00000003u);\n"
+        ++ "static_assert(std::rotl(uint32_t(0x80000001u), -1) == 0xC0000000u);\n"
+        ++ "static_assert(std::rotr(uint16_t(0x0001u), 1) == uint16_t(0x8000u));\n"
+        ++ "extern \"C\" {\n"
+        ++ "int b_pop32(uint32_t x) { return std::popcount(x); }\n"
+        ++ "int b_pop64(uint64_t x) { return std::popcount(x); }\n"
+        ++ "int b_clz8(uint8_t x) { return std::countl_zero(x); }\n"
+        ++ "int b_clz16(uint16_t x) { return std::countl_zero(x); }\n"
+        ++ "int b_clz32(uint32_t x) { return std::countl_zero(x); }\n"
+        ++ "int b_clz64(uint64_t x) { return std::countl_zero(x); }\n"
+        ++ "int b_ctz32(uint32_t x) { return std::countr_zero(x); }\n"
+        ++ "int b_ctz64(uint64_t x) { return std::countr_zero(x); }\n"
+        ++ "uint16_t b_bsw16(uint16_t x) { return std::byteswap(x); }\n"
+        ++ "uint32_t b_bsw32(uint32_t x) { return std::byteswap(x); }\n"
+        ++ "uint64_t b_bsw64(uint64_t x) { return std::byteswap(x); }\n"
+        ++ "uint32_t b_rotl32(uint32_t x, int s) { return std::rotl(x, s); }\n"
+        ++ "uint64_t b_rotr64(uint64_t x, int s) { return std::rotr(x, s); }\n"
+        ++ "double b_fma(double a, double b, double c) { return std::fma(a, b, c); }\n"
+        ++ "double b_sqrt(double x) { return std::sqrt(x); }\n"
+        ++ "double b_abs(double x) { return std::abs(x); }\n"
+        ++ "}\n"
+
+    let cxx_opts = must_a11_opts("carve++", ["-std=c++23", "-O2", "--target", "darwin-arm64", "bit.cpp"])
+    let bit_kir = compile_to_kir("bit.cpp", bit_src, cxx_opts)
+    assert bit_kir.contains("intrin.popcnt.i32")
+    assert bit_kir.contains("intrin.popcnt.i64")
+    assert bit_kir.contains("intrin.clz.i8")
+    assert bit_kir.contains("intrin.clz.i16")
+    assert bit_kir.contains("intrin.clz.i32")
+    assert bit_kir.contains("intrin.clz.i64")
+    assert bit_kir.contains("intrin.ctz.i32")
+    assert bit_kir.contains("intrin.ctz.i64")
+    assert bit_kir.contains("intrin.bswap.i16")
+    assert bit_kir.contains("intrin.bswap.i32")
+    assert bit_kir.contains("intrin.bswap.i64")
+    assert bit_kir.contains("intrin.rotl.i32")
+    assert bit_kir.contains("intrin.rotr.i64")
+    assert bit_kir.contains("intrin.fma.f64")
+    assert bit_kir.contains("intrin.fsqrt.f64")
+    assert bit_kir.contains("intrin.fabs.f64")
+
+    // Negative control: `__builtin_clzg(x, 32)` is branchless (no `br`), while `__builtin_clzg(x, 99)` keeps zero check!
+    let c17_opts = must_a11_opts("carve", ["-std=c17", "-O2", "--target", "darwin-arm64", "clzg.c"])
+    let bl_kir = compile_to_kir("clzg_bl.c", "int f(unsigned x) { return __builtin_clzg(x, 32); }\n", c17_opts)
+    assert bl_kir.contains("intrin.clz.i32")
+    assert !bl_kir.contains("br ")
+    let cust_kir = compile_to_kir("clzg_cust.c", "int f(unsigned x) { return __builtin_clzg(x, 99); }\n", c17_opts)
+    assert cust_kir.contains("intrin.clz.i32")
+    assert cust_kir.contains("99")
+    assert cust_kir.contains("br ")
+}
