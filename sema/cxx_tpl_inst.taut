@@ -1,0 +1,340 @@
+// sema/cxx_tpl_inst.taut — Function Template Instantiation, Scoped Enumerators & Deferred Class Completion
+
+import std.collections
+import abi
+import front
+
+impl CheckedUnit {
+    /// ISO C++ `[dcl.enum]/5`: resolves a scoped enumerator (`Color::Blue`) to its exact enum SemaType in C++.
+    pub pure fn resolve_scoped_enumerator_type(inout self, csc List[Text]) Int
+        ensures self.syms.enums.len() >= 0
+    {
+        if self.opts.is_cxx && csc.len() >= 1 {
+            var epref List[Text] = []
+            var eki = 0
+            while eki < csc.len() - 1
+                invariant eki >= 0
+            {
+                epref.push(csc[eki])
+                eki += 1
+            }
+            match self.resolve_scoped_enum(epref, csc[csc.len() - 1]) {
+                Some(eid) => { return self.make_enum_sema_type(eid) }
+                None => {}
+            }
+        }
+        self.tys.ty_int
+    }
+
+    /// ISO C++11 `[over.match.list]/1`: returns true if constructor `cfid` takes `std::initializer_list<T>` as param 0.
+    pub pure fn is_initializer_list_ctor(self, cfid Int) Bool
+        ensures self.syms.funcs.len() >= 0
+    {
+        if cfid < 0 || cfid >= self.syms.funcs.len() { return false }
+        let cf = self.syms.funcs[cfid]
+        if !cf.is_ctor || cf.param_types.len() < 2 { return false }
+        let p1_rid = self.type_of(self.strip_ref(cf.param_types[1])).rec_id
+        p1_rid >= 0 && p1_rid < self.syms.records.len() && self.syms.records[p1_rid].orig_tpl_name == "initializer_list"
+    }
+
+    /// ISO C++11 `[over.match.list]/1`: finds a viable non-deleted `std::initializer_list<T>` constructor on `rec_id`.
+    pub pure fn find_initializer_list_ctor(self, rec_id Int) Int
+        ensures result >= -1 && result < self.syms.funcs.len()
+    {
+        if rec_id < 0 || rec_id >= self.syms.records.len() { return -1 }
+        let rec = self.syms.records[rec_id]
+        var k = 0
+        while k < rec.ctor_ids.len()
+            invariant k >= 0
+        {
+            let cfid = rec.ctor_ids[k]
+            if cfid >= 0 && cfid < self.syms.funcs.len() && self.is_initializer_list_ctor(cfid)
+                && !self.syms.funcs[cfid].is_deleted
+            {
+                let cf = self.syms.funcs[cfid]
+                var tail_ok = true
+                if cf.param_types.len() >= 2 {
+                    var pi = 1
+                    while pi < cf.param_types.len() - 1
+                        invariant pi >= 1
+                    {
+                        if pi >= cf.param_defaults.len() || cf.param_defaults[pi] < 0 {
+                            tail_ok = false
+                            break
+                        }
+                        pi += 1
+                    }
+                }
+                if tail_ok { return cfid }
+            }
+            k += 1
+        }
+        -1
+    }
+
+    /// Returns true if typedef-expanded scope path `scopes` names a record with a method or method template `name`.
+    pub pure fn scoped_has_static_method(inout self, scopes List[Text], name Text) Bool
+        ensures self.syms.records.len() >= 0
+    {
+        if scopes.len() == 0 { return false }
+        let exp_sc = self.expand_scoped_typedef_prefix(scopes)
+        match self.resolve_record_from_scope_path(exp_sc) {
+            Some(crid) => self.collect_method_candidates_mut(crid, name).len() > 0
+                || self.tpl.template_methods.contains_key(f"{crid}:{name}")
+            None => false
+        }
+    }
+
+    /// Deduces and instantiates the best SFINAE-viable function template from `decl_ids`.
+    /// Returns concrete `SemaFunc` ID (`-1` if none match).
+    pub pure fn instantiate_func_template(
+        inout self,
+        decl_ids List[Int],
+        owner_rec_id Int,
+        explicit_targs List[front.TemplateArg],
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+        file Text,
+        line Int,
+        col Int
+    ) Int
+        ensures self.syms.funcs.len() >= 0
+    {
+        self.instantiate_func_template_cv(
+            decl_ids, owner_rec_id, explicit_targs, arg_tys, arg_lvals, arg_xvals, false, file, line, col
+        )
+    }
+
+    /// CV-aware function/method template instantiation (ISO C++ `[over.ics.rank]/3.2.6`):
+    /// on a `const` receiver, non-`const` member function templates are rejected; on a non-`const`
+    /// receiver, non-`const` overloads strictly beat `const` overloads (`+1` rank penalty).
+    pub pure fn instantiate_func_template_cv(
+        inout self,
+        decl_ids List[Int],
+        owner_rec_id Int,
+        explicit_targs List[front.TemplateArg],
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+        this_is_const Bool,
+        file Text,
+        line Int,
+        col Int
+    ) Int
+        ensures self.syms.funcs.len() >= 0
+    {
+        if decl_ids.len() == 0 { return -1 }
+        if self.tpl.ext.raw().template_depth.raw() >= MAX_TEMPLATE_DEPTH {
+            self.diags.error(
+                "E_CXX_TPL_DEPTH",
+                file,
+                line,
+                col,
+                f"template instantiation depth exceeded ({MAX_TEMPLATE_DEPTH})"
+            )
+            return -1
+        }
+
+        let prev_entry_sf = self.tpl.sfinae_failed
+        var can_cache_exp = !prev_entry_sf && explicit_targs.len() <= 2
+        var exp_suf = ""
+        if can_cache_exp && explicit_targs.len() > 0 {
+            var ei = 0
+            while ei < explicit_targs.len()
+                invariant ei >= 0
+            {
+                if !explicit_targs[ei].is_type {
+                    can_cache_exp = false
+                    break
+                }
+                let est = self.resolve_ast_type(explicit_targs[ei].type_id)
+                exp_suf = f"{exp_suf}#{est}"
+                ei += 1
+            }
+            if self.tpl.sfinae_failed { can_cache_exp = false }
+        }
+        let use_call_cache = can_cache_exp
+        let call_cache_key = if use_call_cache {
+            let base_k = build_func_tpl_resolve_key(
+                self.tpl.ext.raw().concept_cache_epoch,
+                owner_rec_id,
+                this_is_const,
+                decl_ids,
+                arg_tys,
+                arg_lvals,
+                arg_xvals
+            )
+            if exp_suf.is_empty() { base_k } else { f"{base_k}|e{exp_suf}" }
+        } else {
+            ""
+        }
+        if use_call_cache {
+            match self.tpl.func_tpl_resolve_cache.get(call_cache_key) {
+                Some(cached_fid) => {
+                    if cached_fid >= 0 && cached_fid < self.syms.funcs.len()
+                        && self.tpl.in_sfinae_probe && self.syms.funcs[cached_fid].is_deleted
+                    {
+                        self.tpl.sfinae_failed = true
+                        return -1
+                    }
+                    return cached_fid
+                }
+                None => {}
+            }
+        }
+
+        let probe_res = self.probe_best_func_tpl_candidate(
+            decl_ids, owner_rec_id, explicit_targs, arg_tys, arg_lvals, arg_xvals, this_is_const
+        )
+        let best_did Int = probe_res.0
+        let sm = probe_res.1
+        let key_codes = probe_res.2
+        if best_did < 0 || best_did >= self.unit.decls.len() {
+            if use_call_cache && !self.tpl.sfinae_failed
+                && self.tpl.ext.raw().template_depth.raw() < MAX_TEMPLATE_DEPTH - 8 {
+                self.tpl.func_tpl_resolve_cache.set(call_cache_key, -1)
+            }
+            return -1
+        }
+
+        let prim = self.unit.decls[best_did]
+        if prim.is_deleted && self.tpl.in_sfinae_probe {
+            self.tpl.sfinae_failed = true
+            return -1
+        }
+        let targ_mangle = abi.mangle_template_args(key_codes)
+        let inst_key = f"{owner_rec_id}:{best_did}:{join_scopes(prim.scopes, prim.name)}:{targ_mangle}"
+        match self.tpl.instantiated_funcs.get(inst_key) {
+            Some(fid) => {
+                if use_call_cache { self.tpl.func_tpl_resolve_cache.set(call_cache_key, fid) }
+                return fid
+            }
+            None => {}
+        }
+
+        let (chosen_id, use_sm) = self.select_func_tpl_explicit_spec(decl_ids, best_did, prim, sm, key_codes)
+        let td = self.tpl.ext.raw().template_depth.raw()
+        if td >= MAX_TEMPLATE_DEPTH { return -1 }
+        self.tpl.set_template_depth(TemplateDepth.from(td + 1))
+        let fid = self.register_instantiated_func_tpl(
+            chosen_id, use_sm, owner_rec_id, targ_mangle, inst_key, file, line, col
+        )
+        if use_call_cache { self.tpl.func_tpl_resolve_cache.set(call_cache_key, fid) }
+        self.dec_template_depth()
+        fid
+    }
+
+    /// Binds a variadic non-type template parameter pack (`size_t... _Ip` / `_Tp... _Indices`)
+    /// from explicit template arguments `targs[start_idx..]` into `sm` and parallel metadata lists.
+    pub pure fn bind_nontype_pack_template_args(
+        inout self,
+        tp front.TemplateParam,
+        targs List[front.TemplateArg],
+        start_idx Int,
+        inout sm SubstMap,
+        inout codes List[Text],
+        inout arg_is_ty List[Bool],
+        inout arg_sema_tys List[Int],
+        inout arg_vals List[Int],
+        inout arg_ttp_asts List[Int]
+    )
+        ensures self.unit.exprs.len() >= 0
+    {
+        let empty_c = collections.Map[Text, Int].new()
+        sm.pack_val_name = tp.name
+        var pvals List[Int] = []
+        var k = if start_idx >= 0 { start_idx } else { 0 }
+        while k < targs.len()
+            invariant k >= 0
+        {
+            if !targs[k].is_type {
+                let (kc, nsty, nv) = self.bind_nontype_template_arg(tp, targs[k].expr_id, empty_c, sm)
+                pvals.push(nv)
+                codes.push(kc)
+                arg_is_ty.push(false)
+                arg_sema_tys.push(nsty)
+                arg_vals.push(nv)
+                arg_ttp_asts.push(-1)
+            }
+            k += 1
+        }
+        sm.pack_vals = pvals
+    }
+
+    /// Completes a specific deferred class template `target_rid` on demand (e.g. before member lookup).
+    pub pure fn complete_deferred_class_inst(inout self, target_rid Int)
+        ensures self.syms.records.len() >= 0
+    {
+        if !self.tpl.deferred_class_rids.contains(target_rid) { return }
+        var found_idx = -1
+        var i = 0
+        while i < self.tpl.deferred_class_insts.len()
+            invariant i >= 0
+        {
+            if self.tpl.deferred_class_insts[i].rid == target_rid {
+                found_idx = i
+                break
+            }
+            i += 1
+        }
+        discard self.tpl.deferred_class_rids.remove(target_rid)
+        if found_idx < 0 || found_idx >= self.tpl.deferred_class_insts.len() { return }
+        let dci = self.tpl.deferred_class_insts[found_idx]
+        var rest List[DeferredClassInst] = []
+        i = 0
+        while i < self.tpl.deferred_class_insts.len()
+            invariant i >= 0
+        {
+            if i != found_idx { rest.push(self.tpl.deferred_class_insts[i]) }
+            i += 1
+        }
+        self.tpl.deferred_class_insts = rest
+        if dci.nr_id < 0 {
+            self.clone_and_complete_class_tpl(dci.lookup_name, dci)
+        } else {
+            self.complete_class_tpl_body(
+                dci.rid,
+                dci.nr_id,
+                dci.chosen_id,
+                dci.conc_name,
+                dci.canon_tpl_key,
+                dci.type_only_sig,
+                dci.use_sm,
+                dci.conc_mdecl_ids
+            )
+        }
+    }
+
+    /// Drains deferred class-template completions queued since `mark` during this record's `member_typedefs`.
+    pub pure fn drain_deferred_class_insts_to(inout self, mark Int)
+        ensures self.syms.records.len() >= 0
+    {
+        while self.tpl.deferred_class_insts.len() > mark
+            invariant self.tpl.deferred_class_insts.len() >= 0
+        {
+            match self.tpl.deferred_class_insts.pop() {
+                Some(dci) => {
+                    if self.tpl.deferred_class_rids.contains(dci.rid) {
+                        discard self.tpl.deferred_class_rids.remove(dci.rid)
+                        if dci.nr_id < 0 {
+                            self.clone_and_complete_class_tpl("", dci)
+                        } else {
+                            self.complete_class_tpl_body(
+                                dci.rid,
+                                dci.nr_id,
+                                dci.chosen_id,
+                                dci.conc_name,
+                                dci.canon_tpl_key,
+                                dci.type_only_sig,
+                                dci.use_sm,
+                                dci.conc_mdecl_ids
+                            )
+                        }
+                    }
+                }
+                None => { break }
+            }
+        }
+    }
+}

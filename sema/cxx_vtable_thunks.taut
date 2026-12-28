@@ -1,0 +1,154 @@
+// sema/cxx_vtable_thunks.taut — Virtual Signature Matching, Covariant Thunks & Implicit Ctor/Dtor Synthesis
+
+import abi
+
+// =========================================================================
+// 4. Itanium Vtable Builder, `override`/`final`/Abstract Checks & Special Members
+// =========================================================================
+impl CheckedUnit {
+    /// Returns true if two member functions have the same virtual signature (name + param types after `this`).
+    pure fn same_virtual_sig(self, a_fid Int, b_fid Int) Bool {
+        if a_fid < 0 || a_fid >= self.syms.funcs.len() || b_fid < 0 || b_fid >= self.syms.funcs.len() {
+            return false
+        }
+        let fa = self.syms.funcs[a_fid]
+        let fb = self.syms.funcs[b_fid]
+        if fa.is_dtor && fb.is_dtor { return true }
+        if fa.name != fb.name { return false }
+        let na = fa.param_types.len()
+        let nb = fb.param_types.len()
+        if na != nb { return false }
+        var i = 1 // skip `this`
+        while i < na && i < fb.param_types.len() {
+            if !self.types_equal_unqual(fa.param_types[i], fb.param_types[i]) {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    /// Computes covariant return base-subobject adjustment `(byte_offset, is_ptr)` when overriding
+    /// `base_ret_ty` (`B*`/`B&`) with `derived_ret_ty` (`D*`/`D&`) and `B` lies at non-zero offset in `D`.
+    pure fn covariant_return_offset(self, derived_ret_ty Int, base_ret_ty Int) (Int, Bool) {
+        let dt = self.type_of(derived_ret_ty)
+        let bt = self.type_of(base_ret_ty)
+        let both_ptr = dt.kind == SemaTypeKind.Ptr && bt.kind == SemaTypeKind.Ptr
+        let both_ref = (dt.kind == SemaTypeKind.Ref || dt.kind == SemaTypeKind.RValueRef)
+            && (bt.kind == SemaTypeKind.Ref || bt.kind == SemaTypeKind.RValueRef)
+        if !both_ptr && !both_ref { return (0, false) }
+        let d_rid = self.type_of(dt.inner).rec_id
+        let b_rid = self.type_of(bt.inner).rec_id
+        if d_rid < 0 || b_rid < 0 || d_rid == b_rid { return (0, false) }
+        let (ok, boff) = self.is_derived_from(d_rid, b_rid)
+        if ok && boff > 0 { (boff, both_ptr) } else { (0, false) }
+    }
+
+    /// Creates a `this`-adjusting and/or covariant return-adjusting thunk for virtual method overrides.
+    pure fn create_covariant_or_this_thunk(
+        inout self,
+        target_fid Int,
+        base_offset Int,
+        base_ret_ty Int,
+        ret_adj Int,
+        ret_is_ptr Bool
+    ) Text {
+        if target_fid < 0 || target_fid >= self.syms.funcs.len() { return "" }
+        let tf = self.syms.funcs[target_fid]
+        let thunk_sym = if ret_adj != 0 {
+            abi.mangle_covariant_thunk(base_offset, ret_adj, tf.mangled_name)
+        } else {
+            abi.mangle_nonvirtual_thunk(base_offset, tf.mangled_name)
+        }
+        match self.syms.fn_by_name.get(thunk_sym) {
+            Some(_) => { return thunk_sym }
+            None => {}
+        }
+        var th = SemaFunc.empty(-1, thunk_sym, thunk_sym)
+        th.owner_rec_id = tf.owner_rec_id
+        th.is_method = true
+        th.ret_type = if ret_adj != 0 { base_ret_ty } else { tf.ret_type }
+        th.param_types = tf.param_types
+        th.param_names = tf.param_names
+        th.has_body = true
+        th.is_synthesized = true
+        th.thunk_target_id = target_fid
+        th.thunk_this_adj = abi.ThisAdjBytes.from(0.wrapping_sub(base_offset))
+        th.thunk_ret_adj = ret_adj
+        th.thunk_ret_is_ptr = ret_is_ptr
+        let fid = self.push_sema_func(th)
+        self.syms.fn_by_name.set(thunk_sym, fid)
+        thunk_sym
+    }
+
+    /// Creates a `this`-adjusting thunk function `_ZThn<off>_<target>` for multiple-inheritance overrides.
+    pure fn create_this_adj_thunk(inout self, target_fid Int, base_offset Int) Text {
+        if target_fid < 0 || target_fid >= self.syms.funcs.len() { return "" }
+        let tf = self.syms.funcs[target_fid]
+        self.create_covariant_or_this_thunk(target_fid, base_offset, tf.ret_type, 0, false)
+    }
+
+    pure fn synthesize_implicit_dtor_if_needed(inout self, rid Int, rec_name Text) {
+        if rid < 0 || rid >= self.syms.records.len() { return }
+        if self.syms.records[rid].dtor_fn_id >= 0 || !self.class_needs_implicit_dtor(rid) { return }
+        let rec_ty = self.make_record_sema_type(rid)
+        let this_ty = self.make_ptr(rec_ty)
+        let d_scopes = if rid < self.syms.records.len() {
+            append_text(self.syms.records[rid].scopes, rec_name)
+        } else {
+            [rec_name]
+        }
+        let mangled = abi.mangle_itanium_fn(d_scopes, "<dtor>", [], false, false)
+        var df = SemaFunc.empty(-1, "<dtor>", mangled)
+        df.scopes = d_scopes
+        df.owner_rec_id = rid
+        df.is_method = true
+        df.is_dtor = true
+        df.is_noexcept = true
+        df.ret_type = self.tys.ty_void
+        df.param_types = [this_ty]
+        df.param_names = ["this"]
+        df.has_body = true
+        df.is_inline = true
+        df.is_synthesized = true
+        let dfid = self.push_sema_func(df)
+        self.register_method_overload(rid, "<dtor>", dfid)
+        if rid < self.syms.records.len() {
+            var r3 = self.syms.records[rid]
+            r3.dtor_fn_id = dfid
+            self.syms.records[rid] = r3
+        }
+    }
+
+    pure fn synthesize_implicit_ctor_if_needed(inout self, rid Int, rec_name Text) {
+        if rid < 0 || rid >= self.syms.records.len() { return }
+        if self.syms.records[rid].ctor_ids.len() != 0 || !self.class_needs_implicit_ctor(rid) { return }
+        let rec_ty = self.make_record_sema_type(rid)
+        let this_ty = self.make_ptr(rec_ty)
+        let c_scopes = if rid < self.syms.records.len() {
+            append_text(self.syms.records[rid].scopes, rec_name)
+        } else {
+            [rec_name]
+        }
+        let mangled = abi.mangle_itanium_fn(c_scopes, "<ctor>", [], false, false)
+        var cf = SemaFunc.empty(-1, "<ctor>", mangled)
+        cf.scopes = c_scopes
+        cf.owner_rec_id = rid
+        cf.is_method = true
+        cf.is_ctor = true
+        cf.ret_type = self.tys.ty_void
+        cf.param_types = [this_ty]
+        cf.param_names = ["this"]
+        cf.has_body = true
+        cf.is_inline = true
+        cf.is_synthesized = true
+        let cfid = self.push_sema_func(cf)
+        self.register_method_overload(rid, "<ctor>", cfid)
+        if rid < self.syms.records.len() {
+            var r4 = self.syms.records[rid]
+            r4.ctor_fn_id = cfid
+            r4.ctor_ids.push(cfid)
+            self.syms.records[rid] = r4
+        }
+    }
+}
