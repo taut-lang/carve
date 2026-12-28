@@ -4545,4 +4545,1454 @@ theorem cxx_constexpr_rodata_non_cxx_or_non_constexpr_rejects (v t te r d m : Bo
 #print axioms cxx_constexpr_rodata_volatile_or_tls_or_reloc_rejects
 #print axioms cxx_constexpr_rodata_non_cxx_or_non_constexpr_rejects
 
+-- ============================================================================
+-- Tier-1 Semantics Metatheory: C23/C++23 Promotions, TBAA/Union/Tail-Padding,
+-- C++23 <mdspan> Bounds & Injectivity, EH/Dtor Unwinding, & .kbc v2 FACT Lattice
+-- (Linked 1:1 with `spec/carve_semantics_spec.taut` + `verify/pins.txt`)
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- Section A: C23/C++23 Integer Promotion, Usual Arithmetic, Shift/Div UB & Casts
+-- ----------------------------------------------------------------------------
+
+def bitintPromotesToInt (width : Int) (isBitInt : Int) : Int :=
+  if isBitInt = 0 ∧ width < 32 then 1 else 0
+
+def c23IntRankOrder (rankA rankB : Int) : Int :=
+  if rankA < rankB then -1 else if rankA > rankB then 1 else 0
+
+def c23UsualArithResultBits (bitsA bitsB isBitIntA isBitIntB : Int) : Int :=
+  let ea := if isBitIntA = 0 ∧ bitsA < 32 then 32 else bitsA
+  let eb := if isBitIntB = 0 ∧ bitsB < 32 then 32 else bitsB
+  if ea ≥ eb then ea else eb
+
+def c23ShiftUbFlag (rhsNeg rhsGeWidth lhsNegSigned isLeftShift isCxx20 : Int) : Int :=
+  if rhsNeg = 1 ∨ rhsGeWidth = 1 then 1
+  else if lhsNegSigned = 1 ∧ isLeftShift = 1 ∧ isCxx20 = 0 then 1
+  else 0
+
+def c23SignedDivUbFlag (rhsZero lhsMin rhsNegOne isSigned : Int) : Int :=
+  if rhsZero = 1 then 1
+  else if isSigned = 1 ∧ lhsMin = 1 ∧ rhsNegOne = 1 then 1
+  else 0
+
+def c23NarrowCastLossless (srcBits srcSigned dstBits dstSigned : Int) : Int :=
+  if srcSigned = dstSigned ∧ dstBits ≥ srcBits then 1
+  else if srcSigned = 0 ∧ dstSigned = 1 ∧ dstBits > srcBits then 1
+  else 0
+
+theorem c23_bitint_never_promotes (w : Int) :
+    bitintPromotesToInt w 1 = 0 := by
+  simp [bitintPromotesToInt]
+
+theorem c23_narrow_std_always_promotes (w : Int) (hw : w < 32) :
+    bitintPromotesToInt w 0 = 1 := by
+  simp [bitintPromotesToInt, hw]
+
+theorem c23_wide_std_never_promotes (w : Int) (hw : 32 ≤ w) :
+    bitintPromotesToInt w 0 = 0 := by
+  simp [bitintPromotesToInt]
+  omega
+
+theorem c23_bitint_promotes_iff (w b : Int) :
+    bitintPromotesToInt w b = 1 ↔ (b = 0 ∧ w < 32) := by
+  simp [bitintPromotesToInt]
+
+theorem c23_bitint8_negative_control_no_promotion :
+    bitintPromotesToInt 8 1 = 0 ∧ bitintPromotesToInt 8 0 = 1 := by
+  decide
+
+theorem c23_int_rank_order_irreflexive (r : Int) :
+    c23IntRankOrder r r = 0 := by
+  simp [c23IntRankOrder]
+
+theorem c23_int_rank_order_antisymmetric (a b : Int) :
+    c23IntRankOrder a b = - c23IntRankOrder b a := by
+  unfold c23IntRankOrder
+  split <;> split <;> omega
+
+theorem c23_int_rank_order_transitive (a b c : Int)
+    (h1 : c23IntRankOrder a b = -1) (h2 : c23IntRankOrder b c = -1) :
+    c23IntRankOrder a c = -1 := by
+  have hab : a < b := by
+    unfold c23IntRankOrder at h1
+    by_cases h : a < b
+    · exact h
+    · simp [h] at h1; split at h1 <;> omega
+  have hbc : b < c := by
+    unfold c23IntRankOrder at h2
+    by_cases h : b < c
+    · exact h
+    · simp [h] at h2; split at h2 <;> omega
+  have hac : a < c := Int.lt_trans hab hbc
+  simp [c23IntRankOrder, hac]
+
+theorem c23_int_rank_order_trichotomy (a b : Int) :
+    c23IntRankOrder a b = -1 ∨ c23IntRankOrder a b = 0 ∨ c23IntRankOrder a b = 1 := by
+  unfold c23IntRankOrder
+  split
+  · left; rfl
+  · split
+    · right; right; rfl
+    · right; left; rfl
+
+theorem c23_int_rank_order_iff (a b : Int) :
+    (c23IntRankOrder a b = -1 ↔ a < b) ∧
+    (c23IntRankOrder a b = 0 ↔ a = b) ∧
+    (c23IntRankOrder a b = 1 ↔ a > b) := by
+  unfold c23IntRankOrder
+  refine ⟨?_, ?_, ?_⟩ <;> split <;> (try split) <;> omega
+
+private def c23PromBits (w bw : Int) : Int :=
+  if bw = 0 ∧ w < 32 then 32 else w
+
+private theorem c23_usual_arith_eq_max (a b ba bb : Int) :
+    c23UsualArithResultBits a b ba bb = max (c23PromBits a ba) (c23PromBits b bb) := by
+  unfold c23UsualArithResultBits c23PromBits
+  dsimp only
+  split <;> omega
+
+private theorem c23_prom_eq_max_0 (w : Int) : c23PromBits w 0 = max 32 w := by
+  unfold c23PromBits
+  by_cases h : w < 32 <;> simp [h] <;> omega
+
+private theorem c23_prom_eq_1 (w : Int) : c23PromBits w 1 = w := by
+  unfold c23PromBits
+  simp
+
+theorem c23_usual_arith_bits_commutative (a b ba bb : Int) :
+    c23UsualArithResultBits a b ba bb = c23UsualArithResultBits b a bb ba := by
+  rw [c23_usual_arith_eq_max, c23_usual_arith_eq_max]
+  omega
+
+theorem c23_usual_arith_bits_associative (a b c ba bb bc : Int)
+    (hba : ba = 0 ∨ ba = 1) (hbb : bb = 0 ∨ bb = 1) (hbc : bc = 0 ∨ bc = 1) :
+    c23UsualArithResultBits (c23UsualArithResultBits a b ba bb) c (if ba = 1 ∧ bb = 1 then 1 else 0) bc =
+    c23UsualArithResultBits a (c23UsualArithResultBits b c bb bc) ba (if bb = 1 ∧ bc = 1 then 1 else 0) := by
+  have h01 : (0 : Int) ≠ 1 := by decide
+  rcases hba with rfl | rfl <;> rcases hbb with rfl | rfl <;> rcases hbc with rfl | rfl <;>
+    simp only [h01, eq_self, and_true, and_self, and_false, ↓reduceIte,
+      c23_usual_arith_eq_max, c23_prom_eq_max_0, c23_prom_eq_1] <;> omega
+
+theorem c23_usual_arith_bits_idempotent_std_ge32 (a : Int) (ha : 32 ≤ a) :
+    c23UsualArithResultBits a a 0 0 = a := by
+  simp only [c23UsualArithResultBits]
+  omega
+
+theorem c23_usual_arith_bits_idempotent_bitint (a : Int) :
+    c23UsualArithResultBits a a 1 1 = a := by
+  simp [c23UsualArithResultBits]
+
+theorem c23_usual_arith_bits_monotone (a1 a2 b1 b2 ba bb : Int)
+    (ha : a1 ≤ a2) (hb : b1 ≤ b2) :
+    c23UsualArithResultBits a1 b1 ba bb ≤ c23UsualArithResultBits a2 b2 ba bb := by
+  simp only [c23UsualArithResultBits]
+  omega
+
+theorem c23_usual_arith_bits_dominates_both (a b ba bb : Int) :
+    a ≤ c23UsualArithResultBits a b ba bb ∧ b ≤ c23UsualArithResultBits a b ba bb := by
+  simp only [c23UsualArithResultBits]
+  omega
+
+theorem c23_usual_arith_std_floor_32 (a b bb : Int) :
+    32 ≤ c23UsualArithResultBits a b 0 bb := by
+  rw [c23_usual_arith_eq_max, c23_prom_eq_max_0]
+  omega
+
+theorem c23_usual_arith_bitint_preserves_narrow_width (a b : Int) (ha : a ≤ 16) (hb : b ≤ 16) :
+    c23UsualArithResultBits a b 1 1 ≤ 16 := by
+  simp only [c23UsualArithResultBits]
+  omega
+
+theorem c23_usual_arith_mixed_std_promotes_to_32 :
+    c23UsualArithResultBits 8 16 1 0 = 32 ∧ c23UsualArithResultBits 8 16 1 1 = 16 := by
+  decide
+
+theorem c23_shift_ub_iff (rn rg ln ls cx : Int) :
+    c23ShiftUbFlag rn rg ln ls cx = 1 ↔
+      (rn = 1 ∨ rg = 1 ∨ (ln = 1 ∧ ls = 1 ∧ cx = 0)) := by
+  unfold c23ShiftUbFlag
+  split
+  · rename_i h; constructor <;> intro _; exact Or.elim h Or.inl (fun h2 => Or.inr (Or.inl h2)); rfl
+  · split
+    · rename_i _ h2; constructor <;> intro _; exact Or.inr (Or.inr h2); rfl
+    · rename_i h1 h2; constructor <;> intro h3
+      · omega
+      · exfalso; rcases h3 with hr | hr | hr
+        · exact h1 (Or.inl hr)
+        · exact h1 (Or.inr hr)
+        · exact h2 hr
+
+theorem c23_shift_neg_rhs_always_ub (rg ln ls cx : Int) :
+    c23ShiftUbFlag 1 rg ln ls cx = 1 := by
+  simp [c23ShiftUbFlag]
+
+theorem c23_shift_ge_width_always_ub (rn ln ls cx : Int) :
+    c23ShiftUbFlag rn 1 ln ls cx = 1 := by
+  simp [c23ShiftUbFlag]
+
+theorem c23_shift_neg_lhs_c_vs_cxx20_split :
+    c23ShiftUbFlag 0 0 1 1 0 = 1 ∧ c23ShiftUbFlag 0 0 1 1 1 = 0 := by
+  decide
+
+theorem c23_shift_right_neg_lhs_not_ub_in_range (cx : Int) :
+    c23ShiftUbFlag 0 0 1 0 cx = 0 := by
+  simp [c23ShiftUbFlag]
+
+theorem c23_shift_nonneg_in_range_never_ub (ls cx : Int) :
+    c23ShiftUbFlag 0 0 0 ls cx = 0 := by
+  simp [c23ShiftUbFlag]
+
+theorem c23_div_ub_iff (rz lm rn sg : Int) :
+    c23SignedDivUbFlag rz lm rn sg = 1 ↔ (rz = 1 ∨ (sg = 1 ∧ lm = 1 ∧ rn = 1)) := by
+  unfold c23SignedDivUbFlag
+  split
+  · rename_i h; constructor <;> intro _; exact Or.inl h; rfl
+  · split
+    · rename_i _ h2; constructor <;> intro _; exact Or.inr h2; rfl
+    · rename_i h1 h2; constructor <;> intro h3
+      · omega
+      · exfalso; rcases h3 with hr | hr; exact h1 hr; exact h2 hr
+
+theorem c23_div_zero_always_ub (lm rn sg : Int) :
+    c23SignedDivUbFlag 1 lm rn sg = 1 := by
+  simp [c23SignedDivUbFlag]
+
+theorem c23_div_int_min_neg_one_signed_ub :
+    c23SignedDivUbFlag 0 1 1 1 = 1 ∧ c23SignedDivUbFlag 0 1 1 0 = 0 := by
+  decide
+
+theorem c23_div_unsigned_nonzero_never_ub (lm rn : Int) :
+    c23SignedDivUbFlag 0 lm rn 0 = 0 := by
+  simp [c23SignedDivUbFlag]
+
+theorem c23_div_signed_nonzero_non_min_safe (rn : Int) :
+    c23SignedDivUbFlag 0 0 rn 1 = 0 := by
+  simp [c23SignedDivUbFlag]
+
+theorem c23_narrow_cast_lossless_iff (sb ss db ds : Int) :
+    c23NarrowCastLossless sb ss db ds = 1 ↔
+      ((ss = ds ∧ db ≥ sb) ∨ (ss = 0 ∧ ds = 1 ∧ db > sb)) := by
+  unfold c23NarrowCastLossless
+  split
+  · rename_i h; constructor <;> intro _; exact Or.inl h; rfl
+  · split
+    · rename_i _ h2; constructor <;> intro _; exact Or.inr h2; rfl
+    · rename_i h1 h2; constructor <;> intro h3
+      · omega
+      · exfalso; rcases h3 with hr | hr; exact h1 hr; exact h2 hr
+
+theorem c23_narrow_cast_reflexive (b s : Int) :
+    c23NarrowCastLossless b s b s = 1 := by
+  simp [c23NarrowCastLossless]
+
+theorem c23_narrow_cast_transitive (b1 s1 b2 s2 b3 s3 : Int)
+    (_hs1 : s1 = 0 ∨ s1 = 1) (_hs2 : s2 = 0 ∨ s2 = 1) (_hs3 : s3 = 0 ∨ s3 = 1)
+    (h12 : c23NarrowCastLossless b1 s1 b2 s2 = 1)
+    (h23 : c23NarrowCastLossless b2 s2 b3 s3 = 1) :
+    c23NarrowCastLossless b1 s1 b3 s3 = 1 := by
+  have h1 := (c23_narrow_cast_lossless_iff b1 s1 b2 s2).mp h12
+  have h2 := (c23_narrow_cast_lossless_iff b2 s2 b3 s3).mp h23
+  apply (c23_narrow_cast_lossless_iff b1 s1 b3 s3).mpr
+  omega
+
+theorem c23_narrow_cast_signed_to_unsigned_never_lossless (sb db : Int) :
+    c23NarrowCastLossless sb 1 db 0 = 0 := by
+  simp [c23NarrowCastLossless]
+
+theorem c23_narrow_cast_unsigned_to_equal_signed_lossy (b : Int) :
+    c23NarrowCastLossless b 0 b 1 = 0 := by
+  simp [c23NarrowCastLossless]
+
+theorem c23_narrow_cast_unsigned_to_wider_signed_lossless (sb db : Int) (h : db > sb) :
+    c23NarrowCastLossless sb 0 db 1 = 1 := by
+  simp [c23NarrowCastLossless, h]
+
+theorem c23_narrow_cast_shrink_always_lossy (sb ss db ds : Int) (hlt : db < sb) :
+    c23NarrowCastLossless sb ss db ds = 0 := by
+  unfold c23NarrowCastLossless
+  split
+  · omega
+  · split <;> omega
+
+-- ----------------------------------------------------------------------------
+-- Section B: Strict-Aliasing / TBAA, Union Layout & CIS, Itanium Tail-Padding
+-- ----------------------------------------------------------------------------
+
+def unionCommonInitialSeqOk (bothStd prefixLen fieldIdx typesCompat : Int) : Int :=
+  if bothStd = 1 ∧ typesCompat = 1 ∧ fieldIdx < prefixLen then 1 else 0
+
+def unionMemberLayoutValid (mOff mSize mAlign uSize uAlign uMod : Int) : Int :=
+  if mOff = 0 ∧ mSize ≤ uSize ∧ mAlign ≤ uAlign ∧ uMod = 0 then 1 else 0
+
+def tbaaEffectiveTypeTransferOk (isCharCopy dstHasDecl srcDstCompat : Int) : Int :=
+  if isCharCopy = 1 ∧ (dstHasDecl = 0 ∨ srcDstCompat = 1) then 1 else 0
+
+def structTailPaddingReuseOk (isCxx isPodCLayout isReusableSubobj : Int) : Int :=
+  if isCxx = 1 ∧ isPodCLayout = 0 ∧ isReusableSubobj = 1 then 1 else 0
+
+theorem union_cis_ok_iff (bs pl fi tc : Int) :
+    unionCommonInitialSeqOk bs pl fi tc = 1 ↔ (bs = 1 ∧ tc = 1 ∧ fi < pl) := by
+  simp [unionCommonInitialSeqOk]
+
+theorem union_cis_non_std_layout_rejects (pl fi tc : Int) :
+    unionCommonInitialSeqOk 0 pl fi tc = 0 := by
+  simp [unionCommonInitialSeqOk]
+
+theorem union_cis_incompat_types_rejects (bs pl fi : Int) :
+    unionCommonInitialSeqOk bs pl fi 0 = 0 := by
+  simp [unionCommonInitialSeqOk]
+
+theorem union_cis_oob_field_rejects (bs pl fi tc : Int) (hge : pl ≤ fi) :
+    unionCommonInitialSeqOk bs pl fi tc = 0 := by
+  unfold unionCommonInitialSeqOk
+  split <;> omega
+
+theorem union_cis_monotone_prefix (bs p1 p2 fi tc : Int) (hle : p1 ≤ p2)
+    (h1 : unionCommonInitialSeqOk bs p1 fi tc = 1) :
+    unionCommonInitialSeqOk bs p2 fi tc = 1 := by
+  have h := (union_cis_ok_iff bs p1 fi tc).mp h1
+  exact (union_cis_ok_iff bs p2 fi tc).mpr ⟨h.1, h.2.1, by omega⟩
+
+theorem union_cis_downward_closed_index (bs pl f1 f2 tc : Int) (hle : f1 ≤ f2)
+    (h2 : unionCommonInitialSeqOk bs pl f2 tc = 1) :
+    unionCommonInitialSeqOk bs pl f1 tc = 1 := by
+  have h := (union_cis_ok_iff bs pl f2 tc).mp h2
+  exact (union_cis_ok_iff bs pl f1 tc).mpr ⟨h.1, h.2.1, by omega⟩
+
+theorem union_cis_empty_prefix_always_false (bs fi tc : Int) (hfi : 0 ≤ fi) :
+    unionCommonInitialSeqOk bs 0 fi tc = 0 := by
+  unfold unionCommonInitialSeqOk
+  split <;> omega
+
+theorem union_cis_zero_index_nonempty_std (pl : Int) (hpl : 0 < pl) :
+    unionCommonInitialSeqOk 1 pl 0 1 = 1 := by
+  simp [unionCommonInitialSeqOk, hpl]
+
+theorem union_member_layout_valid_iff (mo ms ma us ua um : Int) :
+    unionMemberLayoutValid mo ms ma us ua um = 1 ↔
+      (mo = 0 ∧ ms ≤ us ∧ ma ≤ ua ∧ um = 0) := by
+  simp [unionMemberLayoutValid]
+
+theorem union_member_nonzero_offset_rejected (mo ms ma us ua um : Int) (hne : mo ≠ 0) :
+    unionMemberLayoutValid mo ms ma us ua um = 0 := by
+  simp [unionMemberLayoutValid, hne]
+
+theorem union_member_oversized_rejected (mo ms ma us ua um : Int) (hgt : us < ms) :
+    unionMemberLayoutValid mo ms ma us ua um = 0 := by
+  unfold unionMemberLayoutValid
+  split <;> omega
+
+theorem union_member_overaligned_rejected (mo ms ma us ua um : Int) (hgt : ua < ma) :
+    unionMemberLayoutValid mo ms ma us ua um = 0 := by
+  unfold unionMemberLayoutValid
+  split <;> omega
+
+theorem union_member_unaligned_total_rejected (mo ms ma us ua um : Int) (hne : um ≠ 0) :
+    unionMemberLayoutValid mo ms ma us ua um = 0 := by
+  simp [unionMemberLayoutValid, hne]
+
+theorem union_member_fits_max_and_align (ms ma us ua : Int)
+    (hms : ms ≤ us) (hma : ma ≤ ua) :
+    unionMemberLayoutValid 0 ms ma us ua 0 = 1 := by
+  simp [unionMemberLayoutValid, hms, hma]
+
+theorem union_member_monotone_union_size (mo ms ma u1 u2 ua : Int) (hle : u1 ≤ u2)
+    (h1 : unionMemberLayoutValid mo ms ma u1 ua 0 = 1) :
+    unionMemberLayoutValid mo ms ma u2 ua 0 = 1 := by
+  have h := (union_member_layout_valid_iff mo ms ma u1 ua 0).mp h1
+  exact (union_member_layout_valid_iff mo ms ma u2 ua 0).mpr ⟨h.1, by omega, h.2.2.1, h.2.2.2⟩
+
+theorem union_member_empty_fits_any_valid_union (us ua : Int) (hus : 0 ≤ us) (hua : 1 ≤ ua) :
+    unionMemberLayoutValid 0 0 1 us ua 0 = 1 := by
+  simp [unionMemberLayoutValid, hus, hua]
+
+theorem union_member_self_fits_aligned (sz al : Int) :
+    unionMemberLayoutValid 0 sz al sz al 0 = 1 := by
+  simp [unionMemberLayoutValid]
+
+theorem union_all_members_alias_at_offset_zero (m1Off m2Off s1 s2 a1 a2 us ua : Int)
+    (h1 : unionMemberLayoutValid m1Off s1 a1 us ua 0 = 1)
+    (h2 : unionMemberLayoutValid m2Off s2 a2 us ua 0 = 1) :
+    m1Off = m2Off ∧ m1Off = 0 := by
+  unfold unionMemberLayoutValid at h1 h2
+  split at h1 <;> split at h2 <;> omega
+
+theorem tbaa_effective_transfer_iff (cc dd sc : Int) :
+    tbaaEffectiveTypeTransferOk cc dd sc = 1 ↔ (cc = 1 ∧ (dd = 0 ∨ sc = 1)) := by
+  unfold tbaaEffectiveTypeTransferOk
+  split
+  · rename_i h; exact ⟨fun _ => h, fun _ => rfl⟩
+  · rename_i h; exact ⟨fun h1 => by omega, fun h2 => absurd h2 h⟩
+
+theorem tbaa_non_char_copy_rejected (dd sc : Int) :
+    tbaaEffectiveTypeTransferOk 0 dd sc = 0 := by
+  simp [tbaaEffectiveTypeTransferOk]
+
+theorem tbaa_declared_incompat_rejected (cc : Int) :
+    tbaaEffectiveTypeTransferOk cc 1 0 = 0 := by
+  simp [tbaaEffectiveTypeTransferOk]
+
+theorem tbaa_alloc_storage_char_copy_always_ok (sc : Int) :
+    tbaaEffectiveTypeTransferOk 1 0 sc = 1 := by
+  simp [tbaaEffectiveTypeTransferOk]
+
+theorem tbaa_compat_char_copy_always_ok (dd : Int) :
+    tbaaEffectiveTypeTransferOk 1 dd 1 = 1 := by
+  simp [tbaaEffectiveTypeTransferOk]
+
+theorem tbaa_effective_transfer_preserves_bytes (src dst : Nat → UInt8) (n i : Nat) (hi : i < n) :
+    (fun k => if k < n then src k else dst k) i = src i := by
+  simp [hi]
+
+theorem tail_padding_reuse_iff (cx pod sub : Int) :
+    structTailPaddingReuseOk cx pod sub = 1 ↔ (cx = 1 ∧ pod = 0 ∧ sub = 1) := by
+  simp [structTailPaddingReuseOk]
+
+theorem tail_padding_c_mode_always_forbidden (pod sub : Int) :
+    structTailPaddingReuseOk 0 pod sub = 0 := by
+  simp [structTailPaddingReuseOk]
+
+theorem tail_padding_pod_c_layout_forbidden (cx sub : Int) :
+    structTailPaddingReuseOk cx 1 sub = 0 := by
+  simp [structTailPaddingReuseOk]
+
+theorem tail_padding_non_reusable_subobj_forbidden (cx pod : Int) :
+    structTailPaddingReuseOk cx pod 0 = 0 := by
+  simp [structTailPaddingReuseOk]
+
+theorem tail_padding_cxx_nonpod_reusable_allowed :
+    structTailPaddingReuseOk 1 0 1 = 1 := by
+  decide
+
+theorem tail_padding_pod_memcpy_safety_no_clobber (podSz fieldOff : Nat)
+    (hdisj : podSz ≤ fieldOff) (k : Nat) (hk : k < podSz) :
+    k ≠ fieldOff := by
+  omega
+
+theorem tail_padding_reused_offset_strictly_below_sizeof (dsize sizeofBase off : Nat)
+    (hlo : dsize ≤ off) (hhi : off < sizeofBase) :
+    dsize < sizeofBase := by
+  omega
+
+theorem tail_padding_disjoint_from_dsize_prefix (dsize off k : Nat)
+    (hk : k < dsize) (hoff : dsize ≤ off) :
+    k < off := by
+  omega
+
+theorem tail_padding_pod_dsize_equals_sizeof (dsize sizeofPod : Nat) (heq : dsize = sizeofPod) :
+    sizeofPod - dsize = 0 := by
+  omega
+
+theorem tail_padding_nonpod_dsize_le_sizeof (dsize pad : Nat) :
+    dsize ≤ dsize + pad := by
+  omega
+
+-- ----------------------------------------------------------------------------
+-- Section C: C++23 `<mdspan>` Extents Bounds, Universal Injectivity & Overflow
+-- ----------------------------------------------------------------------------
+
+def mdspanRight2dOk (e0 e1 i0 i1 : Int) : Int :=
+  if i0 ≥ 0 ∧ i0 < e0 ∧ i1 ≥ 0 ∧ i1 < e1 then 1 else 0
+
+def mdspanRight2dOff (e1 i0 i1 : Nat) : Nat := i0 * e1 + i1
+
+def mdspanRight3dOk (e0 e1 e2 i0 i1 i2 : Int) : Int :=
+  if i0 ≥ 0 ∧ i0 < e0 ∧ i1 ≥ 0 ∧ i1 < e1 ∧ i2 ≥ 0 ∧ i2 < e2 then 1 else 0
+
+def mdspanRight3dOff (e1 e2 i0 i1 i2 : Nat) : Nat := (i0 * e1 + i1) * e2 + i2
+
+def mdspanLeft2dOk (e0 e1 i0 i1 : Int) : Int :=
+  if i0 ≥ 0 ∧ i0 < e0 ∧ i1 ≥ 0 ∧ i1 < e1 then 1 else 0
+
+def mdspanLeft2dOff (e0 i0 i1 : Nat) : Nat := i1 * e0 + i0
+
+def mdspanStrided2dSafe (e0 e1 s0 s1 i0 i1 bufLen : Int) : Int :=
+  if bufLen ≥ 1 ∧ s0 ≥ 1 ∧ s1 ≥ 1 ∧ i0 ≥ 0 ∧ i0 < e0 ∧ i1 ≥ 0 ∧ i1 < e1 then
+    if i0 * s0 + i1 * s1 < bufLen then 1 else 0
+  else 0
+
+def mdspanStrided2dOff (s0 s1 i0 i1 : Nat) : Nat := i0 * s0 + i1 * s1
+
+def mdspanStrided2dUniqueOk (e0 e1 s0 s1 : Int) : Int :=
+  if e0 ≤ 1 ∨ e1 ≤ 1 then 1
+  else if s0 ≥ 1 ∧ s1 ≥ 1 ∧ (s0 ≥ e1 * s1 ∨ s1 ≥ e0 * s0) then 1
+  else 0
+
+def mdspanExtentsSizeOverflowSafe (e0 e1 elemBytes maxBytes : Int) : Int :=
+  if e0 = 0 ∨ e1 = 0 then 1
+  else if maxBytes = 0 then 0
+  else if e0 * e1 * elemBytes ≤ maxBytes then 1
+  else 0
+
+theorem mdspan_right_2d_ok_iff (e0 e1 i0 i1 : Int) :
+    mdspanRight2dOk e0 e1 i0 i1 = 1 ↔ (0 ≤ i0 ∧ i0 < e0 ∧ 0 ≤ i1 ∧ i1 < e1) := by
+  unfold mdspanRight2dOk
+  split <;> omega
+
+theorem mdspan_right_2d_zero_extent_empty (e0 e1 i0 i1 : Int) (hz : e0 = 0 ∨ e1 = 0) :
+    mdspanRight2dOk e0 e1 i0 i1 = 0 := by
+  unfold mdspanRight2dOk
+  split <;> omega
+
+theorem mdspan_right_2d_off_in_bounds (e0 e1 i0 i1 : Nat) (h0 : i0 < e0) (h1 : i1 < e1) :
+    mdspanRight2dOff e1 i0 i1 < e0 * e1 := by
+  unfold mdspanRight2dOff
+  have hle : i0 + 1 ≤ e0 := h0
+  have hm : (i0 + 1) * e1 ≤ e0 * e1 := Nat.mul_le_mul_right e1 hle
+  rw [Nat.add_mul, Nat.one_mul] at hm
+  omega
+
+theorem mdspan_right_2d_off_injective (e1 i0 i1 j0 j1 : Nat)
+    (hi1 : i1 < e1) (hj1 : j1 < e1)
+    (heq : mdspanRight2dOff e1 i0 i1 = mdspanRight2dOff e1 j0 j1) :
+    i0 = j0 ∧ i1 = j1 := by
+  unfold mdspanRight2dOff at heq
+  have hq : i0 = j0 := by
+    by_cases hlt : i0 < j0
+    · have hm : (i0 + 1) * e1 ≤ j0 * e1 := Nat.mul_le_mul_right e1 hlt
+      rw [Nat.add_mul, Nat.one_mul] at hm
+      omega
+    · by_cases hgt : j0 < i0
+      · have hm : (j0 + 1) * e1 ≤ i0 * e1 := Nat.mul_le_mul_right e1 hgt
+        rw [Nat.add_mul, Nat.one_mul] at hm
+        omega
+      · omega
+  subst hq
+  exact ⟨rfl, by omega⟩
+
+theorem mdspan_right_2d_row_strict_monotone (e1 i0 j0 i1 : Nat) (he1 : 0 < e1) (hlt : i0 < j0) :
+    mdspanRight2dOff e1 i0 i1 < mdspanRight2dOff e1 j0 i1 := by
+  unfold mdspanRight2dOff
+  have hm : i0 * e1 < j0 * e1 := Nat.mul_lt_mul_of_pos_right hlt he1
+  omega
+
+theorem mdspan_right_2d_col_strict_monotone (e1 i0 i1 j1 : Nat) (hlt : i1 < j1) :
+    mdspanRight2dOff e1 i0 i1 < mdspanRight2dOff e1 i0 j1 := by
+  unfold mdspanRight2dOff
+  omega
+
+theorem mdspan_right_2d_origin_zero (e1 : Nat) :
+    mdspanRight2dOff e1 0 0 = 0 := by
+  simp [mdspanRight2dOff]
+
+theorem mdspan_right_2d_max_corner_exact (e0 e1 : Nat) (h0 : 0 < e0) (h1 : 0 < e1) :
+    mdspanRight2dOff e1 (e0 - 1) (e1 - 1) + 1 = e0 * e1 := by
+  unfold mdspanRight2dOff
+  cases e0 with
+  | zero => omega
+  | succ m =>
+    cases e1 with
+    | zero => omega
+    | succ k =>
+      simp only [Nat.add_sub_cancel]
+      rw [Nat.succ_mul]
+      omega
+
+theorem mdspan_right_2d_oob_rejected (e0 e1 i0 i1 : Int)
+    (hoob : i0 < 0 ∨ e0 ≤ i0 ∨ i1 < 0 ∨ e1 ≤ i1) :
+    mdspanRight2dOk e0 e1 i0 i1 = 0 := by
+  unfold mdspanRight2dOk
+  split <;> omega
+
+theorem mdspan_right_3d_ok_iff (e0 e1 e2 i0 i1 i2 : Int) :
+    mdspanRight3dOk e0 e1 e2 i0 i1 i2 = 1 ↔
+      (0 ≤ i0 ∧ i0 < e0 ∧ 0 ≤ i1 ∧ i1 < e1 ∧ 0 ≤ i2 ∧ i2 < e2) := by
+  unfold mdspanRight3dOk
+  split <;> omega
+
+theorem mdspan_right_3d_zero_extent_empty (e0 e1 e2 i0 i1 i2 : Int)
+    (hz : e0 = 0 ∨ e1 = 0 ∨ e2 = 0) :
+    mdspanRight3dOk e0 e1 e2 i0 i1 i2 = 0 := by
+  unfold mdspanRight3dOk
+  split <;> omega
+
+theorem mdspan_right_3d_off_in_bounds (e0 e1 e2 i0 i1 i2 : Nat)
+    (h0 : i0 < e0) (h1 : i1 < e1) (h2 : i2 < e2) :
+    mdspanRight3dOff e1 e2 i0 i1 i2 < e0 * e1 * e2 := by
+  unfold mdspanRight3dOff
+  have h12 : i0 * e1 + i1 < e0 * e1 := mdspan_right_2d_off_in_bounds e0 e1 i0 i1 h0 h1
+  exact mdspan_right_2d_off_in_bounds (e0 * e1) e2 (i0 * e1 + i1) i2 h12 h2
+
+theorem mdspan_right_3d_off_injective (e1 e2 i0 i1 i2 j0 j1 j2 : Nat)
+    (hi1 : i1 < e1) (hj1 : j1 < e1) (hi2 : i2 < e2) (hj2 : j2 < e2)
+    (heq : mdspanRight3dOff e1 e2 i0 i1 i2 = mdspanRight3dOff e1 e2 j0 j1 j2) :
+    i0 = j0 ∧ i1 = j1 ∧ i2 = j2 := by
+  unfold mdspanRight3dOff at heq
+  have houter := mdspan_right_2d_off_injective e2 (i0 * e1 + i1) i2 (j0 * e1 + j1) j2 hi2 hj2 heq
+  have hinner := mdspan_right_2d_off_injective e1 i0 i1 j0 j1 hi1 hj1 houter.1
+  exact ⟨hinner.1, hinner.2, houter.2⟩
+
+theorem mdspan_right_3d_origin_zero (e1 e2 : Nat) :
+    mdspanRight3dOff e1 e2 0 0 0 = 0 := by
+  simp [mdspanRight3dOff]
+
+theorem mdspan_right_3d_max_corner_exact (e0 e1 e2 : Nat)
+    (h0 : 0 < e0) (h1 : 0 < e1) (h2 : 0 < e2) :
+    mdspanRight3dOff e1 e2 (e0 - 1) (e1 - 1) (e2 - 1) + 1 = e0 * e1 * e2 := by
+  unfold mdspanRight3dOff
+  have h12 : (e0 - 1) * e1 + (e1 - 1) = e0 * e1 - 1 := by
+    have := mdspan_right_2d_max_corner_exact e0 e1 h0 h1
+    unfold mdspanRight2dOff at this
+    omega
+  rw [h12]
+  have hp : 0 < e0 * e1 := Nat.mul_pos h0 h1
+  exact mdspan_right_2d_max_corner_exact (e0 * e1) e2 hp h2
+
+theorem mdspan_right_3d_oob_rejected (e0 e1 e2 i0 i1 i2 : Int)
+    (hoob : i0 < 0 ∨ e0 ≤ i0 ∨ i1 < 0 ∨ e1 ≤ i1 ∨ i2 < 0 ∨ e2 ≤ i2) :
+    mdspanRight3dOk e0 e1 e2 i0 i1 i2 = 0 := by
+  unfold mdspanRight3dOk
+  split <;> omega
+
+theorem mdspan_left_2d_ok_iff (e0 e1 i0 i1 : Int) :
+    mdspanLeft2dOk e0 e1 i0 i1 = 1 ↔ (0 ≤ i0 ∧ i0 < e0 ∧ 0 ≤ i1 ∧ i1 < e1) := by
+  unfold mdspanLeft2dOk
+  split <;> omega
+
+theorem mdspan_left_2d_zero_extent_empty (e0 e1 i0 i1 : Int) (hz : e0 = 0 ∨ e1 = 0) :
+    mdspanLeft2dOk e0 e1 i0 i1 = 0 := by
+  unfold mdspanLeft2dOk
+  split <;> omega
+
+theorem mdspan_left_2d_off_in_bounds (e0 e1 i0 i1 : Nat) (h0 : i0 < e0) (h1 : i1 < e1) :
+    mdspanLeft2dOff e0 i0 i1 < e0 * e1 := by
+  unfold mdspanLeft2dOff
+  rw [Nat.mul_comm e0 e1]
+  exact mdspan_right_2d_off_in_bounds e1 e0 i1 i0 h1 h0
+
+theorem mdspan_left_2d_off_injective (e0 i0 i1 j0 j1 : Nat)
+    (hi0 : i0 < e0) (hj0 : j0 < e0)
+    (heq : mdspanLeft2dOff e0 i0 i1 = mdspanLeft2dOff e0 j0 j1) :
+    i0 = j0 ∧ i1 = j1 := by
+  unfold mdspanLeft2dOff at heq
+  have h := mdspan_right_2d_off_injective e0 i1 i0 j1 j0 hi0 hj0 heq
+  exact ⟨h.2, h.1⟩
+
+theorem mdspan_left_2d_transpose_duality (e0 i0 i1 : Nat) :
+    mdspanLeft2dOff e0 i0 i1 = mdspanRight2dOff e0 i1 i0 := by
+  rfl
+
+theorem mdspan_left_2d_origin_zero (e0 : Nat) :
+    mdspanLeft2dOff e0 0 0 = 0 := by
+  simp [mdspanLeft2dOff]
+
+theorem mdspan_left_2d_max_corner_exact (e0 e1 : Nat) (h0 : 0 < e0) (h1 : 0 < e1) :
+    mdspanLeft2dOff e0 (e0 - 1) (e1 - 1) + 1 = e0 * e1 := by
+  unfold mdspanLeft2dOff
+  rw [Nat.mul_comm e0 e1]
+  exact mdspan_right_2d_max_corner_exact e1 e0 h1 h0
+
+theorem mdspan_strided_2d_safe_iff (e0 e1 s0 s1 i0 i1 bufLen : Int) :
+    mdspanStrided2dSafe e0 e1 s0 s1 i0 i1 bufLen = 1 ↔
+      (1 ≤ bufLen ∧ 1 ≤ s0 ∧ 1 ≤ s1 ∧ 0 ≤ i0 ∧ i0 < e0 ∧ 0 ≤ i1 ∧ i1 < e1 ∧ i0 * s0 + i1 * s1 < bufLen) := by
+  unfold mdspanStrided2dSafe
+  split
+  · split <;> omega
+  · omega
+
+theorem mdspan_strided_2d_zero_stride_rejected (e0 e1 s0 s1 i0 i1 bufLen : Int)
+    (hz : s0 = 0 ∨ s1 = 0) :
+    mdspanStrided2dSafe e0 e1 s0 s1 i0 i1 bufLen = 0 := by
+  unfold mdspanStrided2dSafe
+  split <;> omega
+
+theorem mdspan_strided_2d_zero_buf_rejected (e0 e1 s0 s1 i0 i1 : Int) :
+    mdspanStrided2dSafe e0 e1 s0 s1 i0 i1 0 = 0 := by
+  simp [mdspanStrided2dSafe]
+
+theorem mdspan_strided_2d_oob_offset_rejected (e0 e1 s0 s1 i0 i1 bufLen : Int)
+    (hge : bufLen ≤ i0 * s0 + i1 * s1) :
+    mdspanStrided2dSafe e0 e1 s0 s1 i0 i1 bufLen = 0 := by
+  unfold mdspanStrided2dSafe
+  split
+  · split <;> omega
+  · rfl
+
+theorem mdspan_strided_2d_safe_implies_off_lt_buf (e0 e1 s0 s1 i0 i1 bufLen : Int)
+    (hsafe : mdspanStrided2dSafe e0 e1 s0 s1 i0 i1 bufLen = 1) :
+    i0 * s0 + i1 * s1 < bufLen := by
+  have h := (mdspan_strided_2d_safe_iff e0 e1 s0 s1 i0 i1 bufLen).mp hsafe
+  exact h.2.2.2.2.2.2.2
+
+theorem mdspan_strided_2d_unique_iff (e0 e1 s0 s1 : Int) :
+    mdspanStrided2dUniqueOk e0 e1 s0 s1 = 1 ↔
+      (e0 ≤ 1 ∨ e1 ≤ 1 ∨ (1 ≤ s0 ∧ 1 ≤ s1 ∧ (e1 * s1 ≤ s0 ∨ e0 * s0 ≤ s1))) := by
+  unfold mdspanStrided2dUniqueOk
+  split
+  · rename_i h; constructor <;> intro _
+    · rcases h with h0 | h1; exact Or.inl h0; exact Or.inr (Or.inl h1)
+    · rfl
+  · split
+    · rename_i _ h2; constructor <;> intro _
+      · exact Or.inr (Or.inr h2)
+      · rfl
+    · rename_i h1 h2; constructor <;> intro h3
+      · omega
+      · exfalso; rcases h3 with hr | hr | hr
+        · exact h1 (Or.inl hr)
+        · exact h1 (Or.inr hr)
+        · exact h2 hr
+
+theorem mdspan_strided_2d_row_stride_injective (e1 s0 s1 i0 i1 j0 j1 : Nat)
+    (hs1 : 0 < s1) (hdom : e1 * s1 ≤ s0) (hi1 : i1 < e1) (hj1 : j1 < e1)
+    (heq : mdspanStrided2dOff s0 s1 i0 i1 = mdspanStrided2dOff s0 s1 j0 j1) :
+    i0 = j0 ∧ i1 = j1 := by
+  unfold mdspanStrided2dOff at heq
+  have hi_lt : i1 * s1 < s0 := by
+    have h1 : (i1 + 1) * s1 ≤ e1 * s1 := Nat.mul_le_mul_right s1 hi1
+    rw [Nat.add_mul, Nat.one_mul] at h1
+    omega
+  have hj_lt : j1 * s1 < s0 := by
+    have h1 : (j1 + 1) * s1 ≤ e1 * s1 := Nat.mul_le_mul_right s1 hj1
+    rw [Nat.add_mul, Nat.one_mul] at h1
+    omega
+  have hq : i0 = j0 := by
+    by_cases hlt : i0 < j0
+    · have hm : (i0 + 1) * s0 ≤ j0 * s0 := Nat.mul_le_mul_right s0 hlt
+      rw [Nat.add_mul, Nat.one_mul] at hm
+      omega
+    · by_cases hgt : j0 < i0
+      · have hm : (j0 + 1) * s0 ≤ i0 * s0 := Nat.mul_le_mul_right s0 hgt
+        rw [Nat.add_mul, Nat.one_mul] at hm
+        omega
+      · omega
+  subst hq
+  have hr : i1 * s1 = j1 * s1 := by omega
+  have hi1eq : i1 = j1 := Nat.eq_of_mul_eq_mul_right hs1 hr
+  exact ⟨rfl, hi1eq⟩
+
+theorem mdspan_strided_2d_col_stride_injective (e0 s0 s1 i0 i1 j0 j1 : Nat)
+    (hs0 : 0 < s0) (hdom : e0 * s0 ≤ s1) (hi0 : i0 < e0) (hj0 : j0 < e0)
+    (heq : mdspanStrided2dOff s0 s1 i0 i1 = mdspanStrided2dOff s0 s1 j0 j1) :
+    i0 = j0 ∧ i1 = j1 := by
+  unfold mdspanStrided2dOff at heq
+  have heq' : mdspanStrided2dOff s1 s0 i1 i0 = mdspanStrided2dOff s1 s0 j1 j0 := by
+    unfold mdspanStrided2dOff; omega
+  have h := mdspan_strided_2d_row_stride_injective e0 s1 s0 i1 i0 j1 j0 hs0 hdom hi0 hj0 heq'
+  exact ⟨h.2, h.1⟩
+
+theorem mdspan_strided_2d_unique_implies_injective (e0 e1 s0 s1 i0 i1 j0 j1 : Nat)
+    (huniq : mdspanStrided2dUniqueOk e0 e1 s0 s1 = 1)
+    (hs0 : 0 < s0) (hs1 : 0 < s1)
+    (hi0 : i0 < e0) (hi1 : i1 < e1) (hj0 : j0 < e0) (hj1 : j1 < e1)
+    (heq : mdspanStrided2dOff s0 s1 i0 i1 = mdspanStrided2dOff s0 s1 j0 j1) :
+    i0 = j0 ∧ i1 = j1 := by
+  have h := (mdspan_strided_2d_unique_iff e0 e1 s0 s1).mp huniq
+  rcases h with he0 | he1 | ⟨_, _, hrow | hcol⟩
+  · have : i0 = 0 := by omega
+    have : j0 = 0 := by omega
+    subst this; simp [mdspanStrided2dOff, *] at heq
+    have hi1eq : i1 = j1 := Nat.eq_of_mul_eq_mul_right hs1 heq
+    exact ⟨by omega, hi1eq⟩
+  · have : i1 = 0 := by omega
+    have : j1 = 0 := by omega
+    subst this; simp [mdspanStrided2dOff, *] at heq
+    have hi0eq : i0 = j0 := Nat.eq_of_mul_eq_mul_right hs0 heq
+    exact ⟨hi0eq, by omega⟩
+  · have hrow' : e1 * s1 ≤ s0 := by
+      have : ((e1 * s1 : Nat) : Int) ≤ (s0 : Int) := by simpa [Int.natCast_mul] using hrow
+      exact Int.ofNat_le.mp this
+    exact mdspan_strided_2d_row_stride_injective e1 s0 s1 i0 i1 j0 j1 hs1 hrow' hi1 hj1 heq
+  · have hcol' : e0 * s0 ≤ s1 := by
+      have : ((e0 * s0 : Nat) : Int) ≤ (s1 : Int) := by simpa [Int.natCast_mul] using hcol
+      exact Int.ofNat_le.mp this
+    exact mdspan_strided_2d_col_stride_injective e0 s0 s1 i0 i1 j0 j1 hs0 hcol' hi0 hj0 heq
+
+theorem mdspan_strided_2d_overlapping_collision_counterexample :
+    mdspanStrided2dUniqueOk 2 3 2 1 = 0 ∧
+    mdspanStrided2dOff 2 1 1 0 = mdspanStrided2dOff 2 1 0 2 := by
+  decide
+
+theorem mdspan_strided_2d_degenerate_always_unique (e1 s0 s1 : Int) :
+    mdspanStrided2dUniqueOk 1 e1 s0 s1 = 1 ∧ mdspanStrided2dUniqueOk e1 1 s0 s1 = 1 := by
+  simp [mdspanStrided2dUniqueOk]
+
+theorem mdspan_extents_overflow_safe_iff (e0 e1 eb mb : Int) (hmb : 0 ≤ mb) :
+    mdspanExtentsSizeOverflowSafe e0 e1 eb mb = 1 ↔
+      (e0 = 0 ∨ e1 = 0 ∨ (mb > 0 ∧ e0 * e1 * eb ≤ mb)) := by
+  unfold mdspanExtentsSizeOverflowSafe
+  split
+  · rename_i h; constructor <;> intro _
+    · rcases h with h0 | h1; exact Or.inl h0; exact Or.inr (Or.inl h1)
+    · rfl
+  · split
+    · rename_i h1 h2; constructor <;> intro h3
+      · omega
+      · exfalso; rcases h3 with hr | hr | ⟨hpos, _⟩
+        · exact h1 (Or.inl hr)
+        · exact h1 (Or.inr hr)
+        · omega
+    · split
+      · rename_i _ h2 h3; constructor <;> intro _
+        · exact Or.inr (Or.inr ⟨by omega, h3⟩)
+        · rfl
+      · rename_i h1 h2 h3; constructor <;> intro h4
+        · omega
+        · exfalso; rcases h4 with hr | hr | ⟨_, hle⟩
+          · exact h1 (Or.inl hr)
+          · exact h1 (Or.inr hr)
+          · exact h3 hle
+
+theorem mdspan_extents_overflow_zero_extent_always_safe (e1 eb mb : Int) :
+    mdspanExtentsSizeOverflowSafe 0 e1 eb mb = 1 ∧ mdspanExtentsSizeOverflowSafe e1 0 eb mb = 1 := by
+  simp [mdspanExtentsSizeOverflowSafe]
+
+theorem mdspan_extents_overflow_zero_budget_nonempty_rejected (e0 e1 eb : Int)
+    (h0 : e0 ≠ 0) (h1 : e1 ≠ 0) :
+    mdspanExtentsSizeOverflowSafe e0 e1 eb 0 = 0 := by
+  simp [mdspanExtentsSizeOverflowSafe, h0, h1]
+
+theorem mdspan_extents_overflow_monotone_budget (e0 e1 eb m1 m2 : Int)
+    (hm1 : 0 ≤ m1) (hle : m1 ≤ m2)
+    (hsafe : mdspanExtentsSizeOverflowSafe e0 e1 eb m1 = 1) :
+    mdspanExtentsSizeOverflowSafe e0 e1 eb m2 = 1 := by
+  unfold mdspanExtentsSizeOverflowSafe at *
+  split at hsafe
+  · simp [*]
+  · split at hsafe
+    · omega
+    · split at hsafe
+      · split
+        · omega
+        · split <;> omega
+      · omega
+
+theorem mdspan_extents_overflow_antitone_extents (a0 b0 e1 eb mb : Nat)
+    (hle : a0 ≤ b0)
+    (hsafe : mdspanExtentsSizeOverflowSafe b0 e1 eb mb = 1)
+    (hb0 : 0 < b0) (he1 : 0 < e1) :
+    mdspanExtentsSizeOverflowSafe a0 e1 eb mb = 1 := by
+  have hiff_b := (mdspan_extents_overflow_safe_iff b0 e1 eb mb (Int.natCast_nonneg mb)).mp hsafe
+  rcases hiff_b with h0 | h1 | ⟨hpos, hprod⟩
+  · omega
+  · omega
+  · apply (mdspan_extents_overflow_safe_iff a0 e1 eb mb (Int.natCast_nonneg mb)).mpr
+    right; right
+    refine ⟨hpos, ?_⟩
+    have hmul : a0 * e1 * eb ≤ b0 * e1 * eb :=
+      Nat.mul_le_mul_right eb (Nat.mul_le_mul_right e1 hle)
+    have hmulI : (a0 : Int) * (e1 : Int) * (eb : Int) ≤ (b0 : Int) * (e1 : Int) * (eb : Int) := by
+      have := Int.ofNat_le.mpr hmul
+      simpa [Int.natCast_mul] using this
+    exact Int.le_trans hmulI hprod
+
+-- ----------------------------------------------------------------------------
+-- Section D: C++23 EH / Destructor Unwinding Order & Exact-Once Guard Safety
+-- ----------------------------------------------------------------------------
+
+def ehPartialCtorUnwindNext (cnt step : Int) : Int := cnt - 1 - step
+
+def ehNoexceptMustTerminate (isNoexcept excEscapes : Int) : Int :=
+  if isNoexcept = 1 ∧ excEscapes = 1 then 1 else 0
+
+def ehVbaseDtorShouldRun (isComplete hasVbase vbaseNontrivial : Int) : Int :=
+  if isComplete = 1 ∧ hasVbase = 1 ∧ vbaseNontrivial = 1 then 1 else 0
+
+def ehCatchHandlerMatches (isCatchAll exactRtti isPubUnambigBase cvOk : Int) : Int :=
+  if isCatchAll = 1 then 1
+  else if cvOk = 1 ∧ (exactRtti = 1 ∨ isPubUnambigBase = 1) then 1
+  else 0
+
+def ehCleanupGuardTransitionOk (prevLive nextLive dtorRan : Int) : Int :=
+  if nextLive = 0 ∧ dtorRan = prevLive then 1 else 0
+
+theorem eh_partial_ctor_unwind_bounds (cnt step : Int) (h0 : 0 ≤ step) (hlt : step < cnt) :
+    0 ≤ ehPartialCtorUnwindNext cnt step ∧ ehPartialCtorUnwindNext cnt step < cnt := by
+  unfold ehPartialCtorUnwindNext; omega
+
+theorem eh_partial_ctor_unwind_strictly_decreasing (cnt s1 s2 : Int) (hlt : s1 < s2) :
+    ehPartialCtorUnwindNext cnt s2 < ehPartialCtorUnwindNext cnt s1 := by
+  unfold ehPartialCtorUnwindNext; omega
+
+theorem eh_partial_ctor_unwind_injective (cnt s1 s2 : Int)
+    (heq : ehPartialCtorUnwindNext cnt s1 = ehPartialCtorUnwindNext cnt s2) :
+    s1 = s2 := by
+  unfold ehPartialCtorUnwindNext at heq; omega
+
+theorem eh_partial_ctor_unwind_involution (cnt step : Int) :
+    ehPartialCtorUnwindNext cnt (ehPartialCtorUnwindNext cnt step) = step := by
+  unfold ehPartialCtorUnwindNext; omega
+
+theorem eh_partial_ctor_unwind_first_is_last_constructed (cnt : Int) :
+    ehPartialCtorUnwindNext cnt 0 = cnt - 1 := by
+  unfold ehPartialCtorUnwindNext; omega
+
+theorem eh_partial_ctor_unwind_last_is_first_constructed (cnt : Int) :
+    ehPartialCtorUnwindNext cnt (cnt - 1) = 0 := by
+  unfold ehPartialCtorUnwindNext; omega
+
+theorem eh_partial_ctor_unwind_sum_invariant (cnt step : Int) :
+    step + ehPartialCtorUnwindNext cnt step = cnt - 1 := by
+  unfold ehPartialCtorUnwindNext; omega
+
+theorem eh_partial_ctor_unwind_step_diff_exact (cnt step : Int) :
+    ehPartialCtorUnwindNext cnt step - ehPartialCtorUnwindNext cnt (step + 1) = 1 := by
+  unfold ehPartialCtorUnwindNext; omega
+
+theorem eh_partial_ctor_unwind_covers_all_indices (cnt idx : Int) (h0 : 0 ≤ idx) (hlt : idx < cnt) :
+    ∃ step, 0 ≤ step ∧ step < cnt ∧ ehPartialCtorUnwindNext cnt step = idx := by
+  refine ⟨cnt - 1 - idx, by omega, by omega, ?_⟩
+  unfold ehPartialCtorUnwindNext; omega
+
+theorem eh_noexcept_must_terminate_iff (n e : Int) :
+    ehNoexceptMustTerminate n e = 1 ↔ (n = 1 ∧ e = 1) := by
+  simp [ehNoexceptMustTerminate]
+
+theorem eh_non_noexcept_never_terminates (e : Int) :
+    ehNoexceptMustTerminate 0 e = 0 := by
+  simp [ehNoexceptMustTerminate]
+
+theorem eh_non_escaping_never_terminates (n : Int) :
+    ehNoexceptMustTerminate n 0 = 0 := by
+  simp [ehNoexceptMustTerminate]
+
+theorem eh_noexcept_escaping_always_terminates :
+    ehNoexceptMustTerminate 1 1 = 1 := by
+  decide
+
+theorem eh_noexcept_monotone (n1 n2 e1 e2 : Int)
+    (hn1 : n1 = 0 ∨ n1 = 1) (hn2 : n2 = 0 ∨ n2 = 1)
+    (he1 : e1 = 0 ∨ e1 = 1) (he2 : e2 = 0 ∨ e2 = 1)
+    (hn : n1 ≤ n2) (he : e1 ≤ e2) :
+    ehNoexceptMustTerminate n1 e1 ≤ ehNoexceptMustTerminate n2 e2 := by
+  rcases hn1 with rfl | rfl <;> rcases hn2 with rfl | rfl <;>
+    rcases he1 with rfl | rfl <;> rcases he2 with rfl | rfl <;>
+    simp [ehNoexceptMustTerminate] <;> omega
+
+theorem eh_vbase_dtor_should_run_iff (ic hv vn : Int) :
+    ehVbaseDtorShouldRun ic hv vn = 1 ↔ (ic = 1 ∧ hv = 1 ∧ vn = 1) := by
+  simp [ehVbaseDtorShouldRun]
+
+theorem eh_vbase_dtor_d2_never_runs (hv vn : Int) :
+    ehVbaseDtorShouldRun 0 hv vn = 0 := by
+  simp [ehVbaseDtorShouldRun]
+
+theorem eh_vbase_dtor_no_vbase_never_runs (ic vn : Int) :
+    ehVbaseDtorShouldRun ic 0 vn = 0 := by
+  simp [ehVbaseDtorShouldRun]
+
+theorem eh_vbase_dtor_trivial_never_runs (ic hv : Int) :
+    ehVbaseDtorShouldRun ic hv 0 = 0 := by
+  simp [ehVbaseDtorShouldRun]
+
+theorem eh_vbase_dtor_d1_nontrivial_runs :
+    ehVbaseDtorShouldRun 1 1 1 = 1 := by
+  decide
+
+theorem eh_vbase_diamond_destroyed_exactly_once :
+    ehVbaseDtorShouldRun 1 1 1 + ehVbaseDtorShouldRun 0 1 1 + ehVbaseDtorShouldRun 0 1 1 = 1 := by
+  decide
+
+theorem eh_catch_handler_matches_iff (ca eq pb cv : Int) :
+    ehCatchHandlerMatches ca eq pb cv = 1 ↔ (ca = 1 ∨ (cv = 1 ∧ (eq = 1 ∨ pb = 1))) := by
+  unfold ehCatchHandlerMatches
+  split
+  · rename_i h; constructor <;> intro _; exact Or.inl h; rfl
+  · split
+    · rename_i _ h2; constructor <;> intro _; exact Or.inr h2; rfl
+    · rename_i h1 h2; constructor <;> intro h3
+      · omega
+      · exfalso; rcases h3 with hr | hr; exact h1 hr; exact h2 hr
+
+theorem eh_catch_all_always_matches (eq pb cv : Int) :
+    ehCatchHandlerMatches 1 eq pb cv = 1 := by
+  simp [ehCatchHandlerMatches]
+
+theorem eh_catch_cv_mismatch_rejects_typed (eq pb : Int) :
+    ehCatchHandlerMatches 0 eq pb 0 = 0 := by
+  simp [ehCatchHandlerMatches]
+
+theorem eh_catch_unrelated_type_rejects (cv : Int) :
+    ehCatchHandlerMatches 0 0 0 cv = 0 := by
+  simp [ehCatchHandlerMatches]
+
+theorem eh_catch_exact_rtti_matches_when_cv_ok (pb : Int) :
+    ehCatchHandlerMatches 0 1 pb 1 = 1 := by
+  simp [ehCatchHandlerMatches]
+
+theorem eh_catch_public_unambig_base_matches_when_cv_ok (eq : Int) :
+    ehCatchHandlerMatches 0 eq 1 1 = 1 := by
+  simp [ehCatchHandlerMatches]
+
+theorem eh_catch_private_or_ambig_base_rejected :
+    ehCatchHandlerMatches 0 0 0 1 = 0 := by
+  decide
+
+theorem eh_cleanup_guard_transition_iff (pl nl dr : Int) :
+    ehCleanupGuardTransitionOk pl nl dr = 1 ↔ (nl = 0 ∧ dr = pl) := by
+  simp [ehCleanupGuardTransitionOk]
+
+theorem eh_cleanup_guard_live_after_exit_rejected (pl dr : Int) :
+    ehCleanupGuardTransitionOk pl 1 dr = 0 := by
+  simp [ehCleanupGuardTransitionOk]
+
+theorem eh_cleanup_guard_live_must_run_dtor :
+    ehCleanupGuardTransitionOk 1 0 0 = 0 ∧ ehCleanupGuardTransitionOk 1 0 1 = 1 := by
+  decide
+
+theorem eh_cleanup_guard_dead_forbids_double_dtor :
+    ehCleanupGuardTransitionOk 0 0 1 = 0 ∧ ehCleanupGuardTransitionOk 0 0 0 = 1 := by
+  decide
+
+theorem eh_cleanup_guard_idempotent_second_exit_no_dtor (pl nl1 dr1 nl2 dr2 : Int)
+    (h1 : ehCleanupGuardTransitionOk pl nl1 dr1 = 1)
+    (h2 : ehCleanupGuardTransitionOk nl1 nl2 dr2 = 1) :
+    nl1 = 0 ∧ nl2 = 0 ∧ dr2 = 0 := by
+  unfold ehCleanupGuardTransitionOk at h1 h2
+  split at h1 <;> split at h2 <;> omega
+
+theorem eh_cleanup_guard_total_runs_le_one (pl nl1 dr1 nl2 dr2 : Int)
+    (hpl : pl = 0 ∨ pl = 1)
+    (h1 : ehCleanupGuardTransitionOk pl nl1 dr1 = 1)
+    (h2 : ehCleanupGuardTransitionOk nl1 nl2 dr2 = 1) :
+    dr1 + dr2 ≤ 1 := by
+  unfold ehCleanupGuardTransitionOk at h1 h2
+  split at h1 <;> split at h2 <;> omega
+
+theorem eh_cleanup_guard_exact_once_on_live_object (nl1 dr1 nl2 dr2 : Int)
+    (h1 : ehCleanupGuardTransitionOk 1 nl1 dr1 = 1)
+    (h2 : ehCleanupGuardTransitionOk nl1 nl2 dr2 = 1) :
+    dr1 + dr2 = 1 := by
+  unfold ehCleanupGuardTransitionOk at h1 h2
+  split at h1 <;> split at h2 <;> omega
+
+-- ----------------------------------------------------------------------------
+-- Section E: `.kbc` v2 `FACT` Propagation & Abstract-Domain Lattice Soundness
+-- ----------------------------------------------------------------------------
+
+def kbcV2IntRangeJoinOk (lo1 hi1 lo2 hi2 jlo jhi : Int) : Int :=
+  if lo1 ≤ hi1 ∧ lo2 ≤ hi2 ∧ jlo ≤ lo1 ∧ jlo ≤ lo2 ∧ hi1 ≤ jhi ∧ hi2 ≤ jhi then 1 else 0
+
+def kbcV2IntRangeMeetOk (lo1 hi1 lo2 hi2 mlo mhi : Int) : Int :=
+  if mlo ≤ mhi ∧ lo1 ≤ mlo ∧ lo2 ≤ mlo ∧ mhi ≤ hi1 ∧ mhi ≤ hi2 then 1 else 0
+
+def kbcV2FactDomPropagateOk (defDomSrc srcDomDst dstReach killedOnPath : Int) : Int :=
+  if defDomSrc = 1 ∧ srcDomDst = 1 ∧ dstReach = 1 ∧ killedOnPath = 0 then 1 else 0
+
+def kbcV2IntRangeImpliesNsw (lo1 hi1 lo2 hi2 minVal maxVal : Int) : Int :=
+  if lo1 ≤ hi1 ∧ lo2 ≤ hi2 ∧ minVal ≤ lo1 + lo2 ∧ hi1 + hi2 ≤ maxVal then 1 else 0
+
+def kbcV2FactVersionMonotonic (factVer curVer regionsDisjoint : Int) : Int :=
+  if factVer ≤ curVer ∧ (factVer = curVer ∨ regionsDisjoint = 1) then 1 else 0
+
+theorem kbc_v2_join_ok_iff (lo1 hi1 lo2 hi2 jlo jhi : Int) :
+    kbcV2IntRangeJoinOk lo1 hi1 lo2 hi2 jlo jhi = 1 ↔
+      (lo1 ≤ hi1 ∧ lo2 ≤ hi2 ∧ jlo ≤ lo1 ∧ jlo ≤ lo2 ∧ hi1 ≤ jhi ∧ hi2 ≤ jhi) := by
+  simp [kbcV2IntRangeJoinOk]
+
+theorem kbc_v2_join_empty_lhs_rejected (lo1 hi1 lo2 hi2 jlo jhi : Int) (hgt : hi1 < lo1) :
+    kbcV2IntRangeJoinOk lo1 hi1 lo2 hi2 jlo jhi = 0 := by
+  unfold kbcV2IntRangeJoinOk
+  split <;> omega
+
+theorem kbc_v2_join_empty_rhs_rejected (lo1 hi1 lo2 hi2 jlo jhi : Int) (hgt : hi2 < lo2) :
+    kbcV2IntRangeJoinOk lo1 hi1 lo2 hi2 jlo jhi = 0 := by
+  unfold kbcV2IntRangeJoinOk
+  split <;> omega
+
+theorem kbc_v2_join_sound_membership_left (lo1 hi1 lo2 hi2 jlo jhi x : Int)
+    (hj : kbcV2IntRangeJoinOk lo1 hi1 lo2 hi2 jlo jhi = 1)
+    (hx : lo1 ≤ x ∧ x ≤ hi1) :
+    jlo ≤ x ∧ x ≤ jhi := by
+  have h := (kbc_v2_join_ok_iff lo1 hi1 lo2 hi2 jlo jhi).mp hj
+  omega
+
+theorem kbc_v2_join_sound_membership_right (lo1 hi1 lo2 hi2 jlo jhi x : Int)
+    (hj : kbcV2IntRangeJoinOk lo1 hi1 lo2 hi2 jlo jhi = 1)
+    (hx : lo2 ≤ x ∧ x ≤ hi2) :
+    jlo ≤ x ∧ x ≤ jhi := by
+  have h := (kbc_v2_join_ok_iff lo1 hi1 lo2 hi2 jlo jhi).mp hj
+  omega
+
+theorem kbc_v2_join_sound_union (lo1 hi1 lo2 hi2 jlo jhi x : Int)
+    (hj : kbcV2IntRangeJoinOk lo1 hi1 lo2 hi2 jlo jhi = 1)
+    (hx : (lo1 ≤ x ∧ x ≤ hi1) ∨ (lo2 ≤ x ∧ x ≤ hi2)) :
+    jlo ≤ x ∧ x ≤ jhi := by
+  rcases hx with h1 | h2
+  · exact kbc_v2_join_sound_membership_left lo1 hi1 lo2 hi2 jlo jhi x hj h1
+  · exact kbc_v2_join_sound_membership_right lo1 hi1 lo2 hi2 jlo jhi x hj h2
+
+theorem kbc_v2_join_canonical_min_max_ok (lo1 hi1 lo2 hi2 : Int)
+    (h1 : lo1 ≤ hi1) (h2 : lo2 ≤ hi2) :
+    kbcV2IntRangeJoinOk lo1 hi1 lo2 hi2 (min lo1 lo2) (max hi1 hi2) = 1 := by
+  unfold kbcV2IntRangeJoinOk
+  split
+  · rfl
+  · omega
+
+theorem kbc_v2_join_commutative (lo1 hi1 lo2 hi2 jlo jhi : Int) :
+    kbcV2IntRangeJoinOk lo1 hi1 lo2 hi2 jlo jhi = kbcV2IntRangeJoinOk lo2 hi2 lo1 hi1 jlo jhi := by
+  unfold kbcV2IntRangeJoinOk
+  split <;> split <;> omega
+
+theorem kbc_v2_join_idempotent (lo hi : Int) (hle : lo ≤ hi) :
+    kbcV2IntRangeJoinOk lo hi lo hi lo hi = 1 := by
+  simp [kbcV2IntRangeJoinOk, hle]
+
+theorem kbc_v2_join_tighter_bound_rejected_counterexample :
+    kbcV2IntRangeJoinOk 0 10 5 20 1 20 = 0 ∧ kbcV2IntRangeJoinOk 0 10 5 20 0 19 = 0 := by
+  decide
+
+theorem kbc_v2_join_preserves_nonempty (lo1 hi1 lo2 hi2 jlo jhi : Int)
+    (hj : kbcV2IntRangeJoinOk lo1 hi1 lo2 hi2 jlo jhi = 1) :
+    jlo ≤ jhi := by
+  have h := (kbc_v2_join_ok_iff lo1 hi1 lo2 hi2 jlo jhi).mp hj
+  omega
+
+theorem kbc_v2_meet_ok_iff (lo1 hi1 lo2 hi2 mlo mhi : Int) :
+    kbcV2IntRangeMeetOk lo1 hi1 lo2 hi2 mlo mhi = 1 ↔
+      (mlo ≤ mhi ∧ lo1 ≤ mlo ∧ lo2 ≤ mlo ∧ mhi ≤ hi1 ∧ mhi ≤ hi2) := by
+  simp [kbcV2IntRangeMeetOk]
+
+theorem kbc_v2_meet_inverted_rejected (lo1 hi1 lo2 hi2 mlo mhi : Int) (hgt : mhi < mlo) :
+    kbcV2IntRangeMeetOk lo1 hi1 lo2 hi2 mlo mhi = 0 := by
+  unfold kbcV2IntRangeMeetOk
+  split <;> omega
+
+theorem kbc_v2_meet_sound_subset_left (lo1 hi1 lo2 hi2 mlo mhi x : Int)
+    (hm : kbcV2IntRangeMeetOk lo1 hi1 lo2 hi2 mlo mhi = 1)
+    (hx : mlo ≤ x ∧ x ≤ mhi) :
+    lo1 ≤ x ∧ x ≤ hi1 := by
+  have h := (kbc_v2_meet_ok_iff lo1 hi1 lo2 hi2 mlo mhi).mp hm
+  omega
+
+theorem kbc_v2_meet_sound_subset_right (lo1 hi1 lo2 hi2 mlo mhi x : Int)
+    (hm : kbcV2IntRangeMeetOk lo1 hi1 lo2 hi2 mlo mhi = 1)
+    (hx : mlo ≤ x ∧ x ≤ mhi) :
+    lo2 ≤ x ∧ x ≤ hi2 := by
+  have h := (kbc_v2_meet_ok_iff lo1 hi1 lo2 hi2 mlo mhi).mp hm
+  omega
+
+theorem kbc_v2_meet_sound_intersection (lo1 hi1 lo2 hi2 mlo mhi x : Int)
+    (hm : kbcV2IntRangeMeetOk lo1 hi1 lo2 hi2 mlo mhi = 1)
+    (hx : mlo ≤ x ∧ x ≤ mhi) :
+    (lo1 ≤ x ∧ x ≤ hi1) ∧ (lo2 ≤ x ∧ x ≤ hi2) :=
+  ⟨kbc_v2_meet_sound_subset_left lo1 hi1 lo2 hi2 mlo mhi x hm hx,
+   kbc_v2_meet_sound_subset_right lo1 hi1 lo2 hi2 mlo mhi x hm hx⟩
+
+theorem kbc_v2_meet_canonical_max_min_ok (lo1 hi1 lo2 hi2 : Int)
+    (hov : max lo1 lo2 ≤ min hi1 hi2) :
+    kbcV2IntRangeMeetOk lo1 hi1 lo2 hi2 (max lo1 lo2) (min hi1 hi2) = 1 := by
+  unfold kbcV2IntRangeMeetOk
+  split
+  · rfl
+  · omega
+
+theorem kbc_v2_meet_commutative (lo1 hi1 lo2 hi2 mlo mhi : Int) :
+    kbcV2IntRangeMeetOk lo1 hi1 lo2 hi2 mlo mhi = kbcV2IntRangeMeetOk lo2 hi2 lo1 hi1 mlo mhi := by
+  unfold kbcV2IntRangeMeetOk
+  split <;> split <;> omega
+
+theorem kbc_v2_meet_idempotent (lo hi : Int) (hle : lo ≤ hi) :
+    kbcV2IntRangeMeetOk lo hi lo hi lo hi = 1 := by
+  simp [kbcV2IntRangeMeetOk, hle]
+
+theorem kbc_v2_meet_disjoint_intervals_rejected_counterexample (mlo mhi : Int) :
+    kbcV2IntRangeMeetOk 0 5 10 15 mlo mhi = 0 := by
+  unfold kbcV2IntRangeMeetOk
+  split <;> omega
+
+theorem kbc_v2_meet_preserves_nonzero_left (lo1 hi1 lo2 hi2 mlo mhi x : Int)
+    (hm : kbcV2IntRangeMeetOk lo1 hi1 lo2 hi2 mlo mhi = 1)
+    (hnz : 1 ≤ lo1 ∨ hi1 ≤ -1) (hx : mlo ≤ x ∧ x ≤ mhi) :
+    x ≠ 0 := by
+  have h := (kbc_v2_meet_ok_iff lo1 hi1 lo2 hi2 mlo mhi).mp hm
+  omega
+
+theorem kbc_v2_meet_preserves_nonzero_right (lo1 hi1 lo2 hi2 mlo mhi x : Int)
+    (hm : kbcV2IntRangeMeetOk lo1 hi1 lo2 hi2 mlo mhi = 1)
+    (hnz : 1 ≤ lo2 ∨ hi2 ≤ -1) (hx : mlo ≤ x ∧ x ≤ mhi) :
+    x ≠ 0 := by
+  have h := (kbc_v2_meet_ok_iff lo1 hi1 lo2 hi2 mlo mhi).mp hm
+  omega
+
+theorem kbc_v2_dom_propagate_iff (dd sd dr kp : Int) :
+    kbcV2FactDomPropagateOk dd sd dr kp = 1 ↔ (dd = 1 ∧ sd = 1 ∧ dr = 1 ∧ kp = 0) := by
+  simp [kbcV2FactDomPropagateOk]
+
+theorem kbc_v2_dom_propagate_nondom_def_rejected (sd dr kp : Int) :
+    kbcV2FactDomPropagateOk 0 sd dr kp = 0 := by
+  simp [kbcV2FactDomPropagateOk]
+
+theorem kbc_v2_dom_propagate_nondom_src_rejected (dd dr kp : Int) :
+    kbcV2FactDomPropagateOk dd 0 dr kp = 0 := by
+  simp [kbcV2FactDomPropagateOk]
+
+theorem kbc_v2_dom_propagate_unreachable_rejected (dd sd kp : Int) :
+    kbcV2FactDomPropagateOk dd sd 0 kp = 0 := by
+  simp [kbcV2FactDomPropagateOk]
+
+theorem kbc_v2_dom_propagate_killed_rejected (dd sd dr : Int) :
+    kbcV2FactDomPropagateOk dd sd dr 1 = 0 := by
+  simp [kbcV2FactDomPropagateOk]
+
+theorem kbc_v2_dom_propagate_transitive_chain (dd1 sd1 dr1 kp1 sd2 dr2 kp2 : Int)
+    (h1 : kbcV2FactDomPropagateOk dd1 sd1 dr1 kp1 = 1)
+    (h2 : kbcV2FactDomPropagateOk 1 sd2 dr2 kp2 = 1) :
+    kbcV2FactDomPropagateOk dd1 sd2 dr2 kp2 = 1 := by
+  have ha := (kbc_v2_dom_propagate_iff dd1 sd1 dr1 kp1).mp h1
+  have hb := (kbc_v2_dom_propagate_iff 1 sd2 dr2 kp2).mp h2
+  exact (kbc_v2_dom_propagate_iff dd1 sd2 dr2 kp2).mpr ⟨ha.1, hb.2.1, hb.2.2.1, hb.2.2.2⟩
+
+theorem kbc_v2_int_range_implies_nsw_iff (lo1 hi1 lo2 hi2 mn mx : Int) :
+    kbcV2IntRangeImpliesNsw lo1 hi1 lo2 hi2 mn mx = 1 ↔
+      (lo1 ≤ hi1 ∧ lo2 ≤ hi2 ∧ mn ≤ lo1 + lo2 ∧ hi1 + hi2 ≤ mx) := by
+  simp [kbcV2IntRangeImpliesNsw]
+
+theorem kbc_v2_int_range_nsw_sound_addition (lo1 hi1 lo2 hi2 mn mx x y : Int)
+    (hnsw : kbcV2IntRangeImpliesNsw lo1 hi1 lo2 hi2 mn mx = 1)
+    (hx : lo1 ≤ x ∧ x ≤ hi1) (hy : lo2 ≤ y ∧ y ≤ hi2) :
+    mn ≤ x + y ∧ x + y ≤ mx := by
+  have h := (kbc_v2_int_range_implies_nsw_iff lo1 hi1 lo2 hi2 mn mx).mp hnsw
+  omega
+
+theorem kbc_v2_int_range_nsw_commutative (lo1 hi1 lo2 hi2 mn mx : Int) :
+    kbcV2IntRangeImpliesNsw lo1 hi1 lo2 hi2 mn mx = kbcV2IntRangeImpliesNsw lo2 hi2 lo1 hi1 mn mx := by
+  unfold kbcV2IntRangeImpliesNsw
+  split <;> split <;> omega
+
+theorem kbc_v2_int_range_nsw_empty_rejected (lo1 hi1 lo2 hi2 mn mx : Int)
+    (hemp : hi1 < lo1 ∨ hi2 < lo2) :
+    kbcV2IntRangeImpliesNsw lo1 hi1 lo2 hi2 mn mx = 0 := by
+  unfold kbcV2IntRangeImpliesNsw
+  split <;> omega
+
+theorem kbc_v2_int_range_nsw_overflow_rejected_counterexample :
+    kbcV2IntRangeImpliesNsw 0 1000 0 1000 (-1500) 1500 = 0 := by
+  decide
+
+theorem kbc_v2_int_range_nsw_underflow_rejected_counterexample :
+    kbcV2IntRangeImpliesNsw (-1000) 0 (-1000) 0 (-1500) 1500 = 0 := by
+  decide
+
+theorem kbc_v2_int_range_nsw_monotone_subinterval (a1 b1 a2 b2 c1 d1 c2 d2 mn mx : Int)
+    (hsub1 : a1 ≤ c1 ∧ d1 ≤ b1 ∧ c1 ≤ d1)
+    (hsub2 : a2 ≤ c2 ∧ d2 ≤ b2 ∧ c2 ≤ d2)
+    (hnsw : kbcV2IntRangeImpliesNsw a1 b1 a2 b2 mn mx = 1) :
+    kbcV2IntRangeImpliesNsw c1 d1 c2 d2 mn mx = 1 := by
+  have h := (kbc_v2_int_range_implies_nsw_iff a1 b1 a2 b2 mn mx).mp hnsw
+  exact (kbc_v2_int_range_implies_nsw_iff c1 d1 c2 d2 mn mx).mpr ⟨hsub1.2.2, hsub2.2.2, by omega, by omega⟩
+
+theorem kbc_v2_fact_version_monotonic_iff (fv cv rd : Int) :
+    kbcV2FactVersionMonotonic fv cv rd = 1 ↔ (fv ≤ cv ∧ (fv = cv ∨ rd = 1)) := by
+  unfold kbcV2FactVersionMonotonic
+  split
+  · rename_i h; exact ⟨fun _ => h, fun _ => rfl⟩
+  · rename_i h; exact ⟨fun h1 => by omega, fun h2 => absurd h2 h⟩
+
+theorem kbc_v2_fact_version_future_rejected (fv cv rd : Int) (hgt : cv < fv) :
+    kbcV2FactVersionMonotonic fv cv rd = 0 := by
+  unfold kbcV2FactVersionMonotonic
+  split <;> omega
+
+theorem kbc_v2_fact_version_stale_aliasing_rejected (fv cv : Int) (hlt : fv < cv) :
+    kbcV2FactVersionMonotonic fv cv 0 = 0 := by
+  unfold kbcV2FactVersionMonotonic
+  split <;> omega
+
+theorem kbc_v2_fact_version_same_always_valid (v rd : Int) :
+    kbcV2FactVersionMonotonic v v rd = 1 := by
+  simp [kbcV2FactVersionMonotonic]
+
+theorem kbc_v2_fact_version_disjoint_write_preserves_validity (fv cv : Int) (hle : fv ≤ cv) :
+    kbcV2FactVersionMonotonic fv (cv + 1) 1 = 1 := by
+  unfold kbcV2FactVersionMonotonic
+  split <;> omega
+
+theorem kbc_v2_fact_version_transitive_disjoint_chain (v0 v1 v2 : Int)
+    (h1 : kbcV2FactVersionMonotonic v0 v1 1 = 1)
+    (h2 : kbcV2FactVersionMonotonic v1 v2 1 = 1) :
+    kbcV2FactVersionMonotonic v0 v2 1 = 1 := by
+  have ha := (kbc_v2_fact_version_monotonic_iff v0 v1 1).mp h1
+  have hb := (kbc_v2_fact_version_monotonic_iff v1 v2 1).mp h2
+  exact (kbc_v2_fact_version_monotonic_iff v0 v2 1).mpr ⟨by omega, Or.inr rfl⟩
+
+-- Standard-axiom kernel audit (`propext`, `Classical.choice`, `Quot.sound` ONLY)
+#print axioms c23_bitint_never_promotes
+#print axioms c23_narrow_std_always_promotes
+#print axioms c23_wide_std_never_promotes
+#print axioms c23_bitint_promotes_iff
+#print axioms c23_bitint8_negative_control_no_promotion
+#print axioms c23_int_rank_order_irreflexive
+#print axioms c23_int_rank_order_antisymmetric
+#print axioms c23_int_rank_order_transitive
+#print axioms c23_int_rank_order_trichotomy
+#print axioms c23_int_rank_order_iff
+#print axioms c23_usual_arith_bits_commutative
+#print axioms c23_usual_arith_bits_associative
+#print axioms c23_usual_arith_bits_idempotent_std_ge32
+#print axioms c23_usual_arith_bits_idempotent_bitint
+#print axioms c23_usual_arith_bits_monotone
+#print axioms c23_usual_arith_bits_dominates_both
+#print axioms c23_usual_arith_std_floor_32
+#print axioms c23_usual_arith_bitint_preserves_narrow_width
+#print axioms c23_usual_arith_mixed_std_promotes_to_32
+#print axioms c23_shift_ub_iff
+#print axioms c23_shift_neg_rhs_always_ub
+#print axioms c23_shift_ge_width_always_ub
+#print axioms c23_shift_neg_lhs_c_vs_cxx20_split
+#print axioms c23_shift_right_neg_lhs_not_ub_in_range
+#print axioms c23_shift_nonneg_in_range_never_ub
+#print axioms c23_div_ub_iff
+#print axioms c23_div_zero_always_ub
+#print axioms c23_div_int_min_neg_one_signed_ub
+#print axioms c23_div_unsigned_nonzero_never_ub
+#print axioms c23_div_signed_nonzero_non_min_safe
+#print axioms c23_narrow_cast_lossless_iff
+#print axioms c23_narrow_cast_reflexive
+#print axioms c23_narrow_cast_transitive
+#print axioms c23_narrow_cast_signed_to_unsigned_never_lossless
+#print axioms c23_narrow_cast_unsigned_to_equal_signed_lossy
+#print axioms c23_narrow_cast_unsigned_to_wider_signed_lossless
+#print axioms c23_narrow_cast_shrink_always_lossy
+#print axioms union_cis_ok_iff
+#print axioms union_cis_non_std_layout_rejects
+#print axioms union_cis_incompat_types_rejects
+#print axioms union_cis_oob_field_rejects
+#print axioms union_cis_monotone_prefix
+#print axioms union_cis_downward_closed_index
+#print axioms union_cis_empty_prefix_always_false
+#print axioms union_cis_zero_index_nonempty_std
+#print axioms union_member_layout_valid_iff
+#print axioms union_member_nonzero_offset_rejected
+#print axioms union_member_oversized_rejected
+#print axioms union_member_overaligned_rejected
+#print axioms union_member_unaligned_total_rejected
+#print axioms union_member_fits_max_and_align
+#print axioms union_member_monotone_union_size
+#print axioms union_member_empty_fits_any_valid_union
+#print axioms union_member_self_fits_aligned
+#print axioms union_all_members_alias_at_offset_zero
+#print axioms tbaa_effective_transfer_iff
+#print axioms tbaa_non_char_copy_rejected
+#print axioms tbaa_declared_incompat_rejected
+#print axioms tbaa_alloc_storage_char_copy_always_ok
+#print axioms tbaa_compat_char_copy_always_ok
+#print axioms tbaa_effective_transfer_preserves_bytes
+#print axioms tail_padding_reuse_iff
+#print axioms tail_padding_c_mode_always_forbidden
+#print axioms tail_padding_pod_c_layout_forbidden
+#print axioms tail_padding_non_reusable_subobj_forbidden
+#print axioms tail_padding_cxx_nonpod_reusable_allowed
+#print axioms tail_padding_pod_memcpy_safety_no_clobber
+#print axioms tail_padding_reused_offset_strictly_below_sizeof
+#print axioms tail_padding_disjoint_from_dsize_prefix
+#print axioms tail_padding_pod_dsize_equals_sizeof
+#print axioms tail_padding_nonpod_dsize_le_sizeof
+#print axioms mdspan_right_2d_ok_iff
+#print axioms mdspan_right_2d_zero_extent_empty
+#print axioms mdspan_right_2d_off_in_bounds
+#print axioms mdspan_right_2d_off_injective
+#print axioms mdspan_right_2d_row_strict_monotone
+#print axioms mdspan_right_2d_col_strict_monotone
+#print axioms mdspan_right_2d_origin_zero
+#print axioms mdspan_right_2d_max_corner_exact
+#print axioms mdspan_right_2d_oob_rejected
+#print axioms mdspan_right_3d_ok_iff
+#print axioms mdspan_right_3d_zero_extent_empty
+#print axioms mdspan_right_3d_off_in_bounds
+#print axioms mdspan_right_3d_off_injective
+#print axioms mdspan_right_3d_origin_zero
+#print axioms mdspan_right_3d_max_corner_exact
+#print axioms mdspan_right_3d_oob_rejected
+#print axioms mdspan_left_2d_ok_iff
+#print axioms mdspan_left_2d_zero_extent_empty
+#print axioms mdspan_left_2d_off_in_bounds
+#print axioms mdspan_left_2d_off_injective
+#print axioms mdspan_left_2d_transpose_duality
+#print axioms mdspan_left_2d_origin_zero
+#print axioms mdspan_left_2d_max_corner_exact
+#print axioms mdspan_strided_2d_safe_iff
+#print axioms mdspan_strided_2d_zero_stride_rejected
+#print axioms mdspan_strided_2d_zero_buf_rejected
+#print axioms mdspan_strided_2d_oob_offset_rejected
+#print axioms mdspan_strided_2d_safe_implies_off_lt_buf
+#print axioms mdspan_strided_2d_unique_iff
+#print axioms mdspan_strided_2d_row_stride_injective
+#print axioms mdspan_strided_2d_col_stride_injective
+#print axioms mdspan_strided_2d_unique_implies_injective
+#print axioms mdspan_strided_2d_overlapping_collision_counterexample
+#print axioms mdspan_strided_2d_degenerate_always_unique
+#print axioms mdspan_extents_overflow_safe_iff
+#print axioms mdspan_extents_overflow_zero_extent_always_safe
+#print axioms mdspan_extents_overflow_zero_budget_nonempty_rejected
+#print axioms mdspan_extents_overflow_monotone_budget
+#print axioms mdspan_extents_overflow_antitone_extents
+#print axioms eh_partial_ctor_unwind_bounds
+#print axioms eh_partial_ctor_unwind_strictly_decreasing
+#print axioms eh_partial_ctor_unwind_injective
+#print axioms eh_partial_ctor_unwind_involution
+#print axioms eh_partial_ctor_unwind_first_is_last_constructed
+#print axioms eh_partial_ctor_unwind_last_is_first_constructed
+#print axioms eh_partial_ctor_unwind_sum_invariant
+#print axioms eh_partial_ctor_unwind_step_diff_exact
+#print axioms eh_partial_ctor_unwind_covers_all_indices
+#print axioms eh_noexcept_must_terminate_iff
+#print axioms eh_non_noexcept_never_terminates
+#print axioms eh_non_escaping_never_terminates
+#print axioms eh_noexcept_escaping_always_terminates
+#print axioms eh_noexcept_monotone
+#print axioms eh_vbase_dtor_should_run_iff
+#print axioms eh_vbase_dtor_d2_never_runs
+#print axioms eh_vbase_dtor_no_vbase_never_runs
+#print axioms eh_vbase_dtor_trivial_never_runs
+#print axioms eh_vbase_dtor_d1_nontrivial_runs
+#print axioms eh_vbase_diamond_destroyed_exactly_once
+#print axioms eh_catch_handler_matches_iff
+#print axioms eh_catch_all_always_matches
+#print axioms eh_catch_cv_mismatch_rejects_typed
+#print axioms eh_catch_unrelated_type_rejects
+#print axioms eh_catch_exact_rtti_matches_when_cv_ok
+#print axioms eh_catch_public_unambig_base_matches_when_cv_ok
+#print axioms eh_catch_private_or_ambig_base_rejected
+#print axioms eh_cleanup_guard_transition_iff
+#print axioms eh_cleanup_guard_live_after_exit_rejected
+#print axioms eh_cleanup_guard_live_must_run_dtor
+#print axioms eh_cleanup_guard_dead_forbids_double_dtor
+#print axioms eh_cleanup_guard_idempotent_second_exit_no_dtor
+#print axioms eh_cleanup_guard_total_runs_le_one
+#print axioms eh_cleanup_guard_exact_once_on_live_object
+#print axioms kbc_v2_join_ok_iff
+#print axioms kbc_v2_join_empty_lhs_rejected
+#print axioms kbc_v2_join_empty_rhs_rejected
+#print axioms kbc_v2_join_sound_membership_left
+#print axioms kbc_v2_join_sound_membership_right
+#print axioms kbc_v2_join_sound_union
+#print axioms kbc_v2_join_canonical_min_max_ok
+#print axioms kbc_v2_join_commutative
+#print axioms kbc_v2_join_idempotent
+#print axioms kbc_v2_join_tighter_bound_rejected_counterexample
+#print axioms kbc_v2_join_preserves_nonempty
+#print axioms kbc_v2_meet_ok_iff
+#print axioms kbc_v2_meet_inverted_rejected
+#print axioms kbc_v2_meet_sound_subset_left
+#print axioms kbc_v2_meet_sound_subset_right
+#print axioms kbc_v2_meet_sound_intersection
+#print axioms kbc_v2_meet_canonical_max_min_ok
+#print axioms kbc_v2_meet_commutative
+#print axioms kbc_v2_meet_idempotent
+#print axioms kbc_v2_meet_disjoint_intervals_rejected_counterexample
+#print axioms kbc_v2_meet_preserves_nonzero_left
+#print axioms kbc_v2_meet_preserves_nonzero_right
+#print axioms kbc_v2_dom_propagate_iff
+#print axioms kbc_v2_dom_propagate_nondom_def_rejected
+#print axioms kbc_v2_dom_propagate_nondom_src_rejected
+#print axioms kbc_v2_dom_propagate_unreachable_rejected
+#print axioms kbc_v2_dom_propagate_killed_rejected
+#print axioms kbc_v2_dom_propagate_transitive_chain
+#print axioms kbc_v2_int_range_implies_nsw_iff
+#print axioms kbc_v2_int_range_nsw_sound_addition
+#print axioms kbc_v2_int_range_nsw_commutative
+#print axioms kbc_v2_int_range_nsw_empty_rejected
+#print axioms kbc_v2_int_range_nsw_overflow_rejected_counterexample
+#print axioms kbc_v2_int_range_nsw_underflow_rejected_counterexample
+#print axioms kbc_v2_int_range_nsw_monotone_subinterval
+#print axioms kbc_v2_fact_version_monotonic_iff
+#print axioms kbc_v2_fact_version_future_rejected
+#print axioms kbc_v2_fact_version_stale_aliasing_rejected
+#print axioms kbc_v2_fact_version_same_always_valid
+#print axioms kbc_v2_fact_version_disjoint_write_preserves_validity
+#print axioms kbc_v2_fact_version_transitive_disjoint_chain
+
 end CarveMetatheory

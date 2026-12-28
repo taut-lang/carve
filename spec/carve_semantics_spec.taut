@@ -1,0 +1,567 @@
+// spec/carve_semantics_spec.taut — Formally Verified C23/C++23 Semantics, Layout, `<mdspan>`, EH & `.kbc` v2 FACT Kernels
+//
+// Single-source-of-truth `@verify.checkfree` production decision predicates exported directly
+// to Lean 4 (`taut check spec --export-lean4`, 0 sorry, standard axioms only), verified 100%
+// `ExactAutoContract` under Stage-3 `tautc --proof-coverage`, and pinned in `verify/pins.txt`:
+//   1. ISO C23 §6.3.1.1/§6.3.1.8 & C++23 `[conv.prom]`/`[expr.arith.conv]` integer promotion,
+//      `_BitInt(N)` non-promotion, shift/div UB, and lossless narrowing/widening rules
+//   2. Strict-aliasing / TBAA effective-type transfer, union layout & common initial sequence
+//      (`[class.mem.general]/25`), and Itanium §2.4 POD tail-padding preservation
+//   3. C++23 `<mdspan>` (`layout_right` 2D/3D, `layout_left` 2D, `layout_stride` 2D) extents
+//      bounds, stride uniqueness, and capacity overflow safety
+//   4. C++ EH / destructor unwinding order: partial ctor LIFO unwind, `noexcept` termination,
+//      virtual-base `D1`/`D0` vs `D2` exclusion, catch matching, and exact-once guard transitions
+//   5. `.kbc` v2 `FACT` propagation & lattice soundness: `IntRange` join/meet, CFG dominance
+//      propagation, `IntRange -> NoSignedOverflow` soundness, and memory-version monotonicity.
+
+import std.verify
+
+// =========================================================================
+// 1. C23/C++23 Integer Promotion, Usual Arithmetic Conversions & UB Kernels
+// =========================================================================
+
+/// ISO C23 §6.3.1.1p2: bit-precise `_BitInt(N)` types NEVER undergo integer promotion to `int`
+/// (`0`), whereas standard narrow integer types (`width < 32`, `is_bitint == 0`) ALWAYS promote (`1`).
+@verify.checkfree
+pub pure fn bitint_promotes_to_int(
+    width Int where 1 <= self && self <= 128,
+    is_bitint Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_bitint == 1) || result == 0
+    ensures !(width >= 32) || result == 0
+    ensures !(is_bitint == 0 && width < 32) || result == 1
+{
+    if is_bitint == 0 && width < 32 { 1 } else { 0 }
+}
+
+/// Strict total order on ISO C23/C++23 standard integer conversion ranks
+/// (`0=Bool, 1=Char, 2=Short, 3=Int, 4=Long, 5=LLong, 6=Int128`): returns `-1`, `0`, or `1`.
+@verify.checkfree
+pub pure fn c23_int_rank_order(
+    rank_a Int where 0 <= self && self <= 6,
+    rank_b Int where 0 <= self && self <= 6
+) Int
+    ensures result == -1 || result == 0 || result == 1
+    ensures !(rank_a < rank_b) || result == -1
+    ensures !(rank_a == rank_b) || result == 0
+    ensures !(rank_a > rank_b) || result == 1
+{
+    if rank_a < rank_b {
+        -1
+    } else if rank_a > rank_b {
+        1
+    } else {
+        0
+    }
+}
+
+/// Resulting bit-width after ISO C23 §6.3.1.8 / C++23 `[expr.arith.conv]` usual arithmetic conversions:
+/// standard integers promote to at least 32 bits; `_BitInt(N)` preserves exact width `N` when both
+/// operands are `_BitInt`, taking `max(eff_a, eff_b)`.
+@verify.checkfree
+pub pure fn c23_usual_arith_result_bits(
+    bits_a Int where 1 <= self && self <= 128,
+    bits_b Int where 1 <= self && self <= 128,
+    is_bitint_a Int where 0 <= self && self <= 1,
+    is_bitint_b Int where 0 <= self && self <= 1
+) Int
+    ensures result >= bits_a && result >= bits_b
+    ensures result <= 128
+    ensures !(is_bitint_a == 0) || result >= 32
+    ensures !(is_bitint_b == 0) || result >= 32
+    ensures !(is_bitint_a == 1 && is_bitint_b == 1 && bits_a >= bits_b) || result == bits_a
+    ensures !(is_bitint_a == 1 && is_bitint_b == 1 && bits_b >= bits_a) || result == bits_b
+{
+    let ea = if is_bitint_a == 0 && bits_a < 32 { 32 } else { bits_a }
+    let eb = if is_bitint_b == 0 && bits_b < 32 { 32 } else { bits_b }
+    if ea >= eb { ea } else { eb }
+}
+
+/// ISO C23 §6.5.7 / C++20 `[expr.shift]` shift undefined-behavior predicate:
+///   - `rhs < 0` or `rhs >= lhs_bits` is ALWAYS UB (`1`) across all C and C++ standards
+///   - Left-shifting a negative signed value (`lhs_neg_signed == 1 && is_left_shift == 1`) is
+///     UB (`1`) in C and pre-C++20 (`is_cxx20 == 0`), and well-defined (`0`) in C++20+ (`is_cxx20 == 1`).
+@verify.checkfree
+pub pure fn c23_shift_ub_flag(
+    rhs_neg Int where 0 <= self && self <= 1,
+    rhs_ge_width Int where 0 <= self && self <= 1,
+    lhs_neg_signed Int where 0 <= self && self <= 1,
+    is_left_shift Int where 0 <= self && self <= 1,
+    is_cxx20 Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(rhs_neg == 1 || rhs_ge_width == 1) || result == 1
+    ensures !(lhs_neg_signed == 1 && is_left_shift == 1 && is_cxx20 == 0) || result == 1
+    ensures !(rhs_neg == 0 && rhs_ge_width == 0 && (lhs_neg_signed == 0 || is_left_shift == 0 || is_cxx20 == 1))
+    || result == 0
+{
+    if rhs_neg == 1 || rhs_ge_width == 1 {
+        1
+    } else if lhs_neg_signed == 1 && is_left_shift == 1 && is_cxx20 == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// ISO C23 §6.5.5 / C++23 `[expr.mul]` integer division/remainder UB predicate:
+/// UB (`1`) iff divisor is zero (`rhs_is_zero == 1`) OR signed `INT_MIN / -1` (`is_signed == 1 && lhs_is_min == 1 && rhs_is_neg_one == 1`).
+@verify.checkfree
+pub pure fn c23_signed_div_ub_flag(
+    rhs_is_zero Int where 0 <= self && self <= 1,
+    lhs_is_min Int where 0 <= self && self <= 1,
+    rhs_is_neg_one Int where 0 <= self && self <= 1,
+    is_signed Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(rhs_is_zero == 1) || result == 1
+    ensures !(is_signed == 1 && lhs_is_min == 1 && rhs_is_neg_one == 1) || result == 1
+    ensures !(rhs_is_zero == 0 && is_signed == 0) || result == 0
+    ensures !(rhs_is_zero == 0 && (lhs_is_min == 0 || rhs_is_neg_one == 0)) || result == 0
+{
+    if rhs_is_zero == 1 {
+        1
+    } else if is_signed == 1 && lhs_is_min == 1 && rhs_is_neg_one == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Exact static lossless integer conversion criterion (`D-08` / C23 `[conv.integral]`):
+/// converting `(src_bits, src_signed)` to `(dst_bits, dst_signed)` is universally value-preserving (`1`)
+/// iff same signedness with `dst_bits >= src_bits`, OR unsigned -> strictly wider signed (`dst_bits > src_bits`).
+@verify.checkfree
+pub pure fn c23_narrow_cast_lossless(
+    src_bits Int where 1 <= self && self <= 128,
+    src_signed Int where 0 <= self && self <= 1,
+    dst_bits Int where 1 <= self && self <= 128,
+    dst_signed Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(dst_bits < src_bits) || result == 0
+    ensures !(src_signed == 1 && dst_signed == 0) || result == 0
+    ensures !(src_signed == dst_signed && dst_bits >= src_bits) || result == 1
+    ensures !(src_signed == 0 && dst_signed == 1 && dst_bits > src_bits) || result == 1
+    ensures !(src_signed == 0 && dst_signed == 1 && dst_bits <= src_bits) || result == 0
+{
+    if src_signed == dst_signed && dst_bits >= src_bits {
+        1
+    } else if src_signed == 0 && dst_signed == 1 && dst_bits > src_bits {
+        1
+    } else {
+        0
+    }
+}
+
+// =========================================================================
+// 2. Strict-Aliasing / TBAA, Union Layout & Tail-Padding Invariants
+// =========================================================================
+
+/// C++23 `[class.mem.general]/25` common initial sequence read soundness for inactive union member:
+/// permitted (`1`) iff both union members are standard-layout structs (`both_std_layout == 1`),
+/// share a layout-compatible prefix of length `prefix_len`, `field_idx < prefix_len`, and
+/// the accessed field types are layout-compatible (`types_compat == 1`).
+@verify.checkfree
+pub pure fn union_common_initial_seq_ok(
+    both_std_layout Int where 0 <= self && self <= 1,
+    prefix_len Int where 0 <= self && self <= 1024,
+    field_idx Int where 0 <= self && self <= 1024,
+    types_compat Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(both_std_layout == 0 || types_compat == 0) || result == 0
+    ensures !(field_idx >= prefix_len) || result == 0
+    ensures !(both_std_layout == 1 && types_compat == 1 && field_idx < prefix_len) || result == 1
+{
+    if both_std_layout == 1 && types_compat == 1 && field_idx < prefix_len { 1 } else { 0 }
+}
+
+/// ISO C23 §6.7.2.1p16 / C++23 `[class.union]` union member layout validity predicate:
+/// every union member MUST reside at byte offset `0`, fit within `union_size`, have
+/// `member_align <= union_align`, and `union_size` MUST be a multiple of `union_align` (`union_size_mod_align == 0`).
+@verify.checkfree
+pub pure fn union_member_layout_valid(
+    member_offset Int where 0 <= self && self <= 1048576,
+    member_size Int where 0 <= self && self <= 1048576,
+    member_align SpecPow2Align,
+    union_size Int where 0 <= self && self <= 1048576,
+    union_align SpecPow2Align,
+    union_size_mod_align Int where 0 <= self && self <= 128
+) Int
+    ensures result == 0 || result == 1
+    ensures !(member_offset != 0) || result == 0
+    ensures !(member_size > union_size || member_align > union_align || union_size_mod_align != 0) || result == 0
+    ensures !(member_offset == 0 && member_size <= union_size && member_align <= union_align && union_size_mod_align == 0)
+    || result == 1
+{
+    if member_offset == 0 && member_size <= union_size && member_align <= union_align && union_size_mod_align == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// ISO C23 §6.5p6 effective-type transfer soundness on `memcpy`/`memmove`:
+/// transferring effective type from source to destination is permitted (`1`) iff copied via
+/// character/byte representation (`is_char_byte_copy == 1`) AND either destination has NO declared
+/// type (allocated storage, `dst_has_declared_type == 0`) OR source/destination types are compatible (`src_dst_compat == 1`).
+@verify.checkfree
+pub pure fn tbaa_effective_type_transfer_ok(
+    is_char_byte_copy Int where 0 <= self && self <= 1,
+    dst_has_declared_type Int where 0 <= self && self <= 1,
+    src_dst_compat Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_char_byte_copy == 0) || result == 0
+    ensures !(dst_has_declared_type == 1 && src_dst_compat == 0) || result == 0
+    ensures !(is_char_byte_copy == 1 && (dst_has_declared_type == 0 || src_dst_compat == 1)) || result == 1
+{
+    if is_char_byte_copy == 1 && (dst_has_declared_type == 0 || src_dst_compat == 1) { 1 } else { 0 }
+}
+
+/// Itanium C++ ABI §2.4 tail-padding reuse eligibility gate:
+/// tail padding of a base or `[[no_unique_address]]` member may be reused (`1`) ONLY in C++
+/// (`is_cxx == 1`) when the subobject is NOT a POD-for-the-purpose-of-layout (`is_pod_c_layout == 0`)
+/// and is either a non-virtual base or `[[no_unique_address]]` member (`is_reusable_subobj == 1`).
+@verify.checkfree
+pub pure fn struct_tail_padding_reuse_ok(
+    is_cxx Int where 0 <= self && self <= 1,
+    is_pod_c_layout Int where 0 <= self && self <= 1,
+    is_reusable_subobj Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_cxx == 0 || is_pod_c_layout == 1 || is_reusable_subobj == 0) || result == 0
+    ensures !(is_cxx == 1 && is_pod_c_layout == 0 && is_reusable_subobj == 1) || result == 1
+{
+    if is_cxx == 1 && is_pod_c_layout == 0 && is_reusable_subobj == 1 { 1 } else { 0 }
+}
+
+// =========================================================================
+// 3. C++23 `<mdspan>` Stride / Extents Bounds & Overflow Safety Kernels
+// =========================================================================
+
+/// C++23 `[mdspan.layout.right]` 2D bounds predicate (`layout_right`, row-major `i0 * e1 + i1`):
+/// returns `1` iff `0 <= i0 < e0` and `0 <= i1 < e1` (implying `e0 > 0 && e1 > 0` and flat index `< e0 * e1`).
+@verify.checkfree
+pub pure fn mdspan_layout_right_2d_ok(
+    e0 Int where 0 <= self && self <= 65536,
+    e1 Int where 0 <= self && self <= 65536,
+    i0 Int where -1 <= self && self <= 65536,
+    i1 Int where -1 <= self && self <= 65536
+) Int
+    ensures result == 0 || result == 1
+    ensures !(e0 == 0 || e1 == 0) || result == 0
+    ensures !(i0 < 0 || i0 >= e0 || i1 < 0 || i1 >= e1) || result == 0
+    ensures !(i0 >= 0 && i0 < e0 && i1 >= 0 && i1 < e1) || result == 1
+{
+    if i0 >= 0 && i0 < e0 && i1 >= 0 && i1 < e1 { 1 } else { 0 }
+}
+
+/// C++23 `[mdspan.layout.right]` 3D bounds predicate (`(i0 * e1 + i1) * e2 + i2`):
+/// returns `1` iff all three indices are strictly within `[0, e_k)`.
+@verify.checkfree
+pub pure fn mdspan_layout_right_3d_ok(
+    e0 Int where 0 <= self && self <= 4096,
+    e1 Int where 0 <= self && self <= 4096,
+    e2 Int where 0 <= self && self <= 4096,
+    i0 Int where -1 <= self && self <= 4096,
+    i1 Int where -1 <= self && self <= 4096,
+    i2 Int where -1 <= self && self <= 4096
+) Int
+    ensures result == 0 || result == 1
+    ensures !(e0 == 0 || e1 == 0 || e2 == 0) || result == 0
+    ensures !(i0 < 0 || i0 >= e0 || i1 < 0 || i1 >= e1 || i2 < 0 || i2 >= e2) || result == 0
+    ensures !(i0 >= 0 && i0 < e0 && i1 >= 0 && i1 < e1 && i2 >= 0 && i2 < e2) || result == 1
+{
+    if i0 >= 0 && i0 < e0 && i1 >= 0 && i1 < e1 && i2 >= 0 && i2 < e2 { 1 } else { 0 }
+}
+
+/// C++23 `[mdspan.layout.left]` 2D bounds predicate (`layout_left`, column-major `i1 * e0 + i0`):
+/// returns `1` iff `0 <= i0 < e0` and `0 <= i1 < e1`.
+@verify.checkfree
+pub pure fn mdspan_layout_left_2d_ok(
+    e0 Int where 0 <= self && self <= 65536,
+    e1 Int where 0 <= self && self <= 65536,
+    i0 Int where -1 <= self && self <= 65536,
+    i1 Int where -1 <= self && self <= 65536
+) Int
+    ensures result == 0 || result == 1
+    ensures !(e0 == 0 || e1 == 0) || result == 0
+    ensures !(i0 < 0 || i0 >= e0 || i1 < 0 || i1 >= e1) || result == 0
+    ensures !(i0 >= 0 && i0 < e0 && i1 >= 0 && i1 < e1) || result == 1
+{
+    if i0 >= 0 && i0 < e0 && i1 >= 0 && i1 < e1 { 1 } else { 0 }
+}
+
+/// C++23 `[mdspan.layout.stride]` 2D access safety & overflow guard:
+/// returns `1` iff `s0 >= 1`, `s1 >= 1`, `0 <= i0 < e0`, `0 <= i1 < e1`, AND the exact strided
+/// flat offset `i0 * s0 + i1 * s1` lies strictly below `buf_len` without overflow.
+@verify.checkfree
+pub pure fn mdspan_strided_2d_safe(
+    e0 Int where 0 <= self && self <= 4096,
+    e1 Int where 0 <= self && self <= 4096,
+    s0 Int where 0 <= self && self <= 4096,
+    s1 Int where 0 <= self && self <= 4096,
+    i0 Int where -1 <= self && self <= 4096,
+    i1 Int where -1 <= self && self <= 4096,
+    buf_len Int where 0 <= self && self <= 67108864
+) Int
+    ensures result == 0 || result == 1
+    ensures !(s0 == 0 || s1 == 0 || buf_len == 0) || result == 0
+    ensures !(i0 < 0 || i0 >= e0 || i1 < 0 || i1 >= e1) || result == 0
+    ensures !(result == 1) || (i0 >= 0 && i0 < e0 && i1 >= 0 && i1 < e1 && s0 >= 1 && s1 >= 1)
+{
+    if buf_len >= 1 && s0 >= 1 && s1 >= 1 && i0 >= 0 && i0 < e0 && i1 >= 0 && i1 < e1 {
+        let off = i0 * s0 + i1 * s1
+        if off < buf_len { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// C++23 `[mdspan.layout.stride]` 2D strict injectivity (`is_always_unique()`) criterion:
+/// returns `1` iff distinct 2D coordinates `(i0, i1) != (j0, j1)` in `[0, e0) x [0, e1)` are
+/// guaranteed to map to distinct flat offsets `i0 * s0 + i1 * s1` (trivial when `e0 <= 1 || e1 <= 1`,
+/// or non-overlapping row-major `s1 >= 1 && s0 >= e1 * s1`, or column-major `s0 >= 1 && s1 >= e0 * s0`).
+@verify.checkfree
+pub pure fn mdspan_strided_2d_unique_ok(
+    e0 Int where 0 <= self && self <= 4096,
+    e1 Int where 0 <= self && self <= 4096,
+    s0 Int where 0 <= self && self <= 16777216,
+    s1 Int where 0 <= self && self <= 16777216
+) Int
+    ensures result == 0 || result == 1
+    ensures !(e0 <= 1 || e1 <= 1) || result == 1
+    ensures !(e0 > 1 && e1 > 1 && (s0 == 0 || s1 == 0)) || result == 0
+{
+    if e0 <= 1 || e1 <= 1 {
+        1
+    } else if s0 >= 1 && s1 >= 1 && (s0 >= e1 * s1 || s1 >= e0 * s0) {
+        1
+    } else {
+        0
+    }
+}
+
+/// C++23 `<mdspan>` required span byte-capacity overflow safety guard:
+/// checks `e0 * e1 * elem_bytes <= max_bytes` without intermediate `Int64` overflow.
+@verify.checkfree
+pub pure fn mdspan_extents_size_overflow_safe(
+    e0 Int where 0 <= self && self <= 32768,
+    e1 Int where 0 <= self && self <= 32768,
+    elem_bytes Int where 1 <= self && self <= 256,
+    max_bytes Int where 0 <= self && self <= 1073741824
+) Int
+    ensures result == 0 || result == 1
+    ensures !(e0 == 0 || e1 == 0) || result == 1
+    ensures !(max_bytes == 0 && e0 > 0 && e1 > 0) || result == 0
+{
+    if e0 == 0 || e1 == 0 {
+        1
+    } else if max_bytes == 0 {
+        0
+    } else if e0 * e1 * elem_bytes <= max_bytes {
+        1
+    } else {
+        0
+    }
+}
+
+// =========================================================================
+// 4. C++ EH / Destructor Unwinding Order Kernels
+// =========================================================================
+
+/// Exact reverse-LIFO destructor unwinding index for partial constructor unwind (`[except.ctor]`):
+/// given `constructed_cnt` initialized bases/members and current step `step_idx` (`0 <= step_idx < constructed_cnt`),
+/// returns the exact next subobject index to destroy (`constructed_cnt - 1 - step_idx`).
+@verify.checkfree
+pub pure fn eh_partial_ctor_unwind_next(
+    constructed_cnt Int where 1 <= self && self <= 4096,
+    step_idx Int where 0 <= self && self <= 4095
+) Int
+    requires step_idx < constructed_cnt
+    ensures result == constructed_cnt - 1 - step_idx
+    ensures 0 <= result && result < constructed_cnt
+    ensures !(step_idx == 0) || result == constructed_cnt - 1
+    ensures !(step_idx == constructed_cnt - 1) || result == 0
+{
+    constructed_cnt - 1 - step_idx
+}
+
+/// ISO C++23 `[except.spec]/5` `noexcept` termination gate:
+/// returns `1` (`std::terminate()` MUST be invoked) iff `fn_is_noexcept == 1 && exc_escapes_fn == 1`.
+@verify.checkfree
+pub pure fn eh_noexcept_must_terminate(
+    fn_is_noexcept Int where 0 <= self && self <= 1,
+    exc_escapes_fn Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(fn_is_noexcept == 0 || exc_escapes_fn == 0) || result == 0
+    ensures !(fn_is_noexcept == 1 && exc_escapes_fn == 1) || result == 1
+{
+    if fn_is_noexcept == 1 && exc_escapes_fn == 1 { 1 } else { 0 }
+}
+
+/// Itanium C++ ABI §3.3.2 virtual-base destructor dispatch predicate:
+/// virtual-base destructors MUST execute (`1`) ONLY in complete-object (`D1`) or deleting (`D0`)
+/// destructors (`is_complete_dtor == 1`), NEVER in base-object (`D2`, `is_complete_dtor == 0`) destructors,
+/// and only when the virtual base is non-trivially destructible (`vbase_nontrivial_dtor == 1`).
+@verify.checkfree
+pub pure fn eh_vbase_dtor_should_run(
+    is_complete_dtor Int where 0 <= self && self <= 1,
+    has_vbase Int where 0 <= self && self <= 1,
+    vbase_nontrivial_dtor Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_complete_dtor == 0 || has_vbase == 0 || vbase_nontrivial_dtor == 0) || result == 0
+    ensures !(is_complete_dtor == 1 && has_vbase == 1 && vbase_nontrivial_dtor == 1) || result == 1
+{
+    if is_complete_dtor == 1 && has_vbase == 1 && vbase_nontrivial_dtor == 1 { 1 } else { 0 }
+}
+
+/// ISO C++23 `[except.handle]/3` exception catch-clause matching predicate:
+/// a handler matches (`1`) iff it is `catch(...)` (`is_catch_all == 1`), OR (`cv_qual_ok == 1`
+/// and either `exact_rtti_eq == 1` or `is_public_unambig_base == 1`).
+@verify.checkfree
+pub pure fn eh_catch_handler_matches(
+    is_catch_all Int where 0 <= self && self <= 1,
+    exact_rtti_eq Int where 0 <= self && self <= 1,
+    is_public_unambig_base Int where 0 <= self && self <= 1,
+    cv_qual_ok Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_catch_all == 1) || result == 1
+    ensures !(is_catch_all == 0 && cv_qual_ok == 0) || result == 0
+    ensures !(is_catch_all == 0 && exact_rtti_eq == 0 && is_public_unambig_base == 0) || result == 0
+    ensures !(is_catch_all == 0 && cv_qual_ok == 1 && (exact_rtti_eq == 1 || is_public_unambig_base == 1))
+    || result == 1
+{
+    if is_catch_all == 1 {
+        1
+    } else if cv_qual_ok == 1 && (exact_rtti_eq == 1 || is_public_unambig_base == 1) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Exact-once RAII/EH cleanup guard transition soundness predicate:
+/// validates `(prev_live, next_live, dtor_ran)`:
+///   - `prev_live == 1`: MUST clear guard (`next_live == 0`) AND invoke destructor (`dtor_ran == 1`)
+///   - `prev_live == 0`: MUST stay cleared (`next_live == 0`) AND skip destructor (`dtor_ran == 0`).
+@verify.checkfree
+pub pure fn eh_cleanup_guard_transition_ok(
+    prev_live Int where 0 <= self && self <= 1,
+    next_live Int where 0 <= self && self <= 1,
+    dtor_ran Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(next_live == 1) || result == 0
+    ensures !(prev_live == 1 && dtor_ran == 0) || result == 0
+    ensures !(prev_live == 0 && dtor_ran == 1) || result == 0
+    ensures !(next_live == 0 && dtor_ran == prev_live) || result == 1
+{
+    if next_live == 0 && dtor_ran == prev_live { 1 } else { 0 }
+}
+
+// =========================================================================
+// 5. `.kbc` v2 `FACT` Propagation & Abstract-Domain Lattice Soundness
+// =========================================================================
+
+/// Sound CFG join (hull) predicate for `.kbc` v2 `IntRange` facts:
+/// `[jlo, jhi]` is a sound over-approximation of `[lo1, hi1] ∪ [lo2, hi2]` iff
+/// both inputs are non-empty (`lo1 <= hi1`, `lo2 <= hi2`) and `jlo <= min(lo1, lo2)` and `jhi >= max(hi1, hi2)`.
+@verify.checkfree
+pub pure fn kbc_v2_int_range_join_ok(
+    lo1 Int where -1048576 <= self && self <= 1048576,
+    hi1 Int where -1048576 <= self && self <= 1048576,
+    lo2 Int where -1048576 <= self && self <= 1048576,
+    hi2 Int where -1048576 <= self && self <= 1048576,
+    jlo Int where -1048576 <= self && self <= 1048576,
+    jhi Int where -1048576 <= self && self <= 1048576
+) Int
+    ensures result == 0 || result == 1
+    ensures !(lo1 > hi1 || lo2 > hi2) || result == 0
+    ensures !(jlo > lo1 || jlo > lo2 || jhi < hi1 || jhi < hi2) || result == 0
+    ensures !(lo1 <= hi1 && lo2 <= hi2 && jlo <= lo1 && jlo <= lo2 && jhi >= hi1 && jhi >= hi2) || result == 1
+{
+    if lo1 <= hi1 && lo2 <= hi2 && jlo <= lo1 && jlo <= lo2 && jhi >= hi1 && jhi >= hi2 { 1 } else { 0 }
+}
+
+/// Sound refinement meet (intersection) predicate for `.kbc` v2 `IntRange` facts:
+/// `[mlo, mhi]` is a non-empty sound intersection of `[lo1, hi1] ∩ [lo2, hi2]` iff
+/// `mlo >= lo1`, `mlo >= lo2`, `mhi <= hi1`, `mhi <= hi2`, and `mlo <= mhi`.
+@verify.checkfree
+pub pure fn kbc_v2_int_range_meet_ok(
+    lo1 Int where -1048576 <= self && self <= 1048576,
+    hi1 Int where -1048576 <= self && self <= 1048576,
+    lo2 Int where -1048576 <= self && self <= 1048576,
+    hi2 Int where -1048576 <= self && self <= 1048576,
+    mlo Int where -1048576 <= self && self <= 1048576,
+    mhi Int where -1048576 <= self && self <= 1048576
+) Int
+    ensures result == 0 || result == 1
+    ensures !(mlo > mhi) || result == 0
+    ensures !(mlo < lo1 || mlo < lo2 || mhi > hi1 || mhi > hi2) || result == 0
+    ensures !(mlo <= mhi && mlo >= lo1 && mlo >= lo2 && mhi <= hi1 && mhi <= hi2) || result == 1
+{
+    if mlo <= mhi && mlo >= lo1 && mlo >= lo2 && mhi <= hi1 && mhi <= hi2 { 1 } else { 0 }
+}
+
+/// Sound CFG propagation gate for `.kbc` v2 `FACT` across basic blocks `src -> dst`:
+/// propagating a fact valid at `src` to `dst` is sound (`1`) iff the SSA definition dominates
+/// `src` (`def_dom_src == 1`), `src` dominates `dst` (`src_dom_dst == 1`), `dst` is reachable
+/// from entry (`dst_reachable == 1`), and no aliasing store kills the fact along `src -> dst` (`killed_on_path == 0`).
+@verify.checkfree
+pub pure fn kbc_v2_fact_dom_propagate_ok(
+    def_dom_src Int where 0 <= self && self <= 1,
+    src_dom_dst Int where 0 <= self && self <= 1,
+    dst_reachable Int where 0 <= self && self <= 1,
+    killed_on_path Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(def_dom_src == 0 || src_dom_dst == 0 || dst_reachable == 0 || killed_on_path == 1) || result == 0
+    ensures !(def_dom_src == 1 && src_dom_dst == 1 && dst_reachable == 1 && killed_on_path == 0) || result == 1
+{
+    if def_dom_src == 1 && src_dom_dst == 1 && dst_reachable == 1 && killed_on_path == 0 { 1 } else { 0 }
+}
+
+/// Exact sufficient condition for `IntRange(lo1, hi1) + IntRange(lo2, hi2)` to imply `NoSignedOverflow`
+/// within signed range `[min_val, max_val]`: valid iff both intervals are non-empty, `lo1 + lo2 >= min_val`,
+/// and `hi1 + hi2 <= max_val`.
+@verify.checkfree
+pub pure fn kbc_v2_int_range_implies_nsw(
+    lo1 Int where -1048576 <= self && self <= 1048576,
+    hi1 Int where -1048576 <= self && self <= 1048576,
+    lo2 Int where -1048576 <= self && self <= 1048576,
+    hi2 Int where -1048576 <= self && self <= 1048576,
+    min_val Int where -2097152 <= self && self <= 0,
+    max_val Int where 0 <= self && self <= 2097152
+) Int
+    ensures result == 0 || result == 1
+    ensures !(lo1 > hi1 || lo2 > hi2) || result == 0
+    ensures !(lo1 + lo2 < min_val || hi1 + hi2 > max_val) || result == 0
+    ensures !(lo1 <= hi1 && lo2 <= hi2 && lo1 + lo2 >= min_val && hi1 + hi2 <= max_val) || result == 1
+{
+    if lo1 <= hi1 && lo2 <= hi2 && lo1 + lo2 >= min_val && hi1 + hi2 <= max_val { 1 } else { 0 }
+}
+
+/// Memory-version soundness gate for `.kbc` v2 `MemIntRange` facts:
+/// a `MemIntRange` stamped at `fact_ver` remains valid at `cur_mem_ver` iff
+/// `fact_ver <= cur_mem_ver` AND (`fact_ver == cur_mem_ver` OR all intervening stores are proven `regions_disjoint == 1`).
+@verify.checkfree
+pub pure fn kbc_v2_fact_version_monotonic(
+    fact_ver Int where 0 <= self && self <= 65536,
+    cur_mem_ver Int where 0 <= self && self <= 65536,
+    regions_disjoint Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(fact_ver > cur_mem_ver) || result == 0
+    ensures !(fact_ver < cur_mem_ver && regions_disjoint == 0) || result == 0
+    ensures !(fact_ver == cur_mem_ver) || result == 1
+    ensures !(fact_ver <= cur_mem_ver && regions_disjoint == 1) || result == 1
+{
+    if fact_ver <= cur_mem_ver && (fact_ver == cur_mem_ver || regions_disjoint == 1) { 1 } else { 0 }
+}

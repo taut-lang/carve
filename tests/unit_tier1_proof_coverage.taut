@@ -1,0 +1,223 @@
+// tests/unit_tier1_proof_coverage.taut — FTDD Positive, Negative & Bug-Regression Tests for Tier-1 Proof Coverage
+//
+// Exercises (`live=0`):
+//   1. All 26 `spec/carve_semantics_spec.taut` Lean-4-backed semantic kernels (positive & adversarial negative controls):
+//      - C23/C++23 integer promotion, `_BitInt(N)`, usual arithmetic conversions, shift/div UB, lossless casts
+//      - Strict aliasing / TBAA effective-type transfer, union common-initial-sequence & member layout, tail-padding reuse
+//      - C++23 `<mdspan>` `layout_right`/`layout_left` 2D/3D bounds, strided uniqueness, and extents overflow safety
+//      - C++23 EH partial-ctor reverse unwinding, `noexcept` termination, vbase dtor ownership, catch & cleanup guards
+//      - `.kbc v2` FACT `IntRange` join/meet, CFG dominance propagation, NSW derivation, and memory-version monotonicity
+//   2. All newly wired production callers across `layout/`, `abi/`, `verify_c/`, and `backend/kova/`.
+//   3. Executable regression tests for every real boundary/overflow/UB bug uncovered and fixed during Tier-1 certification:
+//      - `abi.itanium_demangle`: 25-digit length prefix overflow DoS guard
+//      - `abi.mangle_nonvirtual_thunk` / `mangle_covariant_thunk`: `INT64_MIN` negation overflow trap
+//      - `layout.compute_array_layout` / `safe_array_total_bytes`: `elem_size * count` overflow guard
+//      - `verify_c.bv_const`: `_BitInt(63)`, `_BitInt(64)` (`INT64_MIN`), `_BitInt(128)` shift-overflow fix
+//      - `backend.kova` `emit_kbc_memset`: unsigned byte splat for `cbyte = 0xFF` (fixed signed `<< 32` overflow)
+//      - `options.parse_cli_args`: empty argv & oversized integer option rejection
+
+import spec
+import layout
+import options
+import preproc
+import abi
+import front
+import sema
+import ir
+import verify_c
+import backend.kova
+
+@test
+fn test_tier1_c23_int_promo_usual_arith_ub_and_casts() {
+    // 1. `_BitInt(N)` NEVER undergoes integer promotion; narrow standard ints < 32 always promote
+    assert spec.bitint_promotes_to_int(8, 0) == 1
+    assert spec.bitint_promotes_to_int(16, 0) == 1
+    assert spec.bitint_promotes_to_int(32, 0) == 0
+    assert spec.bitint_promotes_to_int(8, 1) == 0
+    assert spec.bitint_promotes_to_int(1, 1) == 0
+    assert verify_c.smt_bitint_promotes(16, false)
+    assert !verify_c.smt_bitint_promotes(16, true)
+    assert !verify_c.smt_bitint_promotes(32, false)
+
+    // 2. Integer conversion rank ordering (irreflexive, antisymmetric, transitive)
+    assert spec.c23_int_rank_order(0, 3) == -1
+    assert spec.c23_int_rank_order(3, 3) == 0
+    assert spec.c23_int_rank_order(5, 2) == 1
+    assert verify_c.smt_int_rank_cmp(1, 4) == -1
+    assert verify_c.smt_int_rank_cmp(4, 1) == 1
+    assert verify_c.smt_int_rank_cmp(3, 3) == 0
+
+    // 3. Usual arithmetic conversions: std narrow promotes to 32, `_BitInt` stays narrow
+    assert spec.c23_usual_arith_result_bits(8, 16, 0, 0) == 32
+    assert spec.c23_usual_arith_result_bits(8, 16, 1, 1) == 16
+    assert spec.c23_usual_arith_result_bits(8, 16, 1, 0) == 32
+    assert spec.c23_usual_arith_result_bits(32, 64, 0, 0) == 64
+    assert verify_c.smt_usual_arith_bits(8, 16, true, true) == 16
+    assert verify_c.smt_usual_arith_bits(8, 16, true, false) == 32
+    assert verify_c.smt_usual_arith_bits(64, 128, true, true) == 128
+
+    // 4. C23 vs C++20 shift UB semantics (C++20 made negative left-shift well-defined!)
+    assert spec.c23_shift_ub_flag(1, 0, 0, 0, 1) == 1
+    assert spec.c23_shift_ub_flag(0, 1, 0, 0, 1) == 1
+    assert spec.c23_shift_ub_flag(0, 0, 1, 1, 0) == 1
+    assert spec.c23_shift_ub_flag(0, 0, 1, 1, 1) == 0
+    assert verify_c.smt_shift_is_ub(true, false, false, false, true)
+    assert verify_c.smt_shift_is_ub(false, false, true, true, false)
+    assert !verify_c.smt_shift_is_ub(false, false, true, true, true)
+
+    // 5. Division/remainder UB (div-by-0 always UB; signed INT_MIN / -1 UB; unsigned not UB)
+    assert spec.c23_signed_div_ub_flag(1, 0, 0, 0) == 1
+    assert spec.c23_signed_div_ub_flag(0, 1, 1, 1) == 1
+    assert spec.c23_signed_div_ub_flag(0, 1, 1, 0) == 0
+    assert verify_c.smt_div_is_ub(true, false, false, false)
+    assert verify_c.smt_div_is_ub(false, true, true, true)
+    assert !verify_c.smt_div_is_ub(false, true, true, false)
+
+    // 6. Lossless integer cast criterion
+    assert spec.c23_narrow_cast_lossless(32, 1, 64, 1) == 1
+    assert spec.c23_narrow_cast_lossless(32, 0, 64, 1) == 1
+    assert spec.c23_narrow_cast_lossless(32, 0, 32, 1) == 0
+    assert spec.c23_narrow_cast_lossless(32, 1, 64, 0) == 0
+    assert verify_c.smt_cast_is_lossless(16, false, 32, true)
+    assert !verify_c.smt_cast_is_lossless(32, false, 32, true)
+    assert !verify_c.smt_cast_is_lossless(16, true, 64, false)
+}
+
+@test
+fn test_tier1_tbaa_union_and_mdspan_layout_kernels() {
+    // 1. Union common-initial-sequence & member layout invariants
+    assert layout.union_common_initial_seq_accessible(true, 3, 2, true)
+    assert !layout.union_common_initial_seq_accessible(false, 3, 2, true)
+    assert !layout.union_common_initial_seq_accessible(true, 3, 3, true)
+    assert !layout.union_common_initial_seq_accessible(true, 3, 1, false)
+
+    assert layout.union_member_fits_layout(0, 8, 4, 16, 8)
+    assert !layout.union_member_fits_layout(4, 8, 4, 16, 8)
+    assert !layout.union_member_fits_layout(0, 20, 4, 16, 8)
+    assert !layout.union_member_fits_layout(0, 8, 8, 16, 4)
+
+    // 2. Effective-type transfer via byte copy (`memcpy` / char-ptr)
+    assert layout.tbaa_effective_type_transfer_allowed(true, false, false)
+    assert layout.tbaa_effective_type_transfer_allowed(true, true, true)
+    assert !layout.tbaa_effective_type_transfer_allowed(true, true, false)
+    assert !layout.tbaa_effective_type_transfer_allowed(false, false, true)
+
+    // 3. C++23 `<mdspan>` 2D/3D dense & strided bounds + uniqueness + extents overflow
+    assert layout.mdspan_dense_2d_in_bounds(false, 4, 8, 3, 7)
+    assert !layout.mdspan_dense_2d_in_bounds(false, 4, 8, 4, 0)
+    assert layout.mdspan_dense_2d_in_bounds(true, 4, 8, 3, 7)
+    assert !layout.mdspan_dense_2d_in_bounds(true, 4, 8, 0, 8)
+    assert layout.mdspan_dense_3d_in_bounds(2, 3, 4, 1, 2, 3)
+    assert !layout.mdspan_dense_3d_in_bounds(2, 3, 4, 1, 3, 0)
+
+    // Strided 2D: non-overlapping row-major stride (s0 = 10 >= e1*s1 = 6) vs overlapping collision (s0 = 2 < 3*1)
+    assert layout.mdspan_strided_2d_access_ok(4, 3, 10, 2, 3, 2, 40)
+    assert !layout.mdspan_strided_2d_access_ok(4, 3, 10, 2, 3, 2, 34)
+    assert !layout.mdspan_strided_2d_access_ok(2, 3, 2, 1, 1, 0, 100)
+    assert spec.mdspan_strided_2d_unique_ok(2, 3, 2, 1) == 0
+    assert spec.mdspan_strided_2d_unique_ok(2, 3, 3, 1) == 1
+
+    // Extents size overflow safety
+    assert layout.mdspan_extents_bytes_safe(1024, 1024, 8, 16777216)
+    assert !layout.mdspan_extents_bytes_safe(1024, 1024, 8, 1048576)
+    assert layout.mdspan_extents_bytes_safe(0, 32768, 256, 0)
+}
+
+@test
+fn test_tier1_itanium_eh_and_kbc_v2_fact_kernels() {
+    // 1. Itanium C++ EH unwinding, noexcept, vbase dtor, catch, cleanup guard & tail padding
+    assert abi.itanium_partial_ctor_unwind_idx(5, 0) == 4
+    assert abi.itanium_partial_ctor_unwind_idx(5, 4) == 0
+    assert abi.itanium_noexcept_terminates(true, true)
+    assert !abi.itanium_noexcept_terminates(true, false)
+    assert !abi.itanium_noexcept_terminates(false, true)
+    assert abi.itanium_vbase_dtor_should_run(true, true, true)
+    assert !abi.itanium_vbase_dtor_should_run(false, true, true)
+    assert abi.itanium_tail_padding_reusable(true, false, true)
+    assert !abi.itanium_tail_padding_reusable(true, true, true)
+    assert !abi.itanium_tail_padding_reusable(false, false, true)
+    assert abi.itanium_catch_matches(true, false, false, false)
+    assert abi.itanium_catch_matches(false, true, false, true)
+    assert abi.itanium_catch_matches(false, false, true, true)
+    assert !abi.itanium_catch_matches(false, true, false, false)
+    assert !abi.itanium_catch_matches(false, false, false, true)
+    assert abi.itanium_cleanup_guard_valid(true, false, true)
+    assert abi.itanium_cleanup_guard_valid(false, false, false)
+    assert !abi.itanium_cleanup_guard_valid(true, true, true)
+    assert !abi.itanium_cleanup_guard_valid(false, false, true)
+
+    // 2. `.kbc v2` FACT join/meet/dom/NSW/version monotonicity + DEF-295 FP guard
+    assert kova.KirFact.join_int_range_ok(0, 10, 5, 20, 0, 20)
+    assert !kova.KirFact.join_int_range_ok(0, 10, 5, 20, 1, 20)
+    assert kova.KirFact.meet_int_range_ok(0, 10, 5, 20, 5, 10)
+    assert !kova.KirFact.meet_int_range_ok(0, 4, 5, 20, 5, 4)
+    assert kova.KirFact.can_propagate_dom(true, true, true, false)
+    assert !kova.KirFact.can_propagate_dom(true, true, true, true)
+    assert !kova.KirFact.can_propagate_dom(true, false, true, false)
+    assert kova.KirFact.add_range_implies_nsw(-100, 100, -50, 50, -200, 200)
+    assert !kova.KirFact.add_range_implies_nsw(-100, 100, -50, 50, -100, 100)
+    assert kova.KirFact.mem_version_valid(4, 4, false)
+    assert kova.KirFact.mem_version_valid(2, 4, true)
+    assert !kova.KirFact.mem_version_valid(2, 4, false)
+    assert !kova.KirFact.mem_version_valid(5, 4, true)
+    assert kova.kbc_v2_header_flags_valid(2, kova.KBC_V2_FLAG_HAS_FACTS)
+    assert !kova.kbc_v2_header_flags_valid(1, kova.KBC_V2_FLAG_HAS_FACTS)
+    let ff = kova.KirFact.finite_float(1, 0, kova.KbcFactEvidenceKind.FrontendReceipt, "test")
+    assert !ff.authorizes_fma_contraction()
+    assert !ff.authorizes_fast_fp()
+}
+
+@test
+fn test_tier1_real_bug_regressions() {
+    // Regression 1: `abi.itanium_demangle` 25-digit length prefix MUST NOT overflow or crash
+    let huge_sym = "_Z9999999999999999999999999foo"
+    assert abi.itanium_demangle(huge_sym).is_err()
+
+    // Regression 2: `abi.mangle_nonvirtual_thunk` & `mangle_covariant_thunk` with INT64_MIN MUST NOT trap
+    let int64_min = -9223372036854775807 - 1
+    let th_nv = abi.mangle_nonvirtual_thunk(int64_min, "_ZN1A1fEv")
+    assert th_nv == "_ZThn9223372036854775808_N1A1fEv"
+    let th_cov = abi.mangle_covariant_thunk(int64_min, int64_min, "_ZN1A1fEv")
+    assert th_cov == "_ZTchn9223372036854775808_h9223372036854775808_N1A1fEv"
+
+    // Regression 3: `layout.compute_array_layout` & `safe_array_total_bytes` overflow rejection
+    assert layout.safe_array_total_bytes(1000000, 1000000) == 0
+    assert layout.safe_array_total_bytes(64, 16) == 1024
+    let ovf_arr = layout.compute_array_layout(1048576, 8, 2048)
+    assert ovf_arr.is_err()
+
+    // Regression 4: `verify_c.bv_const` on `_BitInt(63)`, `_BitInt(64)` INT64_MIN, and `_BitInt(128)` (no `1 << 63` UB)
+    assert verify_c.bv_const(42, verify_c.BitWidth.from(63)) == "(_ bv42 63)"
+    assert verify_c.bv_const(int64_min, verify_c.BitWidth.from(64)) == "#x8000000000000000"
+    assert verify_c.bv_const(int64_min, verify_c.BitWidth.from(128)) == "(bvneg (_ bv9223372036854775808 128))"
+    assert verify_c.bv_const(-1, verify_c.BitWidth.from(128)) == "(bvneg (_ bv1 128))"
+
+    // Regression 5: `backend.kova` `emit_kbc_memset` with high-bit constant byte `0xFF` (`cbyte >= 128`, no signed `<< 32` trap!)
+    let src = "void fill_ff(unsigned char *p) { __builtin_memset(p, 0xff, 64); }\n"
+    let opts = match options.parse_cli_args("carve", ["-std=c17", "-O2", "fill_ff.c"]) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            options.LangOptions.for_std(options.LangStd.C17, layout.TargetSpec.host())
+        }
+    }
+    let pp = preproc.preprocess_source("fill_ff.c", src, opts)
+    assert !pp.diags.has_errors()
+    var dg = pp.diags
+    let toks = front.lex_c_tokens(pp.output, "fill_ff.c", opts, dg)
+    assert !dg.has_errors()
+    let (ast_u, pd) = front.parse_translation_unit("fill_ff.c", toks, opts, dg)
+    assert !pd.has_errors()
+    let chk = sema.check_unit(ast_u, opts, pd)
+    assert !chk.diags.has_errors()
+    var m = ir.lower_unit(chk, true)
+    assert m.lower_errors.len() == 0
+    assert m.verify().is_ok()
+    m.optimize(false)
+    let kbc_res = kova.try_emit_kbc_module(m)
+    assert kbc_res.is_ok()
+
+    // Regression 6: `options.parse_cli_args` empty argv & oversized numeric flag rejection
+    assert options.parse_cli_args("carve", []).is_ok()
+    assert options.parse_cli_args("carve", ["-fverify-timeout-ms=999999999999999999999", "a.c"]).is_err()
+}
