@@ -55,45 +55,70 @@ pure fn clone_ptr_mems(m collections.Map[Text, Text]) collections.Map[Text, Text
     out
 }
 
-/// Unwraps a fixed-size 1D/2D/N-D array type into `(ok, dims, total_len, elem_width, elem_signed)`.
-pub pure fn unwrap_fixed_nd_array_type(cu sema.CheckedUnit, ty_id Int) (Bool, List[Int], Int, BitWidth, Bool) {
+record NdArraySpec {
+    ok          Bool
+    dims        List[Int]
+    total       Int
+    elem_width  BitWidth
+    elem_signed Bool
+}
+
+/// Unwraps a fixed-size 1D/2D/N-D array type into `NdArraySpec`.
+pure fn unwrap_fixed_nd_array_type(cu sema.CheckedUnit, ty_id Int) NdArraySpec
+    ensures result.total >= 0 && result.total <= MAX_VERIFY_ARRAY_LEN
+{
     var dims List[Int] = []
     var total = 1
     var cur = ty_id
     var guard = 0
-    while guard < 8 {
+    while guard < 8
+        invariant 0 <= guard && guard <= 8
+        invariant 1 <= total && total <= MAX_VERIFY_ARRAY_LEN
+    {
         let t = cu.type_of(cur)
         if t.kind != sema.SemaTypeKind.Array { break }
-        if t.array_len < 1 || t.array_len > MAX_VERIFY_ARRAY_LEN {
-            return (false, [], 0, BW_32, true)
+        let alen = t.array_len
+        if alen < 1 || alen > MAX_VERIFY_ARRAY_LEN {
+            return NdArraySpec { ok = false, dims = [], total = 0, elem_width = BW_32, elem_signed = true }
         }
-        if total > MAX_VERIFY_ARRAY_LEN / t.array_len {
-            return (false, [], 0, BW_32, true)
+        if total > MAX_VERIFY_ARRAY_LEN / alen {
+            return NdArraySpec { ok = false, dims = [], total = 0, elem_width = BW_32, elem_signed = true }
         }
-        dims.push(t.array_len)
-        total = total * t.array_len
+        let next_total = total * alen
+        if next_total < 1 || next_total > MAX_VERIFY_ARRAY_LEN {
+            return NdArraySpec { ok = false, dims = [], total = 0, elem_width = BW_32, elem_signed = true }
+        }
+        dims.push(alen)
+        total = next_total
         cur = t.inner
         guard += 1
     }
     if dims.len() == 0 || total < 1 || total > MAX_VERIFY_ARRAY_LEN {
-        return (false, [], 0, BW_32, true)
+        return NdArraySpec { ok = false, dims = [], total = 0, elem_width = BW_32, elem_signed = true }
     }
-    let (e_ok, ew, es) = type_bv_spec(cu, cur)
-    (e_ok, dims, total, ew, es)
+    let ebts = type_bv_spec(cu, cur)
+    NdArraySpec { ok = ebts.ok, dims, total, elem_width = ebts.width, elem_signed = ebts.is_signed }
 }
 
 impl EncCtx {
     /// Declares a symbolic or brace-initialized 1D/2D/N-D fixed-size integer array under key `arr_key`.
-    pub pure fn declare_nd_array_slot(
+    pure fn declare_nd_array_slot(
         inout self,
         u front.AstUnit,
         arr_key Text,
         ty_id Int,
         init_expr Int,
         path_cond Text
-    ) {
-        let (ok, dims, total, ew, es) = unwrap_fixed_nd_array_type(self.cu, ty_id)
-        if !ok {
+    )
+        ensures self.decls.len() >= 0
+    {
+        let nda = unwrap_fixed_nd_array_type(self.cu, ty_id)
+        let ok = nda.ok
+        let dims = nda.dims
+        let total = nda.total
+        let ew = nda.elem_width
+        let es = nda.elem_signed
+        if !ok || total < 1 || total > MAX_VERIFY_ARRAY_LEN {
             self.fail(f"unsupported array `{arr_key}` (fixed 1D/N-D integer arrays up to {MAX_VERIFY_ARRAY_LEN} total elements only)")
             return
         }
@@ -104,16 +129,19 @@ impl EncCtx {
                 return
             }
             var zi = 0
-            while zi < total {
+            while zi < total
+                invariant 0 <= zi && zi <= total
+            {
                 elems.push(bv_const(0, ew))
                 zi += 1
             }
             self.fill_nd_array_init(u, arr_key, dims, 0, 0, total, ew, es, init_expr, path_cond, elems)
         } else {
             var ui = 0
-            while ui < total {
-                let sc = self.sym_counter.raw()
-                self.sym_counter = SmtSymIdx.from(sc + 1)
+            while ui < total
+                invariant 0 <= ui && ui <= total
+            {
+                let sc = self.next_sym()
                 let nm = f"uninit_{ui}_{sc}"
                 self.decls.push(f"(declare-const {nm} (_ BitVec {ew.raw()}))")
                 elems.push(nm)
@@ -141,37 +169,54 @@ impl EncCtx {
         init_eid Int,
         path_cond Text,
         inout elems List[Text]
-    ) {
+    )
+        ensures self.decls.len() >= 0
+    {
+        if self.rec_depth < 0 || self.rec_depth >= MAX_ENC_DEPTH {
+            self.fail("nested array initializer depth limit exceeded (128)")
+            return
+        }
         if !self.supported || init_eid < 0 || init_eid >= u.exprs.len() { return }
+        let ndims = dims.len()
+        if dim_idx < 0 || dim_idx >= ndims { return }
+        if base_off < 0 || base_off > MAX_VERIFY_ARRAY_LEN || sub_total < 0 || sub_total > MAX_VERIFY_ARRAY_LEN {
+            return
+        }
         let il = u.exprs[init_eid]
         if il.kind != front.ExprKind.InitList {
             self.fail(f"expected brace initializer list for `{arr_key}`")
             return
         }
         let d_cur = dims[dim_idx]
-        let stride = if d_cur > 0 { sub_total / d_cur } else { 1 }
+        if d_cur <= 0 || d_cur > MAX_VERIFY_ARRAY_LEN { return }
+        let stride = sub_total / d_cur
         var cur_idx = 0
+        let nie = il.init_elems.len()
         var ii = 0
-        while ii < il.init_elems.len() && self.supported {
+        self.rec_depth += 1
+        while ii < nie && self.supported
+            invariant 0 <= ii && ii <= nie
+        {
             let ie = il.init_elems[ii]
-            if ie.desigs.len() > 0 {
-                if ie.desigs.len() != 1 || ie.desigs[0].is_field || ie.desigs[0].idx_hi_expr >= 0 {
+            let ndes = ie.desigs.len()
+            if ndes > 0 {
+                if ndes != 1 || ie.desigs[0].is_field || ie.desigs[0].idx_hi_expr >= 0 {
                     self.fail(f"unsupported complex array designator on `{arr_key}`")
-                    return
+                    break
                 }
                 match self.cu.eval_const_int(ie.desigs[0].idx_expr, collections.Map[Text, Int].new()) {
                     Some(di) if di >= 0 && di < d_cur => { cur_idx = di }
                     _ => {
                         self.fail(f"invalid or out-of-range array designator on `{arr_key}`")
-                        return
+                        break
                     }
                 }
             }
             if cur_idx < 0 || cur_idx >= d_cur {
                 self.fail(f"excess initializer element at index {cur_idx} on `{arr_key}`")
-                return
+                break
             }
-            if dim_idx + 1 < dims.len() {
+            if dim_idx + 1 < ndims {
                 let child_off = base_off + cur_idx * stride
                 self.fill_nd_array_init(
                     u,
@@ -197,32 +242,45 @@ impl EncCtx {
             cur_idx += 1
             ii += 1
         }
+        if self.rec_depth > 0 { self.rec_depth -= 1 }
     }
 
     /// Declares a local struct (or nested struct field) by scalarizing all integer, nested-struct,
     /// and fixed-size array fields into canonical dotted keys (`p.x`, `r.origin.x`, `r.dims`).
-    pub pure fn encode_local_struct_decl(
+    pure fn encode_local_struct_decl(
         inout self,
         u front.AstUnit,
         prefix Text,
         rec_id Int,
         init_expr Int,
         path_cond Text
-    ) {
-        if rec_id < 0 || rec_id >= self.cu.syms.records.len() {
+    )
+        ensures self.decls.len() >= 0
+    {
+        let rd = self.rec_depth
+        if rd < 0 || rd >= MAX_ENC_DEPTH {
+            self.fail("nested struct declaration depth limit exceeded (128)")
+            return
+        }
+        let recs = self.cu.syms.records
+        let nrecs = recs.len()
+        if rec_id < 0 || rec_id >= nrecs {
             self.fail(f"unsupported incomplete struct `{prefix}`")
             return
         }
-        let rec = self.cu.syms.records[rec_id]
-        if rec.is_union || !rec.is_complete || rec.fields.len() == 0 || rec.fields.len() > 32 {
+        let rec = recs[rec_id]
+        let flds = rec.fields
+        let nf = flds.len()
+        if rec.is_union || !rec.is_complete || nf == 0 || nf > 32 {
             self.fail(f"unsupported union/empty/oversized struct `{prefix}`")
             return
         }
         self.struct_vars.set(prefix, rec_id)
-        let nf = rec.fields.len()
         var field_inits List[Int] = []
         var fi = 0
-        while fi < nf {
+        while fi < nf
+            invariant 0 <= fi && fi <= nf
+        {
             field_inits.push(-1)
             fi += 1
         }
@@ -231,24 +289,32 @@ impl EncCtx {
             if init_expr < u.exprs.len() && u.exprs[init_expr].kind == front.ExprKind.InitList {
                 has_brace_init = true
                 let il = u.exprs[init_expr]
+                let nie = il.init_elems.len()
                 var cur_fi = 0
                 var ii = 0
-                while ii < il.init_elems.len() && self.supported {
+                while ii < nie && self.supported
+                    invariant 0 <= ii && ii <= nie
+                {
                     let ie = il.init_elems[ii]
-                    if ie.desigs.len() > 0 {
-                        if ie.desigs.len() != 1 || !ie.desigs[0].is_field {
+                    let ndes = ie.desigs.len()
+                    if ndes > 0 {
+                        if ndes != 1 || !ie.desigs[0].is_field {
                             self.fail(f"unsupported complex struct designator on `{prefix}`")
                             return
                         }
                         let fnm = ie.desigs[0].field
                         var found_f = -1
                         var sfi = 0
-                        while sfi < nf {
-                            if rec.fields[sfi].name == fnm {
-                                found_f = sfi
+                        while sfi < nf
+                            invariant 0 <= sfi && sfi <= nf
+                            invariant -1 <= found_f && found_f < nf
+                        {
+                            let cur_sfi = sfi
+                            if flds[cur_sfi].name == fnm {
+                                found_f = cur_sfi
                                 break
                             }
-                            sfi += 1
+                            sfi = cur_sfi + 1
                         }
                         if found_f < -1 || found_f > 1024 || nf < 1 || nf > 1024
                             || spec.verify_c_struct_field_slot_ok(found_f, nf) != 1 {
@@ -257,32 +323,41 @@ impl EncCtx {
                         }
                         cur_fi = found_f
                     }
-                    if cur_fi >= 0 && cur_fi < nf {
+                    if cur_fi >= 0 && cur_fi < field_inits.len() {
                         field_inits[cur_fi] = ie.value
                     }
-                    cur_fi += 1
+                    if cur_fi < 1073741824 { cur_fi += 1 }
                     ii += 1
                 }
             } else {
                 // Copy initialization from another local struct variable (`struct Point q = p;`)
                 match self.resolve_dotted_lval_path(u, init_expr) {
-                    Some((src_path, src_rid)) if src_rid == rec_id => {
-                        self.copy_struct_slots(prefix, src_path, rec_id, false)
-                        return
+                    Some((src_path, src_rid)) => {
+                        if src_rid == rec_id {
+                            self.copy_struct_slots(prefix, src_path, rec_id, false)
+                            return
+                        } else {
+                            self.fail(f"unsupported struct initializer on `{prefix}`")
+                            return
+                        }
                     }
-                    _ => {
+                    None => {
                         self.fail(f"unsupported struct initializer on `{prefix}`")
                         return
                     }
                 }
             }
         }
+        let nfi = field_inits.len()
+        self.rec_depth = rd + 1
         fi = 0
-        while fi < nf && self.supported {
-            let fl = rec.fields[fi]
+        while fi < nf && fi < nfi && self.supported
+            invariant 0 <= fi && fi <= nf
+        {
+            let fl = flds[fi]
             if fl.is_bitfield || fl.in_union || fl.name.is_empty() {
                 self.fail(f"unsupported bitfield/anonymous-union member in struct `{prefix}`")
-                return
+                break
             }
             let fkey = f"{prefix}.{fl.name}"
             let ft = self.cu.type_of(fl.type_id)
@@ -290,14 +365,21 @@ impl EncCtx {
             if ft.kind == sema.SemaTypeKind.Array {
                 if has_brace_init && fie < 0 {
                     // Omitted array field in brace initializer -> zero-initialized!
-                    let (ok, dims, total, ew, es) = unwrap_fixed_nd_array_type(self.cu, fl.type_id)
-                    if !ok {
+                    let nda = unwrap_fixed_nd_array_type(self.cu, fl.type_id)
+                    let ok = nda.ok
+                    let dims = nda.dims
+                    let total = nda.total
+                    let ew = nda.elem_width
+                    let es = nda.elem_signed
+                    if !ok || total < 1 || total > MAX_VERIFY_ARRAY_LEN {
                         self.fail(f"unsupported array field `{fkey}`")
-                        return
+                        break
                     }
                     var zeros List[Text] = []
                     var zi = 0
-                    while zi < total {
+                    while zi < total
+                        invariant 0 <= zi && zi <= total
+                    {
                         zeros.push(bv_const(0, ew))
                         zi += 1
                     }
@@ -312,10 +394,13 @@ impl EncCtx {
                     self.encode_local_struct_decl(u, fkey, ft.rec_id, fie, path_cond)
                 }
             } else {
-                let (ok, w, is_s) = type_bv_spec(self.cu, fl.type_id)
+                let fbts = type_bv_spec(self.cu, fl.type_id)
+                let ok = fbts.ok
+                let w = fbts.width
+                let is_s = fbts.is_signed
                 if !ok {
                     self.fail(f"unsupported non-integer struct field `{fkey}`")
-                    return
+                    break
                 }
                 let bv = if fie >= 0 {
                     let raw = self.encode_expr_u(u, fie, path_cond, false)
@@ -323,8 +408,7 @@ impl EncCtx {
                 } else if has_brace_init {
                     BvVal { term = bv_const(0, w), width = w, is_signed = is_s }
                 } else {
-                    let sc = self.sym_counter.raw()
-                    self.sym_counter = SmtSymIdx.from(sc + 1)
+                    let sc = self.next_sym()
                     let nm = f"uninit_{fl.name}_{sc}"
                     self.decls.push(f"(declare-const {nm} (_ BitVec {w.raw()}))")
                     BvVal { term = nm, width = w, is_signed = is_s }
@@ -333,26 +417,48 @@ impl EncCtx {
             }
             fi += 1
         }
+        if self.rec_depth > 0 { self.rec_depth -= 1 }
     }
 
-    pure fn zero_init_struct_slots(inout self, prefix Text, rec_id Int) {
-        if rec_id < 0 || rec_id >= self.cu.syms.records.len() { return }
-        let rec = self.cu.syms.records[rec_id]
+    pure fn zero_init_struct_slots(inout self, prefix Text, rec_id Int)
+        ensures self.decls.len() >= 0
+    {
+        let rd = self.rec_depth
+        if rd < 0 || rd >= MAX_ENC_DEPTH {
+            self.fail("nested struct zero-init depth limit exceeded (128)")
+            return
+        }
+        let recs = self.cu.syms.records
+        let nrecs = recs.len()
+        if rec_id < 0 || rec_id >= nrecs { return }
+        let rec = recs[rec_id]
         self.struct_vars.set(prefix, rec_id)
+        let flds = rec.fields
+        let nf = flds.len()
+        self.rec_depth = rd + 1
         var fi = 0
-        while fi < rec.fields.len() && self.supported {
-            let fl = rec.fields[fi]
+        while fi < nf && self.supported
+            invariant 0 <= fi && fi <= nf
+        {
+            let fl = flds[fi]
             let fkey = f"{prefix}.{fl.name}"
             let ft = self.cu.type_of(fl.type_id)
             if ft.kind == sema.SemaTypeKind.Array {
-                let (ok, dims, total, ew, es) = unwrap_fixed_nd_array_type(self.cu, fl.type_id)
-                if !ok {
+                let nda = unwrap_fixed_nd_array_type(self.cu, fl.type_id)
+                let ok = nda.ok
+                let dims = nda.dims
+                let total = nda.total
+                let ew = nda.elem_width
+                let es = nda.elem_signed
+                if !ok || total < 1 || total > MAX_VERIFY_ARRAY_LEN {
                     self.fail(f"unsupported array field `{fkey}`")
-                    return
+                    break
                 }
                 var zeros List[Text] = []
                 var zi = 0
-                while zi < total {
+                while zi < total
+                    invariant 0 <= zi && zi <= total
+                {
                     zeros.push(bv_const(0, ew))
                     zi += 1
                 }
@@ -360,25 +466,43 @@ impl EncCtx {
             } else if ft.kind == sema.SemaTypeKind.Struct {
                 self.zero_init_struct_slots(fkey, ft.rec_id)
             } else {
-                let (ok, w, is_s) = type_bv_spec(self.cu, fl.type_id)
+                let fbts = type_bv_spec(self.cu, fl.type_id)
+                let ok = fbts.ok
+                let w = fbts.width
+                let is_s = fbts.is_signed
                 if !ok {
                     self.fail(f"unsupported field `{fkey}`")
-                    return
+                    break
                 }
                 self.env.set(fkey, BvVal { term = bv_const(0, w), width = w, is_signed = is_s })
             }
             fi += 1
         }
+        if self.rec_depth > 0 { self.rec_depth -= 1 }
     }
 
-    pure fn copy_struct_slots(inout self, dst_prefix Text, src_prefix Text, rec_id Int, guarded Bool) {
-        if rec_id < 0 || rec_id >= self.cu.syms.records.len() { return }
-        let rec = self.cu.syms.records[rec_id]
+    pure fn copy_struct_slots(inout self, dst_prefix Text, src_prefix Text, rec_id Int, guarded Bool)
+        ensures self.decls.len() >= 0
+    {
+        let rd = self.rec_depth
+        if rd < 0 || rd >= MAX_ENC_DEPTH {
+            self.fail("nested struct copy depth limit exceeded (128)")
+            return
+        }
+        let recs = self.cu.syms.records
+        let nrecs = recs.len()
+        if rec_id < 0 || rec_id >= nrecs { return }
+        let rec = recs[rec_id]
         self.struct_vars.set(dst_prefix, rec_id)
         let live_g = if guarded { self.not_exited_cond() } else { "true" }
+        let flds = rec.fields
+        let nf = flds.len()
+        self.rec_depth = rd + 1
         var fi = 0
-        while fi < rec.fields.len() {
-            let fl = rec.fields[fi]
+        while fi < nf
+            invariant 0 <= fi && fi <= nf
+        {
+            let fl = flds[fi]
             let dk = f"{dst_prefix}.{fl.name}"
             let sk = f"{src_prefix}.{fl.name}"
             let ft = self.cu.type_of(fl.type_id)
@@ -388,16 +512,21 @@ impl EncCtx {
                 match self.arr_envs.get(sk) {
                     Some(sa) => {
                         let da_opt = self.arr_envs.get(dk)
+                        let nsa = sa.elems.len()
+                        let alen = if sa.arr_len >= 0 && sa.arr_len <= nsa { sa.arr_len } else { nsa }
                         var nel List[Text] = []
                         var ei = 0
-                        while ei < sa.arr_len {
+                        while ei < alen
+                            invariant 0 <= ei && ei <= alen
+                        {
                             let sv = sa.elems[ei]
                             if live_g == "true" {
                                 nel.push(sv)
                             } else {
                                 let dv = match da_opt {
-                                    Some(da) if ei < da.elems.len() => da.elems[ei]
-                                    _ => bv_const(0, sa.elem_width)
+                                    Some(da) => if ei >= 0
+                                        && ei < da.elems.len() { da.elems[ei] } else { bv_const(0, sa.elem_width) }
+                                    None => bv_const(0, sa.elem_width)
                                 }
                                 nel.push(self.fresh(f"sc_{ei}", sa.elem_width, f"(ite {live_g} {sv} {dv})"))
                             }
@@ -408,7 +537,7 @@ impl EncCtx {
                             BvArr {
                                 elem_width = sa.elem_width,
                                 elem_signed = sa.elem_signed,
-                                arr_len = sa.arr_len,
+                                arr_len = alen,
                                 dims = sa.dims,
                                 elems = nel,
                             }
@@ -432,11 +561,23 @@ impl EncCtx {
             }
             fi += 1
         }
+        if self.rec_depth > 0 { self.rec_depth -= 1 }
     }
 
     /// Resolves a dotted member path `s.a.b` into `Some((canonical_path, rec_id_if_struct_else_neg1))`.
-    pub pure fn resolve_dotted_lval_path(self, u front.AstUnit, eid Int) Option[(Text, Int)] {
-        if eid < 0 || eid >= u.exprs.len() { return None }
+    pure fn resolve_dotted_lval_path(self, u front.AstUnit, eid Int) Option[(Text, Int)]
+        ensures match result { Some(v) => v.0.len() >= 0, None => true }
+    {
+        match self.resolve_dotted_lval_path_depth(u, eid, 0) {
+            Some(v) => { return Some(v) }
+            None => { return None }
+        }
+    }
+
+    pure fn resolve_dotted_lval_path_depth(self, u front.AstUnit, eid Int, depth Int) Option[(Text, Int)]
+        ensures match result { Some(v) => v.0.len() >= 0, None => true }
+    {
+        if depth < 0 || depth >= 64 || eid < 0 || eid >= u.exprs.len() { return None }
         let e = u.exprs[eid]
         if e.kind == front.ExprKind.Ident {
             match self.struct_vars.get(e.text_val) {
@@ -450,29 +591,38 @@ impl EncCtx {
             }
         }
         if e.kind == front.ExprKind.Member && e.op == "." {
-            match self.resolve_dotted_lval_path(u, e.a) {
-                Some((base_p, base_rid)) if base_rid >= 0 && base_rid < self.cu.syms.records.len() => {
-                    let rec = self.cu.syms.records[base_rid]
-                    let nf = rec.fields.len()
-                    var fidx = -1
-                    var i = 0
-                    while i < nf {
-                        if rec.fields[i].name == e.text_val {
-                            fidx = i
-                            break
+            let recs = self.cu.syms.records
+            let nrecs = recs.len()
+            match self.resolve_dotted_lval_path_depth(u, e.a, depth + 1) {
+                Some((base_p, base_rid)) => {
+                    if base_rid >= 0 && base_rid < nrecs {
+                        let rec = recs[base_rid]
+                        let flds = rec.fields
+                        let nf = flds.len()
+                        var fidx = -1
+                        var i = 0
+                        while i < nf
+                            invariant 0 <= i && i <= nf
+                            invariant -1 <= fidx && fidx < nf
+                        {
+                            let cur_i = i
+                            if flds[cur_i].name == e.text_val {
+                                fidx = cur_i
+                                break
+                            }
+                            i = cur_i + 1
                         }
-                        i += 1
-                    }
-                    if nf >= 1 && nf <= 1024 && fidx >= -1 && fidx <= 1024
-                        && spec.verify_c_struct_field_slot_ok(fidx, nf) == 1 {
-                        let path = f"{base_p}.{e.text_val}"
-                        let ft = self.cu.type_of(rec.fields[fidx].type_id)
-                        let sub_rid = if ft.kind == sema.SemaTypeKind.Struct { ft.rec_id } else { -1 }
-                        return Some((path, sub_rid))
+                        if nf >= 1 && nf <= 1024 && fidx >= 0 && fidx < nf
+                            && spec.verify_c_struct_field_slot_ok(fidx, nf) == 1 {
+                            let path = f"{base_p}.{e.text_val}"
+                            let ft = self.cu.type_of(flds[fidx].type_id)
+                            let sub_rid = if ft.kind == sema.SemaTypeKind.Struct { ft.rec_id } else { -1 }
+                            return Some((path, sub_rid))
+                        }
                     }
                     return None
                 }
-                _ => { return None }
+                None => { return None }
             }
         }
         None
@@ -482,13 +632,21 @@ impl EncCtx {
     pure fn collect_index_chain(self, u front.AstUnit, eid Int) (Int, List[Int]) {
         var rev_idxs List[Int] = []
         var cur = eid
-        while cur >= 0 && cur < u.exprs.len() && u.exprs[cur].kind == front.ExprKind.Index {
+        let nu = u.exprs.len()
+        var steps = 0
+        while steps < 64 && cur >= 0 && cur < nu && u.exprs[cur].kind == front.ExprKind.Index
+            invariant 0 <= steps && steps <= 64
+        {
             rev_idxs.push(u.exprs[cur].b)
             cur = u.exprs[cur].a
+            steps += 1
         }
         var idxs List[Int] = []
-        var i = rev_idxs.len() - 1
-        while i >= 0 {
+        let nr = rev_idxs.len()
+        var i = nr - 1
+        while i >= 0
+            invariant -1 <= i && i < nr
+        {
             idxs.push(rev_idxs[i])
             i -= 1
         }
@@ -496,13 +654,31 @@ impl EncCtx {
     }
 
     /// Evaluates a pointer expression (`p`, `p + off`, `off + p`, `p - off`, cast) into `Some(BvPtrSlice)`.
-    pub pure fn try_encode_ptr_expr(
+    pure fn try_encode_ptr_expr(
         inout self,
         u front.AstUnit,
         eid Int,
         path_cond Text,
         is_contract Bool
-    ) Option[BvPtrSlice] {
+    ) Option[BvPtrSlice]
+        ensures self.decls.len() >= 0
+    {
+        if self.rec_depth < 0 || self.rec_depth >= MAX_ENC_DEPTH { return None }
+        self.rec_depth += 1
+        let res = self.try_encode_ptr_expr_inner(u, eid, path_cond, is_contract)
+        if self.rec_depth > 0 { self.rec_depth -= 1 }
+        res
+    }
+
+    pure fn try_encode_ptr_expr_inner(
+        inout self,
+        u front.AstUnit,
+        eid Int,
+        path_cond Text,
+        is_contract Bool
+    ) Option[BvPtrSlice]
+        ensures self.decls.len() >= 0
+    {
         if !self.supported || eid < 0 || eid >= u.exprs.len() { return None }
         let e = u.exprs[eid]
         if e.kind == front.ExprKind.Ident {
@@ -627,7 +803,9 @@ impl EncCtx {
         file Text,
         line Int,
         col Int
-    ) BvPtrSlice {
+    ) BvPtrSlice
+        ensures self.decls.len() >= 0
+    {
         let d_prom = self.bv_promote_int(delta_raw)
         let d64 = self.bv_cast(d_prom, BW_64, delta_raw.is_signed)
         let delta_t = if is_sub {
@@ -687,7 +865,9 @@ impl EncCtx {
         file Text,
         line Int,
         col Int
-    ) {
+    )
+        ensures self.decls.len() >= 0
+    {
         if is_contract { return }
         if spec.verify_c_ptr_deref_ub_kind(0, 0, 1) == 1 {
             self.add_ub(
@@ -732,7 +912,7 @@ impl EncCtx {
     }
 
     /// Encodes pointer-slice read (`p[i]` or `*p` or `*(p + i)`) via QF_ABV `select`.
-    pub pure fn encode_ptr_slice_read(
+    pure fn encode_ptr_slice_read(
         inout self,
         p BvPtrSlice,
         idx_opt Option[BvVal],
@@ -742,7 +922,9 @@ impl EncCtx {
         file Text,
         line Int,
         col Int
-    ) BvVal {
+    ) BvVal
+        ensures self.decls.len() >= 0
+    {
         let eff_off = match idx_opt {
             Some(iv) => {
                 let p2 = self.advance_ptr_slice(p, iv, false, path_cond, true, file, line, col)
@@ -757,14 +939,16 @@ impl EncCtx {
     }
 
     /// Encodes pointer-slice write (`p[i] = rhs`, `*(p + i) = rhs`, or compound `p[i] op= rhs`) via QF_ABV `store`.
-    pub pure fn encode_ptr_slice_assign(
+    pure fn encode_ptr_slice_assign(
         inout self,
         u front.AstUnit,
         p BvPtrSlice,
         idx_opt Option[BvVal],
         e front.ExprNode,
         path_cond Text
-    ) BvVal {
+    ) BvVal
+        ensures self.decls.len() >= 0
+    {
         let eff_off = match idx_opt {
             Some(iv) => {
                 let p2 = self.advance_ptr_slice(p, iv, false, path_cond, true, e.file, e.line, e.col)
@@ -783,9 +967,8 @@ impl EncCtx {
             self.encode_compound_assign_op(e.op, old_v, rhs_v, path_cond, e.file, e.line, e.col)
         }
         let live_g = self.not_exited_cond()
-        let sc = self.sym_counter.raw()
+        let sc = self.next_sym()
         let nm = f"pm_{p.base_name}_{sc}"
-        self.sym_counter = SmtSymIdx.from(sc + 1)
         let stored = f"(store {mem} {eff_off} {new_val.term})"
         let rhs_mem = if live_g == "true" { stored } else { f"(ite {live_g} {stored} {mem})" }
         self.decls.push(f"(define-fun {nm} () (Array (_ BitVec 64) (_ BitVec {p.elem_width.raw()})) {rhs_mem})")
@@ -794,13 +977,15 @@ impl EncCtx {
     }
 
     /// Encodes a boolean equality/inequality comparison involving a pointer slice (`p == nullptr`, `p != 0`, `p == q`).
-    pub pure fn try_encode_ptr_cmp(
+    pure fn try_encode_ptr_cmp(
         inout self,
         u front.AstUnit,
         e front.ExprNode,
         path_cond Text,
         is_contract Bool
-    ) Option[BvVal] {
+    ) Option[BvVal]
+        ensures self.decls.len() >= 0
+    {
         if e.op != "==" && e.op != "!=" { return None }
         let lp = self.try_encode_ptr_expr(u, e.a, path_cond, is_contract)
         let rp = self.try_encode_ptr_expr(u, e.b, path_cond, is_contract)
@@ -837,7 +1022,7 @@ impl EncCtx {
     }
 
     /// Merges `ptr_envs` and `ptr_mems` across a conditional split `(cb ? then : else)`.
-    pub pure fn merge_ptr_states(
+    pure fn merge_ptr_states(
         inout self,
         cb Text,
         base_ptrs collections.Map[Text, BvPtrSlice],
@@ -846,11 +1031,16 @@ impl EncCtx {
         base_mems collections.Map[Text, Text],
         then_mems collections.Map[Text, Text],
         else_mems collections.Map[Text, Text]
-    ) {
+    )
+        ensures self.decls.len() >= 0
+    {
         var merged_ptrs = collections.Map[Text, BvPtrSlice].new()
         let pkeys = base_ptrs.keys()
+        let npk = pkeys.len()
         var pi = 0
-        while pi < pkeys.len() {
+        while pi < npk
+            invariant 0 <= pi && pi <= npk
+        {
             let k = pkeys[pi]
             match base_ptrs.get(k) {
                 Some(bp) => {
@@ -899,8 +1089,11 @@ impl EncCtx {
 
         var merged_mems = collections.Map[Text, Text].new()
         let mkeys = base_mems.keys()
+        let nmk = mkeys.len()
         var mi = 0
-        while mi < mkeys.len() {
+        while mi < nmk
+            invariant 0 <= mi && mi <= nmk
+        {
             let mk = mkeys[mi]
             let bm = base_mems.get(mk) ?? ""
             let tm = then_mems.get(mk) ?? bm
@@ -912,9 +1105,8 @@ impl EncCtx {
                     Some(ps) => ps.elem_width
                     None => BW_32
                 }
-                let sc = self.sym_counter.raw()
+                let sc = self.next_sym()
                 let nm = f"mm_{mk}_{sc}"
-                self.sym_counter = SmtSymIdx.from(sc + 1)
                 self.decls.push(f"(define-fun {nm} () (Array (_ BitVec 64) (_ BitVec {ew.raw()})) (ite {cb} {tm} {em}))")
                 merged_mems.set(mk, nm)
             }

@@ -1,0 +1,583 @@
+// front/lex_literals.taut — Pure Escape-Sequence, UTF-8, IEEE-754 Float, and Numeric Literal Lexers
+//
+// Splits literal decoding and numeric token parsing out of `front/tokens.taut` so both files stay
+// modular and comfortably under the 1,450 LOC ceiling with full loop invariants and overflow safety.
+
+import std.text
+import spec
+import options
+
+pure fn encode_utf8_codepoint(tb text.TextBuilder, cp_in Int) {
+    let cp = if cp_in < 0 { 0 } else { cp_in & 4294967295 }
+    if cp < 128 {
+        tb.push_byte(cp)
+    } else if cp < 2048 {
+        tb.push_byte(192 | (cp >> 6))
+        tb.push_byte(128 | (cp & 63))
+    } else if cp < 65536 {
+        tb.push_byte(224 | (cp >> 12))
+        tb.push_byte(128 | ((cp >> 6) & 63))
+        tb.push_byte(128 | (cp & 63))
+    } else if cp < 2097152 {
+        tb.push_byte(240 | (cp >> 18))
+        tb.push_byte(128 | ((cp >> 12) & 63))
+        tb.push_byte(128 | ((cp >> 6) & 63))
+        tb.push_byte(128 | (cp & 63))
+    } else if cp < 67108864 {
+        tb.push_byte(248 | (cp >> 24))
+        tb.push_byte(128 | ((cp >> 18) & 63))
+        tb.push_byte(128 | ((cp >> 12) & 63))
+        tb.push_byte(128 | ((cp >> 6) & 63))
+        tb.push_byte(128 | (cp & 63))
+    } else if cp < 2147483648 {
+        tb.push_byte(252 | (cp >> 30))
+        tb.push_byte(128 | ((cp >> 24) & 63))
+        tb.push_byte(128 | ((cp >> 18) & 63))
+        tb.push_byte(128 | ((cp >> 12) & 63))
+        tb.push_byte(128 | ((cp >> 6) & 63))
+        tb.push_byte(128 | (cp & 63))
+    } else {
+        tb.push_byte(254)
+        tb.push_byte(128 | ((cp >> 30) & 63))
+        tb.push_byte(128 | ((cp >> 24) & 63))
+        tb.push_byte(128 | ((cp >> 18) & 63))
+        tb.push_byte(128 | ((cp >> 12) & 63))
+        tb.push_byte(128 | ((cp >> 6) & 63))
+        tb.push_byte(128 | (cp & 63))
+    }
+}
+
+pure fn decode_one_utf8_at(s Text, inout i Int) Int
+    ensures 0 <= i && i <= s.len()
+{
+    let n = s.len()
+    if i < 0 {
+        i = 0
+        return 0
+    }
+    if i >= n {
+        i = n
+        return 0
+    }
+    let b0 = s.byte_at(i)
+    if b0 < 128 {
+        i += 1
+        return b0
+    }
+    if (b0 & 224) == 192 && i + 1 < n {
+        let cp = ((b0 & 31) << 6) | (s.byte_at(i + 1) & 63)
+        i += 2
+        return cp
+    }
+    if (b0 & 240) == 224 && i + 2 < n {
+        let cp = ((b0 & 15) << 12) | ((s.byte_at(i + 1) & 63) << 6) | (s.byte_at(i + 2) & 63)
+        i += 3
+        return cp
+    }
+    if (b0 & 248) == 240 && i + 3 < n {
+        let cp = ((b0 & 7) << 18) | ((s.byte_at(i + 1) & 63) << 12) | ((s.byte_at(i + 2) & 63) << 6) | (s.byte_at(i + 3) & 63)
+        i += 4
+        return cp
+    }
+    i += 1
+    b0
+}
+
+/// Decodes a C/C++ escape sequence starting after `\` (including `\uXXXX`, `\UXXXXXXXX`, wide `\xHHHH...`, octal).
+/// Returns `(value, encode_as_utf8)`.
+pure fn decode_escape_codepoint(s Text, inout i Int, is_wide Bool) (Int, Bool)
+    ensures 0 <= i && i <= s.len()
+{
+    let n = s.len()
+    if i < 0 {
+        i = 0
+        return (0, false)
+    }
+    if i >= n {
+        i = n
+        return (0, false)
+    }
+    let ch = s.byte_at(i)
+    i += 1
+    match ch {
+        110 => (10, false) // \n
+        114 => (13, false) // \r
+        116 => (9, false)  // \t
+        97 => (7, false)   // \a
+        98 => (8, false)   // \b
+        102 => (12, false) // \f
+        118 => (11, false) // \v
+        92 => (92, false)  // \\
+        39 => (39, false)  // \'
+        34 => (34, false)  // \"
+        63 => (63, false)  // \?
+        117 => { // \uXXXX (4-digit UCN, always Unicode code point)
+            var acc = 0
+            var k = 0
+            while k < 4 && i >= 0 && i < n
+                invariant 0 <= k && k <= 4
+                invariant 0 <= i && i <= n
+            {
+                let d = lx_hex_val(s.byte_at(i))
+                if d >= 0 {
+                    acc = (acc & 65535) * 16 + d
+                    i += 1
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            (acc, true)
+        }
+        85 => { // \UXXXXXXXX (8-digit UCN, always Unicode code point)
+            var acc = 0
+            var k = 0
+            while k < 8 && i >= 0 && i < n
+                invariant 0 <= k && k <= 8
+                invariant 0 <= i && i <= n
+            {
+                let d = lx_hex_val(s.byte_at(i))
+                if d >= 0 {
+                    acc = ((acc & 268435455) << 4) | d
+                    i += 1
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            (acc, true)
+        }
+        120 => { // \xHH... (wide/UTF preserves full code-unit value; narrow masks to byte)
+            var acc = 0
+            while i >= 0 && i < n
+                invariant 0 <= i && i <= n
+            {
+                let d = lx_hex_val(s.byte_at(i))
+                if d >= 0 {
+                    if is_wide {
+                        acc = (((acc & 268435455) << 4) | d) & 4294967295
+                    } else {
+                        acc = ((acc & 15) * 16 + d) & 255
+                    }
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            (acc, is_wide)
+        }
+        _ => {
+            if ch >= 48 && ch <= 55 {
+                var acc = ch - 48
+                var cnt = 0
+                while i >= 0 && i < n && cnt < 2
+                    invariant 0 <= cnt && cnt <= 2
+                    invariant 0 <= i && i <= n
+                {
+                    let d = s.byte_at(i)
+                    if d >= 48 && d <= 55 {
+                        acc = (acc & 63) * 8 + (d - 48)
+                        i += 1
+                        cnt += 1
+                    } else {
+                        break
+                    }
+                }
+                if is_wide { (acc, true) } else { (acc & 255, false) }
+            } else {
+                (ch, false)
+            }
+        }
+    }
+}
+
+pure fn decode_escape_byte(s Text, inout i Int) Int {
+    let (v, _) = decode_escape_codepoint(s, i, false)
+    v & 255
+}
+
+pure fn unescape_c_string_encoded(raw Text, is_wide Bool) Text {
+    let tb = text.TextBuilder.new()
+    let n = raw.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let c = raw.byte_at(i)
+        if c == 92 && i + 1 < n {
+            i += 1
+            let (cp, as_utf8) = decode_escape_codepoint(raw, i, is_wide)
+            if as_utf8 {
+                encode_utf8_codepoint(tb, cp)
+            } else {
+                tb.push_byte(cp & 255)
+            }
+        } else {
+            tb.push_byte(c)
+            i += 1
+        }
+    }
+    tb.finish()
+}
+
+/// Converts an IEEE-754 binary64 bit pattern to exact round-to-nearest-even binary32 bits.
+pure fn f64_bits_to_f32_bits(bits Int) Int {
+    let sign = (bits >> 63) & 1
+    let exp64 = (bits >> 52) & 2047
+    let frac64 = bits & 4503599627370495
+    if exp64 == 2047 {
+        if frac64 == 0 {
+            return (sign << 31) | 2139095040
+        }
+        let qnan = 4194304 | ((frac64 >> 29) & 8388607)
+        return (sign << 31) | 2139095040 | qnan
+    }
+    var exp32 = exp64 - 896
+    if exp32 >= 255 {
+        return (sign << 31) | 2139095040
+    }
+    if exp32 > 0 {
+        let frac32 = frac64 >> 29
+        let rem = frac64 & 536870911
+        let half = 268435456
+        let round_up = rem > half || (rem == half && (frac32 & 1) == 1)
+        var mant = if round_up { frac32 + 1 } else { frac32 }
+        if mant >= 8388608 {
+            exp32 += 1
+            mant = 0
+            if exp32 >= 255 {
+                return (sign << 31) | 2139095040
+            }
+        }
+        return (sign << 31) | (exp32 << 23) | mant
+    }
+    if exp64 == 0 && frac64 == 0 {
+        return sign << 31
+    }
+    let shift = 1 - exp32
+    if shift > 24 {
+        return sign << 31
+    }
+    let rshift = 29 + shift
+    let sig = 4503599627370496 | frac64
+    let frac32 = sig >> rshift
+    let half = 1 << (rshift - 1)
+    let mask = (1 << rshift) - 1
+    let rem = sig & mask
+    let round_up = rem > half || (rem == half && (frac32 & 1) == 1)
+    let mant = if round_up { frac32 + 1 } else { frac32 }
+    if mant >= 8388608 {
+        return (sign << 31) | 8388608
+    }
+    (sign << 31) | mant
+}
+
+pure fn parse_num_token(
+    raw Text,
+    file Text,
+    line Int,
+    col Int,
+    opts options.LangOptions,
+    inout diags options.DiagBag
+) Token
+    ensures result.text.len() >= 0
+{
+    let n = raw.len()
+    // Check digit separators
+    var has_sep = false
+    var is_float = false
+    var is_hex = n >= 2 && raw.byte_at(0) == 48 && (raw.byte_at(1) == 120 || raw.byte_at(1) == 88)
+    var is_bin = n >= 2 && raw.byte_at(0) == 48 && (raw.byte_at(1) == 98 || raw.byte_at(1) == 66)
+
+    // C++11/14 numeric user-defined literals (`42_km`, `7if`, `5.0if`, `10ms`, ...)
+    if opts.is_cxx && opts.std_year >= 2011 && n >= 2 {
+        var ne = if is_hex || is_bin { 2 } else { 0 }
+        var udl_float = false
+        if is_hex {
+            while ne < n && (lx_hex_val(raw.byte_at(ne)) >= 0 || raw.byte_at(ne) == 39)
+                invariant 0 <= ne && ne <= n
+            {
+                ne += 1
+            }
+            if ne < n && raw.byte_at(ne) == 46 {
+                udl_float = true
+                ne += 1
+                while ne < n && (lx_hex_val(raw.byte_at(ne)) >= 0 || raw.byte_at(ne) == 39)
+                    invariant 0 <= ne && ne <= n
+                {
+                    ne += 1
+                }
+            }
+            if ne < n && (raw.byte_at(ne) == 112 || raw.byte_at(ne) == 80) {
+                udl_float = true
+                ne += 1
+                if ne < n && (raw.byte_at(ne) == 43 || raw.byte_at(ne) == 45) { ne += 1 }
+                while ne < n && (lx_is_digit(raw.byte_at(ne)) || raw.byte_at(ne) == 39)
+                    invariant 0 <= ne && ne <= n
+                {
+                    ne += 1
+                }
+            }
+        } else if is_bin {
+            while ne < n && (raw.byte_at(ne) == 48 || raw.byte_at(ne) == 49 || raw.byte_at(ne) == 39)
+                invariant 0 <= ne && ne <= n
+            {
+                ne += 1
+            }
+        } else {
+            while ne < n && (lx_is_digit(raw.byte_at(ne)) || raw.byte_at(ne) == 39)
+                invariant 0 <= ne && ne <= n
+            {
+                ne += 1
+            }
+            if ne < n && raw.byte_at(ne) == 46 {
+                udl_float = true
+                ne += 1
+                while ne < n && (lx_is_digit(raw.byte_at(ne)) || raw.byte_at(ne) == 39)
+                    invariant 0 <= ne && ne <= n
+                {
+                    ne += 1
+                }
+            }
+            if ne < n && (raw.byte_at(ne) == 101 || raw.byte_at(ne) == 69) {
+                let e1 = if ne + 1 < n
+                    && (raw.byte_at(ne + 1) == 43 || raw.byte_at(ne + 1) == 45) { ne + 2 } else { ne + 1 }
+                if e1 < n && lx_is_digit(raw.byte_at(e1)) {
+                    udl_float = true
+                    ne = e1
+                    while ne < n && (lx_is_digit(raw.byte_at(ne)) || raw.byte_at(ne) == 39)
+                        invariant 0 <= ne && ne <= n
+                    {
+                        ne += 1
+                    }
+                }
+            }
+        }
+        if ne > 0 && ne < n {
+            let suf_raw = raw[ne..n]
+            let is_std_udl = opts.std_year >= 2014
+                && suf_raw.match("if" | "i" | "il" | "s" | "sv" | "ns" | "us" | "ms" | "h" | "min" | "d" | "y")
+            if suf_raw.len() > 0 && (suf_raw.byte_at(0) == 95 || is_std_udl) {
+                let num_part = raw[0..ne]
+                if udl_float {
+                    let tb = text.TextBuilder.new()
+                    let np_len = num_part.len()
+                    var uj = 0
+                    while uj < np_len
+                        invariant 0 <= uj && uj <= np_len
+                    {
+                        if num_part.byte_at(uj) != 39 { tb.push_byte(num_part.byte_at(uj)) }
+                        uj += 1
+                    }
+                    let bits = Float.parse(tb.finish()).unwrap_or(0.0).to_bits()
+                    return Token { kind = TokKind.FloatLit, text = suf_raw, int_val = 0, is_unsigned = false, int_suf = IntSuffix.Udl, float_bits = bits, is_f32 = false, file, line, col }
+                }
+                let base_u = if is_hex { 16 } else if is_bin { 2 } else if ne >= 2
+                    && num_part.len() > 0 && num_part.byte_at(0) == 48 { 8 } else { 10 }
+                var acc_u = 0
+                let np_len = num_part.len()
+                var up = if is_hex || is_bin { 2 } else { 0 }
+                if up > ne { up = ne }
+                while up < ne && up < np_len
+                    invariant 0 <= up && up <= ne
+                {
+                    let uc = num_part.byte_at(up)
+                    if uc != 39 {
+                        let dv = lx_hex_val(uc)
+                        if dv >= 0 && dv < base_u { acc_u = acc_u.wrapping_mul(base_u).wrapping_add(dv) }
+                    }
+                    up += 1
+                }
+                return Token { kind = TokKind.IntLit, text = suf_raw, int_val = acc_u, is_unsigned = true, int_suf = IntSuffix.Udl, float_bits = 0, is_f32 = false, file, line, col }
+            }
+        }
+    }
+
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let c = raw.byte_at(i)
+        if c == 39 { has_sep = true }
+        if c == 46 { is_float = true }
+        if !is_hex && (c == 101 || c == 69) { is_float = true }
+        if is_hex && (c == 112 || c == 80) { is_float = true }
+        i += 1
+    }
+    if is_bin && !opts.flags.raw().c23_binary_lit {
+        diags.pedantic_ext(
+            opts,
+            "E_BINARY_LIT",
+            file,
+            line,
+            col,
+            "binary integer literals (`0b...`) require C23 or C++14"
+        )
+    }
+    if has_sep && !opts.flags.raw().c23_digit_sep {
+        diags.pedantic_ext(opts, "E_DIGIT_SEP", file, line, col, "digit separators (`'`) require C23 or C++14")
+    }
+
+    var is_imag = false
+    if n >= 2 {
+        var si = n - 1
+        while si > 0 && si < n
+            invariant 0 <= si && si < n
+        {
+            let sc = raw.byte_at(si)
+            if sc.match(105 | 73 | 106 | 74) {
+                is_imag = true
+                is_float = true
+                break
+            }
+            if sc.match(102 | 70 | 108 | 76) {
+                si -= 1
+            } else {
+                break
+            }
+        }
+    }
+
+    if is_float {
+        // Strip digit separators & trailing f/F/l/L/i/I/j/J suffix
+        let tb = text.TextBuilder.new()
+        var is_f32 = false
+        var end_n = n
+        while end_n > 0 && end_n <= n
+            invariant 0 <= end_n && end_n <= n
+        {
+            let ec = raw.byte_at(end_n - 1)
+            if ec.match(105 | 73 | 106 | 74) {
+                is_imag = true
+                end_n -= 1
+            } else if ec == 102 || ec == 70 {
+                is_f32 = true
+                end_n -= 1
+            } else if ec == 108 || ec == 76 {
+                end_n -= 1
+            } else {
+                break
+            }
+        }
+        var j = 0
+        while j < end_n
+            invariant 0 <= j && j <= end_n
+        {
+            let c = raw.byte_at(j)
+            if c == 39 {
+                j += 1
+                continue
+            }
+            tb.push_byte(c)
+            j += 1
+        }
+        let clean = tb.finish()
+        let bits = match Float.parse(clean) {
+            Ok(v) => if is_f32 { f64_bits_to_f32_bits(v.to_bits()) } else { v.to_bits() }
+            Err(_) => {
+                diags.error("E_BAD_FLOAT_LIT", file, line, col, f"invalid float literal `{raw}`")
+                0
+            }
+        }
+        let suf = if is_imag {
+            if is_f32 { IntSuffix.ImagF32 } else { IntSuffix.ImagF64 }
+        } else {
+            IntSuffix.None
+        }
+        return Token {
+            kind = TokKind.FloatLit,
+            text = clean,
+            int_val = 0,
+            is_unsigned = false,
+            int_suf = suf,
+            float_bits = bits,
+            is_f32,
+            file,
+            line,
+            col,
+        }
+    }
+
+    // Integer literal
+    var base = 10
+    var pos = 0
+    if is_hex {
+        base = 16
+        pos = 2
+    } else if is_bin {
+        base = 2
+        pos = 2
+    } else if n >= 2 && raw.byte_at(0) == 48 && (lx_is_digit(raw.byte_at(1)) || raw.byte_at(1) == 39) {
+        base = 8
+        pos = 1
+    }
+    if pos > n { pos = n }
+    var acc = 0
+    var is_u = false
+    var l_cnt = 0
+    var has_z = false
+    while pos < n
+        invariant 0 <= pos && pos <= n
+    {
+        let c = raw.byte_at(pos)
+        if c == 39 {
+            pos += 1
+            continue
+        }
+        if c == 117 || c == 85 {
+            is_u = true
+            pos += 1
+            continue
+        }
+        if c == 108 || c == 76 {
+            l_cnt += 1
+            pos += 1
+            continue
+        }
+        if c == 122 || c == 90 {
+            has_z = true
+            pos += 1
+            continue
+        }
+        if c == 119 || c == 87 || (!is_hex && (c == 98 || c == 66)) {
+            pos += 1
+            continue
+        }
+        let d = lx_hex_val(c)
+        if d >= 0 && d < base {
+            acc = acc.wrapping_mul(base).wrapping_add(d)
+        }
+        pos += 1
+    }
+    let yr = if opts.std_year >= 1989 && opts.std_year <= 2026 { opts.std_year } else { 1989 }
+    if has_z && spec.cxx23_feature_gate(if opts.is_cxx { 1 } else { 0 }, yr) == 0 {
+        diags.error(
+            "E_CXX23_SIZE_LIT",
+            file,
+            line,
+            col,
+            "size_t integer literal suffix `z`/`uz` requires C++23 (`-std=c++23`)",
+        )
+    }
+    let suf = if has_z {
+        IntSuffix.Size
+    } else if l_cnt >= 2 {
+        IntSuffix.LLong
+    } else if l_cnt == 1 {
+        IntSuffix.Long
+    } else {
+        IntSuffix.None
+    }
+    Token {
+        kind = TokKind.IntLit,
+        text = raw,
+        int_val = acc,
+        is_unsigned = is_u,
+        int_suf = suf,
+        float_bits = 0,
+        is_f32 = false,
+        file,
+        line,
+        col,
+    }
+}

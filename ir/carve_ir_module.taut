@@ -1,0 +1,347 @@
+// ir/carve_ir_module.taut — `IrModule` Construction, Globals, Relocations & Module Queries
+//
+// Extracted from `ir/carve_ir.taut` to keep every IR module cleanly below 1,300 LOC.
+
+import std.collections
+import spec
+import layout
+
+impl IrModule {
+    pub pure fn set_has_tls(inout self, v Bool)
+        ensures self.funcs.len() >= 0
+    {
+        var fl = self.flags.raw()
+        fl.has_tls = v
+        self.flags = IrModFlagsHandle.from(fl)
+    }
+
+    pub pure fn set_has_weak(inout self, v Bool)
+        ensures self.funcs.len() >= 0
+    {
+        var fl = self.flags.raw()
+        fl.has_weak = v
+        self.flags = IrModFlagsHandle.from(fl)
+    }
+
+    pub pure fn set_has_custom_section(inout self, v Bool)
+        ensures self.funcs.len() >= 0
+    {
+        var fl = self.flags.raw()
+        fl.has_custom_section = v
+        self.flags = IrModFlagsHandle.from(fl)
+    }
+
+    pub pure fn set_uses_cxx_eh(inout self, v Bool)
+        ensures self.funcs.len() >= 0
+    {
+        var fl = self.flags.raw()
+        fl.uses_cxx_eh = v
+        self.flags = IrModFlagsHandle.from(fl)
+    }
+
+    pub pure fn set_uses_rtti_abi(inout self, v Bool)
+        ensures self.funcs.len() >= 0
+    {
+        var fl = self.flags.raw()
+        fl.uses_rtti_abi = v
+        self.flags = IrModFlagsHandle.from(fl)
+    }
+
+    /// Collects the canonical set of statically relocatable defined symbols in `self` (defined non-extern
+    /// functions, `.rodata` globals, and `.data` globals; NEVER `.bss`, `.tls`, externs, or Windows weak/common).
+    /// Shared single source of truth between `ir/` lowering and `backend/kova/kbc_emit.taut` (`A-09`).
+    pub pure fn static_reloc_targets(self) collections.Set[Text]
+        ensures result.len() >= 0
+    {
+        var out = collections.Set[Text].new()
+        let is_win = self.target.is_windows
+        let fs = self.funcs
+        let nf = fs.len()
+        var fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf
+        {
+            let f = fs[fi]
+            let ff = f.flags.raw()
+            if !ff.is_extern && !f.name.is_empty() && (!is_win || !ff.is_weak) {
+                out.insert(f.name)
+            }
+            fi += 1
+        }
+        let gs = self.globals
+        let ng = gs.len()
+        var gi = 0
+        while gi < ng
+            invariant 0 <= gi && gi <= ng
+        {
+            let g = gs[gi]
+            if g.kind.match(IrGlobalKind.Rodata | IrGlobalKind.Data) && !g.name.is_empty()
+                && (!is_win || (!g.is_weak && !g.is_common))
+            {
+                out.insert(g.name)
+            }
+            gi += 1
+        }
+        out
+    }
+}
+
+/// Fail-closed check whether a global relocation `(psz, addend, target_sym)` may be emitted
+/// statically in `.data`/`.rodata` and elided from `@__carve_init_globals()` (`spec.static_data_reloc_elidable`).
+pub pure fn reloc_is_static_elidable(
+    psz Int,
+    addend Int,
+    target_sym Text,
+    static_targets collections.Set[Text]
+) Bool
+    ensures !result || (addend >= -1048576 && addend <= 1048576)
+{
+    if (psz != 4 && psz != 8) || addend < -1048576 || addend > 1048576 {
+        return false
+    }
+    spec.static_data_reloc_elidable(
+        psz,
+        addend,
+        if static_targets.contains(target_sym) { 1 } else { 0 }
+    ) == 1
+}
+
+/// Checks whether two half-open byte intervals `[off_a, off_a + len_a)` and `[off_b, off_b + len_b)` overlap,
+/// routing in-range coordinates through `spec.reloc_spans_overlap` (`A-09`).
+pub pure fn reloc_span_overlaps(off_a Int, len_a Int, off_b Int, len_b Int) Bool
+    ensures !result || (len_a > 0 && len_b > 0)
+{
+    if len_a <= 0 || len_b <= 0 || off_a < 0 || off_b < 0 {
+        return false
+    }
+    if off_a <= 1048576 && len_a <= 1048576 && off_b <= 1048576 && len_b <= 1048576 {
+        return spec.reloc_spans_overlap(off_a, len_a, off_b, len_b) == 1
+    }
+    off_a < off_b.wrapping_add(len_b) && off_b < off_a.wrapping_add(len_a)
+}
+
+/// Evicts any existing static relocation overlapping `[off, off + span)` (`A-09` designated initializer /
+/// union override soundness: ISO C99 §6.7.8p19 requires later overrides to supersede earlier pointer slots).
+pub pure fn evict_relocs_in_range(inout relocs List[IrGlobalReloc], off Int, span Int, psz Int)
+    ensures relocs.len() >= 0
+{
+    let n = relocs.len()
+    if n == 0 || span <= 0 || psz <= 0 || off < 0 { return }
+    var kept List[IrGlobalReloc] = []
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let r = relocs[i]
+        if !reloc_span_overlaps(r.byte_off.raw(), psz, off, span) {
+            kept.push(r)
+        }
+        i += 1
+    }
+    if kept.len() != n {
+        relocs = kept
+    }
+}
+
+/// Records a static relocation at `off`, evicting any superseded overlapping relocations and zeroing
+/// `[off, off + psz)` in `buf` so the final relocation table contains at most one entry per byte slot (`A-09`).
+pub pure fn set_global_reloc(
+    inout relocs List[IrGlobalReloc],
+    inout buf Bytes,
+    off Int,
+    sym Text,
+    addend Int,
+    psz Int
+)
+    ensures relocs.len() > 0
+{
+    evict_relocs_in_range(relocs, off, psz, psz)
+    if off >= 0 && off <= 1073741824 && psz > 0 && psz <= 64 {
+        let nb = buf.len()
+        var k = 0
+        while k >= 0 && k < psz && off + k < nb
+            invariant 0 <= k && k <= psz
+        {
+            buf[off + k] = 0u8
+            k += 1
+        }
+    }
+    relocs.push(IrGlobalReloc { byte_off = IrRelocOffset.from(off), sym_name = sym, addend })
+}
+
+/// Clears `[off, off + span)` in `buf` to zero and evicts any relocations overlapping that subobject (`A-09`).
+pub pure fn clear_init_range(inout buf Bytes, inout relocs List[IrGlobalReloc], off Int, span Int, psz Int)
+    ensures buf.len() >= 0
+{
+    if span <= 0 || off < 0 { return }
+    evict_relocs_in_range(relocs, off, span, psz)
+    if off <= 1073741824 && span <= 1073741824 {
+        let nb = buf.len()
+        var k = 0
+        while k >= 0 && k < span && off + k < nb
+            invariant 0 <= k && k <= span
+        {
+            buf[off + k] = 0u8
+            k += 1
+        }
+    }
+}
+
+/// Constructs an empty `IrModule` with explicit target and module-level codegen flags.
+pub pure fn make_empty_ir_module(
+    name Text,
+    target layout.TargetSpec,
+    fast_math Bool,
+    fp_contract_fast Bool,
+    is_wrapv Bool
+) IrModule
+    ensures result.funcs.len() == 0
+{
+    IrModule {
+        name,
+        target,
+        flags = IrModFlagsHandle.from(IrModFlags.new(false, fast_math, fp_contract_fast, is_wrapv)),
+        ext_data_syms = [],
+        lower_errors = [],
+        cabi_structs = [],
+        cabi_sigs = [],
+        globals = [],
+        funcs = [],
+        externs = [],
+    }
+}
+
+/// Resolves Windows PE-COFF multi-TU weak/common symbol deduplication across compiled IR modules.
+pub pure fn resolve_windows_multitu_weak_ir(inout mods List[IrModule])
+    ensures mods.len() >= 0
+{
+    let nm = mods.len()
+    if nm <= 1 { return }
+    var strong_fns = collections.Set[Text].new()
+    var strong_globs = collections.Set[Text].new()
+    var mi = 0
+    while mi < nm
+        invariant 0 <= mi && mi <= nm
+    {
+        let m = mods[mi]
+        let nf = m.funcs.len()
+        var fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf
+        {
+            if !m.funcs[fi].flags.raw().is_local && !m.funcs[fi].flags.raw().is_weak {
+                strong_fns.insert(m.funcs[fi].name)
+            }
+            fi += 1
+        }
+        let ng = m.globals.len()
+        var gi = 0
+        while gi < ng
+            invariant 0 <= gi && gi <= ng
+        {
+            if !m.globals[gi].is_local && !m.globals[gi].is_weak && !m.globals[gi].is_common {
+                strong_globs.insert(m.globals[gi].name)
+            }
+            gi += 1
+        }
+        mi += 1
+    }
+
+    var emitted_weak_fns = collections.Set[Text].new()
+    var emitted_weak_globs = collections.Set[Text].new()
+    var updated_mods List[IrModule] = []
+    mi = 0
+    while mi < nm
+        invariant 0 <= mi && mi <= nm
+    {
+        var m = mods[mi]
+        var kept_fns List[IrFunc] = []
+        let nf2 = m.funcs.len()
+        var fi = 0
+        while fi < nf2
+            invariant 0 <= fi && fi <= nf2
+        {
+            let f = m.funcs[fi]
+            if f.flags.raw().is_weak && !f.flags.raw().is_local {
+                if strong_fns.contains(f.name) || emitted_weak_fns.contains(f.name) {
+                    m.externs.push(IrFunc.new_extern(f.name, f.param_tys, f.ret_tys, f.fixed_param_count))
+                } else {
+                    emitted_weak_fns.insert(f.name)
+                    kept_fns.push(f)
+                }
+            } else {
+                kept_fns.push(f)
+            }
+            fi += 1
+        }
+        m.funcs = kept_fns
+
+        var kept_globs List[IrGlobal] = []
+        var redirect_globs = collections.Set[Text].new()
+        let ng2 = m.globals.len()
+        var gi = 0
+        while gi < ng2
+            invariant 0 <= gi && gi <= ng2
+        {
+            let g = m.globals[gi]
+            if (g.is_weak || g.is_common) && !g.is_local {
+                if strong_globs.contains(g.name) || emitted_weak_globs.contains(g.name) {
+                    redirect_globs.insert(g.name)
+                    m.externs.push(IrFunc.new_extern(f"__carve_addr_{g.name}", [], [IrTy.Ptr], -1))
+                } else {
+                    emitted_weak_globs.insert(g.name)
+                    kept_globs.push(g)
+                    var gf = IrFunc.new_def(f"__carve_addr_{g.name}", [], [IrTy.Ptr])
+                    var sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+                    sa.sym_name = g.name
+                    let sv = gf.emit_in(0, sa)
+                    var ret = IrInst.new(0, IrOp.Ret, IrTy.Void)
+                    ret.args = [sv]
+                    discard gf.emit_in(0, ret)
+                    m.funcs.push(gf)
+                }
+            } else {
+                kept_globs.push(g)
+            }
+            gi += 1
+        }
+        m.globals = kept_globs
+        if !redirect_globs.is_empty() {
+            let nrf = m.funcs.len()
+            var updated_rfs List[IrFunc] = []
+            var rfi = 0
+            while rfi < nrf
+                invariant 0 <= rfi && rfi <= nrf
+            {
+                var rf = m.funcs[rfi]
+                let nins = rf.insts.len()
+                var updated_ins List[IrInst] = []
+                var ii = 0
+                while ii < nins
+                    invariant 0 <= ii && ii <= nins
+                {
+                    let ins = rf.insts[ii]
+                    if ins.op == IrOp.SymAddr && redirect_globs.contains(ins.sym_name) {
+                        var nc = ins
+                        nc.op = IrOp.Call
+                        nc.sym_name = f"__carve_addr_{ins.sym_name}"
+                        nc.args = []
+                        nc.arg_tys = []
+                        nc.ret_tys = [IrTy.Ptr]
+                        updated_ins.push(nc)
+                    } else {
+                        updated_ins.push(ins)
+                    }
+                    ii += 1
+                }
+                rf.insts = updated_ins
+                updated_rfs.push(rf)
+                rfi += 1
+            }
+            m.funcs = updated_rfs
+        }
+        updated_mods.push(m)
+        mi += 1
+    }
+    mods = updated_mods
+}

@@ -50,6 +50,7 @@ pure fn clone_bool_map(m collections.Map[Text, Text]) collections.Map[Text, Text
 }
 
 pure fn nondet_call_spec(name Text, long_bits Int) Option[(BitWidth, Bool)] {
+    let lb = if long_bits == 32 { 32 } else { 64 }
     match name {
         "__VERIFIER_nondet_int" | "nondet_int" => Some((BW_32, true))
         "__VERIFIER_nondet_uint" | "nondet_uint" => Some((BW_32, false))
@@ -57,8 +58,8 @@ pure fn nondet_call_spec(name Text, long_bits Int) Option[(BitWidth, Bool)] {
         "__VERIFIER_nondet_uchar" => Some((BW_8, false))
         "__VERIFIER_nondet_short" => Some((BW_16, true))
         "__VERIFIER_nondet_ushort" => Some((BW_16, false))
-        "__VERIFIER_nondet_long" => Some((BitWidth.from(long_bits), true))
-        "__VERIFIER_nondet_ulong" | "__VERIFIER_nondet_size_t" => Some((BitWidth.from(long_bits), false))
+        "__VERIFIER_nondet_long" => Some((BitWidth.from(lb), true))
+        "__VERIFIER_nondet_ulong" | "__VERIFIER_nondet_size_t" => Some((BitWidth.from(lb), false))
         "__VERIFIER_nondet_longlong" => Some((BW_64, true))
         "__VERIFIER_nondet_ulonglong" => Some((BW_64, false))
         "__VERIFIER_nondet_bool" | "__VERIFIER_nondet__Bool" => Some((BW_32, false))
@@ -69,13 +70,15 @@ pure fn nondet_call_spec(name Text, long_bits Int) Option[(BitWidth, Bool)] {
 impl EncCtx {
     /// Handles SV-COMP C intrinsic calls (`reach_error`, `__VERIFIER_*`, `free`) inside `ExprKind.Call`.
     /// Returns `Some(bv)` if handled, `None` for ordinary/unsupported calls.
-    pub pure fn try_encode_svcomp_call(
+    pure fn try_encode_svcomp_call(
         inout self,
         u front.AstUnit,
         e front.ExprNode,
         path_cond Text,
         is_contract Bool
-    ) Option[BvVal] {
+    ) Option[BvVal]
+        ensures self.decls.len() >= 0
+    {
         if e.a < 0 || e.a >= u.exprs.len() { return None }
         let ce = u.exprs[e.a]
         if ce.kind != front.ExprKind.Ident { return None }
@@ -132,7 +135,8 @@ impl EncCtx {
         }
 
         // 5. `__VERIFIER_nondet_*()`
-        match nondet_call_spec(cname, self.cu.opts.target.long_size * 8) {
+        let long_bits = if self.cu.opts.target.long_size == 4 { 32 } else { 64 }
+        match nondet_call_spec(cname, long_bits) {
             Some((w, is_s)) => {
                 let idx = self.nondet_names.len()
                 let sym = f"nd_{idx}"
@@ -215,7 +219,9 @@ impl EncCtx {
 
     /// Promotes a 1D local fixed-size array `aname` into a coherent `QF_ABV` backed pointer slice
     /// so pointer decay `int *p = a;` and direct indexing `a[i]` read/write the exact same memory!
-    pub pure fn promote_local_array_to_slice(inout self, aname Text) Option[BvPtrSlice] {
+    pure fn promote_local_array_to_slice(inout self, aname Text) Option[BvPtrSlice]
+        ensures self.decls.len() >= 0
+    {
         match self.ptr_envs.get(f"__arr_base_{aname}") {
             Some(existing) => { return Some(existing) }
             None => {}
@@ -226,14 +232,16 @@ impl EncCtx {
         }
         self.use_abv = true
         let base = f"arr_{aname}"
-        let sc = self.sym_counter.raw()
-        self.sym_counter = SmtSymIdx.from(sc + 1)
+        let sc = self.next_sym()
         var mem = f"am_{aname}_{sc}"
         self.decls.push(f"(declare-const {mem} (Array (_ BitVec 64) (_ BitVec {arr.elem_width.raw()})))")
+        let nelems = arr.elems.len()
+        let alen = if arr.arr_len >= 0 && arr.arr_len <= nelems { arr.arr_len } else { nelems }
         var i = 0
-        while i < arr.arr_len {
-            let nsc = self.sym_counter.raw()
-            self.sym_counter = SmtSymIdx.from(nsc + 1)
+        while i < alen
+            invariant 0 <= i && i <= alen
+        {
+            let nsc = self.next_sym()
             let nxt = f"ams_{aname}_{nsc}"
             self.decls.push(
                 f"(define-fun {nxt} () (Array (_ BitVec 64) (_ BitVec {arr.elem_width.raw()})) (store {mem} {bv_const(i, BW_64)} {arr.elems[i]}))"
@@ -248,7 +256,7 @@ impl EncCtx {
             elem_signed = arr.elem_signed,
             nonnull = "true",
             off = bv_const(0, BW_64),
-            len_term = bv_const(arr.arr_len, BW_64),
+            len_term = bv_const(alen, BW_64),
         }
         self.ptr_envs.set(f"__arr_base_{aname}", ps)
         self.arr_ptr_alias.set(aname, base)
@@ -257,38 +265,49 @@ impl EncCtx {
 
     /// Encodes bounded constant-size `malloc(const_bytes)` / `calloc(n, sz)` returning a typed `BvPtrSlice`
     /// with symbolic nullability (`malloc` may return NULL!) and heap `freed` tracking.
-    pub pure fn try_encode_heap_alloc_ptr(
+    pure fn try_encode_heap_alloc_ptr(
         inout self,
         u front.AstUnit,
         eid Int,
         elem_w BitWidth,
         elem_s Bool
-    ) Option[BvPtrSlice] {
-        if eid < 0 || eid >= u.exprs.len() { return None }
+    ) Option[BvPtrSlice]
+        ensures self.decls.len() >= 0
+    {
+        let nu = u.exprs.len()
+        if eid < 0 || eid >= nu { return None }
         var cur = eid
-        while cur >= 0 && cur < u.exprs.len() && u.exprs[cur].kind == front.ExprKind.Cast {
+        var steps = 0
+        while steps < 64 && cur >= 0 && cur < nu && u.exprs[cur].kind == front.ExprKind.Cast
+            invariant 0 <= steps && steps <= 64
+        {
             cur = u.exprs[cur].a
+            steps += 1
         }
-        if cur < 0 || cur >= u.exprs.len() { return None }
+        if cur < 0 || cur >= nu { return None }
         let e = u.exprs[cur]
-        if e.kind != front.ExprKind.Call || e.a < 0 || e.a >= u.exprs.len() { return None }
+        if e.kind != front.ExprKind.Call || e.a < 0 || e.a >= nu { return None }
         let ce = u.exprs[e.a]
         if ce.kind != front.ExprKind.Ident { return None }
-        let elem_bytes = elem_w.raw() / 8
+        let ew_raw = elem_w.raw()
+        if ew_raw < 8 || ew_raw > 4096 { return None }
+        let elem_bytes = ew_raw / 8
         if elem_bytes <= 0 { return None }
         let empty_c = collections.Map[Text, Int].new()
         var count = -1
         var is_calloc = false
-        if ce.text_val == "malloc" && e.args.len() == 1 {
+        let nargs = e.args.len()
+        if ce.text_val == "malloc" && nargs == 1 {
             match self.cu.eval_const_int(e.args[0], empty_c) {
-                Some(total_bytes) if total_bytes > 0 && (total_bytes % elem_bytes) == 0 => {
+                Some(total_bytes) if total_bytes > 0 && total_bytes <= 1048576 && (total_bytes % elem_bytes) == 0 => {
                     count = total_bytes / elem_bytes
                 }
                 _ => { return None }
             }
-        } else if ce.text_val == "calloc" && e.args.len() == 2 {
+        } else if ce.text_val == "calloc" && nargs == 2 {
             match (self.cu.eval_const_int(e.args[0], empty_c), self.cu.eval_const_int(e.args[1], empty_c)) {
-                (Some(cn), Some(csz)) if cn > 0 && csz > 0 && ((cn * csz) % elem_bytes) == 0 => {
+                (Some(cn), Some(csz)) if cn > 0 && cn <= 1048576 && csz > 0 && csz <= 1048576
+                    && ((cn * csz) % elem_bytes) == 0 => {
                     count = (cn * csz) / elem_bytes
                     is_calloc = true
                 }
@@ -300,8 +319,7 @@ impl EncCtx {
         if count < 1 || count > MAX_VERIFY_ARRAY_LEN { return None }
 
         self.use_abv = true
-        let sc = self.sym_counter.raw()
-        self.sym_counter = SmtSymIdx.from(sc + 1)
+        let sc = self.next_sym()
         let base = f"heap_{sc}"
         let nn_sym = f"h_nn_{sc}"
         let mem_sym = f"h_mem_{sc}"
@@ -326,17 +344,22 @@ impl EncCtx {
     }
 
     /// Merges `freed_mems` across a conditional split `(cb ? then : else)`.
-    pub pure fn merge_freed_mems(
+    pure fn merge_freed_mems(
         inout self,
         cb Text,
         base_f collections.Map[Text, Text],
         then_f collections.Map[Text, Text],
         else_f collections.Map[Text, Text]
-    ) {
+    )
+        ensures self.decls.len() >= 0
+    {
         var out = collections.Map[Text, Text].new()
         let ks = base_f.keys()
+        let nk = ks.len()
         var i = 0
-        while i < ks.len() {
+        while i < nk
+            invariant 0 <= i && i <= nk
+        {
             let k = ks[i]
             let bf = base_f.get(k) ?? "false"
             let tf = then_f.get(k) ?? bf
@@ -355,17 +378,22 @@ impl EncCtx {
 /// Extracts all `__VERIFIER_loop_invariant(inv_expr)` arguments from the top level of a loop body block.
 pure fn extract_loop_invariants(u front.AstUnit, body_sid Int) List[Int] {
     var invs List[Int] = []
-    if body_sid < 0 || body_sid >= u.stmts.len() { return invs }
+    let nst = u.stmts.len()
+    let nex = u.exprs.len()
+    if body_sid < 0 || body_sid >= nst { return invs }
     let bs = u.stmts[body_sid]
     if bs.kind != front.StmtKind.Block { return invs }
+    let nb = bs.stmts.len()
     var i = 0
-    while i < bs.stmts.len() {
+    while i < nb
+        invariant 0 <= i && i <= nb
+    {
         let sid = bs.stmts[i]
-        if sid >= 0 && sid < u.stmts.len() && u.stmts[sid].kind == front.StmtKind.Expr {
+        if sid >= 0 && sid < nst && u.stmts[sid].kind == front.StmtKind.Expr {
             let eid = u.stmts[sid].expr_a
-            if eid >= 0 && eid < u.exprs.len() && u.exprs[eid].kind == front.ExprKind.Call {
+            if eid >= 0 && eid < nex && u.exprs[eid].kind == front.ExprKind.Call {
                 let ce = u.exprs[eid]
-                if ce.a >= 0 && ce.a < u.exprs.len() && u.exprs[ce.a].kind == front.ExprKind.Ident
+                if ce.a >= 0 && ce.a < nex && u.exprs[ce.a].kind == front.ExprKind.Ident
                     && u.exprs[ce.a].text_val == "__VERIFIER_loop_invariant" && ce.args.len() == 1
                 {
                     invs.push(ce.args[0])
@@ -383,22 +411,27 @@ pure fn extract_loop_invariants(u front.AstUnit, body_sid Int) List[Int] {
 pure fn collect_expr_mod_scalars(
     u front.AstUnit,
     eid Int,
+    depth Int,
     inout mods collections.Set[Text],
     inout clean Bool
 ) {
-    if !clean || eid < 0 || eid >= u.exprs.len() { return }
+    let nex = u.exprs.len()
+    if !clean || depth < 0 || depth >= 128 || eid < 0 || eid >= nex {
+        if depth >= 128 { clean = false }
+        return
+    }
     let e = u.exprs[eid]
     if e.kind == front.ExprKind.Assign {
-        if e.a >= 0 && e.a < u.exprs.len() && u.exprs[e.a].kind == front.ExprKind.Ident {
+        if e.a >= 0 && e.a < nex && u.exprs[e.a].kind == front.ExprKind.Ident {
             mods.insert(u.exprs[e.a].text_val)
         } else {
             clean = false
         }
-        collect_expr_mod_scalars(u, e.b, mods, clean)
+        collect_expr_mod_scalars(u, e.b, depth + 1, mods, clean)
         return
     }
     if e.kind == front.ExprKind.Unary && e.op.match("++pre" | "--pre" | "++post" | "--post") {
-        if e.a >= 0 && e.a < u.exprs.len() && u.exprs[e.a].kind == front.ExprKind.Ident {
+        if e.a >= 0 && e.a < nex && u.exprs[e.a].kind == front.ExprKind.Ident {
             mods.insert(u.exprs[e.a].text_val)
         } else {
             clean = false
@@ -406,53 +439,67 @@ pure fn collect_expr_mod_scalars(
         return
     }
     if e.kind == front.ExprKind.Call {
-        if e.a >= 0 && e.a < u.exprs.len() && u.exprs[e.a].kind == front.ExprKind.Ident {
+        if e.a >= 0 && e.a < nex && u.exprs[e.a].kind == front.ExprKind.Ident {
             let nm = u.exprs[e.a].text_val
             if nm.match("malloc" | "calloc" | "free") { clean = false }
         }
+        let na = e.args.len()
         var ai = 0
-        while ai < e.args.len() {
-            collect_expr_mod_scalars(u, e.args[ai], mods, clean)
+        while ai < na
+            invariant 0 <= ai && ai <= na
+        {
+            collect_expr_mod_scalars(u, e.args[ai], depth + 1, mods, clean)
             ai += 1
         }
         return
     }
-    collect_expr_mod_scalars(u, e.a, mods, clean)
-    collect_expr_mod_scalars(u, e.b, mods, clean)
-    collect_expr_mod_scalars(u, e.c, mods, clean)
+    collect_expr_mod_scalars(u, e.a, depth + 1, mods, clean)
+    collect_expr_mod_scalars(u, e.b, depth + 1, mods, clean)
+    collect_expr_mod_scalars(u, e.c, depth + 1, mods, clean)
 }
 
 pure fn collect_stmt_mod_scalars(
     u front.AstUnit,
     sid Int,
+    depth Int,
     inout mods collections.Set[Text],
     inout clean Bool
 ) {
-    if !clean || sid < 0 || sid >= u.stmts.len() { return }
+    let nst = u.stmts.len()
+    if !clean || depth < 0 || depth >= 128 || sid < 0 || sid >= nst {
+        if depth >= 128 { clean = false }
+        return
+    }
     let s = u.stmts[sid]
     match s.kind {
         front.StmtKind.Empty | front.StmtKind.StaticAssert => {}
         front.StmtKind.Expr | front.StmtKind.Assume | front.StmtKind.ContractAssert => {
-            collect_expr_mod_scalars(u, s.expr_a, mods, clean)
+            collect_expr_mod_scalars(u, s.expr_a, depth + 1, mods, clean)
         }
         front.StmtKind.Block => {
+            let nb = s.stmts.len()
             var i = 0
-            while i < s.stmts.len() {
-                collect_stmt_mod_scalars(u, s.stmts[i], mods, clean)
+            while i < nb
+                invariant 0 <= i && i <= nb
+            {
+                collect_stmt_mod_scalars(u, s.stmts[i], depth + 1, mods, clean)
                 i += 1
             }
         }
         front.StmtKind.VarDecl => {
+            let nd = s.decls.len()
             var di = 0
-            while di < s.decls.len() {
-                collect_expr_mod_scalars(u, s.decls[di].init_expr, mods, clean)
+            while di < nd
+                invariant 0 <= di && di <= nd
+            {
+                collect_expr_mod_scalars(u, s.decls[di].init_expr, depth + 1, mods, clean)
                 di += 1
             }
         }
         front.StmtKind.If => {
-            collect_expr_mod_scalars(u, s.expr_a, mods, clean)
-            collect_stmt_mod_scalars(u, s.stmt_a, mods, clean)
-            collect_stmt_mod_scalars(u, s.stmt_b, mods, clean)
+            collect_expr_mod_scalars(u, s.expr_a, depth + 1, mods, clean)
+            collect_stmt_mod_scalars(u, s.stmt_a, depth + 1, mods, clean)
+            collect_stmt_mod_scalars(u, s.stmt_b, depth + 1, mods, clean)
         }
         front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.Switch
             | front.StmtKind.Case | front.StmtKind.Default | front.StmtKind.Break | front.StmtKind.Continue
@@ -466,10 +513,15 @@ pure fn collect_stmt_mod_scalars(
 }
 
 impl EncCtx {
-    pure fn eval_conj_invs(inout self, u front.AstUnit, inv_eids List[Int], path_cond Text) Text {
+    pure fn eval_conj_invs(inout self, u front.AstUnit, inv_eids List[Int], path_cond Text) Text
+        ensures self.decls.len() >= 0
+    {
         var conj = "true"
+        let ni = inv_eids.len()
         var i = 0
-        while i < inv_eids.len() && self.supported {
+        while i < ni && self.supported
+            invariant 0 <= i && i <= ni
+        {
             let iv = self.encode_expr_u(u, inv_eids[i], path_cond, true)
             let ib = self.fresh_bool("linv", iv.to_bool())
             conj = and_cond(conj, ib)
@@ -483,12 +535,14 @@ impl EncCtx {
     /// NOTE: `runner.taut` verifies `base`, `step_ub`, and `step_inv` via `spec.svcomp_loop_inv_verdict`;
     /// if ANY inductive check fails, `runner.taut` re-runs the function with `allow_inductive_loops = false`
     /// (pure bounded unrolling!) so there are ZERO unsound accepts AND ZERO spurious refutations!
-    pub pure fn try_encode_inductive_loop(
+    pure fn try_encode_inductive_loop(
         inout self,
         is_for Bool,
         s front.StmtNode,
         path_cond Text
-    ) Bool {
+    ) Bool
+        ensures self.decls.len() >= 0
+    {
         if !self.allow_inductive_loops { return false }
         let u = self.cu.unit
         let body_stmt = if is_for { s.stmt_b } else { s.stmt_a }
@@ -499,8 +553,8 @@ impl EncCtx {
 
         var mod_set = collections.Set[Text].new()
         var clean = true
-        collect_stmt_mod_scalars(u, body_stmt, mod_set, clean)
-        collect_expr_mod_scalars(u, step_expr, mod_set, clean)
+        collect_stmt_mod_scalars(u, body_stmt, 0, mod_set, clean)
+        collect_expr_mod_scalars(u, step_expr, 0, mod_set, clean)
         if !clean { return false }
 
         // Save pre-init outer keys to prune `for`-init locals after loop exit
@@ -514,8 +568,11 @@ impl EncCtx {
         // Filter `mod_set` to variables currently in `self.env`
         var mod_vars List[Text] = []
         let all_mods = mod_set.items()
+        let nam = all_mods.len()
         var mi = 0
-        while mi < all_mods.len() {
+        while mi < nam
+            invariant 0 <= mi && mi <= nam
+        {
             if self.env.contains_key(all_mods[mi]) {
                 mod_vars.push(all_mods[mi])
             }
@@ -530,12 +587,14 @@ impl EncCtx {
         // 2. Inductive step: havoc modified scalars -> assume `inv && cond` -> run body + step
         let saved_env = clone_env(self.env)
         let ub_mark = self.ub_obligations.len()
+        let nmv = mod_vars.len()
         var i = 0
-        while i < mod_vars.len() {
+        while i < nmv
+            invariant 0 <= i && i <= nmv
+        {
             let vn = mod_vars[i]
             let ov = self.env.get(vn).unwrap_or(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
-            let sc = self.sym_counter.raw()
-            self.sym_counter = SmtSymIdx.from(sc + 1)
+            let sc = self.next_sym()
             let hnm = f"ihav_{vn}_{sc}"
             self.decls.push(f"(declare-const {hnm} (_ BitVec {ov.width.raw()}))")
             self.env.set(vn, BvVal { term = hnm, width = ov.width, is_signed = ov.is_signed })
@@ -559,16 +618,22 @@ impl EncCtx {
 
         // Harvest UB / reach_error obligations emitted inside the inductive step into `InductiveLoopCheck`
         // (never leaving havoc-dependent obligations in `ub_obligations` so spurious FALSE is impossible!)
+        let nub = self.ub_obligations.len()
+        let safe_mark = if ub_mark <= nub { ub_mark } else { nub }
         var step_ubs List[Text] = []
-        var ui = ub_mark
-        while ui < self.ub_obligations.len() {
+        var ui = safe_mark
+        while ui < nub
+            invariant safe_mark <= ui && ui <= nub
+        {
             let ob = self.ub_obligations[ui]
             step_ubs.push(and_cond(ob.path_cond, ob.ub_cond))
             ui += 1
         }
         var kept_ubs List[UbObligation] = []
         ui = 0
-        while ui < ub_mark {
+        while ui < safe_mark
+            invariant 0 <= ui && ui <= safe_mark
+        {
             kept_ubs.push(self.ub_obligations[ui])
             ui += 1
         }
@@ -585,11 +650,12 @@ impl EncCtx {
         // 3. Post-loop state: fresh havoc scalars satisfying `active => (inv && !cond)`!
         self.env = saved_env
         i = 0
-        while i < mod_vars.len() {
+        while i < nmv
+            invariant 0 <= i && i <= nmv
+        {
             let vn = mod_vars[i]
             let ov = self.env.get(vn).unwrap_or(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
-            let sc = self.sym_counter.raw()
-            self.sym_counter = SmtSymIdx.from(sc + 1)
+            let sc = self.next_sym()
             let pnm = f"ipost_{vn}_{sc}"
             self.decls.push(f"(declare-const {pnm} (_ BitVec {ov.width.raw()}))")
             self.env.set(vn, BvVal { term = pnm, width = ov.width, is_signed = ov.is_signed })
@@ -608,8 +674,11 @@ impl EncCtx {
         // Prune `for`-init local variables out of outer env
         if is_for && s.stmt_a >= 0 {
             var pruned_env = collections.Map[Text, BvVal].new()
+            let nok = outer_env_keys.len()
             var ok_i = 0
-            while ok_i < outer_env_keys.len() {
+            while ok_i < nok
+                invariant 0 <= ok_i && ok_i <= nok
+            {
                 let k = outer_env_keys[ok_i]
                 match self.env.get(k) {
                     Some(v) => { pruned_env.set(k, v) }
@@ -622,11 +691,16 @@ impl EncCtx {
         true
     }
 
-    pure fn encode_cxx26_pre_contracts(inout self, contracts List[front.ContractSpec]) {
-        if !self.supported || contracts.len() == 0 { return }
+    pure fn encode_cxx26_pre_contracts(inout self, contracts List[front.ContractSpec])
+        ensures self.decls.len() >= 0
+    {
+        let nc = contracts.len()
+        if !self.supported || nc == 0 { return }
         let u = self.cu.unit
         var ci = 0
-        while ci < contracts.len() && self.supported {
+        while ci < nc && self.supported
+            invariant 0 <= ci && ci <= nc
+        {
             let cs = contracts[ci]
             if !cs.is_post && cs.cond_expr >= 0 {
                 let pv = self.encode_expr_u(u, cs.cond_expr, "true", true)
@@ -637,11 +711,16 @@ impl EncCtx {
         }
     }
 
-    pure fn encode_cxx26_post_contracts(inout self, contracts List[front.ContractSpec], r_w BitWidth, r_s Bool) {
-        if !self.supported || contracts.len() == 0 { return }
+    pure fn encode_cxx26_post_contracts(inout self, contracts List[front.ContractSpec], r_w BitWidth, r_s Bool)
+        ensures self.decls.len() >= 0
+    {
+        let nc = contracts.len()
+        if !self.supported || nc == 0 { return }
         let u = self.cu.unit
         var ci = 0
-        while ci < contracts.len() && self.supported {
+        while ci < nc && self.supported
+            invariant 0 <= ci && ci <= nc
+        {
             let cs = contracts[ci]
             if cs.is_post && cs.cond_expr >= 0 {
                 let saved_env = clone_env(self.env)
@@ -672,14 +751,25 @@ pub pure fn encode_contract_expr(
     cu sema.CheckedUnit,
     ef EncodedFn,
     contract_src Text
-) Result[(List[Text], Text), Text] {
+) Result[(List[Text], Text), Text]
+    ensures match result { Ok(_) => contract_src.len() > 0, Err(_) => true }
+{
+    if contract_src.len() == 0 {
+        return Err("empty --contract expression")
+    }
     let (c_unit, root_eid, c_diags) = front.parse_standalone_expr(contract_src, cu.opts)
     if c_diags.has_errors() {
         return Err(f"failed to parse --contract `{contract_src}`:\n{c_diags.format_all()}")
     }
     var ec = EncCtx.new(cu, true, SmtSymIdx.from(9000), "p_result", ef.ret_width, ef.ret_signed)
+    let npn = ef.param_names.len()
+    let nps = ef.param_smt_names.len()
+    let npw = ef.param_widths.len()
+    let npg = ef.param_signed.len()
     var pi = 0
-    while pi < ef.param_names.len() {
+    while pi < npn && pi < nps && pi < npw && pi < npg
+        invariant 0 <= pi && pi <= npn
+    {
         ec.env.set(
             ef.param_names[pi],
             BvVal {

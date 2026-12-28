@@ -23,6 +23,8 @@ pub const BW_16 BitWidth = BitWidth.from(16)
 pub const BW_32 BitWidth = BitWidth.from(32)
 pub const BW_64 BitWidth = BitWidth.from(64)
 
+const MAX_ENC_DEPTH Int = 128
+
 /// Nominal fresh SMT-LIB symbol index (`D-54`).
 @derive(Eq, Ord, Hash, Display)
 pub type SmtSymIdx = Int
@@ -98,6 +100,7 @@ record EncCtx {
     in_loop_or_switch     Bool
     ret_width        BitWidth
     ret_signed       Bool
+    rec_depth        Int
     supported        Bool
     unsupported_why  Text
 }
@@ -125,31 +128,46 @@ impl BitWidth {
     }
 }
 
+record BvTypeInfo {
+    ok        Bool
+    width     BitWidth
+    is_signed Bool
+    bits      Int
+}
+
 @deny(wildcard_match)
-pure fn type_bv_spec(cu sema.CheckedUnit, ty_id Int) (Bool, BitWidth, Bool) {
+pure fn type_bv_spec(cu sema.CheckedUnit, ty_id Int) BvTypeInfo
+    ensures result.bits >= 1 && result.bits <= 1024
+{
     let t = cu.type_of(ty_id)
-    match t.kind {
-        sema.SemaTypeKind.Bool => (true, BW_32, false)
-        sema.SemaTypeKind.Char => (true, BW_8, cu.opts.flags.raw().signed_char)
-        sema.SemaTypeKind.SChar => (true, BW_8, true)
-        sema.SemaTypeKind.UChar | sema.SemaTypeKind.Char8 => (true, BW_8, false)
-        sema.SemaTypeKind.Short => (true, BW_16, true)
-        sema.SemaTypeKind.UShort => (true, BW_16, false)
-        sema.SemaTypeKind.Int => (true, BW_32, true)
-        sema.SemaTypeKind.UInt => (true, BW_32, false)
-        sema.SemaTypeKind.Long => (true, BitWidth.from(t.size * 8), true)
-        sema.SemaTypeKind.ULong => (true, BitWidth.from(t.size * 8), false)
-        sema.SemaTypeKind.LLong => (true, BW_64, true)
-        sema.SemaTypeKind.ULLong => (true, BW_64, false)
-        sema.SemaTypeKind.Enum => (true, BitWidth.from(t.size * 8), t.is_signed)
-        sema.SemaTypeKind.BitInt => (true, BitWidth.from(if t.bit_width > 0 { t.bit_width } else { 32 }), t.is_signed)
+    let tsz = t.size
+    let tbw = t.bit_width
+    let sz_bits = if tsz >= 1 && tsz <= 128 { tsz * 8 } else { 32 }
+    let bi_bits = if tbw >= 1 && tbw <= 1024 { tbw } else { 32 }
+    let info = match t.kind {
+        sema.SemaTypeKind.Bool => BvTypeInfo { ok = true, width = BW_32, is_signed = false, bits = 32 }
+        sema.SemaTypeKind.Char => BvTypeInfo { ok = true, width = BW_8, is_signed = cu.opts.flags.raw().signed_char, bits = 8 }
+        sema.SemaTypeKind.SChar => BvTypeInfo { ok = true, width = BW_8, is_signed = true, bits = 8 }
+        sema.SemaTypeKind.UChar | sema.SemaTypeKind.Char8 => BvTypeInfo { ok = true, width = BW_8, is_signed = false, bits = 8 }
+        sema.SemaTypeKind.Short => BvTypeInfo { ok = true, width = BW_16, is_signed = true, bits = 16 }
+        sema.SemaTypeKind.UShort => BvTypeInfo { ok = true, width = BW_16, is_signed = false, bits = 16 }
+        sema.SemaTypeKind.Int => BvTypeInfo { ok = true, width = BW_32, is_signed = true, bits = 32 }
+        sema.SemaTypeKind.UInt => BvTypeInfo { ok = true, width = BW_32, is_signed = false, bits = 32 }
+        sema.SemaTypeKind.Long => BvTypeInfo { ok = true, width = BitWidth.from(sz_bits), is_signed = true, bits = sz_bits }
+        sema.SemaTypeKind.ULong => BvTypeInfo { ok = true, width = BitWidth.from(sz_bits), is_signed = false, bits = sz_bits }
+        sema.SemaTypeKind.LLong => BvTypeInfo { ok = true, width = BW_64, is_signed = true, bits = 64 }
+        sema.SemaTypeKind.ULLong => BvTypeInfo { ok = true, width = BW_64, is_signed = false, bits = 64 }
+        sema.SemaTypeKind.Enum => BvTypeInfo { ok = true, width = BitWidth.from(sz_bits), is_signed = t.is_signed, bits = sz_bits }
+        sema.SemaTypeKind.BitInt => BvTypeInfo { ok = true, width = BitWidth.from(bi_bits), is_signed = t.is_signed, bits = bi_bits }
         sema.SemaTypeKind.Void | sema.SemaTypeKind.Float | sema.SemaTypeKind.Double
             | sema.SemaTypeKind.LDouble | sema.SemaTypeKind.Ptr | sema.SemaTypeKind.Array
             | sema.SemaTypeKind.Func | sema.SemaTypeKind.Struct | sema.SemaTypeKind.Union
             | sema.SemaTypeKind.NullPtr | sema.SemaTypeKind.Ref | sema.SemaTypeKind.RValueRef
             | sema.SemaTypeKind.MemberPtr | sema.SemaTypeKind.ComplexFloat
-            | sema.SemaTypeKind.ComplexDouble => (false, BW_32, true)
+            | sema.SemaTypeKind.ComplexDouble => BvTypeInfo { ok = false, width = BW_32, is_signed = true, bits = 32 }
     }
+    if info.bits >= 1 && info.bits <= 1024 { return info }
+    BvTypeInfo { ok = false, width = BW_32, is_signed = true, bits = 32 }
 }
 
 @deny(wildcard_match)
@@ -222,6 +240,7 @@ impl EncCtx {
             in_loop_or_switch = false,
             ret_width,
             ret_signed,
+            rec_depth = 0,
             supported = true,
             unsupported_why = "",
         }
@@ -234,24 +253,34 @@ impl EncCtx {
         }
     }
 
-    pure fn fresh(inout self, prefix Text, width BitWidth, rhs Text) Text {
+    pure fn next_sym(inout self) Int
+        ensures result >= 0 && result <= 1073741824
+    {
         let sc = self.sym_counter.raw()
+        let cur = if sc >= 0 && sc <= 1073741824 { sc } else { 0 }
+        let nxt = if cur < 1073741824 { cur + 1 } else { 1073741824 }
+        self.sym_counter = SmtSymIdx.from(nxt)
+        cur
+    }
+
+    pure fn fresh(inout self, prefix Text, width BitWidth, rhs Text) Text {
+        let sc = self.next_sym()
         let nm = f"{prefix}_{sc}"
-        self.sym_counter = SmtSymIdx.from(sc + 1)
         self.decls.push(f"(define-fun {nm} () (_ BitVec {width.raw()}) {rhs})")
         nm
     }
 
     pure fn fresh_bool(inout self, prefix Text, rhs Text) Text {
         if rhs == "true" || rhs == "false" { return rhs }
-        let sc = self.sym_counter.raw()
+        let sc = self.next_sym()
         let nm = f"{prefix}_{sc}"
-        self.sym_counter = SmtSymIdx.from(sc + 1)
         self.decls.push(f"(define-fun {nm} () Bool {rhs})")
         nm
     }
 
-    pure fn bv_cast(inout self, v BvVal, dst_w BitWidth, dst_signed Bool) BvVal {
+    pure fn bv_cast(inout self, v BvVal, dst_w BitWidth, dst_signed Bool) BvVal
+        ensures self.decls.len() >= 0
+    {
         if v.width == dst_w {
             return BvVal { term = v.term, width = dst_w, is_signed = dst_signed }
         }
@@ -261,28 +290,34 @@ impl EncCtx {
             }
             None => {}
         }
-        let expr = if dst_w.raw() > v.width.raw() {
-            let diff = dst_w.raw() - v.width.raw()
+        let dw = if dst_w.raw() >= 1 && dst_w.raw() <= 4096 { dst_w.raw() } else { 32 }
+        let vw = if v.width.raw() >= 1 && v.width.raw() <= 4096 { v.width.raw() } else { 32 }
+        let expr = if dw > vw {
+            let diff = dw - vw
             if v.is_signed {
                 f"((_ sign_extend {diff}) {v.term})"
             } else {
                 f"((_ zero_extend {diff}) {v.term})"
             }
         } else {
-            f"((_ extract {dst_w.raw() - 1} 0) {v.term})"
+            f"((_ extract {dw - 1} 0) {v.term})"
         }
         let t = self.fresh("cv", dst_w, expr)
         BvVal { term = t, width = dst_w, is_signed = dst_signed }
     }
 
-    pure fn bv_promote_int(inout self, v BvVal) BvVal {
+    pure fn bv_promote_int(inout self, v BvVal) BvVal
+        ensures self.decls.len() >= 0
+    {
         if v.width.raw() < 32 {
             return self.bv_cast(v, BW_32, true)
         }
         v
     }
 
-    pure fn bv_usual_arith(inout self, a BvVal, b BvVal) (BvVal, BvVal, BitWidth, Bool) {
+    pure fn bv_usual_arith(inout self, a BvVal, b BvVal) (BvVal, BvVal, BitWidth, Bool)
+        ensures self.decls.len() >= 0
+    {
         let pa = self.bv_promote_int(a)
         let pb = self.bv_promote_int(b)
         let w = if pa.width.raw() >= pb.width.raw() { pa.width } else { pb.width }
@@ -300,7 +335,9 @@ impl EncCtx {
 }
 
 impl BvVal {
-    pure fn to_bool(self) Text {
+    pure fn to_bool(self) Text
+        ensures result.len() >= 0
+    {
         match try_parse_bv_const(self.term, self.width, false) {
             Some(v) => if v != 0 { "true" } else { "false" }
             None => f"(not (= {self.term} {bv_const(0, self.width)}))"
@@ -339,7 +376,9 @@ impl EncCtx {
         line Int,
         col Int,
         desc Text
-    ) {
+    )
+        ensures self.ub_obligations.len() >= 0
+    {
         let active_path = and_cond(path_cond, self.not_exited_cond())
         self.ub_obligations.push(UbObligation {
                 kind,
@@ -353,17 +392,33 @@ impl EncCtx {
         })
     }
 
-    pure fn encode_expr_u(inout self, u front.AstUnit, eid Int, path_cond Text, is_contract Bool) BvVal {
+    pure fn encode_expr_u(inout self, u front.AstUnit, eid Int, path_cond Text, is_contract Bool) BvVal
+        ensures self.decls.len() >= 0
+    {
+        if self.rec_depth < 0 || self.rec_depth >= MAX_ENC_DEPTH {
+            self.fail("expression nesting depth limit exceeded (128)")
+            return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+        }
+        self.rec_depth += 1
+        let res = self.encode_expr_u_inner(u, eid, path_cond, is_contract)
+        if self.rec_depth > 0 { self.rec_depth -= 1 }
+        res
+    }
+
+    pure fn encode_expr_u_inner(inout self, u front.AstUnit, eid Int, path_cond Text, is_contract Bool) BvVal
+        ensures self.decls.len() >= 0
+    {
         if !self.supported || eid < 0 || eid >= u.exprs.len() {
             return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
         }
         let e = u.exprs[eid]
+        let long_bits = if self.cu.opts.target.long_size == 4 { 32 } else { 64 }
         match e.kind {
             front.ExprKind.IntLit => {
                 let w = if e.int_suf == front.IntSuffix.LLong {
                     BW_64
                 } else if e.int_suf == front.IntSuffix.Long {
-                    BitWidth.from(self.cu.opts.target.long_size * 8)
+                    BitWidth.from(long_bits)
                 } else if !e.is_unsigned && (e.int_val > 2147483647 || e.int_val < -2147483648) {
                     BW_64
                 } else if e.is_unsigned && (e.int_val > 4294967295 || e.int_val < 0) {
@@ -424,10 +479,14 @@ impl EncCtx {
                 let sub = self.encode_expr_u(u, e.a, path_cond, is_contract)
                 if is_contract {
                     // Fail-closed cast width detection for standalone contract AST
+                    if e.type_id < 0 || e.type_id >= u.types.len() {
+                        self.fail("invalid contract cast type id")
+                        return sub
+                    }
                     let at = u.types[e.type_id]
                     let (ok, dw, ds) = contract_ast_type_bv(
                         at,
-                        self.cu.opts.target.long_size * 8,
+                        long_bits,
                         self.cu.opts.flags.raw().signed_char,
                     )
                     if !ok {
@@ -440,7 +499,10 @@ impl EncCtx {
                     return self.bv_cast(sub, dw, ds)
                 }
                 let target_ty = self.cu.resolve_ast_type(e.type_id)
-                let (ok, dw, ds) = type_bv_spec(self.cu, target_ty)
+                let bts = type_bv_spec(self.cu, target_ty)
+                let ok = bts.ok
+                let dw = bts.width
+                let ds = bts.is_signed
                 if !ok {
                     self.fail("unsupported cast to non-integer type")
                     return sub
@@ -479,8 +541,15 @@ impl EncCtx {
                 }
                 if e.op.match("++pre" | "--pre" | "++post" | "--post") {
                     let vname = match self.resolve_dotted_lval_path(u, e.a) {
-                        Some((p, rid)) if rid < 0 && self.env.contains_key(p) => p
-                        _ => {
+                        Some((p, rid)) => {
+                            if rid < 0 && self.env.contains_key(p) {
+                                p
+                            } else {
+                                self.fail("unsupported `++`/`--` on non-scalar lvalue")
+                                return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+                            }
+                        }
+                        None => {
                             self.fail("unsupported `++`/`--` on non-scalar lvalue")
                             return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
                         }
@@ -505,9 +574,14 @@ impl EncCtx {
                     }
                     let live_g = self.not_branch_exited_cond()
                     let next_t = match try_parse_bv_const(old_v.term, old_v.width, old_v.is_signed) {
-                        Some(ov) if ov > -1000000000 && ov < 1000000000 =>
-                        bv_const(if is_inc { ov + 1 } else { ov - 1 }, old_v.width)
-                        _ => self.fresh("inc", old_v.width, f"({bop} {old_v.term} {one})")
+                        Some(ov) => {
+                            if ov > -1000000000 && ov < 1000000000 {
+                                bv_const(if is_inc { ov + 1 } else { ov - 1 }, old_v.width)
+                            } else {
+                                self.fresh("inc", old_v.width, f"({bop} {old_v.term} {one})")
+                            }
+                        }
+                        None => self.fresh("inc", old_v.width, f"({bop} {old_v.term} {one})")
                     }
                     let final_t = if live_g == "true" {
                         next_t
@@ -785,11 +859,16 @@ impl EncCtx {
                 }
                 if dst_rid >= 0 && e.op == "=" {
                     match self.resolve_dotted_lval_path(u, e.b) {
-                        Some((src_p, src_rid)) if src_rid == dst_rid => {
-                            self.copy_struct_slots(vname, src_p, dst_rid, true)
-                            return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+                        Some((src_p, src_rid)) => {
+                            if src_rid == dst_rid {
+                                self.copy_struct_slots(vname, src_p, dst_rid, true)
+                                return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+                            } else {
+                                self.fail(f"unsupported struct assignment to `{vname}`")
+                                return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
+                            }
                         }
-                        _ => {
+                        None => {
                             self.fail(f"unsupported struct assignment to `{vname}`")
                             return BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
                         }
@@ -850,408 +929,5 @@ impl EncCtx {
                 BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true }
             }
         }
-    }
-}
-
-pure fn clone_env(m collections.Map[Text, BvVal]) collections.Map[Text, BvVal] {
-    var out = collections.Map[Text, BvVal].new()
-    let ks = m.keys()
-    var i = 0
-    while i < ks.len() {
-        let k = ks[i]
-        match m.get(k) {
-            Some(v) => { out.set(k, v) }
-            None => {}
-        }
-        i += 1
-    }
-    out
-}
-
-impl EncCtx {
-    @deny(wildcard_match)
-    pure fn encode_stmt(inout self, sid Int, path_cond Text) {
-        if !self.supported || sid < 0 || sid >= self.cu.unit.stmts.len() { return }
-        let s = self.cu.unit.stmts[sid]
-        let u = self.cu.unit
-        match s.kind {
-            front.StmtKind.Empty | front.StmtKind.StaticAssert => {}
-            front.StmtKind.Assume => {
-                if s.expr_a >= 0 {
-                    let av = self.encode_expr_u(u, s.expr_a, path_cond, true)
-                    let ab = self.fresh_bool("asm", av.to_bool())
-                    let active = and_cond(path_cond, self.not_exited_cond())
-                    self.pre_cond = and_cond(self.pre_cond, f"(=> {active} {ab})")
-                }
-            }
-            front.StmtKind.ContractAssert => {
-                if s.expr_a >= 0 {
-                    let cv = self.encode_expr_u(u, s.expr_a, path_cond, true)
-                    let cb = self.fresh_bool("ca", cv.to_bool())
-                    self.add_ub(
-                        "contract_violation",
-                        "contract_assert",
-                        path_cond,
-                        f"(not {cb})",
-                        s.file,
-                        s.line,
-                        s.col,
-                        "C++26 `contract_assert` violation"
-                    )
-                }
-            }
-            front.StmtKind.IfConsteval => {
-                if s.is_const_bind {
-                    if s.stmt_a >= 0 { self.encode_stmt(s.stmt_a, path_cond) }
-                } else {
-                    if s.stmt_b >= 0 { self.encode_stmt(s.stmt_b, path_cond) }
-                }
-            }
-            front.StmtKind.Expr => {
-                discard self.encode_expr_u(u, s.expr_a, path_cond, false)
-            }
-            front.StmtKind.Block => {
-                var i = 0
-                while i < s.stmts.len() && self.supported {
-                    self.encode_stmt(s.stmts[i], path_cond)
-                    i += 1
-                }
-            }
-            front.StmtKind.VarDecl => {
-                var di = 0
-                while di < s.decls.len() && self.supported {
-                    let d = s.decls[di]
-                    if d.is_static || d.is_thread_local {
-                        self.fail("unsupported `static`/`_Thread_local` local variable in pure-int verifier")
-                        return
-                    }
-                    let vty = self.cu.cxx.local_var_types.get(f"{sid}:{di}") ?? self.cu.tys.ty_int
-                    let vt = self.cu.type_of(vty)
-                    if vt.kind == sema.SemaTypeKind.Array {
-                        self.encode_local_array_decl(u, d, vty, path_cond)
-                        di += 1
-                        continue
-                    }
-                    if vt.kind == sema.SemaTypeKind.Struct {
-                        self.encode_local_struct_decl(u, d.name, vt.rec_id, d.init_expr, path_cond)
-                        di += 1
-                        continue
-                    }
-                    if vt.kind == sema.SemaTypeKind.Ptr && d.init_expr >= 0 {
-                        match self.try_encode_ptr_expr(u, d.init_expr, path_cond, false) {
-                            Some(ps) => {
-                                self.ptr_envs.set(d.name, ps)
-                                di += 1
-                                continue
-                            }
-                            None => {
-                                let (e_ok, ew, es) = type_bv_spec(self.cu, vt.inner)
-                                if e_ok {
-                                    match self.try_encode_heap_alloc_ptr(u, d.init_expr, ew, es) {
-                                        Some(hps) => {
-                                            self.ptr_envs.set(d.name, hps)
-                                            di += 1
-                                            continue
-                                        }
-                                        None => {}
-                                    }
-                                }
-                                self.fail(f"unsupported local pointer initializer on `{d.name}`")
-                                return
-                            }
-                        }
-                    }
-                    let (ok, w, is_s) = type_bv_spec(self.cu, vty)
-                    if !ok {
-                        self.fail(f"unsupported non-integer local variable `{d.name}`")
-                        return
-                    }
-                    let iv = if d.init_expr >= 0 {
-                        let raw = self.encode_expr_u(u, d.init_expr, path_cond, false)
-                        self.bv_cast(raw, w, is_s)
-                    } else {
-                        BvVal { term = bv_const(0, w), width = w, is_signed = is_s }
-                    }
-                    self.env.set(d.name, iv)
-                    di += 1
-                }
-            }
-            front.StmtKind.Return => {
-                if s.expr_a >= 0 {
-                    let rv_raw = self.encode_expr_u(u, s.expr_a, path_cond, false)
-                    let rw = self.ret_width
-                    let rv = self.bv_cast(rv_raw, rw, self.ret_signed)
-                    let live_g = self.not_exited_cond()
-                    let new_rval = if live_g == "true" {
-                        rv.term
-                    } else {
-                        self.fresh("retv", rw, f"(ite {live_g} {rv.term} {self.ret_val.term})")
-                    }
-                    self.ret_val = BvVal { term = new_rval, width = rw, is_signed = self.ret_signed }
-                    self.ret_flag = if live_g == "true" {
-                        "true"
-                    } else {
-                        self.fresh_bool("rf", or_cond(self.ret_flag, live_g))
-                    }
-                }
-            }
-            front.StmtKind.Break => {
-                if !self.in_loop_or_switch {
-                    self.fail("`break` outside loop or switch")
-                } else {
-                    let live_g = self.not_exited_cond()
-                    self.brk_flag = if live_g == "true" {
-                        "true"
-                    } else {
-                        self.fresh_bool("bf", or_cond(self.brk_flag, live_g))
-                    }
-                }
-            }
-            front.StmtKind.Continue => {
-                if !self.in_loop_or_switch {
-                    self.fail("`continue` outside loop")
-                } else {
-                    let live_g = self.not_exited_cond()
-                    self.cont_flag = if live_g == "true" {
-                        "true"
-                    } else {
-                        self.fresh_bool("cf", or_cond(self.cont_flag, live_g))
-                    }
-                }
-            }
-            front.StmtKind.If => {
-                let cv = self.encode_expr_u(u, s.expr_a, path_cond, false)
-                let cb = self.fresh_bool("ifc", cv.to_bool())
-
-                let base_env = clone_env(self.env)
-                let base_arrs = clone_arr_envs(self.arr_envs)
-                let base_ptrs = clone_ptr_envs(self.ptr_envs)
-                let base_mems = clone_ptr_mems(self.ptr_mems)
-                let base_freed = clone_bool_map(self.freed_mems)
-                let base_rf = self.ret_flag
-                let base_rv = self.ret_val
-                let base_bf = self.brk_flag
-                let base_cf = self.cont_flag
-                let base_tf = self.trunc_flag
-
-                // Then branch
-                self.encode_stmt(s.stmt_a, and_cond(path_cond, cb))
-                let then_env = clone_env(self.env)
-                let then_arrs = clone_arr_envs(self.arr_envs)
-                let then_ptrs = clone_ptr_envs(self.ptr_envs)
-                let then_mems = clone_ptr_mems(self.ptr_mems)
-                let then_freed = clone_bool_map(self.freed_mems)
-                let then_rf = self.ret_flag
-                let then_rv = self.ret_val
-                let then_bf = self.brk_flag
-                let then_cf = self.cont_flag
-                let then_tf = self.trunc_flag
-
-                // Else branch (reset to pre-`if` state!)
-                self.env = clone_env(base_env)
-                self.arr_envs = clone_arr_envs(base_arrs)
-                self.ptr_envs = clone_ptr_envs(base_ptrs)
-                self.ptr_mems = clone_ptr_mems(base_mems)
-                self.freed_mems = clone_bool_map(base_freed)
-                self.ret_flag = base_rf
-                self.ret_val = base_rv
-                self.brk_flag = base_bf
-                self.cont_flag = base_cf
-                self.trunc_flag = base_tf
-                if s.stmt_b >= 0 {
-                    self.encode_stmt(s.stmt_b, and_cond(path_cond, f"(not {cb})"))
-                }
-                let else_env = clone_env(self.env)
-                let else_arrs = clone_arr_envs(self.arr_envs)
-                let else_ptrs = clone_ptr_envs(self.ptr_envs)
-                let else_mems = clone_ptr_mems(self.ptr_mems)
-                let else_freed = clone_bool_map(self.freed_mems)
-                let else_rf = self.ret_flag
-                let else_rv = self.ret_val
-                let else_bf = self.brk_flag
-                let else_cf = self.cont_flag
-                let else_tf = self.trunc_flag
-
-                self.merge_states(
-                    cb,
-                    base_env,
-                    then_env,
-                    else_env,
-                    base_arrs,
-                    then_arrs,
-                    else_arrs,
-                    then_rf,
-                    else_rf,
-                    then_rv,
-                    else_rv,
-                    then_bf,
-                    else_bf,
-                    then_cf,
-                    else_cf
-                )
-                self.trunc_flag = if then_tf == else_tf {
-                    then_tf
-                } else {
-                    self.fresh_bool("trm", f"(ite {cb} {then_tf} {else_tf})")
-                }
-                self.merge_ptr_states(cb, base_ptrs, then_ptrs, else_ptrs, base_mems, then_mems, else_mems)
-                self.merge_freed_mems(cb, base_freed, then_freed, else_freed)
-            }
-            front.StmtKind.For => self.encode_bounded_loop(true, s, path_cond)
-            front.StmtKind.While => self.encode_bounded_loop(false, s, path_cond)
-            front.StmtKind.Switch => self.encode_switch_stmt(s, path_cond)
-            front.StmtKind.DoWhile | front.StmtKind.Case | front.StmtKind.Default
-                | front.StmtKind.Goto | front.StmtKind.Label | front.StmtKind.TryCatch
-                | front.StmtKind.IndirectGoto | front.StmtKind.RangeFor | front.StmtKind.StructBind
-                | front.StmtKind.IfConstexpr | front.StmtKind.UsingDir | front.StmtKind.UsingEnum
-                | front.StmtKind.CoReturn | front.StmtKind.TemplateFor => {
-                self.fail(f"unsupported statement `{s.kind.name()}` (outside bounded pure-int & fixed-array subset)")
-            }
-        }
-    }
-}
-
-/// Encodes a single checked C function `sf` into pre-optimization `QF_BV`/`QF_ABV` SMT declarations + UB obligations!
-pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
-    encode_c_function_opts(cu, sf, true)
-}
-
-/// Encodes `sf` with explicit control over inductive loop invariant encoding (`allow_inductive_loops`).
-pub pure fn encode_c_function_opts(cu sema.CheckedUnit, sf sema.SemaFunc, allow_inductive_loops Bool) EncodedFn {
-    var p_names List[Text] = []
-    var p_smt List[Text] = []
-    var p_w List[BitWidth] = []
-    var p_s List[Bool] = []
-    var p_ptr List[Bool] = []
-    let (r_ok, r_w, r_s) = type_bv_spec(cu, sf.ret_type)
-
-    var ec = EncCtx.new(cu, cu.opts.flags.raw().wrapv, SmtSymIdx.from(0), bv_const(0, r_w), r_w, r_s)
-    ec.allow_inductive_loops = allow_inductive_loops
-    if !r_ok {
-        ec.fail("return type is not a pure scalar integer/bool type")
-    }
-    if sf.is_variadic {
-        ec.fail("variadic functions are outside the pure-int verifier subset")
-    }
-    var pending_ptr_idxs List[Int] = []
-    var pi = 0
-    while pi < sf.param_types.len() && ec.supported {
-        let pty_id = sf.param_types[pi]
-        let pty = cu.type_of(pty_id)
-        let pname = if sf.param_names[pi].is_empty() { f"arg{pi}" } else { sf.param_names[pi] }
-        let (ok, w, is_s) = type_bv_spec(cu, pty_id)
-        if ok {
-            let sname = f"p_{pname}"
-            ec.decls.push(f"(declare-const {sname} (_ BitVec {w.raw()}))")
-            ec.env.set(pname, BvVal { term = sname, width = w, is_signed = is_s })
-            p_names.push(pname)
-            p_smt.push(sname)
-            p_w.push(w)
-            p_s.push(is_s)
-            p_ptr.push(false)
-        } else if pty.kind == sema.SemaTypeKind.Ptr && sf.contracts.len() > 0 {
-            let (e_ok, _, _) = type_bv_spec(cu, pty.inner)
-            if !e_ok {
-                ec.fail(f"pointer parameter `{pname}` does not point to a supported integer scalar type")
-                break
-            }
-            pending_ptr_idxs.push(pi)
-        } else {
-            ec.fail(f"parameter `{pname}` is not a pure scalar integer/bool type")
-            break
-        }
-        pi += 1
-    }
-    // Bind contracted pointer-slice parameters to their paired slice-length integer parameter (`pre(...)` required!)
-    var ppi = 0
-    while ppi < pending_ptr_idxs.len() && ec.supported {
-        let idx = pending_ptr_idxs[ppi]
-        let pname = if sf.param_names[idx].is_empty() { f"arg{idx}" } else { sf.param_names[idx] }
-        let pty = cu.type_of(sf.param_types[idx])
-        let (_, ew, es) = type_bv_spec(cu, pty.inner)
-        var len_pname = ""
-        if idx + 1 < sf.param_types.len() {
-            let nxt_nm = if sf.param_names[idx + 1].is_empty() { f"arg{idx + 1}" } else { sf.param_names[idx + 1] }
-            if ec.env.contains_key(nxt_nm) { len_pname = nxt_nm }
-        }
-        if len_pname.is_empty() {
-            let len_cands List[Text] = ["n", "len", "count", "size"]
-            var lci = 0
-            while lci < len_cands.len() {
-                if ec.env.contains_key(len_cands[lci]) {
-                    len_pname = len_cands[lci]
-                    break
-                }
-                lci += 1
-            }
-        }
-        if len_pname.is_empty() {
-            ec.fail(f"pointer parameter `{pname}` has no paired integer slice-length parameter")
-            break
-        }
-        let len_bv = ec.env.get(len_pname).unwrap_or(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
-        let len64 = ec.bv_cast(len_bv, BW_64, len_bv.is_signed)
-        let nn_sym = f"p_nonnull_{pname}"
-        let mem_sym = f"p_mem_{pname}"
-        ec.use_abv = true
-        ec.decls.push(f"(declare-const {nn_sym} Bool)")
-        ec.decls.push(f"(declare-const {mem_sym} (Array (_ BitVec 64) (_ BitVec {ew.raw()})))")
-        ec.ptr_envs.set(
-            pname,
-            BvPtrSlice {
-                base_name = pname,
-                elem_width = ew,
-                elem_signed = es,
-                nonnull = nn_sym,
-                off = bv_const(0, BW_64),
-                len_term = len64.term,
-            }
-        )
-        ec.ptr_mems.set(pname, mem_sym)
-        p_names.push(pname)
-        p_smt.push(nn_sym)
-        p_w.push(BW_64)
-        p_s.push(false)
-        p_ptr.push(true)
-        ppi += 1
-    }
-
-    // Encode C++26 P2900R14 `pre(...)` assumptions, body, and `post(r: ...)` obligations!
-    ec.encode_cxx26_pre_contracts(sf.contracts)
-    if ec.supported { ec.encode_stmt(sf.body_stmt, "true") }
-    if ec.supported { ec.decls.push(f"(define-fun p_result () (_ BitVec {r_w.raw()}) {ec.ret_val.term})") }
-    ec.encode_cxx26_post_contracts(sf.contracts, r_w, r_s)
-
-    var ndi = 0
-    while ndi < ec.nondet_names.len() {
-        p_names.push(ec.nondet_names[ndi])
-        p_smt.push(ec.nondet_names[ndi])
-        p_w.push(ec.nondet_widths[ndi])
-        p_s.push(ec.nondet_signed[ndi])
-        p_ptr.push(false)
-        ndi += 1
-    }
-
-    EncodedFn {
-        name = sf.name,
-        supported = ec.supported,
-        use_abv = ec.use_abv,
-        unsupported_why = ec.unsupported_why,
-        param_names = p_names,
-        param_smt_names = p_smt,
-        param_widths = p_w,
-        param_signed = p_s,
-        param_is_ptr = p_ptr,
-        ret_width = r_w,
-        ret_signed = r_s,
-        decls = ec.decls,
-        pre_cond = ec.pre_cond,
-        ub_obligations = ec.ub_obligations,
-        bound_obligations = ec.bound_obligations,
-        inductive_loops = ec.inductive_loops,
-        post_obligations = ec.post_obligations,
-        unrolled_loops = ec.unrolled_loops,
-        ret_term = "p_result",
-        ret_flag = ec.ret_flag,
     }
 }
