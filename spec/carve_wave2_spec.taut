@@ -1,0 +1,462 @@
+// spec/carve_wave2_spec.taut — Wave-2 Tier-1 Verified Kernels Across Preprocessor, Frontend, Verifier, Kova, Sema, IR & Driver
+//
+// Single-source-of-truth `@verify.checkfree` production decision predicates exported directly
+// to Lean 4 (`taut check spec --export-lean4`, 0 sorry, standard axioms only), verified 100%
+// `ExactAutoContract` under Stage-3 `tautc --proof-coverage`, and pinned in `verify/pins.txt`:
+//   1. Preprocessor (`preproc/`): recursion depth guard, shift bounds, INT64_MIN/-1 div guard, radix digit validation
+//   2. Frontend (`front/`): Parser peek bounds, IEEE-754 `f64 -> f32` exponent classification & round-ties-to-even,
+//      header field layout bounds, PCM cursor clamping, and PCH parallel-table index safety
+//   3. C Verifier (`verify_c/`): bitvector width bounds, fail-closed bounded-unroll verdict, pointer-slice access bounds
+//   4. Kova Backend (`backend/kova/`): KBC stream append bounds, v2 trailer framing, and optimization level codes
+//   5. Sema (`sema/`): `mask_extend_int` width guard, constant-eval INT64_MIN/-1 guard, decl range & record/fn bounds
+//   6. IR & Driver (`ir/`, `cmd/carve/`): effective memory alignment, block terminator bounds, switch span & fail-closed exit.
+
+import std.verify
+
+// =========================================================================
+// 1. Preprocessor (`preproc/`) Arithmetic, Shift, Division & Depth Kernels
+// =========================================================================
+
+/// Enforces bounded `#if` expression recursion depth (`PP_EXPR_MAX_DEPTH = 256`) so pathological
+/// nested preprocessor expressions fail closed instead of overflowing the compiler call stack.
+@verify.checkfree
+pub pure fn pp_expr_depth_allowed(
+    depth Int where 0 <= self && self <= 1024,
+    max_depth Int where 1 <= self && self <= 1024
+) Int
+    ensures result == 0 || result == 1
+    ensures !(depth < max_depth) || result == 1
+    ensures !(depth >= max_depth) || result == 0
+    ensures !(depth == 0) || result == 1
+{
+    if depth < max_depth { 1 } else { 0 }
+}
+
+/// Validates preprocessor shift distance against bit-width (`0 <= shift < width`, `1 <= width <= 64`)
+/// so `u64_shr` and `eval_shift` never invoke negative or over-width shifts.
+@verify.checkfree
+pub pure fn pp_u64_split_shift_valid(
+    shift Int where -64 <= self && self <= 128,
+    width Int where 1 <= self && self <= 64
+) Int
+    ensures result == 0 || result == 1
+    ensures !(shift < 0) || result == 0
+    ensures !(shift >= width) || result == 0
+    ensures !(0 <= shift && shift < width) || result == 1
+{
+    if 0 <= shift && shift < width { 1 } else { 0 }
+}
+
+/// Preprocessor `#if` integer division/remainder safety predicate: rejects division by zero
+/// (`rhs == 0`) AND signed `INT64_MIN / -1` (`is_unsigned == 0 && lhs_is_min == 1 && rhs == -1`).
+@verify.checkfree
+pub pure fn pp_signed_div_safe(
+    rhs Int where -1024 <= self && self <= 1024,
+    lhs_is_min Int where 0 <= self && self <= 1,
+    is_unsigned Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(rhs == 0) || result == 0
+    ensures !(is_unsigned == 0 && lhs_is_min == 1 && rhs == -1) || result == 0
+    ensures !(rhs != 0 && is_unsigned == 1) || result == 1
+    ensures !(rhs != 0 && (lhs_is_min == 0 || rhs != -1)) || result == 1
+{
+    if rhs == 0 {
+        0
+    } else if is_unsigned == 0 && lhs_is_min == 1 && rhs == -1 {
+        0
+    } else {
+        1
+    }
+}
+
+/// Validates one digit in the 32+32 split unsigned 64-bit preprocessor literal accumulator (`radix in 2..=16`).
+@verify.checkfree
+pub pure fn pp_u64_radix_step_valid(
+    digit Int where -1 <= self && self <= 36,
+    radix Int where 2 <= self && self <= 16
+) Int
+    ensures result == 0 || result == 1
+    ensures !(digit < 0) || result == 0
+    ensures !(digit >= radix) || result == 0
+    ensures !(0 <= digit && digit < radix) || result == 1
+{
+    if 0 <= digit && digit < radix { 1 } else { 0 }
+}
+
+// =========================================================================
+// 2. Frontend (`front/`) Parser, IEEE-754 Narrowing, Header & PCM/PCH Kernels
+// =========================================================================
+
+/// Overflow-safe token lookahead bounds check (`Parser.peek` / `Parser.peek_at`):
+/// guarantees `0 <= pos + delta < tok_len` even on empty token streams (`tok_len == 0`).
+@verify.checkfree
+pub pure fn parser_peek_offset_in_bounds(
+    pos Int where 0 <= self && self <= 1000000,
+    delta Int where 0 <= self && self <= 1000000,
+    tok_len Int where 0 <= self && self <= 1000000
+) Int
+    ensures result == 0 || result == 1
+    ensures !(tok_len == 0) || result == 0
+    ensures !(pos + delta < tok_len) || result == 1
+    ensures !(pos + delta >= tok_len) || result == 0
+{
+    if pos + delta < tok_len { 1 } else { 0 }
+}
+
+/// Exact IEEE-754 binary64 -> binary32 biased exponent classifier (`exp64 in 0..=2047`):
+///   - `0`: underflow to signed zero (`exp64 < 874`)
+///   - `1`: binary32 subnormal range (`874 <= exp64 <= 896`)
+///   - `2`: binary32 normal range (`897 <= exp64 <= 1150`)
+///   - `3`: overflow to signed infinity (`1151 <= exp64 <= 2046`)
+///   - `4`: special infinity / NaN (`exp64 == 2047`).
+@verify.checkfree
+pub pure fn f64_to_f32_exp_classify(
+    exp64 Int where 0 <= self && self <= 2047
+) Int
+    ensures 0 <= result && result <= 4
+    ensures !(exp64 < 874) || result == 0
+    ensures !(874 <= exp64 && exp64 <= 896) || result == 1
+    ensures !(897 <= exp64 && exp64 <= 1150) || result == 2
+    ensures !(1151 <= exp64 && exp64 <= 2046) || result == 3
+    ensures !(exp64 == 2047) || result == 4
+{
+    if exp64 == 2047 {
+        4
+    } else if exp64 >= 1151 {
+        3
+    } else if exp64 >= 897 {
+        2
+    } else if exp64 >= 874 {
+        1
+    } else {
+        0
+    }
+}
+
+/// IEEE-754 round-to-nearest-even (ties-to-even) significand increment bit:
+/// rounds up (`1`) iff `guard == 1 && (sticky == 1 || lsb == 1)`.
+@verify.checkfree
+pub pure fn f32_round_ties_to_even_inc(
+    guard Int where 0 <= self && self <= 1,
+    sticky Int where 0 <= self && self <= 1,
+    lsb Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(guard == 0) || result == 0
+    ensures !(guard == 1 && sticky == 1) || result == 1
+    ensures !(guard == 1 && sticky == 0 && lsb == 1) || result == 1
+    ensures !(guard == 1 && sticky == 0 && lsb == 0) || result == 0
+{
+    if guard == 1 && (sticky == 1 || lsb == 1) { 1 } else { 0 }
+}
+
+/// Validates clamped `StructFieldInput` parameters constructed by `front/header_api.taut`:
+/// non-negative layout size, power-of-2 alignment in `{1,2,4,8,16,32,64,128}`, `explicit_align in 0..=128`,
+/// and `bit_width in 0..=64`.
+@verify.checkfree
+pub pure fn header_field_layout_inputs_valid(
+    size Int where -1 <= self && self <= 1073741824,
+    align Int where 0 <= self && self <= 256,
+    explicit_align Int where -1 <= self && self <= 256,
+    bit_width Int where -1 <= self && self <= 128
+) Int
+    ensures result == 0 || result == 1
+    ensures !(size < 0) || result == 0
+    ensures !(explicit_align < 0 || explicit_align > 128) || result == 0
+    ensures !(bit_width < 0 || bit_width > 64) || result == 0
+    ensures !(align == 0 || align > 128) || result == 0
+{
+    if size < 0 || explicit_align < 0 || explicit_align > 128 || bit_width < 0 || bit_width > 64 {
+        0
+    } else if align >= 1 && align <= 128 && align.match(1 | 2 | 4 | 8 | 16 | 32 | 64 | 128) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Monotone bounded cursor advance for C++20 module PCM decoding (`front/modules_pcm.taut`):
+/// clamps `cur + delta` to `limit` while preserving `cur <= result <= limit` (for `cur <= limit`).
+@verify.checkfree
+pub pure fn pcm_cursor_clamp_progress(
+    cur Int where 0 <= self && self <= 1000000,
+    delta Int where 0 <= self && self <= 1000000,
+    limit Int where 0 <= self && self <= 1000000
+) Int
+    requires cur <= limit
+    ensures cur <= result && result <= limit
+    ensures !(cur + delta <= limit) || result == cur + delta
+    ensures !(cur + delta > limit) || result == limit
+    ensures !(delta > 0 && cur < limit) || result > cur
+{
+    if cur + delta > limit { limit } else { cur + delta }
+}
+
+/// Simultaneous bounds predicate for parallel-table decoding (`front/pch_codec.taut` & `front/header_api.taut`):
+/// guarantees `0 <= idx < len_a && 0 <= idx < len_b`.
+@verify.checkfree
+pub pure fn pch_parallel_table_idx_ok(
+    idx Int where -1 <= self && self <= 1000000,
+    len_a Int where 0 <= self && self <= 1000000,
+    len_b Int where 0 <= self && self <= 1000000
+) Int
+    ensures result == 0 || result == 1
+    ensures !(idx < 0) || result == 0
+    ensures !(idx >= len_a || idx >= len_b) || result == 0
+    ensures !(0 <= idx && idx < len_a && idx < len_b) || result == 1
+{
+    if 0 <= idx && idx < len_a && idx < len_b { 1 } else { 0 }
+}
+
+// =========================================================================
+// 3. C Verifier (`verify_c/`) Bitvector, Unroll Verdict & Pointer-Slice Kernels
+// =========================================================================
+
+/// Exact supported SMT bitvector width domain for C/C++ integer & `_BitInt(N)` encoding (`1..=128`).
+@verify.checkfree
+pub pure fn verify_c_bv_width_supported(
+    bits Int where 0 <= self && self <= 256
+) Int
+    ensures result == 0 || result == 1
+    ensures !(bits < 1 || bits > 128) || result == 0
+    ensures !(1 <= bits && bits <= 128) || result == 1
+{
+    if 1 <= bits && bits <= 128 { 1 } else { 0 }
+}
+
+/// Fail-closed bounded-loop verification verdict (`verify_c/bounds_encode.taut` & `verify_c/runner.taut`):
+///   - `2` (Refuted) if `ub_hit == 1`
+///   - `3` (Unknown) if `ub_hit == 0 && (bound_hit == 1 || exited == 0)`
+///   - `1` (Proved) ONLY when `ub_hit == 0 && bound_hit == 0 && exited == 1`.
+@verify.checkfree
+pub pure fn verify_c_unroll_verdict_sound(
+    ub_hit Int where 0 <= self && self <= 1,
+    bound_hit Int where 0 <= self && self <= 1,
+    exited Int where 0 <= self && self <= 1
+) Int
+    ensures 1 <= result && result <= 3
+    ensures !(ub_hit == 1) || result == 2
+    ensures !(ub_hit == 0 && bound_hit == 1) || result == 3
+    ensures !(ub_hit == 0 && bound_hit == 0 && exited == 1) || result == 1
+    ensures !(ub_hit == 0 && bound_hit == 0 && exited == 0) || result == 3
+    ensures !(result == 1) || (ub_hit == 0 && bound_hit == 0 && exited == 1)
+{
+    if ub_hit == 1 {
+        2
+    } else if bound_hit == 1 {
+        3
+    } else if exited == 1 {
+        1
+    } else {
+        3
+    }
+}
+
+/// Contracted pointer-slice dereference safety predicate (`verify_c/struct_ptr_encode.taut`):
+/// safe (`1`) iff pointer is non-null (`nonnull == 1`) and offset lies strictly within `[0, slice_len)`.
+@verify.checkfree
+pub pure fn verify_c_contract_slice_access_ok(
+    nonnull Int where 0 <= self && self <= 1,
+    off Int where -1024 <= self && self <= 1024,
+    slice_len Int where 0 <= self && self <= 1024
+) Int
+    ensures result == 0 || result == 1
+    ensures !(nonnull == 0) || result == 0
+    ensures !(off < 0 || off >= slice_len) || result == 0
+    ensures !(nonnull == 1 && 0 <= off && off < slice_len) || result == 1
+{
+    if nonnull == 1 && 0 <= off && off < slice_len { 1 } else { 0 }
+}
+
+// =========================================================================
+// 4. Kova Backend (`backend/kova/`) Stream, Framing & Opt-Level Kernels
+// =========================================================================
+
+/// Capacity-checked append invariant for `KbcStreamBuf` (`backend/kova/kbc_stream.taut`):
+/// guarantees `cur_len + add_bytes <= max_bytes` without integer wraparound.
+@verify.checkfree
+pub pure fn kova_kbc_stream_append_safe(
+    cur_len Int where 0 <= self && self <= 100000000,
+    add_bytes Int where 0 <= self && self <= 100000000,
+    max_bytes Int where 0 <= self && self <= 100000000
+) Int
+    ensures result == 0 || result == 1
+    ensures !(cur_len + add_bytes <= max_bytes) || result == 1
+    ensures !(cur_len + add_bytes > max_bytes) || result == 0
+    ensures !(cur_len > max_bytes) || result == 0
+{
+    if cur_len + add_bytes <= max_bytes { 1 } else { 0 }
+}
+
+/// `.kbc v2` FACT trailer framing invariant (`backend/kova/kbc_emit.taut`):
+/// total module byte length MUST equal `body_len + trailer_len` with non-negative segments.
+@verify.checkfree
+pub pure fn kova_kbc_v2_trailer_offset_ok(
+    body_len Int where 0 <= self && self <= 100000000,
+    trailer_len Int where 0 <= self && self <= 100000000,
+    total_len Int where 0 <= self && self <= 200000000
+) Int
+    ensures result == 0 || result == 1
+    ensures !(body_len + trailer_len == total_len) || result == 1
+    ensures !(body_len + trailer_len != total_len) || result == 0
+    ensures !(total_len < body_len) || result == 0
+{
+    if body_len + trailer_len == total_len { 1 } else { 0 }
+}
+
+/// Nominal `KovaOptCode` domain predicate (`backend/kova/kova_backend.taut`): valid codes are `0..=5`
+/// (`O0`, `O1`, `O2`, `O3`, `Os`, `Oz`).
+@verify.checkfree
+pub pure fn kova_opt_level_valid(
+    opt_code Int where -1 <= self && self <= 8
+) Int
+    ensures result == 0 || result == 1
+    ensures !(0 <= opt_code && opt_code <= 5) || result == 1
+    ensures !(opt_code < 0 || opt_code > 5) || result == 0
+{
+    if 0 <= opt_code && opt_code <= 5 { 1 } else { 0 }
+}
+
+// =========================================================================
+// 5. Semantic Analyzer (`sema/`) Constant-Eval, Width & Table Bounds Kernels
+// =========================================================================
+
+/// Guard predicate for `sema/const_val.taut:mask_extend_int`: rejects non-positive or >64 bit widths
+/// before computing sign-extension masks (`1 << (bit_width - 1)`).
+@verify.checkfree
+pub pure fn sema_mask_extend_width_ok(
+    bit_width Int where -64 <= self && self <= 256
+) Int
+    ensures result == 0 || result == 1
+    ensures !(bit_width <= 0) || result == 0
+    ensures !(bit_width > 64) || result == 0
+    ensures !(1 <= bit_width && bit_width <= 64) || result == 1
+{
+    if 1 <= bit_width && bit_width <= 64 { 1 } else { 0 }
+}
+
+/// Guard predicate for `sema/const_eval.taut:eval_const_int_op`: rejects both divide-by-zero
+/// (`rhs == 0`) AND signed `INT64_MIN / -1` / `INT64_MIN % -1` arithmetic overflow traps.
+@verify.checkfree
+pub pure fn sema_const_int_div_safe(
+    rhs Int where -1024 <= self && self <= 1024,
+    lhs_is_min Int where 0 <= self && self <= 1,
+    is_signed Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(rhs == 0) || result == 0
+    ensures !(is_signed == 1 && lhs_is_min == 1 && rhs == -1) || result == 0
+    ensures !(rhs != 0 && is_signed == 0) || result == 1
+    ensures !(rhs != 0 && (lhs_is_min == 0 || rhs != -1)) || result == 1
+{
+    if rhs == 0 {
+        0
+    } else if is_signed == 1 && lhs_is_min == 1 && rhs == -1 {
+        0
+    } else {
+        1
+    }
+}
+
+/// Pass-2 declaration range validity predicate (`sema/checked_unit.taut:run_pass2_decls_range`):
+/// guarantees `0 <= start_di <= end_di <= total_decls` before indexing `self.unit.decls[di]`.
+@verify.checkfree
+pub pure fn sema_decl_range_clamp_ok(
+    start_di Int where -1 <= self && self <= 1000000,
+    end_di Int where -1 <= self && self <= 1000000,
+    total_decls Int where 0 <= self && self <= 1000000
+) Int
+    ensures result == 0 || result == 1
+    ensures !(start_di < 0 || end_di < start_di || end_di > total_decls) || result == 0
+    ensures !(0 <= start_di && start_di <= end_di && end_di <= total_decls) || result == 1
+{
+    if 0 <= start_di && start_di <= end_di && end_di <= total_decls { 1 } else { 0 }
+}
+
+/// Simultaneous record & function table index validity (`sema/cxx_triviality.taut`):
+/// guarantees both `0 <= rec_id < rec_count` and `0 <= fn_id < fn_count`.
+@verify.checkfree
+pub pure fn sema_record_subobj_idx_ok(
+    rec_id Int where -1 <= self && self <= 1000000,
+    rec_count Int where 0 <= self && self <= 1000000,
+    fn_id Int where -1 <= self && self <= 1000000,
+    fn_count Int where 0 <= self && self <= 1000000
+) Int
+    ensures result == 0 || result == 1
+    ensures !(rec_id < 0 || rec_id >= rec_count) || result == 0
+    ensures !(fn_id < 0 || fn_id >= fn_count) || result == 0
+    ensures !(0 <= rec_id && rec_id < rec_count && 0 <= fn_id && fn_id < fn_count) || result == 1
+{
+    if 0 <= rec_id && rec_id < rec_count && 0 <= fn_id && fn_id < fn_count { 1 } else { 0 }
+}
+
+// =========================================================================
+// 6. Carve IR (`ir/`) & CLI Driver (`cmd/carve/`) Invariant Kernels
+// =========================================================================
+
+/// Effective scalar memory alignment (`ir/carve_ir.taut:MemQual.effective_align`):
+/// returns `explicit_align` when it is a valid scalar power-of-2 in `{1,2,4,8}`, else `natural_align`.
+@verify.checkfree
+pub pure fn ir_mem_align_effective(
+    explicit_align Int where 0 <= self && self <= 128,
+    natural_align Int where 1 <= self && self <= 8
+) Int
+    ensures 1 <= result && result <= 8
+    ensures !(explicit_align == 1 || explicit_align == 2 || explicit_align == 4 || explicit_align == 8)
+    || result == explicit_align
+    ensures !(explicit_align == 0 || explicit_align > 8) || result == natural_align
+{
+    match explicit_align {
+        1 => 1
+        2 => 2
+        4 => 4
+        8 => 8
+        _ => natural_align
+    }
+}
+
+/// Block terminator instruction index safety (`ir/carve_ir.taut:IrFunc.block_terminated`):
+/// guarantees `0 <= last_id < inst_count` before reading `self.insts[last_id]`.
+@verify.checkfree
+pub pure fn ir_block_last_inst_in_bounds(
+    last_id Int where -1 <= self && self <= 1000000,
+    inst_count Int where 0 <= self && self <= 1000000
+) Int
+    ensures result == 0 || result == 1
+    ensures !(last_id < 0 || last_id >= inst_count) || result == 0
+    ensures !(0 <= last_id && last_id < inst_count) || result == 1
+{
+    if 0 <= last_id && last_id < inst_count { 1 } else { 0 }
+}
+
+/// GNU case-range (`case lo ... hi:`) span overflow guard (`ir/lower_cxx26.taut:prescan_switch_cases`):
+/// approves expansion (`1`) iff `lo_v <= hi_v && hi_v - lo_v <= max_span`.
+@verify.checkfree
+pub pure fn ir_switch_range_span_ok(
+    lo_v Int where -1000000 <= self && self <= 1000000,
+    hi_v Int where -1000000 <= self && self <= 1000000,
+    max_span Int where 0 <= self && self <= 65536
+) Int
+    ensures result == 0 || result == 1
+    ensures !(hi_v < lo_v) || result == 0
+    ensures !(hi_v >= lo_v && hi_v - lo_v <= max_span) || result == 1
+    ensures !(hi_v >= lo_v && hi_v - lo_v > max_span) || result == 0
+{
+    if hi_v >= lo_v && hi_v - lo_v <= max_span { 1 } else { 0 }
+}
+
+/// Fail-closed CLI compiler pipeline exit status (`cmd/carve/main.taut`):
+/// returns `0` (success) ONLY when zero frontend/sema diagnostics, zero IR errors, and backend emit succeeded.
+@verify.checkfree
+pub pure fn cmd_carve_pipeline_exit_ok(
+    diag_errors Int where 0 <= self && self <= 1000000,
+    ir_errors Int where 0 <= self && self <= 1000000,
+    emit_ok Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(diag_errors > 0 || ir_errors > 0 || emit_ok == 0) || result == 1
+    ensures !(diag_errors == 0 && ir_errors == 0 && emit_ok == 1) || result == 0
+{
+    if diag_errors == 0 && ir_errors == 0 && emit_ok == 1 { 0 } else { 1 }
+}

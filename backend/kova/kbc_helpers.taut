@@ -6,24 +6,7 @@
 //   - Freestanding atomic RMW/CAS and memory builtin helpers constructed directly as `KbcFnBuf` SSA functions.
 
 import taut_kit.kova_sdk as ksdk
-import layout
 import ir
-
-/// Maps Carve's `layout.TargetId` onto `taut_kit.kova_sdk.TargetTriple` across all 9 supported targets.
-@deny(wildcard_match)
-pub pure fn ir_target_to_ksdk_triple(id layout.TargetId) Result[ksdk.TargetTriple, Text] {
-    match id {
-        layout.TargetId.DarwinArm64 => Ok(ksdk.TargetTriple.macos_arm64())
-        layout.TargetId.DarwinAmd64 => Ok(ksdk.TargetTriple.macos_x86_64())
-        layout.TargetId.LinuxArm64 => Ok(ksdk.TargetTriple.linux_arm64())
-        layout.TargetId.LinuxAmd64 => Ok(ksdk.TargetTriple.linux_x86_64())
-        layout.TargetId.LinuxRiscv64 => Ok(ksdk.TargetTriple.linux_riscv64())
-        layout.TargetId.WindowsAmd64 => Ok(ksdk.TargetTriple.windows_x86_64())
-        layout.TargetId.WindowsArm64 => Ok(ksdk.TargetTriple.windows_arm64())
-        layout.TargetId.Wasm32 => Ok(ksdk.TargetTriple.wasm32())
-        layout.TargetId.Arm32 => Ok(ksdk.TargetTriple.arm32())
-    }
-}
 
 /// Exhaustive mapping from `ir.IrTy` to `.kbc` v1 wire type tag.
 @deny(wildcard_match)
@@ -609,4 +592,188 @@ pure fn build_memcmp_helper_kbc(cc Int) KbcFnBuf {
     fb.switch_to(bb4)
     fb.emit_ret1(z0)
     fb
+}
+
+/// Appends the optional `KBC_FLAG_CABI` trailer (`cabi_structs` + `cabi_sigs`).
+pure fn serialize_kbc_cabi_trailer(
+    inout kbc ksdk.KbcStreamBuf,
+    m ir.IrModule,
+    cc_default Int,
+) Result[Int, Text]
+    ensures match result { Ok(v) => v >= 0, Err(_) => true }
+{
+    let cabi_structs = m.cabi_structs
+    let ncs = cabi_structs.len()
+    kbc.push_u32_le(ncs)
+    var csi = 0
+    while csi < cabi_structs.len()
+        invariant 0 <= csi && csi <= cabi_structs.len()
+    {
+        let cs = cabi_structs[csi]
+        kbc.push_text_lp(cs.name)
+        let csf = cs.fields
+        kbc.push_u32_le(csf.len())
+        var fli = 0
+        while fli < csf.len()
+            invariant 0 <= fli && fli <= csf.len()
+        {
+            let fl = csf[fli]
+            kbc.push_u8(fl.kind.tag())
+            kbc.push_u32_le(fl.struct_id.raw())
+            fli += 1
+        }
+        csi += 1
+    }
+    let cabi_sigs = m.cabi_sigs
+    kbc.push_u32_le(cabi_sigs.len())
+    let empty_noalias List[Bool] = []
+    var csg = 0
+    while csg < cabi_sigs.len()
+        invariant 0 <= csg && csg <= cabi_sigs.len()
+    {
+        let sig = cabi_sigs[csg]
+        let scc = if sig.is_stdcall && m.target.is_windows { ksdk.K_CC_STDCALL } else { cc_default }
+        let spattrs List[Int] = match encode_ir_param_attrs(
+            sig.param_tys,
+            sig.param_attrs,
+            empty_noalias,
+            ncs,
+            f"cabi_sig `@{sig.name}`",
+        ) {
+            Ok(v) => v
+            Err(e) => { return Err(e) }
+        }
+        kbc.push_text_lp(sig.name)
+        kbc.push_u32_le(scc)
+        kbc.push_u32_le(sig.fixed_param_count)
+        let sptys = sig.param_tys
+        kbc.push_u32_le(sptys.len())
+        var spti = 0
+        while spti < sptys.len()
+            invariant 0 <= spti && spti <= sptys.len()
+        {
+            kbc.push_u16_le(ir_ty_to_kbc(sptys[spti]))
+            spti += 1
+        }
+        kbc.push_u32_le(spattrs.len())
+        var spai = 0
+        while spai < spattrs.len()
+            invariant 0 <= spai && spai <= spattrs.len()
+        {
+            kbc.push_u32_le(spattrs[spai])
+            spai += 1
+        }
+        let srtys = sig.ret_tys
+        kbc.push_u32_le(srtys.len())
+        var srti = 0
+        while srti < srtys.len()
+            invariant 0 <= srti && srti <= srtys.len()
+        {
+            kbc.push_u16_le(ir_ty_to_kbc(srtys[srti]))
+            srti += 1
+        }
+        kbc.push_u32_le(0) // ret_attrs len
+        csg += 1
+    }
+    Ok(0)
+}
+
+/// Appends optional `.kbc` v1 trailers (`DATA_SYM_FLAGS`, `EH_PERSONALITY`, `WAVE7_META`, `EH_CLAUSES`, `CABI`).
+pure fn serialize_kbc_optional_trailers(
+    inout kbc ksdk.KbcStreamBuf,
+    m ir.IrModule,
+    out_funcs List[KbcFnBuf],
+    blobs List[KbcBlobEntry],
+    cc_default Int,
+    has_dsf Bool,
+    has_ehp Bool,
+    has_w7 Bool,
+    has_ehc Bool,
+    has_cabi Bool,
+) Result[Int, Text]
+    ensures match result { Ok(v) => v >= 0, Err(_) => true }
+{
+    let nf2 = out_funcs.len()
+    let nd = blobs.len()
+
+    // Optional `KBC_FLAG_DATA_SYM_FLAGS` trailer
+    if has_dsf {
+        var di3 = 0
+        while di3 < nd
+            invariant 0 <= di3 && di3 <= nd
+        {
+            kbc.push_u32_le(blobs[di3].sym_flags)
+            di3 += 1
+        }
+    }
+
+    // Optional `KBC_FLAG_EH_PERSONALITY` trailer
+    if has_ehp {
+        var fi3 = 0
+        while fi3 < nf2
+            invariant 0 <= fi3 && fi3 <= nf2
+        {
+            kbc.push_text_lp(out_funcs[fi3].personality_sym)
+            fi3 += 1
+        }
+    }
+
+    // Optional `KBC_FLAG_WAVE7_META` trailer (sections + dbg_vars)
+    if has_w7 {
+        var fi4 = 0
+        while fi4 < nf2
+            invariant 0 <= fi4 && fi4 <= nf2
+        {
+            kbc.push_text_lp(out_funcs[fi4].section_name)
+            kbc.push_u32_le(0) // dbg_vars len
+            fi4 += 1
+        }
+        var di4 = 0
+        while di4 < nd
+            invariant 0 <= di4 && di4 <= nd
+        {
+            kbc.push_text_lp(blobs[di4].section_name)
+            di4 += 1
+        }
+    }
+
+    // Optional `KBC_FLAG_EH_CLAUSES` trailer
+    if has_ehc {
+        var fi5 = 0
+        while fi5 < nf2
+            invariant 0 <= fi5 && fi5 <= nf2
+        {
+            let fb = out_funcs[fi5]
+            let ets = fb.eh_type_syms
+            let nets = ets.len()
+            kbc.push_u32_le(nets)
+            var etsi = 0
+            while etsi < nets
+                invariant 0 <= etsi && etsi <= nets
+            {
+                kbc.push_text_lp(ets[etsi])
+                etsi += 1
+            }
+            let ecp = fb.eh_clause_pool
+            let necp = ecp.len()
+            kbc.push_u32_le(necp)
+            var ecpi = 0
+            while ecpi < necp
+                invariant 0 <= ecpi && ecpi <= necp
+            {
+                kbc.push_u32_le(ecp[ecpi])
+                ecpi += 1
+            }
+            fi5 += 1
+        }
+    }
+
+    // Optional `KBC_FLAG_CABI` trailer (`cabi_structs` + `cabi_sigs`)
+    if has_cabi {
+        match serialize_kbc_cabi_trailer(kbc, m, cc_default) {
+            Ok(_) => {}
+            Err(e) => { return Err(e) }
+        }
+    }
+    Ok(0)
 }

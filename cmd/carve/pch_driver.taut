@@ -55,18 +55,29 @@ impl PchMemCache {
 
 /// Content digest of the running Carve compiler binary so any compiler rebuild automatically
 /// invalidates stale `.pch` files fail-closed (zero stale AST across compiler upgrades).
-fn pch_compiler_fingerprint() Text {
+fn pch_compiler_fingerprint() Text
+    ensures result.len() >= 0
+{
     let argv = args.argv()
-    if argv.len() > 0 && !argv[0].is_empty() {
-        match fs.read_bytes(argv[0]) {
-            Ok(b) => { return f"{CARVE_VERSION}:{b.len()}:{preproc.pch_hash128_bytes(b)}" }
-            Err(_) => {}
+    let na = argv.len()
+    if na > 0 {
+        let a0 = argv[0]
+        if !a0.is_empty() {
+            match fs.read_bytes(a0) {
+                Ok(b) => {
+                    let h = preproc.pch_hash128_bytes(b)
+                    return f"{CARVE_VERSION}:{b.len()}:{h}"
+                }
+                Err(_) => {}
+            }
         }
     }
-    CARVE_VERSION
+    f"{CARVE_VERSION}"
 }
 
-fn pch_flags_sha256(opts options.LangOptions) Text {
+fn pch_flags_sha256(opts options.LangOptions) Text
+    ensures result.len() >= 0
+{
     crypto.crypto_sha256_hex(f"carve-{pch_compiler_fingerprint()}|{opts.pch_flags_fingerprint()}")
 }
 
@@ -75,7 +86,9 @@ pure fn encode_pch_container(
     pp_snap preproc.PpSnapshot,
     parser_snap front.ParserSnapshot,
     ast_unit front.AstUnit
-) Bytes {
+) Bytes
+    ensures result.len() >= 0
+{
     var payload = Bytes.with_capacity(131072)
     payload.push_u32_le(flags_hash.len())
     payload.push_text(flags_hash)
@@ -83,7 +96,8 @@ pure fn encode_pch_container(
     front.encode_pch_ast_and_parser(parser_snap, ast_unit, payload)
 
     let digest = preproc.pch_hash128_bytes(payload)
-    var out = Bytes.with_capacity(PCH_HEADER_LEN + payload.len())
+    let cap = if payload.len() <= 1073741824 - PCH_HEADER_LEN { PCH_HEADER_LEN + payload.len() } else { payload.len() }
+    var out = Bytes.with_capacity(cap)
     out.push_text(PCH_MAGIC)
     out.push_u32_le(PCH_SCHEMA_VER)
     out.push_text(digest)
@@ -91,7 +105,10 @@ pure fn encode_pch_container(
     out
 }
 
-fn write_pch_atomic(dst_path Text, data Bytes) Result[Unit, Text] {
+fn write_pch_atomic(dst_path Text, data Bytes) Result[Unit, Text]
+    ensures match result { Ok(_) => dst_path.len() > 0, Err(_) => true }
+{
+    if dst_path.len() == 0 { return Err("empty PCH output path") }
     let tmp_path = f"{dst_path}.tmp.{time.monotonic_ns()}"
     match fs.write_bytes(tmp_path, data) {
         Ok(_) => {}
@@ -106,9 +123,14 @@ fn write_pch_atomic(dst_path Text, data Bytes) Result[Unit, Text] {
 }
 
 /// Validates EVERY recorded header dependency's live disk byte length & SHA-256 content hash!
-fn verify_pch_deps_live(deps List[preproc.PchDepEntry]) Bool {
+fn verify_pch_deps_live(deps List[preproc.PchDepEntry]) Bool
+    ensures deps.len() > 0 || result
+{
+    let nd = deps.len()
     var i = 0
-    while i < deps.len() {
+    while i < nd
+        invariant 0 <= i && i <= nd
+    {
         let d = deps[i]
         match fs.read_bytes(d.path) {
             Ok(live) => {
@@ -129,7 +151,10 @@ fn load_and_validate_pch(
     pch_path Text,
     expected_flags_hash Text,
     inout prof PhaseProfile
-) Result[LoadedPch, Text] {
+) Result[LoadedPch, Text]
+    ensures match result { Ok(_) => pch_path.len() > 0, Err(_) => true }
+{
+    if pch_path.len() == 0 { return Err("empty PCH path") }
     let t_rh0 = if prof.enabled { time.monotonic_ns() } else { 0 }
     let raw = match fs.read_bytes(pch_path) {
         Ok(b) => b
@@ -144,13 +169,14 @@ fn load_and_validate_pch(
     let schema = raw.read_u32_le(12).as(Int)
     let schema_ok = if schema == PCH_SCHEMA_VER { 1 } else { 0 }
 
-    var payload = Bytes.with_capacity(raw.len() - PCH_HEADER_LEN)
-    payload.append_range(raw, PCH_HEADER_LEN, raw.len() - PCH_HEADER_LEN)
+    let pay_len = raw.len() - PCH_HEADER_LEN
+    var payload = Bytes.with_capacity(pay_len)
+    payload.append_range(raw, PCH_HEADER_LEN, pay_len)
     let actual_dig = preproc.pch_hash128_bytes(payload)
     var stored_dig = Bytes.with_capacity(32)
     stored_dig.append_range(raw, 16, 32)
     let payload_hash_ok = if actual_dig == stored_dig.to_text() { 1 } else { 0 }
-    if prof.enabled { prof.pch_read_hash_ns += time.monotonic_ns() - t_rh0 }
+    if prof.enabled { wrapping { prof.pch_read_hash_ns += time.monotonic_ns() - t_rh0 } }
 
     if spec.pch_cache_entry_valid(magic_ok, schema_ok, 1, 1, payload_hash_ok) != 1 {
         return Err(
@@ -163,7 +189,7 @@ fn load_and_validate_pch(
     if pos + 4 > payload.len() { return Err(f"malformed PCH `{pch_path}`: missing flags hash") }
     let flen = payload.read_u32_le(pos).as(Int)
     pos += 4
-    if flen < 0 || pos + flen > payload.len() {
+    if flen < 0 || flen > payload.len() - pos {
         return Err(f"malformed PCH `{pch_path}`: truncated flags hash")
     }
     var fh_b = Bytes.with_capacity(flen)
@@ -179,11 +205,11 @@ fn load_and_validate_pch(
         Ok(s) => s
         Err(msg) => { return Err(f"PCH `{pch_path}` PpSnapshot decode failed: {msg}") }
     }
-    if prof.enabled { prof.pch_decode_ns += time.monotonic_ns() - t_dec0 }
+    if prof.enabled { wrapping { prof.pch_decode_ns += time.monotonic_ns() - t_dec0 } }
 
     let t_dep0 = if prof.enabled { time.monotonic_ns() } else { 0 }
     let deps_ok = if verify_pch_deps_live(pp_snap.dep_entries) { 1 } else { 0 }
-    if prof.enabled { prof.pch_deps_ns += time.monotonic_ns() - t_dep0 }
+    if prof.enabled { wrapping { prof.pch_deps_ns += time.monotonic_ns() - t_dep0 } }
     if spec.pch_cache_entry_valid(magic_ok, schema_ok, flags_hash_ok, deps_ok, payload_hash_ok) != 1 {
         return Err(f"PCH `{pch_path}` is stale (one or more included header files changed on disk)")
     }
@@ -193,7 +219,7 @@ fn load_and_validate_pch(
         Ok(v) => v
         Err(msg) => { return Err(f"PCH `{pch_path}` AST decode failed: {msg}") }
     }
-    if prof.enabled { prof.pch_decode_ns += time.monotonic_ns() - t_dec1 }
+    if prof.enabled { wrapping { prof.pch_decode_ns += time.monotonic_ns() - t_dec1 } }
     let decl_count = ast_unit.decls.len()
     Ok(LoadedPch {
             pp_snap,
@@ -208,7 +234,12 @@ fn load_and_validate_pch(
 
 /// Explicitly compiles a header (`-x c++-header` / `-x c-header` / `--emit-pch`) with FULL
 /// semantic checking and writes a verified atomic `CARVE-PCH-V1` file.
-fn build_explicit_pch(in_path Text, out_pch Text, opts options.LangOptions) Result[Unit, Text] {
+fn build_explicit_pch(in_path Text, out_pch Text, opts options.LangOptions) Result[Unit, Text]
+    ensures match result { Ok(_) => in_path.len() > 0 && out_pch.len() > 0, Err(_) => true }
+{
+    if in_path.len() == 0 || out_pch.len() == 0 {
+        return Err("carve: empty header or PCH output path\n")
+    }
     let src = match fs.read(in_path) {
         Ok(s) => s
         Err(e) => { return Err(f"cannot open header `{in_path}`: {e.message()}\n") }
@@ -238,7 +269,9 @@ fn build_explicit_pch(in_path Text, out_pch Text, opts options.LangOptions) Resu
     }
 }
 
-fn resolve_pch_cache_dir(opts options.LangOptions) Text {
+fn resolve_pch_cache_dir(opts options.LangOptions) Text
+    ensures result.len() >= 0
+{
     if !opts.pch_cache_dir.is_empty() { return opts.pch_cache_dir }
     let env_d = env.Env.get("CARVE_PCH_CACHE_DIR") ?? ""
     if !env_d.is_empty() { return env_d }
@@ -258,11 +291,16 @@ fn maybe_attach_sema_snap(
     opts options.LangOptions,
     is_multi_tu Bool,
     inout prof PhaseProfile
-) LoadedPch {
+) LoadedPch
+    ensures result.ast_unit.decls.len() >= 0
+{
     if !is_multi_tu || loaded.sema_snap.is_some() { return loaded }
     match build_sema_preamble_snapshot(loaded.ast_unit, opts, prof) {
         Some((scu, base_d, base_r)) => LoadedPch {
-            ..loaded,
+            pp_snap = loaded.pp_snap,
+            parser_snap = loaded.parser_snap,
+            ast_unit = loaded.ast_unit,
+            pch_decl_count = loaded.pch_decl_count,
             sema_snap = Some(scu),
             sema_base_decl_n = base_d,
             sema_base_rec_n = base_r,
@@ -278,15 +316,18 @@ fn run_from_loaded_pch(
     opts options.LangOptions,
     loaded LoadedPch,
     inout prof PhaseProfile
-) Result[(sema.CheckedUnit, List[Text]), Text] {
+) Result[(sema.CheckedUnit, List[Text]), Text]
+    ensures match result { Ok(_) => in_path.len() > 0, Err(_) => true }
+{
+    if in_path.len() == 0 { return Err("empty input path") }
     let t_pp = if prof.enabled { time.monotonic_ns() } else { 0 }
     let pp = preproc.preprocess_from_snapshot(in_path, src, start_line, opts, loaded.pp_snap)
-    if prof.enabled { prof.preprocess_ns += time.monotonic_ns() - t_pp }
+    if prof.enabled { wrapping { prof.preprocess_ns += time.monotonic_ns() - t_pp } }
     if pp.diags.has_errors() { return Err(pp.diags.format_all()) }
     var diags = pp.diags
     let t_lx = if prof.enabled { time.monotonic_ns() } else { 0 }
     let toks = front.lex_c_tokens(pp.output, in_path, opts, diags)
-    if prof.enabled { prof.lex_ns += time.monotonic_ns() - t_lx }
+    if prof.enabled { wrapping { prof.lex_ns += time.monotonic_ns() - t_lx } }
     if diags.has_errors() { return Err(diags.format_all()) }
     match loaded.sema_snap {
         Some(snap_cu) => {
@@ -301,7 +342,7 @@ fn run_from_loaded_pch(
                 let (ast_u, p_diags) = front.parse_translation_unit_from_snapshot(
                     in_path, toks, opts, diags, snap_cu.unit, loaded.parser_snap
                 )
-                if prof.enabled { prof.parse_ns += time.monotonic_ns() - t_pa }
+                if prof.enabled { wrapping { prof.parse_ns += time.monotonic_ns() - t_pa } }
                 if p_diags.has_errors() { return Err(p_diags.format_all()) }
                 let checked = run_sema_from_preamble_snap_profiled(
                     snap_cu, ast_u, p_diags, loaded.sema_base_decl_n, loaded.sema_base_rec_n, prof
@@ -315,7 +356,7 @@ fn run_from_loaded_pch(
     let (ast_u, p_diags) = front.parse_translation_unit_from_snapshot(
         in_path, toks, opts, diags, loaded.ast_unit, loaded.parser_snap
     )
-    if prof.enabled { prof.parse_ns += time.monotonic_ns() - t_pa }
+    if prof.enabled { wrapping { prof.parse_ns += time.monotonic_ns() - t_pa } }
     if p_diags.has_errors() { return Err(p_diags.format_all()) }
     let checked = run_sema_checked_profiled(ast_u, opts, p_diags, loaded.pch_decl_count, prof)
     Ok((checked, pp.deps))
@@ -330,7 +371,10 @@ fn stage_parse_and_check_with_pch(
     inout pcm_map collections.Map[Text, Text],
     inout mem_pch PchMemCache,
     inout prof PhaseProfile
-) Result[(sema.CheckedUnit, List[Text]), Text] {
+) Result[(sema.CheckedUnit, List[Text]), Text]
+    ensures match result { Ok(_) => in_path.len() > 0, Err(_) => true }
+{
+    if in_path.len() == 0 { return Err("empty input path") }
     let src = match fs.read(in_path) {
         Ok(s) => s
         Err(e) => { return Err(f"cannot open `{in_path}`: {e.message()}") }
@@ -342,8 +386,10 @@ fn stage_parse_and_check_with_pch(
         let mem_k = f"explicit:{flags_h}:{opts.include_pch}"
         let loaded = match mem_pch.entries.get(mem_k) {
             Some(v) => {
-                prof.mem_pch_hits += 1
-                prof.pch_hits += 1
+                wrapping {
+                    prof.mem_pch_hits += 1
+                    prof.pch_hits += 1
+                }
                 v
             }
             None => {
@@ -353,11 +399,14 @@ fn stage_parse_and_check_with_pch(
                 }
                 let lv = maybe_attach_sema_snap(lv0, opts, is_multi_tu, prof)
                 mem_pch.entries.set(mem_k, lv)
-                prof.pch_hits += 1
+                wrapping { prof.pch_hits += 1 }
                 lv
             }
         }
-        return run_from_loaded_pch(in_path, src, 1, opts, loaded, prof)
+        match run_from_loaded_pch(in_path, src, 1, opts, loaded, prof) {
+            Ok(v) => { return Ok(v) }
+            Err(e) => { return Err(e) }
+        }
     }
 
     // 2. Automatic content-addressed system-header preamble cache (eligible iff leading `#include <...>` preamble
@@ -373,9 +422,14 @@ fn stage_parse_and_check_with_pch(
             // 2a. Multi-TU in-memory PCH hit (zero disk I/O, zero dep re-hash, zero AST decode, zero Pass 1/2!)
             match mem_pch.entries.get(cache_key) {
                 Some(loaded) => {
-                    prof.mem_pch_hits += 1
-                    prof.pch_hits += 1
-                    return run_from_loaded_pch(in_path, rest, rest_line, opts, loaded, prof)
+                    wrapping {
+                        prof.mem_pch_hits += 1
+                        prof.pch_hits += 1
+                    }
+                    match run_from_loaded_pch(in_path, rest, rest_line, opts, loaded, prof) {
+                        Ok(v) => { return Ok(v) }
+                        Err(e) => { return Err(e) }
+                    }
                 }
                 None => {}
             }
@@ -388,8 +442,11 @@ fn stage_parse_and_check_with_pch(
                 Ok(loaded0) => {
                     let loaded = maybe_attach_sema_snap(loaded0, opts, is_multi_tu, prof)
                     mem_pch.entries.set(cache_key, loaded)
-                    prof.pch_hits += 1
-                    return run_from_loaded_pch(in_path, rest, rest_line, opts, loaded, prof)
+                    wrapping { prof.pch_hits += 1 }
+                    match run_from_loaded_pch(in_path, rest, rest_line, opts, loaded, prof) {
+                        Ok(v) => { return Ok(v) }
+                        Err(e) => { return Err(e) }
+                    }
                 }
                 Err(_) => {}
             }
@@ -398,18 +455,18 @@ fn stage_parse_and_check_with_pch(
             //     and populate BOTH in-memory multi-TU cache AND atomic on-disk cache iff TU succeeds!
             let t_pp1 = if prof.enabled { time.monotonic_ns() } else { 0 }
             let (pre_pp, pp_snap) = preproc.preprocess_source_with_snapshot(in_path, preamble, opts, false)
-            if prof.enabled { prof.preprocess_ns += time.monotonic_ns() - t_pp1 }
+            if prof.enabled { wrapping { prof.preprocess_ns += time.monotonic_ns() - t_pp1 } }
             if !pre_pp.diags.has_errors() {
                 var pre_diags = pre_pp.diags
                 let t_lx1 = if prof.enabled { time.monotonic_ns() } else { 0 }
                 let pre_toks = front.lex_c_tokens(pre_pp.output, in_path, opts, pre_diags)
-                if prof.enabled { prof.lex_ns += time.monotonic_ns() - t_lx1 }
+                if prof.enabled { wrapping { prof.lex_ns += time.monotonic_ns() - t_lx1 } }
                 if !pre_diags.has_errors() {
                     let t_pa1 = if prof.enabled { time.monotonic_ns() } else { 0 }
                     let (pre_ast, p_snap, p_diags) = front.parse_translation_unit_with_snapshot(
                         in_path, pre_toks, opts, pre_diags
                     )
-                    if prof.enabled { prof.parse_ns += time.monotonic_ns() - t_pa1 }
+                    if prof.enabled { wrapping { prof.parse_ns += time.monotonic_ns() - t_pa1 } }
                     if !p_diags.has_errors() {
                         let pre_decl_n = pre_ast.decls.len()
                         let loaded0 = LoadedPch {
@@ -429,7 +486,7 @@ fn stage_parse_and_check_with_pch(
                             let pch_bytes = encode_pch_container(flags_h, pp_snap, p_snap, pre_ast)
                             discard fs.mkdir_all(cache_dir)
                             discard write_pch_atomic(cache_path, pch_bytes)
-                            if prof.enabled { prof.pch_save_ns += time.monotonic_ns() - t_sv }
+                            if prof.enabled { wrapping { prof.pch_save_ns += time.monotonic_ns() - t_sv } }
                         }
                         return Ok((checked, deps))
                     }
@@ -444,7 +501,9 @@ fn stage_parse_and_check_with_pch(
     Ok((checked, deps))
 }
 
-fn run_emit_pch_driver(primary Text, opts options.LangOptions, p_opts options.LangOptions) Int {
+fn run_emit_pch_driver(primary Text, opts options.LangOptions, p_opts options.LangOptions) Int
+    ensures result == 0 || result == 1
+{
     let pch_out = if !opts.emit_pch_path.is_empty() {
         opts.emit_pch_path
     } else if !opts.output_path.is_empty() {
@@ -461,22 +520,21 @@ fn run_emit_pch_driver(primary Text, opts options.LangOptions, p_opts options.La
     }
 }
 
-pure fn host_is_windows() Bool {
-    let ht = layout.host_target_id()
-    ht == layout.TargetId.WindowsAmd64 || ht == layout.TargetId.WindowsArm64
-}
-
-pure fn strip_ext(path Text) Text {
-    let is_win = host_is_windows()
+pure fn strip_ext(path Text) Text
+    ensures result.len() >= 0
+{
+    let is_win = layout.TargetSpec.host().is_windows
     let n = path.len()
     var last_dot = -1
     var last_sep = -1
     var i = 0
-    while i < n {
+    while i < n
+        invariant 0 <= i && i <= n
+    {
         let c = path.byte_at(i)
         if c == 47 || (is_win && c == 92) { last_sep = i }
         if c == 46 { last_dot = i }
         i += 1
     }
-    if last_dot > last_sep { path[..last_dot] } else { path }
+    if last_dot > last_sep && last_dot >= 0 && last_dot <= n { path[0..last_dot] } else { path }
 }

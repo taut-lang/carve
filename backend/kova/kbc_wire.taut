@@ -118,11 +118,16 @@ record KbcFnBuf {
     next_vid          Int
 }
 
-pure fn kbc_pack_u16_checked(lo Int, hi Int, ctx Text) Result[Int, Text] {
-    if lo < 0 || lo > 65535 || hi < 0 || hi > 65535 {
+pure fn kbc_pack_u16_checked(lo Int, hi Int, ctx Text) Result[Int, Text]
+    ensures match result { Ok(v) => v >= 0, Err(_) => true }
+{
+    if lo < 0 || lo > 65535 {
         return Err(f"kbc_emit: u16 operand overflow in {ctx} (lo={lo}, hi={hi})")
     }
-    Ok(ksdk.kbc_pack_u16_pair(lo, hi))
+    if hi < 0 || hi > 65535 {
+        return Err(f"kbc_emit: u16 operand overflow in {ctx} (lo={lo}, hi={hi})")
+    }
+    Ok(hi * 65536 + lo)
 }
 
 pure fn kbc_remap_vid(vid_to_flat List[Int], v Int, self_vid Int, ctx Text) Result[Int, Text] {
@@ -245,7 +250,9 @@ impl KbcFnBuf {
 
     pure fn add_block_param(inout self, bid Int, ty Int) Int {
         let vid = self.alloc_vreg()
-        if bid >= 0 && bid < len(self.blk_param_vids) {
+        if bid >= 0 && bid < len(self.blk_param_vids) && bid < len(self.blk_param_tys)
+            && bid < len(self.blk_param_flags)
+        {
             self.blk_param_tys[bid].push(ty)
             self.blk_param_flags[bid].push(ksdk.K_FLAG_NONE)
             self.blk_param_vids[bid].push(vid)
@@ -555,19 +562,37 @@ impl KbcFnBuf {
     /// Serializes this function cleanly into canonical `.kbc` binary bytes via `ksdk.KbcStreamBuf`.
     /// When `capture_layout` is `true`, also returns flat instruction/block/pool metadata for `.kbc` v2 `FACT`s.
     @deny(wildcard_match)
-    pure fn encode_bytes_ex(inout self, capture_layout Bool) Result[KbcEncodedFn, Text] {
+    pure fn encode_bytes_ex(inout self, capture_layout Bool) Result[KbcEncodedFn, Text]
+        ensures match result { Ok(e) => e.nb >= 0, Err(_) => true }
+    {
         if self.cc < 0 || self.cc > 65535 {
             return Err(f"kbc_emit: calling convention {self.cc} out of range in `@{self.fn_name}`")
         }
         let cc_word = (self.cc & 65535) | (if self.is_extern { 65536 } else { 0 })
         if self.is_extern {
-            var ext_s = ksdk.KbcStreamBuf.new(64)
+            var ext_s = new_kbc_stream_buf(64)
             ext_s.push_text_lp(self.fn_name)
             ext_s.push_u32_le(cc_word)
-            ext_s.push_u32_le(self.param_tys.len())
-            for _, pt in self.param_tys { ext_s.push_u16_le(pt) }
-            ext_s.push_u32_le(self.ret_tys.len())
-            for _, rt in self.ret_tys { ext_s.push_u16_le(rt) }
+            let ept = self.param_tys
+            let npt = ept.len()
+            ext_s.push_u32_le(npt)
+            var pti = 0
+            while pti < npt
+                invariant 0 <= pti && pti <= npt
+            {
+                ext_s.push_u16_le(ept[pti])
+                pti += 1
+            }
+            let ert = self.ret_tys
+            let nrt = ert.len()
+            ext_s.push_u32_le(nrt)
+            var rti = 0
+            while rti < nrt
+                invariant 0 <= rti && rti <= nrt
+            {
+                ext_s.push_u16_le(ert[rti])
+                rti += 1
+            }
             ext_s.push_u32_le(0)
             ext_s.push_u32_le(0)
             ext_s.push_u32_le(0)
@@ -582,83 +607,126 @@ impl KbcFnBuf {
             })
         }
 
-        let nb = len(self.blk_insts)
+        let blk_insts_all = self.blk_insts
+        let blk_pvs_all = self.blk_param_vids
+        let blk_ptys_all = self.blk_param_tys
+        let blk_pflags_all = self.blk_param_flags
+        let nb = blk_insts_all.len()
         if nb <= 0 || nb > 65535 {
             return Err(f"kbc_emit: function `@{self.fn_name}` block count {nb} out of range 1..=65535")
         }
-        var vid_to_flat = List.filled(self.next_vid + 1, -1)
+        if blk_pvs_all.len() < nb { return Err(f"kbc_emit: function `@{self.fn_name}` block param vids mismatch") }
+        if blk_ptys_all.len() < nb { return Err(f"kbc_emit: function `@{self.fn_name}` block param tys mismatch") }
+        if blk_pflags_all.len() < nb { return Err(f"kbc_emit: function `@{self.fn_name}` block param flags mismatch") }
+        let nvid_sz = if self.next_vid >= 0 && self.next_vid < 1048576 { self.next_vid + 1 } else { 1 }
+        var vid_to_flat = List.filled(nvid_sz, -1)
         var blk_starts List[Int] = []
         var blk_counts List[Int] = []
         var blk_pcounts List[Int] = []
         var flat_total = 0
         var b = 0
-        while b < nb {
+        while b >= 0 && b < nb && b < blk_pvs_all.len() && b < blk_ptys_all.len() && b < blk_insts_all.len()
+            invariant 0 <= b && b <= nb
+            invariant 0 <= flat_total && flat_total <= 1073741824
+            invariant len(vid_to_flat) == nvid_sz
+        {
             blk_starts.push(flat_total)
-            let pvs = self.blk_param_vids[b]
-            let ptys = self.blk_param_tys[b]
-            let pc = len(pvs)
+            let pvs = blk_pvs_all[b]
+            let ptys = blk_ptys_all[b]
+            let pc = pvs.len()
+            let npt_b = ptys.len()
             var pi = 0
-            while pi < pc {
+            while pi >= 0 && pi < pc && pi < npt_b
+                invariant 0 <= pi && pi <= pc && pi <= npt_b
+                invariant 0 <= flat_total && flat_total <= 1073741824
+                invariant len(vid_to_flat) == nvid_sz
+            {
                 let pv = pvs[pi]
-                if pv >= 0 && pv < len(vid_to_flat) && ptys[pi] != ksdk.K_TY_VOID {
+                if pv >= 0 && pv < nvid_sz && ptys[pi] != ksdk.K_TY_VOID {
                     vid_to_flat[pv] = flat_total
                 }
-                flat_total += 1
+                if flat_total < 1073741824 { flat_total += 1 }
                 pi += 1
             }
             blk_pcounts.push(pc)
-            let binsts = self.blk_insts[b]
+            let binsts = blk_insts_all[b]
             let ic = len(binsts)
             if ic == 0 {
                 return Err(f"kbc_emit: function `@{self.fn_name}` block bb{b} is empty")
             }
             var ii = 0
-            while ii < ic {
+            while ii < ic
+                invariant 0 <= ii && ii <= ic
+                invariant 0 <= flat_total && flat_total <= 1073741824
+                invariant len(vid_to_flat) == nvid_sz
+            {
                 let ins = binsts[ii]
-                if ins.ty != ksdk.K_TY_VOID && ins.vid >= 0 && ins.vid < len(vid_to_flat) {
+                if ins.ty != ksdk.K_TY_VOID && ins.vid >= 0 && ins.vid < nvid_sz {
                     vid_to_flat[ins.vid] = flat_total
                 }
-                flat_total += 1
+                if flat_total < 1073741824 { flat_total += 1 }
                 ii += 1
             }
-            blk_counts.push(pc + ic)
+            let bcnt = if pc <= 1073741824 - ic { pc + ic } else { ic }
+            blk_counts.push(bcnt)
             b += 1
         }
 
         var flat_pool List[Int] = []
         var wire_insts List[KbcWireInst] = []
         let inst_cap = if flat_total > 0 && flat_total <= 67108864 { flat_total * 16 + 16 } else { 16 }
-        var inst_s = ksdk.KbcStreamBuf.new(inst_cap)
-        b = 0
-        while b < nb {
-            let ptys = self.blk_param_tys[b]
-            let pflags = self.blk_param_flags[b]
+        var inst_s = new_kbc_stream_buf(inst_cap)
+        let pool_vids = self.pool_vids
+        let br_descs = self.br_descs
+        let sw_descs = self.sw_descs
+        let sw_vals = self.sw_vals
+        let sw_bbs = self.sw_bbs
+        let inv_descs = self.inv_descs
+        let npool_vids = pool_vids.len()
+        let nbr_descs = br_descs.len()
+        let nsw_descs = sw_descs.len()
+        let nsw_vals = sw_vals.len()
+        let nsw_bbs = sw_bbs.len()
+        let ninv_descs = inv_descs.len()
+        var b2 = 0
+        while b2 >= 0 && b2 < nb && b2 < blk_ptys_all.len() && b2 < blk_pflags_all.len() && b2 < blk_insts_all.len()
+            invariant 0 <= b2 && b2 <= nb
+        {
+            let ptys = blk_ptys_all[b2]
+            let pflags = blk_pflags_all[b2]
+            let binsts = blk_insts_all[b2]
+            let npt_b = ptys.len()
+            let npf_b = pflags.len()
             var pi = 0
-            while pi < ptys.len() {
-                let ctx_p = f"`@{self.fn_name}`:bb{b}:param{pi}"
+            while pi >= 0 && pi < npt_b && pi < npf_b
+                invariant 0 <= pi && pi <= npt_b && pi <= npf_b
+            {
+                let ctx_p = f"`@{self.fn_name}`:bb{b2}:param{pi}"
                 let w0 = kbc_pack_u16_checked(ksdk.K_OP_PARAM, pflags[pi], ctx_p)?
                 let w1 = kbc_pack_u16_checked(ptys[pi], 0, ctx_p)?
-                inst_s.push_inst_words(w0, w1, pi, b)
+                inst_s.push_inst_words(w0, w1, pi, b2)
                 if capture_layout {
                     wire_insts.push(KbcWireInst {
                             op_flags = w0.wrapping_as(Int32),
                             ty_extra = w1.wrapping_as(Int32),
                             arg0 = pi.wrapping_as(Int32),
-                            arg1 = b.wrapping_as(Int32),
+                            arg1 = b2.wrapping_as(Int32),
                     })
                 }
                 pi += 1
             }
-            let binsts = self.blk_insts[b]
+            let nbinsts = binsts.len()
             var ii = 0
-            while ii < len(binsts) {
+            while ii < nbinsts
+                invariant 0 <= ii && ii <= nbinsts
+            {
                 let ins = binsts[ii]
                 let sv = ins.vid
                 var fl = ins.flags
                 var ex = ins.extra
                 var a0 = ins.a0
                 var a1 = ins.a1
-                let ctx = f"`@{self.fn_name}`:bb{b}:op{ins.op}"
+                let ctx = f"`@{self.fn_name}`:bb{b2}:op{ins.op}"
                 match ins.mode {
                     KbcOpMode.Raw => {}
                     KbcOpMode.A0Vid => {
@@ -670,13 +738,17 @@ impl KbcFnBuf {
                     }
                     KbcOpMode.PoolA0A1 => {
                         if a1 > 0 {
-                            if a0 < 0 || a0 + a1 > len(self.pool_vids) {
+                            if a0 < 0 || a1 > npool_vids || a0 > npool_vids - a1 {
                                 return Err(f"kbc_emit: pool slice [{a0}..+{a1}] out of bounds in {ctx}")
                             }
                             let ps = len(flat_pool)
                             var k = 0
-                            while k < a1 {
-                                flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[a0 + k], sv, ctx)?)
+                            while k < a1
+                                invariant 0 <= k && k <= a1
+                            {
+                                let pidx = a0 + k
+                                if pidx < 0 || pidx >= npool_vids { return Err(f"kbc_emit: pool oob in {ctx}") }
+                                flat_pool.push(kbc_remap_vid(vid_to_flat, pool_vids[pidx], sv, ctx)?)
                                 k += 1
                             }
                             a0 = ps
@@ -689,13 +761,17 @@ impl KbcFnBuf {
                             return Err(f"kbc_emit: jmp target bb{ex} out of bounds in {ctx}")
                         }
                         if a1 > 0 {
-                            if a0 < 0 || a0 + a1 > len(self.pool_vids) {
+                            if a0 < 0 || a1 > npool_vids || a0 > npool_vids - a1 {
                                 return Err(f"kbc_emit: jmp arg slice [{a0}..+{a1}] out of bounds in {ctx}")
                             }
                             let ps = len(flat_pool)
                             var k = 0
-                            while k < a1 {
-                                flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[a0 + k], sv, ctx)?)
+                            while k < a1
+                                invariant 0 <= k && k <= a1
+                            {
+                                let pidx = a0 + k
+                                if pidx < 0 || pidx >= npool_vids { return Err(f"kbc_emit: jmp pool oob in {ctx}") }
+                                flat_pool.push(kbc_remap_vid(vid_to_flat, pool_vids[pidx], sv, ctx)?)
                                 k += 1
                             }
                             a0 = ps
@@ -705,23 +781,35 @@ impl KbcFnBuf {
                     }
                     KbcOpMode.Br => {
                         a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
-                        if a1 < 0 || a1 >= len(self.br_descs) {
-                            return Err(f"kbc_emit: invalid br desc {a1} in {ctx}")
-                        }
-                        let bd = self.br_descs[a1]
+                        if a1 < 0 { return Err(f"kbc_emit: invalid br desc {a1} in {ctx}") }
+                        if a1 >= nbr_descs { return Err(f"kbc_emit: invalid br desc {a1} in {ctx}") }
+                        let bd = br_descs[a1]
                         if bd.tbb < 0 || bd.tbb >= nb || bd.fbb < 0 || bd.fbb >= nb {
                             return Err(f"kbc_emit: br targets ({bd.tbb}, {bd.fbb}) out of bounds in {ctx}")
                         }
+                        if bd.tcnt < 0 || bd.tstart < 0 || bd.tcnt > npool_vids || bd.tstart > npool_vids - bd.tcnt
+                            || bd.fcnt < 0 || bd.fstart < 0 || bd.fcnt > npool_vids || bd.fstart > npool_vids - bd.fcnt
+                        {
+                            return Err(f"kbc_emit: br arg slice out of bounds in {ctx}")
+                        }
                         let ts_out = if bd.tcnt > 0 { len(flat_pool) } else { 0 }
                         var tk = 0
-                        while tk < bd.tcnt {
-                            flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[bd.tstart + tk], sv, ctx)?)
+                        while tk < bd.tcnt
+                            invariant 0 <= tk && tk <= bd.tcnt
+                        {
+                            let tidx = bd.tstart + tk
+                            if tidx < 0 || tidx >= npool_vids { return Err(f"kbc_emit: br pool oob in {ctx}") }
+                            flat_pool.push(kbc_remap_vid(vid_to_flat, pool_vids[tidx], sv, ctx)?)
                             tk += 1
                         }
                         let fs_out = if bd.fcnt > 0 { len(flat_pool) } else { 0 }
                         var fk = 0
-                        while fk < bd.fcnt {
-                            flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[bd.fstart + fk], sv, ctx)?)
+                        while fk < bd.fcnt
+                            invariant 0 <= fk && fk <= bd.fcnt
+                        {
+                            let fidx = bd.fstart + fk
+                            if fidx < 0 || fidx >= npool_vids { return Err(f"kbc_emit: br pool oob in {ctx}") }
+                            flat_pool.push(kbc_remap_vid(vid_to_flat, pool_vids[fidx], sv, ctx)?)
                             fk += 1
                         }
                         let dp = len(flat_pool)
@@ -736,19 +824,29 @@ impl KbcFnBuf {
                     KbcOpMode.CallInd => {
                         a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
                         let has_cabi = (fl & ksdk.K_FLAG_CALL_CABI) != 0
-                        let need_cnt = ex + (if has_cabi { 1 } else { 0 })
+                        let extra_cabi = if has_cabi { 1 } else { 0 }
+                        if ex < 0 || ex > 1048576 {
+                            return Err(f"kbc_emit: call_indirect arg count {ex} out of bounds in {ctx}")
+                        }
+                        let need_cnt = ex + extra_cabi
                         if need_cnt > 0 {
-                            if a1 < 0 || a1 + need_cnt > len(self.pool_vids) {
+                            if a1 < 0 || need_cnt > npool_vids || a1 > npool_vids - need_cnt {
                                 return Err(f"kbc_emit: call_indirect arg slice out of bounds in {ctx}")
                             }
                             let ps = len(flat_pool)
                             var k = 0
-                            while k < ex {
-                                flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[a1 + k], sv, ctx)?)
+                            while k < ex
+                                invariant 0 <= k && k <= ex
+                            {
+                                let cidx = a1 + k
+                                if cidx < 0 || cidx >= npool_vids { return Err(f"kbc_emit: ci pool oob in {ctx}") }
+                                flat_pool.push(kbc_remap_vid(vid_to_flat, pool_vids[cidx], sv, ctx)?)
                                 k += 1
                             }
                             if has_cabi {
-                                flat_pool.push(self.pool_vids[a1 + ex])
+                                let cidx2 = a1 + ex
+                                if cidx2 < 0 || cidx2 >= npool_vids { return Err(f"kbc_emit: ci pool oob in {ctx}") }
+                                flat_pool.push(pool_vids[cidx2])
                             }
                             a1 = ps
                         } else {
@@ -757,17 +855,25 @@ impl KbcFnBuf {
                     }
                     KbcOpMode.Switch => {
                         a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
-                        if a1 < 0 || a1 >= len(self.sw_descs) {
-                            return Err(f"kbc_emit: invalid switch desc {a1} in {ctx}")
-                        }
-                        let sd = self.sw_descs[a1]
+                        if a1 < 0 { return Err(f"kbc_emit: invalid switch desc {a1} in {ctx}") }
+                        if a1 >= nsw_descs { return Err(f"kbc_emit: invalid switch desc {a1} in {ctx}") }
+                        let sd = sw_descs[a1]
                         if sd.def_bb < 0 || sd.def_bb >= nb {
                             return Err(f"kbc_emit: switch default bb{sd.def_bb} out of bounds in {ctx}")
                         }
+                        if sd.cnt < 0 || sd.start < 0 || sd.cnt > nsw_vals || sd.start > nsw_vals - sd.cnt
+                            || sd.cnt > nsw_bbs || sd.start > nsw_bbs - sd.cnt
+                        {
+                            return Err(f"kbc_emit: switch case slice out of bounds in {ctx}")
+                        }
                         var use_const = false
                         var si = 0
-                        while si < sd.cnt {
-                            let kv = self.sw_vals[sd.start + si]
+                        while si < sd.cnt
+                            invariant 0 <= si && si <= sd.cnt
+                        {
+                            let sidx = sd.start + si
+                            if sidx < 0 || sidx >= nsw_vals { return Err(f"kbc_emit: sw oob in {ctx}") }
+                            let kv = sw_vals[sidx]
                             if kv < -2147483648 || kv > 2147483647 {
                                 use_const = true
                                 break
@@ -779,10 +885,16 @@ impl KbcFnBuf {
                         }
                         let dp = len(flat_pool)
                         flat_pool.push(sd.def_bb)
-                        si = 0
-                        while si < sd.cnt {
-                            let kv = self.sw_vals[sd.start + si]
-                            let cb = self.sw_bbs[sd.start + si]
+                        var si2 = 0
+                        while si2 < sd.cnt
+                            invariant 0 <= si2 && si2 <= sd.cnt
+                        {
+                            let sidx2 = sd.start + si2
+                            if sidx2 < 0 || sidx2 >= nsw_vals || sidx2 >= nsw_bbs {
+                                return Err(f"kbc_emit: sw oob in {ctx}")
+                            }
+                            let kv = sw_vals[sidx2]
+                            let cb = sw_bbs[sidx2]
                             if cb < 0 || cb >= nb {
                                 return Err(f"kbc_emit: switch case bb{cb} out of bounds in {ctx}")
                             }
@@ -792,32 +904,43 @@ impl KbcFnBuf {
                                 flat_pool.push(kv)
                             }
                             flat_pool.push(cb)
-                            si += 1
+                            si2 += 1
                         }
                         a1 = dp
                     }
                     KbcOpMode.AtomicCas => {
                         a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
-                        if a1 < 0 || a1 + 2 > len(self.pool_vids) {
+                        if a1 < 0 { return Err(f"kbc_emit: atomic_cas arg slice out of bounds in {ctx}") }
+                        if npool_vids < 2 || a1 > npool_vids - 2 {
                             return Err(f"kbc_emit: atomic_cas arg slice out of bounds in {ctx}")
                         }
                         let ps = len(flat_pool)
-                        flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[a1], sv, ctx)?)
-                        flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[a1 + 1], sv, ctx)?)
+                        if a1 < npool_vids && a1 + 1 < npool_vids {
+                            flat_pool.push(kbc_remap_vid(vid_to_flat, pool_vids[a1], sv, ctx)?)
+                            flat_pool.push(kbc_remap_vid(vid_to_flat, pool_vids[a1 + 1], sv, ctx)?)
+                        }
                         a1 = ps
                     }
                     KbcOpMode.Invoke => {
-                        if a0 < 0 || a0 >= len(self.inv_descs) {
-                            return Err(f"kbc_emit: invalid invoke desc {a0} in {ctx}")
-                        }
-                        let inv = self.inv_descs[a0]
+                        if a0 < 0 { return Err(f"kbc_emit: invalid invoke desc {a0} in {ctx}") }
+                        if a0 >= ninv_descs { return Err(f"kbc_emit: invalid invoke desc {a0} in {ctx}") }
+                        let inv = inv_descs[a0]
                         if inv.norm_bb < 0 || inv.norm_bb >= nb || inv.unw_bb < 0 || inv.unw_bb >= nb {
                             return Err(f"kbc_emit: invoke targets ({inv.norm_bb}, {inv.unw_bb}) out of bounds in {ctx}")
                         }
+                        if inv.arg_cnt < 0 || inv.arg_start < 0 || inv.arg_cnt > npool_vids
+                            || inv.arg_start > npool_vids - inv.arg_cnt
+                        {
+                            return Err(f"kbc_emit: invoke arg slice out of bounds in {ctx}")
+                        }
                         let ps = len(flat_pool)
                         var k = 0
-                        while k < inv.arg_cnt {
-                            flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[inv.arg_start + k], sv, ctx)?)
+                        while k < inv.arg_cnt
+                            invariant 0 <= k && k <= inv.arg_cnt
+                        {
+                            let iidx = inv.arg_start + k
+                            if iidx < 0 || iidx >= npool_vids { return Err(f"kbc_emit: inv pool oob in {ctx}") }
+                            flat_pool.push(kbc_remap_vid(vid_to_flat, pool_vids[iidx], sv, ctx)?)
                             k += 1
                         }
                         flat_pool.push(inv.norm_bb)
@@ -831,19 +954,27 @@ impl KbcFnBuf {
                     }
                     KbcOpMode.InvokeInd => {
                         a0 = kbc_remap_vid(vid_to_flat, a0, sv, ctx)?
-                        if a1 < 0 || a1 >= len(self.inv_descs) {
-                            return Err(f"kbc_emit: invalid invoke_indirect desc {a1} in {ctx}")
-                        }
-                        let inv = self.inv_descs[a1]
+                        if a1 < 0 { return Err(f"kbc_emit: invalid invoke_indirect desc {a1} in {ctx}") }
+                        if a1 >= ninv_descs { return Err(f"kbc_emit: invalid invoke_indirect desc {a1} in {ctx}") }
+                        let inv = inv_descs[a1]
                         if inv.norm_bb < 0 || inv.norm_bb >= nb || inv.unw_bb < 0 || inv.unw_bb >= nb {
                             return Err(
                                 f"kbc_emit: invoke_indirect targets ({inv.norm_bb}, {inv.unw_bb}) out of bounds in {ctx}"
                             )
                         }
+                        if inv.arg_cnt < 0 || inv.arg_start < 0 || inv.arg_cnt > npool_vids
+                            || inv.arg_start > npool_vids - inv.arg_cnt
+                        {
+                            return Err(f"kbc_emit: invoke_indirect arg slice out of bounds in {ctx}")
+                        }
                         let ps = len(flat_pool)
                         var k = 0
-                        while k < inv.arg_cnt {
-                            flat_pool.push(kbc_remap_vid(vid_to_flat, self.pool_vids[inv.arg_start + k], sv, ctx)?)
+                        while k < inv.arg_cnt
+                            invariant 0 <= k && k <= inv.arg_cnt
+                        {
+                            let iidx2 = inv.arg_start + k
+                            if iidx2 < 0 || iidx2 >= npool_vids { return Err(f"kbc_emit: invi pool oob in {ctx}") }
+                            flat_pool.push(kbc_remap_vid(vid_to_flat, pool_vids[iidx2], sv, ctx)?)
                             k += 1
                         }
                         flat_pool.push(inv.norm_bb)
@@ -869,29 +1000,64 @@ impl KbcFnBuf {
                 }
                 ii += 1
             }
-            b += 1
+            b2 += 1
         }
 
         let inst_bytes = inst_s.finish()
-        var fn_s = ksdk.KbcStreamBuf.new(256)
+        var fn_s = new_kbc_stream_buf(256)
         fn_s.push_text_lp(self.fn_name)
         fn_s.push_u32_le(cc_word)
-        fn_s.push_u32_le(self.param_tys.len())
-        for _, pt in self.param_tys { fn_s.push_u16_le(pt) }
-        fn_s.push_u32_le(self.ret_tys.len())
-        for _, rt in self.ret_tys { fn_s.push_u16_le(rt) }
-        fn_s.push_u32_le(self.consts.len())
-        for _, cv in self.consts { fn_s.push_u64_le(cv) }
-        fn_s.push_u32_le(flat_pool.len())
+        let ptys2 = self.param_tys
+        let npt2 = ptys2.len()
+        fn_s.push_u32_le(npt2)
+        var pt2i = 0
+        while pt2i < npt2
+            invariant 0 <= pt2i && pt2i <= npt2
+        {
+            fn_s.push_u16_le(ptys2[pt2i])
+            pt2i += 1
+        }
+        let rtys2 = self.ret_tys
+        let nrt2 = rtys2.len()
+        fn_s.push_u32_le(nrt2)
+        var rt2i = 0
+        while rt2i < nrt2
+            invariant 0 <= rt2i && rt2i <= nrt2
+        {
+            fn_s.push_u16_le(rtys2[rt2i])
+            rt2i += 1
+        }
+        let consts2 = self.consts
+        let ncs2 = consts2.len()
+        fn_s.push_u32_le(ncs2)
+        var cs2i = 0
+        while cs2i < ncs2
+            invariant 0 <= cs2i && cs2i <= ncs2
+        {
+            fn_s.push_u64_le(consts2[cs2i])
+            cs2i += 1
+        }
+        let nfp = flat_pool.len()
+        fn_s.push_u32_le(nfp)
         var wire_pool List[Int32] = []
-        for _, pv in flat_pool {
+        var fpi = 0
+        while fpi < nfp
+            invariant 0 <= fpi && fpi <= nfp
+        {
+            let pv = flat_pool[fpi]
             fn_s.push_u32_le(pv)
             if capture_layout { wire_pool.push(pv.wrapping_as(Int32)) }
+            fpi += 1
         }
         fn_s.push_u32_le(nb)
         var wire_blocks List[KbcWireBlock] = []
+        let nbs = blk_starts.len()
+        let nbc = blk_counts.len()
+        let nbpc = blk_pcounts.len()
         var bi = 0
-        while bi < nb {
+        while bi >= 0 && bi < nb && bi < nbs && bi < nbc && bi < nbpc
+            invariant 0 <= bi && bi <= nb && bi <= nbs && bi <= nbc && bi <= nbpc
+        {
             fn_s.push_block_header(blk_starts[bi], blk_counts[bi], blk_pcounts[bi], 0)
             if capture_layout {
                 wire_blocks.push(KbcWireBlock {
@@ -925,9 +1091,12 @@ pure fn serialize_kbc_module(
     def_base_idx Int,
     def_meta List[KbcLoweredMeta],
     emit_v2_facts Bool,
-) Result[Bytes, Text] {
-    let nf = len(funcs)
-    let nd = len(blobs)
+) Result[Bytes, Text]
+    ensures match result { Ok(b) => b.len() >= 0, Err(_) => true }
+{
+    let in_funcs = funcs
+    let nf = in_funcs.len()
+    let nd = blobs.len()
     if nf > 65535 {
         return Err(f"kbc_emit: module `{m.name}` function count {nf} exceeds u16 limit 65535")
     }
@@ -941,14 +1110,24 @@ pure fn serialize_kbc_module(
     var has_ehc = false
     let has_cabi = len(m.cabi_structs) > 0 || len(m.cabi_sigs) > 0
 
-    for _, db in blobs {
+    var dbi = 0
+    while dbi < nd
+        invariant 0 <= dbi && dbi <= nd
+    {
+        let db = blobs[dbi]
         if db.sym_flags != ksdk.K_SYM_NONE { has_dsf = true }
         if !db.section_name.is_empty() { has_w7 = true }
+        dbi += 1
     }
-    for _, fn_b in funcs {
+    var fbi = 0
+    while fbi < nf
+        invariant 0 <= fbi && fbi <= nf
+    {
+        let fn_b = in_funcs[fbi]
         if !fn_b.personality_sym.is_empty() { has_ehp = true }
         if !fn_b.section_name.is_empty() { has_w7 = true }
         if len(fn_b.eh_type_syms) > 0 || len(fn_b.eh_clause_pool) > 0 { has_ehc = true }
+        fbi += 1
     }
 
     var kbc_flags = ksdk.KBC_FLAG_EXT_META
@@ -958,12 +1137,14 @@ pure fn serialize_kbc_module(
     if has_ehc { kbc_flags = kbc_flags | ksdk.KBC_FLAG_EH_CLAUSES }
     if has_cabi { kbc_flags = kbc_flags | ksdk.KBC_FLAG_CABI }
 
-    let mod_cap = if nf >= 0 && nf <= 65535 && nd >= 0 && nd <= 65535 {
-        64 + nf * 256 + nd * 64
-    } else {
-        64
+    var mod_cap = 64
+    if nf >= 0 && nf <= 65535 && nd >= 0 && nd <= 65535 {
+        mod_cap = 64 + nf * 256 + nd * 64
     }
-    var kbc = ksdk.KbcStreamBuf.new(mod_cap)
+    if mod_cap < 64 {
+        mod_cap = 64
+    }
+    var kbc = new_kbc_stream_buf(mod_cap)
     if emit_v2_facts {
         let v2_flags = kbc_flags | KBC_V2_FLAG_HAS_FACTS
         if !kbc_v2_header_flags_valid(KBC_V2_VER_VAL, v2_flags) {
@@ -980,20 +1161,33 @@ pure fn serialize_kbc_module(
 
     // Functions section
     var all_facts List[List[KirFact]] = []
+    var updated_funcs List[KbcFnBuf] = []
+    let mfuncs = m.funcs
+    let nmfuncs = mfuncs.len()
+    let ndmeta = def_meta.len()
+    let nf_loop = in_funcs.len()
     var fi = 0
-    while fi < nf {
-        var fb = funcs[fi]
-        let is_def_fn = emit_v2_facts && fi >= def_base_idx && (fi - def_base_idx) < m.funcs.len()
-            && (fi - def_base_idx) < def_meta.len()
+    while fi < nf_loop
+        invariant 0 <= fi && fi <= nf_loop
+    {
+        var fb = in_funcs[fi]
+        var is_def_fn = false
+        var d_i = -1
+        if emit_v2_facts && def_base_idx >= 0 && fi >= def_base_idx {
+            let cand_di = fi - def_base_idx
+            if cand_di >= 0 && cand_di < nmfuncs && cand_di < ndmeta {
+                is_def_fn = true
+                d_i = cand_di
+            }
+        }
         let enc = fb.encode_bytes_ex(is_def_fn)?
-        funcs[fi] = fb
+        updated_funcs.push(fb)
         kbc.append_bytes(enc.bytes)
         if emit_v2_facts {
-            if is_def_fn {
-                let d_i = fi - def_base_idx
+            if is_def_fn && d_i >= 0 && d_i < mfuncs.len() && d_i < def_meta.len() {
                 let meta = def_meta[d_i]
                 let f_facts = extract_carve_kbc_v2_facts_for_func(
-                    m.funcs[d_i],
+                    mfuncs[d_i],
                     m.globals,
                     m.flags.raw().is_wrapv,
                     meta.ir_bb_to_kbc,
@@ -1008,146 +1202,85 @@ pure fn serialize_kbc_module(
         }
         fi += 1
     }
+    let out_funcs = updated_funcs
+    let nf2 = out_funcs.len()
 
     // DataBlob section
     kbc.push_u32_le(nd)
-    var di = 0
-    while di < nd {
-        let db = blobs[di]
+    var di1 = 0
+    while di1 < nd
+        invariant 0 <= di1 && di1 <= nd
+    {
+        let db = blobs[di1]
         kbc.push_text_lp(db.name)
         let kind_align = (((db.kind.tag().as(Int)) & 255) << 16) | (db.align & 65535)
         kbc.push_u32_le(kind_align)
         match db.kind {
             ksdk.KbcDataKind.Bss => { kbc.push_u32_le(db.bss_size) }
             ksdk.KbcDataKind.Rodata | ksdk.KbcDataKind.Data | ksdk.KbcDataKind.Tls => {
-                kbc.push_u32_le(len(db.bytes))
+                kbc.push_u32_le(db.bytes.len())
                 kbc.append_bytes(db.bytes)
             }
         }
-        di += 1
+        di1 += 1
     }
 
     // Extended metadata trailer (`KBC_FLAG_EXT_META`)
     kbc.push_u32_le(0) // pinned_reg_count
-    fi = 0
-    while fi < nf {
-        let fb = funcs[fi]
+    var fi2 = 0
+    while fi2 < nf2
+        invariant 0 <= fi2 && fi2 <= nf2
+    {
+        let fb = out_funcs[fi2]
         kbc.push_u32_le(fb.sym_flags)
         kbc.push_u32_le(fb.fixed_param_count)
-        kbc.push_u32_le(len(fb.param_attrs))
-        for _, pa in fb.param_attrs { kbc.push_u32_le(pa) }
+        let fpa = fb.param_attrs
+        let npa = fpa.len()
+        kbc.push_u32_le(npa)
+        var pai = 0
+        while pai < npa
+            invariant 0 <= pai && pai <= npa
+        {
+            kbc.push_u32_le(fpa[pai])
+            pai += 1
+        }
         kbc.push_u32_le(0) // ret_attrs len
-        fi += 1
+        fi2 += 1
     }
-    di = 0
-    while di < nd {
-        let rels = blobs[di].relocs
-        kbc.push_u32_le(len(rels))
-        for _, dr in rels {
+    var di2 = 0
+    while di2 < nd
+        invariant 0 <= di2 && di2 <= nd
+    {
+        let rels = blobs[di2].relocs
+        let nr = rels.len()
+        kbc.push_u32_le(nr)
+        var ri = 0
+        while ri < nr
+            invariant 0 <= ri && ri <= nr
+        {
+            let dr = rels[ri]
             kbc.push_u32_le(dr.offset)
             kbc.push_text_lp(dr.target_sym)
             kbc.push_u64_le(dr.addend.wrapping_as(UInt64))
+            ri += 1
         }
-        di += 1
+        di2 += 1
     }
     kbc.push_u32_le(0) // target_op_names len
 
-    // Optional `KBC_FLAG_DATA_SYM_FLAGS` trailer
-    if has_dsf {
-        di = 0
-        while di < nd {
-            kbc.push_u32_le(blobs[di].sym_flags)
-            di += 1
-        }
-    }
+    discard serialize_kbc_optional_trailers(
+        kbc, m, out_funcs, blobs, cc_default, has_dsf, has_ehp, has_w7, has_ehc, has_cabi
+    )?
 
-    // Optional `KBC_FLAG_EH_PERSONALITY` trailer
-    if has_ehp {
-        fi = 0
-        while fi < nf {
-            kbc.push_text_lp(funcs[fi].personality_sym)
-            fi += 1
-        }
-    }
-
-    // Optional `KBC_FLAG_WAVE7_META` trailer (sections + dbg_vars)
-    if has_w7 {
-        fi = 0
-        while fi < nf {
-            kbc.push_text_lp(funcs[fi].section_name)
-            kbc.push_u32_le(0) // dbg_vars len
-            fi += 1
-        }
-        di = 0
-        while di < nd {
-            kbc.push_text_lp(blobs[di].section_name)
-            di += 1
-        }
-    }
-
-    // Optional `KBC_FLAG_EH_CLAUSES` trailer
-    if has_ehc {
-        fi = 0
-        while fi < nf {
-            let fb = funcs[fi]
-            kbc.push_u32_le(len(fb.eh_type_syms))
-            for _, tsym in fb.eh_type_syms { kbc.push_text_lp(tsym) }
-            kbc.push_u32_le(len(fb.eh_clause_pool))
-            for _, cp in fb.eh_clause_pool { kbc.push_u32_le(cp) }
-            fi += 1
-        }
-    }
-
-    // Optional `KBC_FLAG_CABI` trailer (`cabi_structs` + `cabi_sigs`)
-    if has_cabi {
-        let ncs = len(m.cabi_structs)
-        kbc.push_u32_le(ncs)
-        var csi = 0
-        while csi < ncs {
-            let cs = m.cabi_structs[csi]
-            kbc.push_text_lp(cs.name)
-            kbc.push_u32_le(len(cs.fields))
-            for _, fl in cs.fields {
-                kbc.push_u8(fl.kind.tag())
-                kbc.push_u32_le(fl.struct_id.raw())
-            }
-            csi += 1
-        }
-        let nsg = len(m.cabi_sigs)
-        kbc.push_u32_le(nsg)
-        var csg = 0
-        while csg < nsg {
-            let sig = m.cabi_sigs[csg]
-            let scc = if sig.is_stdcall && m.target.is_windows { ksdk.K_CC_STDCALL } else { cc_default }
-            let spattrs = encode_ir_param_attrs(
-                sig.param_tys,
-                sig.param_attrs,
-                [],
-                ncs,
-                f"cabi_sig `@{sig.name}`",
-            )?
-            kbc.push_text_lp(sig.name)
-            kbc.push_u32_le(scc)
-            kbc.push_u32_le(sig.fixed_param_count)
-            kbc.push_u32_le(len(sig.param_tys))
-            for _, pt in sig.param_tys { kbc.push_u16_le(ir_ty_to_kbc(pt)) }
-            kbc.push_u32_le(len(spattrs))
-            for _, pa in spattrs { kbc.push_u32_le(pa) }
-            kbc.push_u32_le(len(sig.ret_tys))
-            for _, rt in sig.ret_tys { kbc.push_u16_le(ir_ty_to_kbc(rt)) }
-            kbc.push_u32_le(0) // ret_attrs len
-            csg += 1
-        }
-    }
-
+    funcs = out_funcs
     if emit_v2_facts {
         kbc.append_bytes(encode_kbc_v2_facts_trailer(all_facts))
-        let final_v2 = kbc.finish()
+        let final_v2 Bytes = kbc.finish()
         discard parse_and_verify_kbc_v2_module(final_v2)?
         return Ok(final_v2)
     }
 
-    let final_kbc = kbc.finish()
-    discard ksdk.KbcHeaderInfo.validate(final_kbc)?
-    Ok(final_kbc)
+    let final_kbc Bytes = kbc.finish()
+    discard kbc_validate_v1_header(final_kbc)?
+    return Ok(final_kbc)
 }

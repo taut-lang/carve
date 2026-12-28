@@ -1,0 +1,471 @@
+// front/parser_decl.taut — ISO C (C89–C23) & C++ (C++98–C++26) Declarator & Parameter List Parser
+//
+// Parses function parameter lists, inside-out C/C++ declarators (pointers, member pointers,
+// lvalue/rvalue references, arrays, function suffixes, packs), and abstract type-names.
+
+import options
+import spec
+
+impl Parser {
+    /// Parses a function parameter list `(void)` or `(int a, const char *b, ...)`.
+    pure fn parse_param_list(inout self) (List[ParamItem], Bool)
+        ensures self.toks.len() >= 0
+    {
+        var params List[ParamItem] = []
+        var is_var = false
+        discard self.expect(TokKind.LParen, "`(`")
+        if self.match_tok(TokKind.RParen) {
+            return (params, false)
+        }
+        // Special case `(void)`
+        if self.check(TokKind.KwVoid) && self.peek_at(1).kind == TokKind.RParen {
+            discard self.advance()
+            discard self.advance()
+            return (params, false)
+        }
+        while !self.check(TokKind.RParen) && !self.check(TokKind.Eof)
+            invariant self.toks.len() >= 0
+        {
+            if self.match_tok(TokKind.Ellipsis) {
+                is_var = true
+                break
+            }
+            var pattrs = AttrInfo.new()
+            self.parse_attributes(pattrs)
+            let is_exp_this = self.try_parse_explicit_this_param(len(params))
+            let pspec = self.parse_decl_spec()
+            let (pname, pty, _, _, _) = self.parse_declarator(pspec.base_type)
+            var is_pk = false
+            let utys = self.unit.types
+            let pty_i Int = pty
+            if pty_i >= 0 && pty_i < utys.len() {
+                is_pk = utys[pty_i].kind == AstTypeKind.PackExpansion
+            }
+            var def_e = -1
+            if self.opts.is_cxx && self.match_tok(TokKind.Assign) {
+                def_e = self.parse_initializer()
+            }
+            params.push(ParamItem { name = pname, type_id = pty, default_expr = def_e, is_pack = is_pk, is_explicit_this = is_exp_this })
+            if !self.match_tok(TokKind.Comma) { break }
+        }
+        discard self.expect(TokKind.RParen, "`)` closing parameter list")
+        (params, is_var)
+    }
+
+    /// Collects declarator wrapping steps in inside-out C order.
+    pure fn parse_decl_steps(
+        inout self,
+        inout steps List[DeclStep],
+        inout out_name Text,
+        inout out_fn_params List[ParamItem],
+        inout out_fn_var Bool,
+        inout out_is_fn Bool
+    )
+        ensures self.toks.len() >= 0
+    {
+        // 1. Prefix pointers / member pointers (`Class::*`) / references (`* const`, `&`, `&&`) + pack `...`
+        var ptr_steps List[DeclStep] = []
+        while true
+            invariant self.toks.len() >= 0
+        {
+            var step_attrs = AttrInfo.new()
+            self.parse_attributes(step_attrs)
+            if self.opts.flags.raw().ms_extensions && self.check(TokKind.Ident)
+                && (self.peek().text == "__cdecl" || self.peek().text == "__stdcall" || self.peek().text == "__fastcall")
+            {
+                discard self.advance()
+                continue
+            }
+            // C++ pointer-to-member prefix `[ns::]Class::*`
+            if self.opts.is_cxx && self.check(TokKind.Ident) && self.peek_at(1).kind == TokKind.ColonColon {
+                var off = 0
+                while off < 256 && self.peek_at(off).kind == TokKind.Ident
+                    && self.peek_at(off + 1).kind == TokKind.ColonColon
+                    invariant 0 <= off && off <= 258
+                {
+                    off += 2
+                }
+                if self.peek_at(off).kind == TokKind.Star {
+                    var cls_nm = ""
+                    var ci = 0
+                    while ci < off
+                        invariant 0 <= ci && ci <= off + 1
+                    {
+                        cls_nm = self.advance().text
+                        discard self.advance() // '::'
+                        ci += 2
+                    }
+                    discard self.advance() // '*'
+                    var ic = false
+                    var iv = false
+                    while self.check(TokKind.KwConst) || self.check(TokKind.KwVolatile)
+                        invariant self.toks.len() >= 0
+                    {
+                        let qt = self.advance()
+                        if qt.kind == TokKind.KwConst { ic = true }
+                        if qt.kind == TokKind.KwVolatile { iv = true }
+                    }
+                    ptr_steps.push(DeclStep {
+                            kind = DeclStepKind.MemberPtr,
+                            is_const = ic,
+                            is_volatile = iv,
+                            is_restrict = false,
+                            ref_qual = RefQual.None,
+                            size_expr = -1,
+                            params = [],
+                            is_variadic = false,
+                            mptr_class = cls_nm,
+                    })
+                    continue
+                }
+            }
+            if !(self.check(TokKind.Star)
+                || (self.opts.is_cxx && (self.check(TokKind.Amp) || self.check(TokKind.AmpAmp))))
+            {
+                break
+            }
+            let pt = self.advance()
+            let step_k = if pt.kind == TokKind.Amp {
+                DeclStepKind.Ref
+            } else if pt.kind == TokKind.AmpAmp {
+                if !self.opts.flags.raw().cxx_rvalue_refs {
+                    self.diags.error(
+                        "E_CXX11_RVALUE_REF",
+                        pt.file,
+                        pt.line,
+                        pt.col,
+                        "rvalue references `&&` require C++11",
+                    )
+                }
+                DeclStepKind.RValueRef
+            } else {
+                DeclStepKind.Ptr
+            }
+            var ic = false
+            var iv = false
+            var ir_r = false
+            while true
+                invariant self.toks.len() >= 0
+            {
+                let qa_b = self.pos
+                var pqa = AttrInfo.new()
+                self.parse_attributes(pqa)
+                if self.pos != qa_b { continue }
+                if self.check(TokKind.KwConst) || self.check(TokKind.KwVolatile) || self.check(TokKind.KwRestrict)
+                    || (self.check(TokKind.Ident)
+                    && (self.peek().text == "_Nonnull" || self.peek().text == "_Nullable"
+                        || self.peek().text == "_Null_unspecified"
+                        || (self.opts.flags.raw().ms_extensions
+                            && (self.peek().text == "__cdecl" || self.peek().text == "__stdcall" || self.peek().text == "__fastcall"))))
+                {
+                    let qt = self.advance()
+                    if qt.kind == TokKind.KwConst { ic = true }
+                    if qt.kind == TokKind.KwVolatile { iv = true }
+                    if qt.kind == TokKind.KwRestrict { ir_r = true }
+                    continue
+                }
+                break
+            }
+            ptr_steps.push(DeclStep {
+                    kind = step_k,
+                    is_const = ic,
+                    is_volatile = iv,
+                    is_restrict = ir_r,
+                    ref_qual = RefQual.None,
+                    size_expr = -1,
+                    params = [],
+                    is_variadic = false,
+                    mptr_class = "",
+            })
+        }
+        if self.opts.is_cxx && self.match_tok(TokKind.Ellipsis) {
+            ptr_steps.push(DeclStep {
+                    kind = DeclStepKind.Pack,
+                    is_const = false,
+                    is_volatile = false,
+                    is_restrict = false,
+                    ref_qual = RefQual.None,
+                    size_expr = -1,
+                    params = [],
+                    is_variadic = false,
+                    mptr_class = "",
+            })
+        }
+
+        // 2. Direct declarator: `( nested )`, `operator...`, `Class::member`, or `ident` (or abstract/empty)
+        var inner_steps List[DeclStep] = []
+        var nested_is_fn = false
+        if self.check(TokKind.LParen) && !self.looks_like_param_list_start() {
+            discard self.advance()
+            self.parse_decl_steps(inner_steps, out_name, out_fn_params, out_fn_var, nested_is_fn)
+            discard self.expect(TokKind.RParen, "`)` closing nested declarator")
+        } else if self.opts.is_cxx && self.check(TokKind.KwOperator) {
+            out_name = self.parse_cxx_operator_name()
+            if self.check(TokKind.Lt) && self.looks_like_template_call_args() {
+                self.last_decl_spec_targs = self.parse_template_arg_list()
+            }
+        } else if self.check(TokKind.Ident) {
+            var nm = self.advance().text
+            if self.opts.is_cxx && self.check(TokKind.Lt) && self.looks_like_template_call_args() {
+                self.last_decl_spec_targs = self.parse_template_arg_list()
+            }
+            while self.opts.is_cxx && self.match_tok(TokKind.ColonColon)
+                invariant self.toks.len() >= 0
+            {
+                if self.check(TokKind.KwOperator) {
+                    nm = f"{nm}::{self.parse_cxx_operator_name()}"
+                } else if self.match_tok(TokKind.Tilde) {
+                    let dn = if self.check(TokKind.Ident) { self.advance().text } else { "" }
+                    nm = f"{nm}::~{dn}"
+                } else if self.check(TokKind.Ident) {
+                    nm = f"{nm}::{self.advance().text}"
+                    if self.check(TokKind.Lt) && self.looks_like_template_call_args() {
+                        self.last_decl_spec_targs = self.parse_template_arg_list()
+                    }
+                } else {
+                    break
+                }
+            }
+            out_name = nm
+        }
+        // Preserve explicit function-template specialization args `<...>` across recursive parameter parsing (P1-06 / F5)!
+        let saved_decl_spec_targs = self.last_decl_spec_targs
+
+        // 3. Postfix suffixes (`[N]`, `(params...)`)
+        var post_steps List[DeclStep] = []
+        while true
+            invariant self.toks.len() >= 0
+        {
+            if self.check(TokKind.LBracket) && self.peek_at(1).kind != TokKind.LBracket {
+                discard self.advance()
+                // Capture C99 `[static const restrict N]` qualifiers inside parameter array brackets
+                var arr_r = false
+                while self.check(TokKind.KwStatic) || self.check(TokKind.KwConst)
+                    || self.check(TokKind.KwRestrict) || self.check(TokKind.KwVolatile)
+                    invariant self.toks.len() >= 0
+                {
+                    if self.advance().kind == TokKind.KwRestrict { arr_r = true }
+                }
+                var sz_e = -1
+                if self.check(TokKind.Star) && self.peek_at(1).kind == TokKind.RBracket {
+                    discard self.advance() // C99 VLA parameter wildcard `[const *]`
+                } else if !self.check(TokKind.RBracket) {
+                    sz_e = self.parse_assign_expr()
+                }
+                discard self.expect(TokKind.RBracket, "`]`")
+                post_steps.push(DeclStep {
+                        kind = DeclStepKind.Array,
+                        is_const = false,
+                        is_volatile = false,
+                        is_restrict = arr_r,
+                        ref_qual = RefQual.None,
+                        size_expr = sz_e,
+                        params = [],
+                        is_variadic = false,
+                        mptr_class = "",
+                })
+            } else if self.check(TokKind.LParen) {
+                let ool_own = if self.opts.is_cxx { self.push_ool_param_owner_if_any(out_name) } else { false }
+                let is_pl = !self.opts.is_cxx || self.looks_like_param_list_start()
+                if !is_pl {
+                    if ool_own { self.pop_member_tpl_scope() }
+                    break
+                }
+                let (fps, fvar) = self.parse_param_list()
+                if ool_own { self.pop_member_tpl_scope() }
+                var fn_const = false
+                var fn_vol = false
+                var fn_rq = RefQual.None
+                let allow_fn_quals = spec.cxx_fn_type_allows_quals(
+                    if self.opts.is_cxx { 1 } else { 0 },
+                    if len(inner_steps) > 0 { 1 } else { 0 },
+                    if self.in_template_args { 1 } else { 0 },
+                    if out_name.is_empty() { 1 } else { 0 },
+                ) == 1
+                if allow_fn_quals {
+                    while true
+                        invariant self.toks.len() >= 0
+                    {
+                        if self.match_tok(TokKind.KwConst) {
+                            fn_const = true
+                            continue
+                        }
+                        if self.match_tok(TokKind.KwVolatile) {
+                            fn_vol = true
+                            continue
+                        }
+                        if self.match_tok(TokKind.Amp) {
+                            fn_rq = RefQual.LVal
+                            continue
+                        }
+                        if self.match_tok(TokKind.AmpAmp) {
+                            fn_rq = RefQual.RVal
+                            continue
+                        }
+                        if self.match_tok(TokKind.KwNoexcept) {
+                            if self.match_tok(TokKind.LParen) { self.skip_balanced_parens() }
+                            continue
+                        }
+                        break
+                    }
+                }
+                post_steps.push(DeclStep {
+                        kind = DeclStepKind.Func,
+                        is_const = fn_const,
+                        is_volatile = fn_vol,
+                        is_restrict = false,
+                        ref_qual = fn_rq,
+                        size_expr = -1,
+                        params = fps,
+                        is_variadic = fvar,
+                        mptr_class = "",
+                })
+            } else {
+                break
+            }
+        }
+
+        // ISO C inside-out declarator wrapping order (innermost/closest-to-base_type FIRST,
+        // outermost/closest-to-identifier LAST):
+        //   1. `ptr_steps` (prefix `*` wraps `base_type`, e.g. `void *malloc(size_t)` -> `Func(Ptr(void))`)
+        //   2. `post_steps` reversed (`int a[2][3]` -> `Array(2, Array(3, int))`, `int *p[3]` -> `Array(3, Ptr(int))`)
+        //   3. `inner_steps` (`int (*ops[3])(int,int)` -> `Array(3, Ptr(Func(int,int)->int))`)
+        let nptr = ptr_steps.len()
+        var j = 0
+        while j < nptr
+            invariant 0 <= j && j <= nptr
+        {
+            steps.push(ptr_steps[j])
+            j += 1
+        }
+        self.last_decl_spec_targs = saved_decl_spec_targs
+        let npost = post_steps.len()
+        var k = npost
+        while k > 0
+            invariant 0 <= k && k <= npost
+        {
+            k -= 1
+            steps.push(post_steps[k])
+        }
+        let ninn = inner_steps.len()
+        var m = 0
+        while m < ninn
+            invariant 0 <= m && m <= ninn
+        {
+            steps.push(inner_steps[m])
+            m += 1
+        }
+        // Unused out params retained for signature compatibility; final `is_fn` is derived from `steps[last]` in `parse_declarator`
+        if false {
+            out_fn_params = []
+            out_fn_var = false
+            out_is_fn = false
+        }
+    }
+
+    /// Parses a full declarator (named or abstract) around `base_type`.
+    /// Returns `(name, resolved_type_id, fn_params, is_variadic, is_direct_func)`.
+    pure fn parse_declarator(inout self, base_type Int) (Text, Int, List[ParamItem], Bool, Bool)
+        ensures self.toks.len() >= 0
+    {
+        self.last_decl_spec_targs = []
+        var steps List[DeclStep] = []
+        var name = ""
+        var fn_params List[ParamItem] = []
+        var fn_var = false
+        var is_fn = false
+        self.parse_decl_steps(steps, name, fn_params, fn_var, is_fn)
+
+        var cur_ty = base_type
+        let nsteps = steps.len()
+        var i = 0
+        while i < nsteps
+            invariant 0 <= i && i <= nsteps
+        {
+            let st = steps[i]
+            if st.kind == DeclStepKind.Ptr {
+                var pt = AstType.simple(AstTypeKind.Ptr)
+                pt.inner = cur_ty
+                pt.is_const = st.is_const
+                pt.is_volatile = st.is_volatile
+                pt.is_restrict = st.is_restrict
+                cur_ty = self.unit.add_type(pt)
+            } else if st.kind == DeclStepKind.Ref {
+                var rt = AstType.simple(AstTypeKind.Ref)
+                rt.inner = cur_ty
+                rt.is_const = st.is_const
+                cur_ty = self.unit.add_type(rt)
+            } else if st.kind == DeclStepKind.RValueRef {
+                var rt = AstType.simple(AstTypeKind.RValueRef)
+                rt.inner = cur_ty
+                rt.is_const = st.is_const
+                cur_ty = self.unit.add_type(rt)
+            } else if st.kind == DeclStepKind.Pack {
+                var pt = AstType.simple(AstTypeKind.PackExpansion)
+                pt.inner = cur_ty
+                cur_ty = self.unit.add_type(pt)
+            } else if st.kind == DeclStepKind.Array {
+                var at = AstType.simple(AstTypeKind.Array)
+                at.inner = cur_ty
+                at.is_restrict = st.is_restrict
+                at.expr_id = st.size_expr
+                cur_ty = self.unit.add_type(at)
+            } else if st.kind == DeclStepKind.Func {
+                var ft = AstType.simple(AstTypeKind.Func)
+                ft.inner = cur_ty
+                ft.is_const = st.is_const
+                ft.is_volatile = st.is_volatile
+                ft.ref_qual = st.ref_qual
+                var ptys List[Int] = []
+                let stp = st.params
+                let nstp = stp.len()
+                var pi = 0
+                while pi < nstp
+                    invariant 0 <= pi && pi <= nstp
+                {
+                    ptys.push(stp[pi].type_id)
+                    pi += 1
+                }
+                ft.params = ptys
+                ft.is_variadic = st.is_variadic
+                cur_ty = self.unit.add_type(ft)
+            } else if st.kind == DeclStepKind.MemberPtr {
+                var mp = AstType.simple(AstTypeKind.MemberPtr)
+                mp.inner = cur_ty
+                mp.tag_name = st.mptr_class
+                mp.is_const = st.is_const
+                cur_ty = self.unit.add_type(mp)
+            }
+            i += 1
+        }
+        if nsteps > 0 {
+            let last = steps[nsteps - 1]
+            if last.kind == DeclStepKind.Func {
+                is_fn = true
+                fn_params = last.params
+                fn_var = last.is_variadic
+            }
+        }
+        (name, cur_ty, fn_params, fn_var, is_fn)
+    }
+
+    /// Parses a type-name (used in casts, `sizeof(T)`, `_Generic`, `va_arg(ap, T)`).
+    pub pure fn parse_type_name(inout self) Int
+        ensures self.toks.len() >= 0
+    {
+        let ds = self.parse_decl_spec()
+        let (_, ty, _, _, _) = self.parse_declarator(ds.base_type)
+        ty
+    }
+}
+
+pure fn append_scope(scopes List[Text], extra Text) List[Text] {
+    var out List[Text] = []
+    var i = 0
+    while i < len(scopes) {
+        out.push(scopes[i])
+        i += 1
+    }
+    out.push(extra)
+    out
+}

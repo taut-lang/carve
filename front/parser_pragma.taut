@@ -1,0 +1,200 @@
+// front/parser_pragma.taut — Parser Construction & `#pragma pack` Stack Handling
+//
+// Extracted from `front/parser_stmt.taut` to keep every frontend module cleanly below 1,300 LOC.
+
+import std.collections
+import options
+import spec
+
+impl Parser {
+    pure fn new(
+        filename Text,
+        toks List[Token],
+        opts options.LangOptions,
+        diags options.DiagBag
+    ) Parser {
+        Parser {
+            toks,
+            pos = TokPos.from(0),
+            opts,
+            unit = AstUnit.new(filename),
+            diags,
+            typedef_set = collections.Set[Text].new(),
+            typedef_undo_names = [],
+            typedef_undo_marks = [],
+            tag_map = collections.Map[Text, Text].new(),
+            tag_depth = collections.Map[Text, Int].new(),
+            tag_undo_keys = [],
+            tag_undo_has_prev = [],
+            tag_undo_prev = [],
+            tag_undo_prev_depth = [],
+            tag_undo_marks = [],
+            cxx_tags = collections.Set[Text].new(),
+            template_param_scopes = [],
+            template_classes = collections.Set[Text].new(),
+            template_fns = collections.Set[Text].new(),
+            member_tpl_cls_scopes = [],
+            member_tpl_fn_scopes = [],
+            member_cxx_tag_scopes = [],
+            member_owner_scopes = [],
+            qualified_member_tpl_cls = collections.Set[Text].new(),
+            qualified_member_cxx_tags = collections.Set[Text].new(),
+            owner_member_tpl_cls = collections.Map[Text, List[Text]].new(),
+            owner_member_tpl_fns = collections.Map[Text, List[Text]].new(),
+            owner_member_cxx_tags = collections.Map[Text, List[Text]].new(),
+            known_record_owners = collections.Set[Text].new(),
+            concept_names = collections.Set[Text].new(),
+            ns_aliases = collections.Map[Text, List[Text]].new(),
+            in_template_args = false,
+            in_requires_clause = false,
+            pack_stack = [],
+            cur_pack = PACK_DEFAULT,
+            scopes = [],
+            in_extern_c = !opts.is_cxx,
+            anon_counter = AnonCounter.from(0),
+            last_decl_spec_targs = [],
+            shr_split_undo = [],
+            fwd_tpl_defaults = collections.Map[Text, List[TemplateParam]].new(),
+            typedef_base_class = collections.Map[Text, Text].new(),
+        }
+    }
+}
+
+/// Parses a lexed token stream into `(AstUnit, DiagBag)`.
+pub pure fn parse_translation_unit(
+    filename Text,
+    toks List[Token],
+    opts options.LangOptions,
+    initial_diags options.DiagBag
+) (AstUnit, options.DiagBag)
+    ensures result.0.decls.len() >= 0
+{
+    var p = Parser.new(filename, toks, opts, initial_diags)
+    p.add_typedef("__builtin_va_list")
+    if opts.is_cxx {
+        p.add_typedef("wchar_t")
+        p.template_classes.insert("__type_pack_element")
+        p.template_classes.insert("__make_integer_seq")
+        p.template_classes.insert("__integer_pack")
+        if opts.std_year >= 2011 {
+            p.add_typedef("char16_t")
+            p.add_typedef("char32_t")
+        }
+    }
+    if opts.flags.raw().cxx_concepts {
+        p.concept_names.insert("__carve_same_as")
+        p.concept_names.insert("__carve_derived_from")
+        p.concept_names.insert("__carve_convertible_to")
+        p.concept_names.insert("__carve_integral")
+        p.concept_names.insert("__carve_signed_integral")
+        p.concept_names.insert("__carve_unsigned_integral")
+        p.concept_names.insert("__carve_floating_point")
+        p.concept_names.insert("__carve_arithmetic")
+        p.concept_names.insert("__carve_pointer")
+        p.concept_names.insert("__carve_class_type")
+        p.concept_names.insert("__carve_equality_comparable")
+        p.concept_names.insert("__carve_totally_ordered")
+    }
+    while !p.check(TokKind.Eof)
+        invariant p.unit.decls.len() >= 0
+    {
+        let before = p.pos
+        p.parse_top_level_item()
+        if p.pos == before && !p.check(TokKind.Eof) {
+            let stuck = p.advance()
+            p.diags.error(
+                "E_PARSE_SYNC",
+                stuck.file,
+                stuck.line,
+                stuck.col,
+                f"unexpected token `{stuck.text}` at top level"
+            )
+        }
+    }
+    (p.unit, p.diags)
+}
+
+/// Parses a standalone C expression string (used by `carve --verify-c --contract <expr>`).
+pub pure fn parse_standalone_expr(
+    src Text,
+    opts options.LangOptions
+) (AstUnit, Int, options.DiagBag)
+    ensures result.0.decls.len() >= 0
+{
+    var diags = options.DiagBag.new()
+    let toks = lex_c_tokens(src, "<contract>", opts, diags)
+    var p = Parser.new("<contract>", toks, opts, diags)
+    let eid = p.parse_expr()
+    (p.unit, eid, p.diags)
+}
+
+impl Parser {
+    /// Applies `#pragma pack(...)` marker token to the parser's pack stack.
+    pure fn handle_pragma_pack(inout self, raw Text) {
+        var inner = raw.trim()
+        if inner.starts_with("(") && inner.ends_with(")") && inner.len() >= 2 {
+            inner = inner[1..inner.len() - 1].trim()
+        }
+        if inner.is_empty() {
+            self.cur_pack = PACK_DEFAULT
+            return
+        }
+        if inner == "pop" {
+            if self.pack_stack.len() > 0 {
+                match self.pack_stack.pop() {
+                    Some(v) => { self.cur_pack = v }
+                    None => { self.cur_pack = PACK_DEFAULT }
+                }
+            } else {
+                self.cur_pack = PACK_DEFAULT
+            }
+            return
+        }
+        if inner.starts_with("push") {
+            self.pack_stack.push(self.cur_pack)
+            let parts = inner.split(",")
+            if parts.len() >= 2 {
+                let n_str = parts[parts.len() - 1].trim()
+                let nv = parse_small_pos_int(n_str)
+                if nv > 0 { self.cur_pack = PackAlign.from(nv) }
+            }
+            return
+        }
+        let nv = parse_small_pos_int(inner)
+        if nv > 0 {
+            self.cur_pack = PackAlign.from(nv)
+        }
+    }
+}
+
+pure fn parse_small_pos_int(s Text) Int {
+    let n = s.len()
+    if n == 0 { return 0 }
+    var acc = 0
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let c = s.byte_at(i)
+        if c >= 48 && c <= 57 {
+            if acc <= 100000000 { acc = acc * 10 + (c - 48) }
+        } else {
+            return 0
+        }
+        i += 1
+    }
+    acc
+}
+
+impl Parser {
+    pure fn consume_pragma_packs(inout self)
+        ensures self.toks.len() >= 0
+    {
+        while self.check(TokKind.PragmaPack)
+            invariant self.toks.len() >= 0
+        {
+            let t = self.advance()
+            self.handle_pragma_pack(t.text)
+        }
+    }
+}

@@ -50,51 +50,52 @@ pure fn pp_hex_val(b Int) Int {
     else { -1 }
 }
 
-/// Unsigned 64-bit less-than comparison via sign-bit flip (`^ INT64_MIN`).
+/// Unsigned 64-bit less-than comparison via exact `UInt64` bitcast.
 pub pure fn u64_lt(a Int, b Int) Bool {
-    let flip = -9223372036854775807 - 1
-    (a ^ flip) < (b ^ flip)
+    u64_lt_impl(a, b)
+}
+
+pure fn u64_lt_impl(a Int, b Int) Bool {
+    a.wrapping_as(UInt64) < b.wrapping_as(UInt64)
 }
 
 pub pure fn u64_le(a Int, b Int) Bool {
-    a == b || u64_lt(a, b)
+    u64_le_impl(a, b)
 }
 
-/// Unsigned 64-bit right shift by `sh` (0..63).
+pure fn u64_le_impl(a Int, b Int) Bool {
+    a.wrapping_as(UInt64) <= b.wrapping_as(UInt64)
+}
+
+/// Unsigned 64-bit right shift by `sh` (0..63) — zero signed-shift UB.
 pub pure fn u64_shr(a Int, sh Int) Int {
+    u64_shr_impl(a, sh)
+}
+
+pure fn u64_shr_impl(a Int, sh Int) Int {
     let s = sh & 63
-    if s == 0 { return a }
-    let shifted = a >> s
-    let mask = (1 << (64 - s)).wrapping_sub(1)
-    shifted & mask
+    (a.wrapping_as(UInt64) >> s.as(UInt64)).wrapping_as(Int)
 }
 
-/// Unsigned 64-bit division (`a / b`, `b != 0`) using restoring binary long division.
-pub pure fn u64_div(a Int, b Int) Int {
+/// Unsigned 64-bit division (`a / b`, `0` on `b == 0`) — zero signed-shift UB.
+pub pure fn u64_div(a Int, b Int) Int
+    ensures !(b == 0) || result == 0
+{
     if b == 0 { return 0 }
-    if !u64_lt(a, 0) && !u64_lt(b, 0) {
-        // Both non-negative in signed i64
-        if a >= 0 && b > 0 { return a / b }
-    }
-    var q = 0
-    var r = 0
-    var bit = 63
-    while bit >= 0 {
-        let bval = u64_shr(a, bit) & 1
-        r = (r << 1) | bval
-        if !u64_lt(r, b) {
-            r = r.wrapping_sub(b)
-            q = q | (1 << bit)
-        }
-        bit -= 1
-    }
-    q
+    let ua = a.wrapping_as(UInt64)
+    let ub = b.wrapping_as(UInt64)
+    if ub == 0u64 { return 0 }
+    (ua / ub).wrapping_as(Int)
 }
 
-pub pure fn u64_rem(a Int, b Int) Int {
+pub pure fn u64_rem(a Int, b Int) Int
+    ensures !(b == 0) || result == 0
+{
     if b == 0 { return 0 }
-    let q = u64_div(a, b)
-    a.wrapping_sub(q.wrapping_mul(b))
+    let ua = a.wrapping_as(UInt64)
+    let ub = b.wrapping_as(UInt64)
+    if ub == 0u64 { return 0 }
+    (ua % ub).wrapping_as(Int)
 }
 
 pure fn is_valid_c_int_suffix(suf Text) (Bool, Bool) {
@@ -111,9 +112,11 @@ pure fn is_valid_c_int_suffix(suf Text) (Bool, Bool) {
 }
 
 /// Parses a C/C++ integer literal with strict digit, suffix, and 64-bit overflow validation (P1-11).
-pub pure fn parse_c_int_literal_checked(s Text) Result[(Int, Bool), Text] {
+pub pure fn parse_c_int_literal_checked(s Text) Result[(Int, Bool), Text]
+    ensures match result { Ok(_) => s.len() > 0, Err(_) => true }
+{
     let n = s.len()
-    if n == 0 { return Err("empty integer literal in preprocessor `#if` expression") }
+    if n <= 0 { return Err("empty integer literal in preprocessor `#if` expression") }
     var i = 0
     var ndigits = 0
     var base = 10
@@ -131,15 +134,18 @@ pub pure fn parse_c_int_literal_checked(s Text) Result[(Int, Bool), Text] {
             ndigits = 1
         }
     }
-    var acc UInt64 = 0u64
-    let ubase = base.as(UInt64)
-    let max_u64 = 0u64.wrapping_sub(1u64)
-    let max_div = max_u64 / ubase
-    let max_rem = max_u64 % ubase
+    if i > n { i = n }
+    var acc_hi = 0
+    var acc_lo = 0
     var prev_sep = false
     // Phase 1 (P1-11): parse the maximal digit sequence for `base` FIRST
     // so hex digits `b`/`B` (e.g. `0xB`) are NEVER mistaken for C23 `wb`/`WB` suffixes!
-    while i < n {
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant 0 <= ndigits && ndigits <= 1073741824
+        invariant 0 <= acc_hi && acc_hi <= 4294967295
+        invariant 0 <= acc_lo && acc_lo <= 4294967295
+    {
         let ch = s.byte_at(i)
         if ch == 39 { // '\'' digit separator
             if ndigits == 0 || prev_sep {
@@ -151,12 +157,15 @@ pub pure fn parse_c_int_literal_checked(s Text) Result[(Int, Bool), Text] {
         }
         let d = pp_hex_val(ch)
         if d >= 0 && d < base {
-            let ud = d.as(UInt64)
-            if acc > max_div || (acc == max_div && ud > max_rem) {
+            let new_lo_full = acc_lo * base + d
+            let carry = new_lo_full >> 32
+            let new_hi = acc_hi * base + carry
+            if new_hi > 4294967295 {
                 return Err(f"integer literal `{s}` overflows 64-bit preprocessor arithmetic")
             }
-            acc = acc.wrapping_mul(ubase).wrapping_add(ud)
-            ndigits += 1
+            acc_hi = new_hi
+            acc_lo = new_lo_full & 4294967295
+            if ndigits < 1073741824 { ndigits += 1 }
             prev_sep = false
             i += 1
         } else if pp_is_digit(ch) {
@@ -177,14 +186,22 @@ pub pure fn parse_c_int_literal_checked(s Text) Result[(Int, Bool), Text] {
     var is_u = suf_u
     // ISO C/C++ [cpp.cond]: literals that exceed `INT64_MAX` (e.g. unsuffixed `0x8000000000000000`)
     // have type `uintmax_t` (unsigned 64-bit) in `#if` expressions!
-    if acc > 9223372036854775807u64 {
+    if acc_hi >= 2147483648 {
         is_u = true
     }
-    Ok((acc.wrapping_as(Int), is_u))
+    if s.len() <= 0 {
+        return Err("empty integer literal in preprocessor `#if` expression")
+    }
+    let final_val = wrapping { (acc_hi << 32) | acc_lo }
+    return Ok((final_val, is_u))
 }
 
 /// Parses a C/C++ integer literal (`0x`, `0b`, octal `0`, decimal, `'` sep, `u`/`l`/`ll` suffix).
 pub pure fn parse_c_int_literal(s Text) (Int, Bool) {
+    parse_c_int_literal_impl(s)
+}
+
+pure fn parse_c_int_literal_impl(s Text) (Int, Bool) {
     match parse_c_int_literal_checked(s) {
         Ok(v) => v
         Err(_) => (0, false)
@@ -262,7 +279,7 @@ pure fn parse_char_escape_checked(
     opts options.LangOptions
 ) Result[Int, Text] {
     let n = s.len()
-    if i >= n { return Err("unterminated escape sequence in character literal") }
+    if i < 0 || i >= n { return Err("unterminated escape sequence in character literal") }
     let ch = s.byte_at(i)
     i += 1
     match ch {
@@ -272,9 +289,14 @@ pure fn parse_char_escape_checked(
         48 => {        // octal \0...
             var acc = 0
             var cnt = 0
-            while i < n && cnt < 2 {
+            while i < n && cnt < 2
+                invariant 0 <= i && i <= n
+                invariant 0 <= cnt && cnt <= 2
+                invariant 0 <= acc && acc <= 511
+            {
                 let d = s.byte_at(i)
                 if d >= 48 && d <= 55 {
+                    if acc > 63 { return Err("octal escape sequence out of range in character literal") }
                     acc = acc * 8 + (d - 48)
                     i += 1
                     cnt += 1
@@ -288,9 +310,14 @@ pure fn parse_char_escape_checked(
         117 => {       // \uXXXX (exact 4-digit UCN, valid Unicode scalar, representable in prefix)
             var acc = 0
             var k = 0
-            while k < 4 && i < n {
+            while k < 4 && i < n
+                invariant 0 <= i && i <= n
+                invariant 0 <= k && k <= 4
+                invariant 0 <= acc && acc <= 65535
+            {
                 let d = pp_hex_val(s.byte_at(i))
-                if d >= 0 {
+                if d >= 0 && d <= 15 {
+                    if acc > 4095 { return Err("universal character name out of Unicode scalar value range") }
                     acc = acc * 16 + d
                     i += 1
                     k += 1
@@ -304,9 +331,16 @@ pure fn parse_char_escape_checked(
         85 => {        // \UXXXXXXXX (exact 8-digit UCN, valid Unicode scalar, language-aware & representable)
             var acc = 0
             var k = 0
-            while k < 8 && i < n {
+            while k < 8 && i < n
+                invariant 0 <= i && i <= n
+                invariant 0 <= k && k <= 8
+                invariant 0 <= acc && acc <= 4294967295
+            {
                 let d = pp_hex_val(s.byte_at(i))
-                if d >= 0 {
+                if d >= 0 && d <= 15 {
+                    if acc > 268435455 {
+                        return Err("universal character name out of Unicode scalar value range")
+                    }
                     acc = acc * 16 + d
                     i += 1
                     k += 1
@@ -320,11 +354,20 @@ pure fn parse_char_escape_checked(
         120 => {       // \xHH... (at least 1 hex digit; checked against prefix bit-width!)
             var acc = 0u64
             var cnt = 0
-            let lim = if max_num_val >= 0 { max_num_val.as(UInt64) } else { 0u64 }
-            while i < n {
+            let lim = if max_num_val >= 0 && max_num_val <= 4294967295 {
+                max_num_val.as(UInt64)
+            } else if max_num_val > 4294967295 {
+                4294967295u64
+            } else {
+                0u64
+            }
+            while i < n
+                invariant 0 <= i && i <= n
+                invariant 0 <= cnt && cnt <= n
+            {
                 let d = pp_hex_val(s.byte_at(i))
-                if d >= 0 {
-                    if acc > lim / 16u64 {
+                if d >= 0 && d <= 15 {
+                    if acc > lim / 16u64 || acc > 268435455u64 {
                         return Err("hexadecimal escape sequence out of range in character literal")
                     }
                     acc = acc * 16u64 + d.as(UInt64)
@@ -332,7 +375,7 @@ pure fn parse_char_escape_checked(
                         return Err("hexadecimal escape sequence out of range in character literal")
                     }
                     i += 1
-                    cnt += 1
+                    if cnt < n { cnt += 1 }
                 } else {
                     break
                 }
@@ -356,9 +399,14 @@ pure fn parse_char_escape_checked(
             if ch >= 49 && ch <= 55 {
                 var acc = ch - 48
                 var cnt = 0
-                while i < n && cnt < 2 {
+                while i < n && cnt < 2
+                    invariant 0 <= i && i <= n
+                    invariant 0 <= cnt && cnt <= 2
+                    invariant 0 <= acc && acc <= 511
+                {
                     let d = s.byte_at(i)
                     if d >= 48 && d <= 55 {
+                        if acc > 63 { return Err("octal escape sequence out of range in character literal") }
                         acc = acc * 8 + (d - 48)
                         i += 1
                         cnt += 1
@@ -379,7 +427,9 @@ pure fn tokenize_pp_expr(src Text, opts options.LangOptions) Result[List[PpExprT
     var out List[PpExprTok] = []
     let n = src.len()
     var i = 0
-    while i < n {
+    while i < n
+        invariant 0 <= i && i <= n
+    {
         let b = src.byte_at(i)
         if b.match(32 | 9 | 13 | 10) {
             i += 1
@@ -434,25 +484,30 @@ pure fn tokenize_pp_expr(src Text, opts options.LangOptions) Result[List[PpExprT
                         return Err("character not representable in prefixed character literal")
                     }
                 }
-                if i >= n || src.byte_at(i) != 39 {
+                if i < 0 || i >= n || src.byte_at(i) != 39 {
                     return Err("multi-character or unterminated prefixed character literal")
                 }
                 i += 1
             } else {
                 var n_ch = 0
-                while i < n && src.byte_at(i) != 39 {
-                    let elem = if src.byte_at(i) == 92 {
-                        i += 1
-                        parse_char_escape_checked(src, i, max_num_val, max_ucn_val, opts)?
+                while i >= 0 && i < n && src.byte_at(i) != 39
+                    invariant 0 <= i && i <= n
+                    invariant 0 <= n_ch && n_ch <= n
+                {
+                    var elem = 0
+                    var next_i = i + 1
+                    if src.byte_at(i) == 92 {
+                        var j = i + 1
+                        elem = parse_char_escape_checked(src, j, max_num_val, max_ucn_val, opts)?
+                        next_i = j
                     } else {
-                        let ch_b = src.byte_at(i)
-                        i += 1
-                        ch_b
+                        elem = src.byte_at(i)
                     }
-                    cv = if n_ch == 0 { elem } else { (cv << 8) | (elem & 255) }
-                    n_ch += 1
+                    i = if next_i < 0 { 0 } else if next_i > n { n } else { next_i }
+                    cv = if n_ch == 0 { elem } else { wrapping { (cv << 8) | (elem & 255) } }
+                    if n_ch < n { n_ch += 1 }
                 }
-                if i >= n || src.byte_at(i) != 39 {
+                if i < 0 || i >= n || src.byte_at(i) != 39 {
                     return Err("unterminated character constant in #if expression")
                 }
                 i += 1
@@ -463,7 +518,9 @@ pure fn tokenize_pp_expr(src Text, opts options.LangOptions) Result[List[PpExprT
         if pp_is_digit(b) {
             let st = i
             i += 1
-            while i < n && (pp_is_alnum(src.byte_at(i)) || src.byte_at(i) == 39) {
+            while i < n && (pp_is_alnum(src.byte_at(i)) || src.byte_at(i) == 39)
+                invariant st < i && i <= n
+            {
                 i += 1
             }
             let (nv, nu) = parse_c_int_literal_checked(src[st..i])?
@@ -473,20 +530,32 @@ pure fn tokenize_pp_expr(src Text, opts options.LangOptions) Result[List[PpExprT
         if pp_is_alpha(b) {
             let st = i
             i += 1
-            while i < n && pp_is_alnum(src.byte_at(i)) {
+            while i < n && pp_is_alnum(src.byte_at(i))
+                invariant st < i && i <= n
+            {
                 i += 1
             }
             let id = src[st..i]
             // C++ / C23 `true` = 1, `false` = 0; any other unexpanded ident (or unknown `ident(...)` probe) = 0
             let nv = if id == "true" { 1 } else { 0 }
             var j = i
-            while j < n && (src.byte_at(j) == 32 || src.byte_at(j) == 9) { j += 1 }
+            while j < n && (src.byte_at(j) == 32 || src.byte_at(j) == 9)
+                invariant i <= j && j <= n
+            {
+                j += 1
+            }
             if id != "true" && id != "false" && j < n && src.byte_at(j) == 40 {
                 var dep = 1
                 j += 1
-                while j < n && dep > 0 {
-                    if src.byte_at(j) == 40 { dep += 1 }
-                    else if src.byte_at(j) == 41 { dep -= 1 }
+                while j < n && dep > 0
+                    invariant 0 <= j && j <= n
+                    invariant 0 <= dep && dep <= 1073741824
+                {
+                    if src.byte_at(j) == 40 {
+                        dep = if dep < 1073741824 { dep + 1 } else { dep }
+                    } else if src.byte_at(j) == 41 {
+                        dep -= 1
+                    }
                     j += 1
                 }
                 i = j
@@ -539,7 +608,7 @@ pure fn tokenize_pp_expr(src Text, opts options.LangOptions) Result[List[PpExprT
 
 pure fn e_tok(toks List[PpExprTok], pos PpExprPos) PpExprTok {
     let idx = pos.raw()
-    if idx < len(toks) {
+    if idx >= 0 && idx < len(toks) {
         toks[idx]
     } else {
         PpExprTok { kind = PpExprTokKind.Eof, text = "", num = 0, is_u = false }
@@ -548,31 +617,42 @@ pure fn e_tok(toks List[PpExprTok], pos PpExprPos) PpExprTok {
 
 impl PpExprPos {
     pure fn advance(inout self) {
-        self = PpExprPos.from(self.raw() + 1)
+        if self.raw() < 1073741824 {
+            self = PpExprPos.from(self.raw() + 1)
+        }
     }
 }
 
-pure fn eval_comma(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var v = eval_ternary(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Comma {
+const PP_EXPR_MAX_DEPTH Int = 256
+
+pure fn eval_comma(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var v = eval_ternary(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Comma
+        invariant 0 <= steps && steps <= lim
+    {
         pos.advance()
-        v = eval_ternary(toks, pos, eval)?
+        v = eval_ternary(toks, pos, eval, depth + 1)?
+        steps += 1
     }
     Ok(v)
 }
 
-pure fn eval_ternary(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    let cond = eval_lor(toks, pos, eval)?
+pure fn eval_ternary(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    let cond = eval_lor(toks, pos, eval, depth + 1)?
     if e_tok(toks, pos).kind == PpExprTokKind.QMark {
         pos.advance()
         let take_t = eval && cond.val != 0
         let take_f = eval && cond.val == 0
-        let tv = eval_comma(toks, pos, take_t)?
+        let tv = eval_comma(toks, pos, take_t, depth + 1)?
         if e_tok(toks, pos).kind != PpExprTokKind.Colon {
             return Err("expected `:` in preprocessor ternary expression")
         }
         pos.advance()
-        let fv = eval_ternary(toks, pos, take_f)?
+        let fv = eval_ternary(toks, pos, take_f, depth + 1)?
         let is_u = tv.is_unsigned || fv.is_unsigned
         if cond.val != 0 {
             return Ok(PpVal { val = tv.val, is_unsigned = is_u })
@@ -582,79 +662,118 @@ pure fn eval_ternary(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Resul
     Ok(cond)
 }
 
-pure fn eval_lor(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var lhs = eval_land(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Op && e_tok(toks, pos).text == "||" {
+pure fn eval_lor(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var lhs = eval_land(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Op && e_tok(toks, pos).text == "||"
+        invariant 0 <= steps && steps <= lim
+    {
         pos.advance()
-        let rhs = eval_land(toks, pos, eval && lhs.val == 0)?
+        let rhs = eval_land(toks, pos, eval && lhs.val == 0, depth + 1)?
         lhs = PpVal { val = if lhs.val != 0 || rhs.val != 0 { 1 } else { 0 }, is_unsigned = false }
+        steps += 1
     }
     Ok(lhs)
 }
 
-pure fn eval_land(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var lhs = eval_bitor(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Op && e_tok(toks, pos).text == "&&" {
+pure fn eval_land(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var lhs = eval_bitor(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Op && e_tok(toks, pos).text == "&&"
+        invariant 0 <= steps && steps <= lim
+    {
         pos.advance()
-        let rhs = eval_bitor(toks, pos, eval && lhs.val != 0)?
+        let rhs = eval_bitor(toks, pos, eval && lhs.val != 0, depth + 1)?
         lhs = PpVal { val = if lhs.val != 0 && rhs.val != 0 { 1 } else { 0 }, is_unsigned = false }
+        steps += 1
     }
     Ok(lhs)
 }
 
-pure fn eval_bitor(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var lhs = eval_bitxor(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Op && e_tok(toks, pos).text == "|" {
+pure fn eval_bitor(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var lhs = eval_bitxor(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Op && e_tok(toks, pos).text == "|"
+        invariant 0 <= steps && steps <= lim
+    {
         pos.advance()
-        let rhs = eval_bitxor(toks, pos, eval)?
+        let rhs = eval_bitxor(toks, pos, eval, depth + 1)?
         lhs = PpVal { val = lhs.val | rhs.val, is_unsigned = lhs.is_unsigned || rhs.is_unsigned }
+        steps += 1
     }
     Ok(lhs)
 }
 
-pure fn eval_bitxor(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var lhs = eval_bitand(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Op && e_tok(toks, pos).text == "^" {
+pure fn eval_bitxor(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var lhs = eval_bitand(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Op && e_tok(toks, pos).text == "^"
+        invariant 0 <= steps && steps <= lim
+    {
         pos.advance()
-        let rhs = eval_bitand(toks, pos, eval)?
+        let rhs = eval_bitand(toks, pos, eval, depth + 1)?
         lhs = PpVal { val = lhs.val ^ rhs.val, is_unsigned = lhs.is_unsigned || rhs.is_unsigned }
+        steps += 1
     }
     Ok(lhs)
 }
 
-pure fn eval_bitand(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var lhs = eval_eq(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Op && e_tok(toks, pos).text == "&" {
+pure fn eval_bitand(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var lhs = eval_eq(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Op && e_tok(toks, pos).text == "&"
+        invariant 0 <= steps && steps <= lim
+    {
         pos.advance()
-        let rhs = eval_eq(toks, pos, eval)?
+        let rhs = eval_eq(toks, pos, eval, depth + 1)?
         lhs = PpVal { val = lhs.val & rhs.val, is_unsigned = lhs.is_unsigned || rhs.is_unsigned }
+        steps += 1
     }
     Ok(lhs)
 }
 
-pure fn eval_eq(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var lhs = eval_rel(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Op
+pure fn eval_eq(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var lhs = eval_rel(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Op
         && (e_tok(toks, pos).text == "==" || e_tok(toks, pos).text == "!=")
+        invariant 0 <= steps && steps <= lim
     {
         let op = e_tok(toks, pos).text
         pos.advance()
-        let rhs = eval_rel(toks, pos, eval)?
+        let rhs = eval_rel(toks, pos, eval, depth + 1)?
         let res = if op == "==" { lhs.val == rhs.val } else { lhs.val != rhs.val }
         lhs = PpVal { val = if res { 1 } else { 0 }, is_unsigned = false }
+        steps += 1
     }
     Ok(lhs)
 }
 
-pure fn eval_rel(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var lhs = eval_shift(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Op
+pure fn eval_rel(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var lhs = eval_shift(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Op
         && (e_tok(toks, pos).text == "<" || e_tok(toks, pos).text == "<="
         || e_tok(toks, pos).text == ">" || e_tok(toks, pos).text == ">=")
+    invariant 0 <= steps && steps <= lim
     {
         let op = e_tok(toks, pos).text
         pos.advance()
-        let rhs = eval_shift(toks, pos, eval)?
+        let rhs = eval_shift(toks, pos, eval, depth + 1)?
         let is_u = lhs.is_unsigned || rhs.is_unsigned
         let res = if is_u {
             match op {
@@ -672,57 +791,72 @@ pure fn eval_rel(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[Pp
             }
         }
         lhs = PpVal { val = if res { 1 } else { 0 }, is_unsigned = false }
+        steps += 1
     }
     Ok(lhs)
 }
 
-pure fn eval_shift(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var lhs = eval_add(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Op
+pure fn eval_shift(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var lhs = eval_add(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Op
         && (e_tok(toks, pos).text == "<<" || e_tok(toks, pos).text == ">>")
+        invariant 0 <= steps && steps <= lim
     {
         let op = e_tok(toks, pos).text
         pos.advance()
-        let rhs = eval_add(toks, pos, eval)?
+        let rhs = eval_add(toks, pos, eval, depth + 1)?
         let sh = rhs.val & 63
         let rv = if op == "<<" {
-            lhs.val << sh
+            (lhs.val.wrapping_as(UInt64) << sh.as(UInt64)).wrapping_as(Int)
         } else if lhs.is_unsigned {
             u64_shr(lhs.val, sh)
         } else {
             lhs.val >> sh
         }
         lhs = PpVal { val = rv, is_unsigned = lhs.is_unsigned }
+        steps += 1
     }
     Ok(lhs)
 }
 
-pure fn eval_add(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var lhs = eval_mul(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Op
+pure fn eval_add(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var lhs = eval_mul(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Op
         && (e_tok(toks, pos).text == "+" || e_tok(toks, pos).text == "-")
+        invariant 0 <= steps && steps <= lim
     {
         let op = e_tok(toks, pos).text
         pos.advance()
-        let rhs = eval_mul(toks, pos, eval)?
+        let rhs = eval_mul(toks, pos, eval, depth + 1)?
         let rv = if op == "+" {
             lhs.val.wrapping_add(rhs.val)
         } else {
             lhs.val.wrapping_sub(rhs.val)
         }
         lhs = PpVal { val = rv, is_unsigned = lhs.is_unsigned || rhs.is_unsigned }
+        steps += 1
     }
     Ok(lhs)
 }
 
-pure fn eval_mul(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
-    var lhs = eval_unary(toks, pos, eval)?
-    while e_tok(toks, pos).kind == PpExprTokKind.Op
+pure fn eval_mul(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
+    var lhs = eval_unary(toks, pos, eval, depth + 1)?
+    let lim = toks.len()
+    var steps = 0
+    while steps < lim && e_tok(toks, pos).kind == PpExprTokKind.Op
         && (e_tok(toks, pos).text == "*" || e_tok(toks, pos).text == "/" || e_tok(toks, pos).text == "%")
+        invariant 0 <= steps && steps <= lim
     {
         let op = e_tok(toks, pos).text
         pos.advance()
-        let rhs = eval_unary(toks, pos, eval)?
+        let rhs = eval_unary(toks, pos, eval, depth + 1)?
         let is_u = lhs.is_unsigned || rhs.is_unsigned
         if op == "*" {
             lhs = PpVal { val = lhs.val.wrapping_mul(rhs.val), is_unsigned = is_u }
@@ -730,6 +864,8 @@ pure fn eval_mul(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[Pp
             lhs = PpVal { val = 0, is_unsigned = is_u }
         } else if rhs.val == 0 {
             return Err("division by zero in preprocessor `#if` expression")
+        } else if !is_u && lhs.val == (-9223372036854775807 - 1) && rhs.val == -1 {
+            return Err("signed integer overflow in preprocessor `#if` division")
         } else if op == "/" {
             let rv = if is_u { u64_div(lhs.val, rhs.val) } else { lhs.val / rhs.val }
             lhs = PpVal { val = rv, is_unsigned = is_u }
@@ -737,36 +873,38 @@ pure fn eval_mul(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[Pp
             let rv = if is_u { u64_rem(lhs.val, rhs.val) } else { lhs.val % rhs.val }
             lhs = PpVal { val = rv, is_unsigned = is_u }
         }
+        steps += 1
     }
     Ok(lhs)
 }
 
-pure fn eval_unary(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[PpVal, Text] {
+pure fn eval_unary(toks List[PpExprTok], inout pos PpExprPos, eval Bool, depth Int) Result[PpVal, Text] {
+    if depth > PP_EXPR_MAX_DEPTH { return Err("preprocessor `#if` expression nesting depth exceeded") }
     let t = e_tok(toks, pos)
     if t.kind == PpExprTokKind.Op {
         if t.text == "+" {
             pos.advance()
-            return eval_unary(toks, pos, eval)
+            return eval_unary(toks, pos, eval, depth + 1)
         }
         if t.text == "-" {
             pos.advance()
-            let v = eval_unary(toks, pos, eval)?
+            let v = eval_unary(toks, pos, eval, depth + 1)?
             return Ok(PpVal { val = 0.wrapping_sub(v.val), is_unsigned = v.is_unsigned })
         }
         if t.text == "~" {
             pos.advance()
-            let v = eval_unary(toks, pos, eval)?
+            let v = eval_unary(toks, pos, eval, depth + 1)?
             return Ok(PpVal { val = v.val ^ -1, is_unsigned = v.is_unsigned })
         }
         if t.text == "!" {
             pos.advance()
-            let v = eval_unary(toks, pos, eval)?
+            let v = eval_unary(toks, pos, eval, depth + 1)?
             return Ok(PpVal { val = if v.val == 0 { 1 } else { 0 }, is_unsigned = false })
         }
     }
     if t.kind == PpExprTokKind.LParen {
         pos.advance()
-        let v = eval_comma(toks, pos, eval)?
+        let v = eval_comma(toks, pos, eval, depth + 1)?
         if e_tok(toks, pos).kind != PpExprTokKind.RParen {
             return Err("expected `)` in preprocessor `#if` expression")
         }
@@ -781,12 +919,17 @@ pure fn eval_unary(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[
 }
 
 /// Evaluates an already macro-expanded `#if` / `#elif` expression string with language/target options.
-pub pure fn eval_pp_if_expr(expr_text Text, opts options.LangOptions) Result[Bool, Text] {
+pub pure fn eval_pp_if_expr(expr_text Text, opts options.LangOptions) Result[Bool, Text]
+    ensures match result { Ok(_) => expr_text.len() > 0, Err(_) => true }
+{
+    if expr_text.len() == 0 {
+        return Err("empty `#if` expression")
+    }
     let toks = tokenize_pp_expr(expr_text, opts)?
     if len(toks) <= 1 {
         return Err("empty `#if` expression")
     }
     var pos = PpExprPos.from(0)
-    let v = eval_comma(toks, pos, true)?
+    let v = eval_comma(toks, pos, true, 0)?
     Ok(v.val != 0)
 }

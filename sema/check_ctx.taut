@@ -1,0 +1,183 @@
+// sema/check_ctx.taut — Lexical Scope Stack & Local Variable Tracking Context
+//
+// Tracks in-scope local variables, compile-time integer constants, shadow undo stacks,
+// enclosing method/return context, and `-Wunused-variable` diagnostics during body checking.
+
+import std.collections
+
+record LocalVarInfo {
+    type_id     Int
+    is_const    Bool
+    has_cval    Bool
+    cval        Int
+    used        Bool
+    name        Text
+    file        Text
+    line        Int
+    col         Int
+}
+
+record CheckCtx {
+    vars                 collections.Map[Text, LocalVarInfo]
+    var_depth            collections.Map[Text, Int]
+    const_vals           collections.Map[Text, Int]
+    scope_marks          List[Int]
+    undo_names           List[Text]
+    undo_has_prev        List[Bool]
+    undo_prev            List[LocalVarInfo]
+    undo_prev_depth      List[Int]
+    cur_ret_ty           Int
+    cur_rec_id           Int   // >= 0 inside a C++ member method
+    cur_is_const_meth    Bool
+    cur_is_volatile_meth Bool
+    fn_scopes            List[Text]
+    using_ns             List[List[Text]]
+    deduced_ret_ty       Int
+    deduced_ret_raw_ty   Int
+}
+
+impl CheckCtx {
+    pure fn new(
+        cur_ret_ty Int,
+        cur_rec_id Int,
+        fn_scopes List[Text],
+        using_ns List[List[Text]]
+    ) CheckCtx {
+        CheckCtx {
+            vars = collections.Map[Text, LocalVarInfo].new(),
+            var_depth = collections.Map[Text, Int].new(),
+            const_vals = collections.Map[Text, Int].new(),
+            scope_marks = [],
+            undo_names = [],
+            undo_has_prev = [],
+            undo_prev = [],
+            undo_prev_depth = [],
+            cur_ret_ty,
+            cur_rec_id,
+            cur_is_const_meth = false,
+            cur_is_volatile_meth = false,
+            fn_scopes,
+            using_ns,
+            deduced_ret_ty = -1,
+            deduced_ret_raw_ty = -1,
+        }
+    }
+
+    pure fn push(inout self) {
+        self.scope_marks.push(self.undo_names.len())
+    }
+
+    pure fn cur_scope_contains(self, name Text) Bool {
+        let cur_d = self.scope_marks.len()
+        cur_d > 0 && (self.var_depth.get(name) ?? -1) == cur_d
+    }
+
+    pure fn pop(inout self, inout cu CheckedUnit)
+        ensures self.scope_marks.len() >= 0
+    {
+        if self.scope_marks.len() == 0 { return }
+        let mark = self.scope_marks.pop() ?? 0
+        while self.undo_names.len() > mark
+            invariant self.scope_marks.len() >= 0
+        {
+            let k = self.undo_names.pop() ?? ""
+            let hp = self.undo_has_prev.pop() ?? false
+            let pv = self.undo_prev.pop().unwrap_or(LocalVarInfo {
+                    type_id = -1,
+                    is_const = false,
+                    has_cval = false,
+                    cval = 0,
+                    used = true,
+                    name = "",
+                    file = "",
+                    line = 0,
+                    col = 0,
+            })
+            let pd = self.undo_prev_depth.pop() ?? 0
+            if cu.opts.flags.raw().warn_all {
+                match self.vars.get(k) {
+                    Some(lv) => {
+                        if !lv.used && lv.name != "this" && !lv.name.starts_with("_") {
+                            cu.diags.warning(
+                                cu.opts,
+                                "W_UNUSED_VAR",
+                                "unused-variable",
+                                lv.file,
+                                lv.line,
+                                lv.col,
+                                f"unused variable `{lv.name}`",
+                            )
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if hp {
+                self.vars.set(k, pv)
+                self.var_depth.set(k, pd)
+                if pv.has_cval && pv.is_const {
+                    self.const_vals.set(k, pv.cval)
+                } else {
+                    discard self.const_vals.remove(k)
+                }
+            } else {
+                discard self.vars.remove(k)
+                discard self.var_depth.remove(k)
+                discard self.const_vals.remove(k)
+            }
+        }
+    }
+
+    pure fn define(inout self, name Text, info LocalVarInfo) {
+        let cur_d = self.scope_marks.len()
+        if cur_d == 0 || name.is_empty() { return }
+        var final_info = info
+        match self.vars.get(name) {
+            Some(prev) => {
+                let prev_d = self.var_depth.get(name) ?? 0
+                if prev_d == cur_d {
+                    // Re-defining/updating same-scope entry (e.g. pre-init -> post-init VarDecl):
+                    // keep the single original undo record and preserve `used` flag if already referenced!
+                    if prev.used { final_info.used = true }
+                } else {
+                    self.undo_names.push(name)
+                    self.undo_has_prev.push(true)
+                    self.undo_prev.push(prev)
+                    self.undo_prev_depth.push(prev_d)
+                }
+            }
+            None => {
+                self.undo_names.push(name)
+                self.undo_has_prev.push(false)
+                self.undo_prev.push(info)
+                self.undo_prev_depth.push(0)
+            }
+        }
+        self.vars.set(name, final_info)
+        self.var_depth.set(name, cur_d)
+        if final_info.has_cval && final_info.is_const {
+            self.const_vals.set(name, final_info.cval)
+        } else {
+            discard self.const_vals.remove(name)
+        }
+    }
+
+    pure fn lookup_mark_used(inout self, name Text) Option[LocalVarInfo] {
+        match self.vars.get(name) {
+            Some(info) => {
+                if !info.used {
+                    var upd = info
+                    upd.used = true
+                    self.vars.set(name, upd)
+                    return Some(upd)
+                }
+                Some(info)
+            }
+            None => None
+        }
+    }
+
+    pure fn local_consts(self) collections.Map[Text, Int] {
+        self.const_vals
+    }
+}

@@ -1,0 +1,320 @@
+// preproc/pp_macro_subst.taut — Macro Parameter Substitution, `#` Stringification, `__VA_OPT__` & `##` Pasting
+
+import options
+
+/// Extracts balanced `(...)` inner tokens for `__VA_OPT__(...)` starting at index `va_opt_idx`.
+/// Returns `(found, opt_inner, next_idx)`.
+pure fn scan_va_opt_parens(body List[PpTok], va_opt_idx Int) (Bool, List[PpTok], Int) {
+    let n = body.len()
+    if va_opt_idx < 0 || va_opt_idx >= n {
+        return (false, [], n)
+    }
+    var j = va_opt_idx + 1
+    while j < n && body[j].kind == PpTokKind.Space
+        invariant 0 <= j && j <= n
+    {
+        j += 1
+    }
+    if j >= n || body[j].kind != PpTokKind.Punct || body[j].text != "(" {
+        return (false, [], va_opt_idx + 1)
+    }
+    j += 1
+    var depth = 1
+    var inner List[PpTok] = []
+    while j < n && depth > 0
+        invariant 0 <= j && j <= n
+        invariant 0 <= depth && depth <= 1073741824
+    {
+        let t = body[j]
+        if t.kind == PpTokKind.Punct && t.text == "(" {
+            depth = if depth < 1073741824 { depth + 1 } else { depth }
+            inner.push(t)
+        } else if t.kind == PpTokKind.Punct && t.text == ")" {
+            depth -= 1
+            if depth > 0 { inner.push(t) }
+        } else {
+            inner.push(t)
+        }
+        j += 1
+    }
+    (true, inner, j)
+}
+
+impl PpMacro {
+    /// Evaluates `__VA_OPT__(opt_body)` as an isolated ISO C23 / C++20 replacement sequence so
+    /// `#__VA_OPT__(x)` stringifies expanded `x` (or `""` if empty) and `tag ## __VA_OPT__(x)`
+    /// pastes `tag` with expanded `x` (or placemarker if empty)!
+    pure fn subst_tokens(
+        self,
+        body List[PpTok],
+        raw_args List[List[PpTok]],
+        exp_args List[List[PpTok]],
+        va_raw List[PpTok],
+        va_exp List[PpTok],
+        opts options.LangOptions,
+        depth Int
+    ) List[PpTok]
+        ensures result.len() >= 0
+    {
+        if depth < 0 || depth > 16 { return [] }
+        let va_raw_nonempty = trim_pp_spaces(va_raw).len() > 0
+        let va_opt_nonempty = trim_pp_spaces(va_exp).len() > 0
+        var out List[PpTok] = []
+        let n = body.len()
+        let nra = raw_args.len()
+        let nea = exp_args.len()
+        var i = 0
+
+        while i >= 0 && i < n
+            invariant 0 <= i && i <= n
+        {
+            let t = body[i]
+
+            // GNU `, ## __VA_ARGS__` comma elision when variadic arg list is empty
+            if t.kind == PpTokKind.Punct && t.text == "," && self.is_variadic {
+                var j = i + 1
+                while j >= 0 && j < n && body[j].kind == PpTokKind.Space
+                    invariant 0 <= j && j <= n
+                {
+                    j += 1
+                }
+                if j >= 0 && j < n && body[j].kind == PpTokKind.Punct && body[j].text == "##" {
+                    var k = j + 1
+                    while k >= 0 && k < n && body[k].kind == PpTokKind.Space
+                        invariant 0 <= k && k <= n
+                    {
+                        k += 1
+                    }
+                    if k >= 0 && k < n && body[k].kind == PpTokKind.Ident && body[k].text == self.va_param {
+                        if va_raw_nonempty {
+                            out.push(t)
+                            let nve = va_exp.len()
+                            var vi = 0
+                            while vi < nve
+                                invariant 0 <= vi && vi <= nve
+                            {
+                                out.push(va_exp[vi])
+                                vi += 1
+                            }
+                        }
+                        i = k + 1
+                        continue
+                    }
+                }
+            }
+
+            // Stringification `# param` OR `# __VA_OPT__(...)`
+            if t.kind == PpTokKind.Punct && t.text == "#" {
+                var j = i + 1
+                while j >= 0 && j < n && body[j].kind == PpTokKind.Space
+                    invariant 0 <= j && j <= n
+                {
+                    j += 1
+                }
+                if j >= 0 && j < n && body[j].kind == PpTokKind.Ident {
+                    let pn = body[j].text
+                    if self.is_variadic && opts.flags.raw().c23_va_opt && pn == "__VA_OPT__" {
+                        let (ok, inner, next_i) = scan_va_opt_parens(body, j)
+                        if ok {
+                            let va_res = if va_opt_nonempty && trim_pp_spaces(inner).len() > 0 {
+                                self.subst_tokens(inner, raw_args, exp_args, va_raw, va_exp, opts, depth + 1)
+                            } else {
+                                []
+                            }
+                            out.push(stringify_tokens(va_res))
+                            i = if next_i >= 0 && next_i <= n { next_i } else { n }
+                            continue
+                        }
+                    }
+                    if self.is_variadic && pn == self.va_param {
+                        out.push(stringify_tokens(va_raw))
+                        i = j + 1
+                        continue
+                    }
+                    let pidx = find_param_idx(self.params, pn)
+                    if pidx >= 0 && pidx < nra {
+                        out.push(stringify_tokens(raw_args[pidx]))
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+
+            // ISO C23 / C++20 `__VA_OPT__(...)` evaluated in isolation before outer `##` pasting!
+            if self.is_variadic && opts.flags.raw().c23_va_opt && t.kind == PpTokKind.Ident && t.text == "__VA_OPT__" {
+                let (ok, inner, next_i) = scan_va_opt_parens(body, i)
+                if ok {
+                    let va_res = if va_opt_nonempty && trim_pp_spaces(inner).len() > 0 {
+                        self.subst_tokens(inner, raw_args, exp_args, va_raw, va_exp, opts, depth + 1)
+                    } else {
+                        []
+                    }
+                    if trim_pp_spaces(va_res).len() == 0 {
+                        out.push(PpTok { kind = PpTokKind.Place, text = "", hide_set = [] })
+                    } else {
+                        let nvr = va_res.len()
+                        var k = 0
+                        while k < nvr
+                            invariant 0 <= k && k <= nvr
+                        {
+                            out.push(va_res[k])
+                            k += 1
+                        }
+                    }
+                    i = if next_i >= 0 && next_i <= n { next_i } else { n }
+                    continue
+                }
+            }
+
+            // Token pasting `##`: mark rhs raw substitution, then paste in pass 2
+            if t.kind == PpTokKind.Ident {
+                // Check whether adjacent to `##` (either before or after) -> use unexpanded arg per ISO C!
+                var adj_paste = false
+                var p = i - 1
+                while p >= 0 && p < n
+                    invariant -1 <= p && p < n
+                {
+                    if body[p].kind != PpTokKind.Space { break }
+                    p -= 1
+                }
+                if p >= 0 && p < n && body[p].kind == PpTokKind.Punct && body[p].text == "##" { adj_paste = true }
+                var q = i + 1
+                while q >= 0 && q < n
+                    invariant 0 <= q && q <= n
+                {
+                    if body[q].kind != PpTokKind.Space { break }
+                    q += 1
+                }
+                if q >= 0 && q < n && body[q].kind == PpTokKind.Punct && body[q].text == "##" { adj_paste = true }
+
+                if self.is_variadic && t.text == self.va_param {
+                    let chosen = if adj_paste { va_raw } else { va_exp }
+                    let nch = chosen.len()
+                    if adj_paste && nch == 0 {
+                        out.push(PpTok { kind = PpTokKind.Place, text = "", hide_set = [] })
+                    } else {
+                        var k = 0
+                        while k < nch
+                            invariant 0 <= k && k <= nch
+                        {
+                            out.push(chosen[k])
+                            k += 1
+                        }
+                    }
+                    i += 1
+                    continue
+                }
+                let pidx = find_param_idx(self.params, t.text)
+                if pidx >= 0 && pidx < nea && pidx < nra {
+                    let chosen = if adj_paste { raw_args[pidx] } else { exp_args[pidx] }
+                    let nch = chosen.len()
+                    if adj_paste && nch == 0 {
+                        out.push(PpTok { kind = PpTokKind.Place, text = "", hide_set = [] })
+                    } else {
+                        var k = 0
+                        while k < nch
+                            invariant 0 <= k && k <= nch
+                        {
+                            out.push(chosen[k])
+                            k += 1
+                        }
+                    }
+                    i += 1
+                    continue
+                }
+            }
+            if t.kind == PpTokKind.Punct && t.text == "##" {
+                // P2-03: tag replacement-list `##` as `PasteOp` so `##` coming from macro arguments is NEVER pasted!
+                out.push(PpTok { kind = PpTokKind.PasteOp, text = "##", hide_set = t.hide_set })
+            } else {
+                out.push(t)
+            }
+            i += 1
+        }
+
+        // Pass 2: Execute replacement-list `##` (`PasteOp`) token pasting cleanly (handling ISO C99 placemakers!)
+        var pasted List[PpTok] = []
+        var pi = 0
+        let pn = out.len()
+        while pi < pn
+            invariant 0 <= pi && pi <= pn
+        {
+            if out[pi].kind == PpTokKind.PasteOp {
+                // Pop trailing spaces from `pasted`
+                let plim = pasted.len()
+                var pk = 0
+                while pk < plim
+                    invariant 0 <= pk && pk <= plim
+                {
+                    let plen = pasted.len()
+                    if plen <= 0 { break }
+                    if pasted[plen - 1].kind != PpTokKind.Space { break }
+                    discard pasted.pop()
+                    pk += 1
+                }
+                pi += 1
+                while pi < pn && out[pi].kind == PpTokKind.Space
+                    invariant 0 <= pi && pi <= pn
+                {
+                    pi += 1
+                }
+                let plen2 = pasted.len()
+                if plen2 > 0 && pi < pn {
+                    let lhs = pasted[plen2 - 1]
+                    discard pasted.pop()
+                    let rhs = out[pi]
+                    if lhs.kind == PpTokKind.Place && rhs.kind == PpTokKind.Place {
+                        pasted.push(PpTok { kind = PpTokKind.Place, text = "", hide_set = [] })
+                    } else if lhs.kind == PpTokKind.Place {
+                        pasted.push(rhs)
+                    } else if rhs.kind == PpTokKind.Place {
+                        pasted.push(lhs)
+                    } else {
+                        let combined_text = f"{lhs.text}{rhs.text}"
+                        let relexed = lex_pp_tokens(combined_text, opts)
+                        let merged_hs = hide_set_intersect(lhs.hide_set, rhs.hide_set)
+                        let nrl = relexed.len()
+                        var ri = 0
+                        while ri < nrl
+                            invariant 0 <= ri && ri <= nrl
+                        {
+                            var nt = relexed[ri]
+                            nt.hide_set = merged_hs
+                            pasted.push(nt)
+                            ri += 1
+                        }
+                    }
+                    pi += 1
+                    continue
+                }
+                continue
+            }
+            pasted.push(out[pi])
+            pi += 1
+        }
+        var final_out List[PpTok] = []
+        let npa = pasted.len()
+        var fi = 0
+        while fi < npa
+            invariant 0 <= fi && fi <= npa
+        {
+            if pasted[fi].kind != PpTokKind.Place {
+                final_out.push(pasted[fi])
+            }
+            fi += 1
+        }
+        final_out
+    }
+
+    /// Substitutes parameters, `#` stringification, `__VA_OPT__`, and `##` token pasting for a function-like macro.
+    pure fn subst_body(
+        self,
+        raw_args List[List[PpTok]],
+        exp_args List[List[PpTok]],
+        va_raw List[PpTok],
+        va_exp List[PpTok],
+        opts options.LangOptions
+    ) List[PpTok] {
+        self.subst_tokens(self.body, raw_args, exp_args, va_raw, va_exp, opts, 0)
+    }
+}

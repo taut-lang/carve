@@ -30,7 +30,9 @@ pub record FnVerifyReceipt {
 }
 
 impl FnVerifyReceipt {
-    pub pure fn budget_skipped(fn_name Text, contract Text, budget_ms options.VerifyMs) FnVerifyReceipt {
+    pub pure fn budget_skipped(fn_name Text, contract Text, budget_ms options.VerifyMs) FnVerifyReceipt
+        ensures result.ub_checked == 0 && result.ub_proved == 0
+    {
         FnVerifyReceipt {
             fn_name,
             verdict = "unknown",
@@ -52,7 +54,9 @@ impl FnVerifyReceipt {
         ub_checked Int,
         ub_proved Int,
         budget_ms options.VerifyMs
-    ) FnVerifyReceipt {
+    ) FnVerifyReceipt
+        ensures result.ub_checked == ub_checked && result.ub_proved == ub_proved
+    {
         FnVerifyReceipt {
             fn_name,
             verdict = "unknown",
@@ -95,23 +99,31 @@ pure fn hex_digit_val(b Int) Int {
 
 /// Parses a Z3 bitvector literal (`#x7fffffff` or `#b0101...`) into a signed or unsigned 64-bit Int.
 pub pure fn parse_smt_bv_lit(raw Text, width BitWidth, is_signed Bool) Int {
+    parse_smt_bv_lit_impl(raw, width, is_signed)
+}
+
+pure fn parse_smt_bv_lit_impl(raw Text, width BitWidth, is_signed Bool) Int {
     let w = width.raw()
     let n = raw.len()
-    var u = 0
-    if raw.starts_with("#x") {
+    var u = 0u64
+    if raw.starts_with("#x") && n >= 2 {
         var i = 2
-        while i < n {
+        while i < n
+            invariant 2 <= i && i <= n
+        {
             let d = hex_digit_val(raw.byte_at(i))
             if d < 0 { break }
-            u = (u << 4) | d
+            u = (u << 4u64) | d.as(UInt64)
             i += 1
         }
-    } else if raw.starts_with("#b") {
+    } else if raw.starts_with("#b") && n >= 2 {
         var i = 2
-        while i < n {
+        while i < n
+            invariant 2 <= i && i <= n
+        {
             let c = raw.byte_at(i)
             if c == 48 || c == 49 {
-                u = (u << 1) | (c - 48)
+                u = (u << 1u64) | (c - 48).as(UInt64)
             } else {
                 break
             }
@@ -121,27 +133,36 @@ pub pure fn parse_smt_bv_lit(raw Text, width BitWidth, is_signed Bool) Int {
         return 0
     }
     if is_signed && w > 0 && w < 64 {
-        let sign_bit = 1 << (w - 1)
-        if (u & sign_bit) != 0 {
-            let full = 1 << w
-            return u - full
+        let sign_bit = 1u64 << (w - 1).as(UInt64)
+        if (u & sign_bit) != 0u64 {
+            let full = 1u64 << w.as(UInt64)
+            return u.wrapping_sub(full).wrapping_as(Int)
         }
     }
-    u
+    u.wrapping_as(Int)
 }
 
 pure fn extract_z3_value_for(out Text, sym Text) Text {
     let pat = f"({sym} "
     let n = out.len()
     let pn = pat.len()
+    if pn <= 0 || pn > n { return "" }
     var i = 0
-    while i + pn <= n {
+    while i <= n - pn
+        invariant 0 <= i && i <= n
+    {
         if out[i..i + pn] == pat {
             var j = i + pn
-            while j < n && out.byte_at(j) == 32 { j += 1 }
+            while j < n && out.byte_at(j) == 32
+                invariant 0 <= j && j <= n
+            {
+                j += 1
+            }
             let st = j
             while j < n && out.byte_at(j) != 41 && out.byte_at(j) != 10 && out.byte_at(j) != 13
-                && out.byte_at(j) != 32 {
+                && out.byte_at(j) != 32
+                invariant st <= j && j <= n
+            {
                 j += 1
             }
             return out[st..j]
@@ -153,11 +174,18 @@ pure fn extract_z3_value_for(out Text, sym Text) Text {
 
 pure fn format_witness(z3_out Text, ef EncodedFn, include_result Bool) Text {
     let tb = text.TextBuilder.new()
+    let np = ef.param_names.len()
+    let nsmt = ef.param_smt_names.len()
+    let nw = ef.param_widths.len()
+    let ns = ef.param_signed.len()
+    let nptr = ef.param_is_ptr.len()
     var i = 0
-    while i < ef.param_names.len() {
+    while i < np && i < nsmt && i < nw && i < ns
+        invariant 0 <= i && i <= np
+    {
         if i > 0 { tb.push(", ") }
         let raw = extract_z3_value_for(z3_out, ef.param_smt_names[i])
-        if i < ef.param_is_ptr.len() && ef.param_is_ptr[i] {
+        if i < nptr && ef.param_is_ptr[i] {
             let ptxt = if raw == "false" { "nullptr" } else { "nonnull" }
             tb.push(f"{ef.param_names[i]}={ptxt}")
         } else {
@@ -169,26 +197,28 @@ pure fn format_witness(z3_out Text, ef EncodedFn, include_result Bool) Text {
     if include_result {
         let raw_r = extract_z3_value_for(z3_out, "p_result")
         let rval = parse_smt_bv_lit(raw_r, ef.ret_width, ef.ret_signed)
-        if ef.param_names.len() > 0 { tb.push(" -> ") }
+        if np > 0 { tb.push(" -> ") }
         tb.push(f"result={rval}")
     }
     tb.finish()
 }
 
-fn run_z3_query(smt_script Text, rlimit options.VerifyRlimit, rem_budget_ms Int) Z3QueryResult {
+fn run_z3_query(smt_script Text, rlimit options.VerifyRlimit, rem_budget_ms Int) Z3QueryResult
+    ensures result.elapsed_ms.raw() >= 0
+{
     let t0 = time.monotonic_ns()
     let tmp = f".__carve_verify_c_query_{t0}.smt2"
     match fs.write(tmp, smt_script) {
         Ok(_) => {}
         Err(e) => {
-            let ems = options.VerifyMs.clamped((time.monotonic_ns() - t0) / 1000000)
+            let ems = options.VerifyMs.clamped((wrapping { time.monotonic_ns() - t0 }) / 1000000)
             return Z3QueryResult.error(f"failed to write SMT query: {e.message()}", ems)
         }
     }
     let args = WatchdogConfig.z3_cli_args(rlimit, rem_budget_ms, tmp)
     let res = process.Process.spawn_capture("z3", args)
     discard fs.remove_file(tmp)
-    let ems = options.VerifyMs.clamped((time.monotonic_ns() - t0) / 1000000)
+    let ems = options.VerifyMs.clamped((wrapping { time.monotonic_ns() - t0 }) / 1000000)
     Z3QueryResult.from_process(res.stdout, res.stderr, rlimit.raw() > 0, ems)
 }
 
@@ -199,12 +229,65 @@ fn exec_tracked_z3(
     fn_idx Int,
     total_fns Int,
     fn_name Text
-) Z3QueryResult {
+) Z3QueryResult
+    ensures session.last_heartbeat_ms >= 0
+{
+    if session.last_heartbeat_ms < 0 { session.last_heartbeat_ms = 0 }
     session.maybe_emit_heartbeat(fn_idx, total_fns, fn_name)
     profile = profile.record_query(query)
     let rlimit = session.config.rlimit
     let rem_ms = session.remaining_budget_ms()
     run_z3_query(query, rlimit, rem_ms)
+}
+
+pure fn build_smt_script_opts_impl(
+    ef EncodedFn,
+    extra_decls List[Text],
+    assert_expr Text,
+    want_result Bool,
+    rlimit options.VerifyRlimit
+) Text {
+    let tb = text.TextBuilder.new()
+    let logic = if ef.use_abv { "QF_ABV" } else { "QF_BV" }
+    tb.push(f"(set-logic {logic})\n(set-option :produce-models true)\n")
+    tb.push(WatchdogConfig.format_rlimit_option(rlimit))
+    let nd = ef.decls.len()
+    var i = 0
+    while i < nd
+        invariant 0 <= i && i <= nd
+    {
+        tb.push(ef.decls[i])
+        tb.push("\n")
+        i += 1
+    }
+    let ned = extra_decls.len()
+    i = 0
+    while i < ned
+        invariant 0 <= i && i <= ned
+    {
+        tb.push(extra_decls[i])
+        tb.push("\n")
+        i += 1
+    }
+    tb.push(f"(assert {assert_expr})\n(check-sat)\n(get-info :reason-unknown)\n")
+    let nps = ef.param_smt_names.len()
+    if nps > 0 || want_result {
+        tb.push("(get-value (")
+        i = 0
+        while i < nps
+            invariant 0 <= i && i <= nps
+        {
+            if i > 0 { tb.push(" ") }
+            tb.push(ef.param_smt_names[i])
+            i += 1
+        }
+        if want_result {
+            if nps > 0 { tb.push(" ") }
+            tb.push("p_result")
+        }
+        tb.push("))\n")
+    }
+    tb.finish()
 }
 
 impl EncodedFn {
@@ -215,42 +298,11 @@ impl EncodedFn {
         want_result Bool,
         rlimit options.VerifyRlimit
     ) Text {
-        let tb = text.TextBuilder.new()
-        let logic = if self.use_abv { "QF_ABV" } else { "QF_BV" }
-        tb.push(f"(set-logic {logic})\n(set-option :produce-models true)\n")
-        tb.push(WatchdogConfig.format_rlimit_option(rlimit))
-        var i = 0
-        while i < self.decls.len() {
-            tb.push(self.decls[i])
-            tb.push("\n")
-            i += 1
-        }
-        i = 0
-        while i < extra_decls.len() {
-            tb.push(extra_decls[i])
-            tb.push("\n")
-            i += 1
-        }
-        tb.push(f"(assert {assert_expr})\n(check-sat)\n(get-info :reason-unknown)\n")
-        if self.param_smt_names.len() > 0 || want_result {
-            tb.push("(get-value (")
-            i = 0
-            while i < self.param_smt_names.len() {
-                if i > 0 { tb.push(" ") }
-                tb.push(self.param_smt_names[i])
-                i += 1
-            }
-            if want_result {
-                if self.param_smt_names.len() > 0 { tb.push(" ") }
-                tb.push("p_result")
-            }
-            tb.push("))\n")
-        }
-        tb.finish()
+        build_smt_script_opts_impl(self, extra_decls, assert_expr, want_result, rlimit)
     }
 
     pub pure fn build_smt_script(self, extra_decls List[Text], assert_expr Text, want_result Bool) Text {
-        self.build_smt_script_opts(extra_decls, assert_expr, want_result, options.VERIFY_RLIMIT_UNLIMITED)
+        build_smt_script_opts_impl(self, extra_decls, assert_expr, want_result, options.VERIFY_RLIMIT_UNLIMITED)
     }
 }
 
@@ -261,7 +313,10 @@ fn verify_single_fn(
     inout session WatchdogSession,
     fn_idx Int,
     total_fns Int
-) (FnVerifyReceipt, SmtQueryProfile) {
+) (FnVerifyReceipt, SmtQueryProfile)
+    ensures session.last_heartbeat_ms >= 0
+{
+    if session.last_heartbeat_ms < 0 { session.last_heartbeat_ms = 0 }
     var ef = encode_c_function_opts(cu, sf, true)
     var profile = SmtQueryProfile.empty(ef.unrolled_loops, session.config.used_wall_timeout_only())
     if !ef.supported {
@@ -289,10 +344,14 @@ fn verify_single_fn(
     //    Every inductive loop must discharge ALL THREE checks (base, step UB-free, step preservation) UNSAT!
     //    If ANY check fails (invalid/weak invariant or potential step UB), re-encode with `allow_inductive_loops=false`
     //    (pure bounded unrolling!) so there are ZERO unsound accepts AND ZERO spurious havoc refutations!
-    if ef.inductive_loops.len() > 0 {
+    let nil = ef.inductive_loops.len()
+    if nil > 0 {
         var all_ind_ok = true
         var ili = 0
-        while ili < ef.inductive_loops.len() && all_ind_ok {
+        while ili < nil && all_ind_ok
+            invariant 0 <= ili && ili <= nil
+            invariant session.last_heartbeat_ms >= 0
+        {
             let ilc = ef.inductive_loops[ili]
             let b_res = exec_tracked_z3(
                 ef.build_smt_script_opts([], and_cond(ef.pre_cond, ilc.base_cond), false, rlimit),
@@ -300,15 +359,18 @@ fn verify_single_fn(
             )
             let base_ok = b_res.outcome == SmtOutcome.SmtUnsat
             var step_ub_ok = true
-            if base_ok && ilc.step_ub_conds.len() > 0 {
+            let nsu = ilc.step_ub_conds.len()
+            if base_ok && nsu > 0 {
                 let tb = text.TextBuilder.new()
                 var si = 0
-                while si < ilc.step_ub_conds.len() {
+                while si < nsu
+                    invariant 0 <= si && si <= nsu
+                {
                     if si > 0 { tb.push(" ") }
                     tb.push(ilc.step_ub_conds[si])
                     si += 1
                 }
-                let disj = if ilc.step_ub_conds.len() == 1 { tb.finish() } else { f"(or {tb.finish()})" }
+                let disj = if nsu == 1 { tb.finish() } else { f"(or {tb.finish()})" }
                 let u_res = exec_tracked_z3(
                     ef.build_smt_script_opts([], and_cond(ef.pre_cond, disj), false, rlimit),
                     profile, session, fn_idx, total_fns, sf.name
@@ -356,9 +418,6 @@ fn verify_single_fn(
     }
 
     // 1. Check EVERY pre-optimization UB obligation (honoring verified `-fwrapv` classifier)!
-    //    Sound batched disjunction fast-path: `¬∃x.(pre ∧ ⋁ᵢ(pathᵢ ∧ ubᵢ)) ⇔ ∀i. ¬∃x.(pre ∧ pathᵢ ∧ ubᵢ)`.
-    //    On UNSAT this proves all obligations in a single Z3 invocation (~50-100x faster on unrolled loops);
-    //    on SAT/unknown we fall back to per-obligation queries to pinpoint exact source location & witness.
     let signed32_ub_active = spec.sadd32_is_ub_flag(2147483647, 1, if cu.opts.flags.raw().wrapv { 1 } else { 0 }) == 1
     let total_ub = ef.ub_obligations.len()
     var proved_ub = 0
@@ -367,12 +426,15 @@ fn verify_single_fn(
         let tb = text.TextBuilder.new()
         var active_ub = 0
         var bi0 = 0
-        while bi0 < total_ub {
+        while bi0 < total_ub
+            invariant 0 <= bi0 && bi0 <= total_ub
+            invariant 0 <= active_ub && active_ub <= total_ub
+        {
             let ob = ef.ub_obligations[bi0]
             if !(ob.kind == "ub_signed_overflow" && !signed32_ub_active) {
                 if active_ub > 0 { tb.push(" ") }
                 tb.push(and_cond(ob.path_cond, ob.ub_cond))
-                active_ub += 1
+                if active_ub < total_ub { active_ub += 1 }
             }
             bi0 += 1
         }
@@ -395,11 +457,16 @@ fn verify_single_fn(
             }
         }
     }
+    if proved_ub < 0 || proved_ub > total_ub { proved_ub = 0 }
     var ui = if batched_ub_proved { total_ub } else { 0 }
-    while ui < total_ub {
+    while ui < total_ub
+        invariant 0 <= ui && ui <= total_ub
+        invariant 0 <= proved_ub && proved_ub <= total_ub
+        invariant session.last_heartbeat_ms >= 0
+    {
         let ob = ef.ub_obligations[ui]
         if ob.kind == "ub_signed_overflow" && !signed32_ub_active {
-            proved_ub += 1
+            if proved_ub < total_ub { proved_ub += 1 }
             ui += 1
             continue
         }
@@ -417,7 +484,7 @@ fn verify_single_fn(
         )
         let qres = exec_tracked_z3(query, profile, session, fn_idx, total_fns, sf.name)
         if qres.outcome == SmtOutcome.SmtUnsat {
-            proved_ub += 1
+            if proved_ub < total_ub { proved_ub += 1 }
         } else if qres.outcome == SmtOutcome.SmtSat {
             let wit = format_witness(qres.raw_out, ef, false)
             return (
@@ -460,7 +527,6 @@ fn verify_single_fn(
     }
 
     // 1.25. Fail-closed sound bounded-loop exhaustion checks (`spec.verify_c_loop_unroll_verdict`)!
-    //       If iteration `MAX_LOOP_UNROLL + 1` is reachable (`sat`), we MUST return `unknown` — NEVER `proved`!
     let total_bounds = ef.bound_obligations.len()
     var batched_bounds_proved = false
     if total_bounds > 1 {
@@ -472,7 +538,9 @@ fn verify_single_fn(
         }
         let tb = text.TextBuilder.new()
         var bi0 = 0
-        while bi0 < total_bounds {
+        while bi0 < total_bounds
+            invariant 0 <= bi0 && bi0 <= total_bounds
+        {
             let bob = ef.bound_obligations[bi0]
             if bi0 > 0 { tb.push(" ") }
             tb.push(and_cond(bob.path_cond, bob.ub_cond))
@@ -485,7 +553,10 @@ fn verify_single_fn(
         }
     }
     var bi = if batched_bounds_proved { total_bounds } else { 0 }
-    while bi < total_bounds {
+    while bi < total_bounds
+        invariant 0 <= bi && bi <= total_bounds
+        invariant session.last_heartbeat_ms >= 0
+    {
         let bob = ef.bound_obligations[bi]
         if session.is_budget_exhausted() {
             return (
@@ -551,9 +622,14 @@ fn verify_single_fn(
     }
 
     // 1.5. Check C++26 P2900R14 `post(r: ...)` contracts under `ef.pre_cond`!
+    let npost = ef.post_obligations.len()
     var post_proved = 0
     var pi = 0
-    while pi < ef.post_obligations.len() {
+    while pi < npost
+        invariant 0 <= pi && pi <= npost
+        invariant 0 <= post_proved && post_proved <= npost
+        invariant session.last_heartbeat_ms >= 0
+    {
         let pob = ef.post_obligations[pi]
         if session.is_budget_exhausted() {
             return (
@@ -564,7 +640,7 @@ fn verify_single_fn(
         let query = ef.build_smt_script_opts([], and_cond(ef.pre_cond, pob.ub_cond), true, rlimit)
         let qres = exec_tracked_z3(query, profile, session, fn_idx, total_fns, sf.name)
         if qres.outcome == SmtOutcome.SmtUnsat {
-            post_proved += 1
+            if post_proved < npost { post_proved += 1 }
         } else if qres.outcome == SmtOutcome.SmtSat {
             let wit = format_witness(qres.raw_out, ef, true)
             return (
@@ -748,11 +824,16 @@ pure fn json_escape(s Text) Text {
 
 /// Runs `--verify-c` over all verifiable functions in `cu` and returns the set of function names
 /// formally proved UB-free by Z3 (`QF_BV`/`QF_ABV`) for `.kbc` v2 `FrontendReceipt` sealing (`OPT-10`).
-pub fn verify_unit_proved_fns(cu sema.CheckedUnit, opts options.LangOptions) collections.Set[Text] {
+pub fn verify_unit_proved_fns(cu sema.CheckedUnit, opts options.LangOptions) collections.Set[Text]
+    ensures result.len() >= 0
+{
     var proved = collections.Set[Text].new()
     var targets List[Int] = []
+    let nfuncs = cu.syms.funcs.len()
     var fi = 0
-    while fi < cu.syms.funcs.len() {
+    while fi < nfuncs
+        invariant 0 <= fi && fi <= nfuncs
+    {
         let sf = cu.syms.funcs[fi]
         if sf.has_body && sf.body_stmt >= 0 && !sf.is_synthesized {
             if opts.verify_c_fn.is_empty() || sf.name == opts.verify_c_fn {
@@ -764,12 +845,17 @@ pub fn verify_unit_proved_fns(cu sema.CheckedUnit, opts options.LangOptions) col
     var session = WatchdogSession.new(WatchdogConfig.from_opts(opts))
     let total_targets = targets.len()
     var ti = 0
-    while ti < total_targets {
+    while ti < total_targets
+        invariant 0 <= ti && ti <= total_targets
+    {
         if session.is_budget_exhausted() { break }
-        let sf = cu.syms.funcs[targets[ti]]
-        let (r, _) = verify_single_fn(cu, sf, opts.verify_c_contract, session, ti, total_targets)
-        if r.verdict == "proved" {
-            proved.insert(sf.name)
+        let idx = targets[ti]
+        if idx >= 0 && idx < nfuncs {
+            let sf = cu.syms.funcs[idx]
+            let (r, _) = verify_single_fn(cu, sf, opts.verify_c_contract, session, ti, total_targets)
+            if r.verdict == "proved" {
+                proved.insert(sf.name)
+            }
         }
         ti += 1
     }
@@ -778,10 +864,15 @@ pub fn verify_unit_proved_fns(cu sema.CheckedUnit, opts options.LangOptions) col
 
 /// Entry point invoked by `carve --verify-c <file.c> [--fn <name>] [--contract <expr>] [--json]`.
 /// Returns process exit code: `0` iff every targeted function is `proved` (fail-closed!).
-pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions) Int {
+pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions) Int
+    ensures result == 0 || result == 1
+{
     var targets List[Int] = []
+    let nfuncs = cu.syms.funcs.len()
     var fi = 0
-    while fi < cu.syms.funcs.len() {
+    while fi < nfuncs
+        invariant 0 <= fi && fi <= nfuncs
+    {
         let sf = cu.syms.funcs[fi]
         if sf.has_body && sf.body_stmt >= 0 && !sf.is_synthesized {
             if opts.verify_c_fn.is_empty() {
@@ -800,7 +891,9 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
     }
     if targets.len() == 0 && opts.flags.raw().svcomp_mode && opts.verify_c_fn.is_empty() {
         fi = 0
-        while fi < cu.syms.funcs.len() {
+        while fi < nfuncs
+            invariant 0 <= fi && fi <= nfuncs
+        {
             let sf = cu.syms.funcs[fi]
             if sf.has_body && sf.body_stmt >= 0 && !sf.is_synthesized {
                 targets.push(fi)
@@ -827,15 +920,31 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
     var verified_count = 0
     let total_targets = targets.len()
     var ti = 0
-    while ti < total_targets {
-        let sf = cu.syms.funcs[targets[ti]]
+    while ti < total_targets
+        invariant 0 <= ti && ti <= total_targets
+        invariant 0 <= n_proved && n_proved <= total_targets
+        invariant 0 <= n_refuted && n_refuted <= total_targets
+        invariant 0 <= n_unknown && n_unknown <= total_targets
+        invariant 0 <= n_unsup && n_unsup <= total_targets
+        invariant 0 <= verified_count && verified_count <= total_targets
+    {
+        let idx = targets[ti]
+        if idx < 0 || idx >= nfuncs {
+            ti += 1
+            continue
+        }
+        let sf = cu.syms.funcs[idx]
         if session.is_budget_exhausted() {
             session.mark_budget_exhausted(total_targets - ti)
             var si = ti
-            while si < total_targets {
-                let ssf = cu.syms.funcs[targets[si]]
-                receipts.push(FnVerifyReceipt.budget_skipped(ssf.name, opts.verify_c_contract, opts.flags.raw().verify_c_timeout_ms))
-                n_unknown += 1
+            while si < total_targets
+                invariant ti <= si && si <= total_targets
+                invariant 0 <= n_unknown && n_unknown <= total_targets
+            {
+                let sidx = targets[si]
+                let sname = if sidx >= 0 && sidx < nfuncs { cu.syms.funcs[sidx].name } else { "" }
+                receipts.push(FnVerifyReceipt.budget_skipped(sname, opts.verify_c_contract, opts.flags.raw().verify_c_timeout_ms))
+                if n_unknown < total_targets { n_unknown += 1 }
                 si += 1
             }
             break
@@ -843,14 +952,19 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
         session.maybe_emit_heartbeat(ti, total_targets, sf.name)
         let fn_t0 = time.monotonic_ns()
         let (raw_r, fn_profile) = verify_single_fn(cu, sf, opts.verify_c_contract, session, ti, total_targets)
-        let fn_ms = options.VerifyMs.clamped((time.monotonic_ns() - fn_t0) / 1000000)
+        let fn_ms = options.VerifyMs.clamped((wrapping { time.monotonic_ns() - fn_t0 }) / 1000000)
         let r = FnVerifyReceipt { ..raw_r, elapsed_ms = fn_ms }
-        if r.verdict == "proved" { n_proved += 1 }
-        else if r.verdict == "refuted" { n_refuted += 1 }
-        else if r.verdict == "unknown" { n_unknown += 1 }
-        else { n_unsup += 1 }
+        if r.verdict == "proved" {
+            if n_proved < total_targets { n_proved += 1 }
+        } else if r.verdict == "refuted" {
+            if n_refuted < total_targets { n_refuted += 1 }
+        } else if r.verdict == "unknown" {
+            if n_unknown < total_targets { n_unknown += 1 }
+        } else {
+            if n_unsup < total_targets { n_unsup += 1 }
+        }
         receipts.push(r)
-        verified_count += 1
+        if verified_count < total_targets { verified_count += 1 }
         if r.verdict != "unsupported" {
             if r.kind == "verify_timeout" {
                 session.mark_budget_exhausted(total_targets - (ti + 1))
@@ -859,10 +973,14 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
         }
         if r.kind == "verify_timeout" {
             var si = ti + 1
-            while si < total_targets {
-                let ssf = cu.syms.funcs[targets[si]]
-                receipts.push(FnVerifyReceipt.budget_skipped(ssf.name, opts.verify_c_contract, opts.flags.raw().verify_c_timeout_ms))
-                n_unknown += 1
+            while si < total_targets
+                invariant ti + 1 <= si && si <= total_targets
+                invariant 0 <= n_unknown && n_unknown <= total_targets
+            {
+                let sidx = targets[si]
+                let sname = if sidx >= 0 && sidx < nfuncs { cu.syms.funcs[sidx].name } else { "" }
+                receipts.push(FnVerifyReceipt.budget_skipped(sname, opts.verify_c_contract, opts.flags.raw().verify_c_timeout_ms))
+                if n_unknown < total_targets { n_unknown += 1 }
                 si += 1
             }
             break
@@ -879,6 +997,7 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
         return emit_svcomp_report(in_path, receipts, session.budget_exhausted, opts)
     }
 
+    let nrec = receipts.len()
     if opts.flags.raw().verify_c_json {
         let tb = text.TextBuilder.new()
         tb.push("{\n")
@@ -901,10 +1020,12 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
         tb.push("    \"bit-exact QF_BV SMT solver (Z3) matching target LP64/LLP64 widths\",\n")
         tb.push("    \"pure scalar integer, struct fields, fixed-size 1D/N-D local arrays (1..=64), contracted pointer slices (QF_ABV), switch & sound bounded loops (uncontracted raw pointers/heap/floats fail closed)\"\n")
         tb.push("  ],\n")
-        tb.push(f"  \"summary\": {{\"total\": {len(receipts)}, \"proved\": {n_proved}, \"refuted\": {n_refuted}, \"unknown\": {n_unknown}, \"unsupported\": {n_unsup}}},\n")
+        tb.push(f"  \"summary\": {{\"total\": {nrec}, \"proved\": {n_proved}, \"refuted\": {n_refuted}, \"unknown\": {n_unknown}, \"unsupported\": {n_unsup}}},\n")
         tb.push("  \"results\": [\n")
         var ri = 0
-        while ri < receipts.len() {
+        while ri < nrec
+            invariant 0 <= ri && ri <= nrec
+        {
             let r = receipts[ri]
             tb.push("    {")
             tb.push(f"\"fn\": \"{json_escape(r.fn_name)}\", ")
@@ -918,7 +1039,7 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
             tb.push(f"\"reason\": \"{json_escape(r.reason)}\", ")
             tb.push(f"\"elapsed_ms\": {r.elapsed_ms.raw()}, ")
             tb.push(f"\"outcome\": \"{r.outcome.label()}\"")
-            tb.push(if ri + 1 < receipts.len() { "},\n" } else { "}\n" })
+            tb.push(if ri + 1 < nrec { "},\n" } else { "}\n" })
             ri += 1
         }
         tb.push("  ]\n}\n")
@@ -926,7 +1047,9 @@ pub fn run_verify_c(cu sema.CheckedUnit, in_path Text, opts options.LangOptions)
     } else {
         io.println(f"carve --verify-c [{in_path}] (target={opts.target.triple}, wrapv={opts.flags.raw().wrapv}, solver=z3-QF_BV, pre-opt AST/Sema)")
         var ri = 0
-        while ri < receipts.len() {
+        while ri < nrec
+            invariant 0 <= ri && ri <= nrec
+        {
             let r = receipts[ri]
             let tag = if r.verdict == "proved" {
                 "PROVED     "
