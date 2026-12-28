@@ -495,7 +495,7 @@ impl CheckedUnit {
         if ctx.vars.get(at.tag_name).is_none() {
             if ctx.cur_rec_id < 0 || ctx.cur_rec_id >= self.syms.records.len() { return false }
             if self.lookup_member_typedef_in_chain(ctx.cur_rec_id, at.tag_name).is_some() { return false }
-            let has_mem_fn = self.collect_method_candidates(ctx.cur_rec_id, at.tag_name).len() > 0
+            let has_mem_fn = self.collect_method_candidates_mut(ctx.cur_rec_id, at.tag_name).len() > 0
                 || self.tpl.template_methods.contains_key(f"{ctx.cur_rec_id}:{at.tag_name}")
             if !has_mem_fn { return false }
         }
@@ -876,7 +876,7 @@ impl CheckedUnit {
         }
         let prev_inst_sc = self.state.cur_eval_scopes
         let prev_cls_sf_fail = self.tpl.sfinae_failed
-        let (prev_mtd, prev_aab) = self.enter_immediate_eval_phase()
+        let (prev_mtd, prev_aab, prev_prp) = self.enter_immediate_eval_phase()
         self.state.cur_eval_scopes = chosen.scopes
         self.attach_nested_tpl_classes_pre(chosen, rid, conc_name, use_sm)
         self.finalize_record_decl(nr_copy, nr_id)
@@ -896,25 +896,21 @@ impl CheckedUnit {
                 mi += 1
                 continue
             }
-            let prev_fn_n = self.syms.funcs.len()
-            self.register_func_decl(md_copy, md_id)
-            if self.syms.funcs.len() > prev_fn_n {
-                let new_fid = self.syms.funcs.len() - 1
-                let nf = self.syms.funcs[new_fid]
+            let fid = self.register_func_decl_ret_fid(md_copy, md_id)
+            if fid >= 0 {
+                let nf = self.syms.funcs[fid]
                 let r_cm = self.syms.records[rid]
-                let is_cm_ctor = nf.is_ctor && (new_fid == r_cm.copy_ctor_id || new_fid == r_cm.move_ctor_id)
+                let is_cm_ctor = nf.is_ctor && (fid == r_cm.copy_ctor_id || fid == r_cm.move_ctor_id)
                 let lazy_ctor = spec.class_tpl_ctor_lazy_ok(
                     if nf.is_ctor { 1 } else { 0 },
                     if is_cm_ctor { 1 } else { 0 },
                     if nf.is_virtual { 1 } else { 0 },
                     if nf.is_dtor { 1 } else { 0 }
                 ) == 1
-                if lazy_ctor
-                    || (!nf.is_virtual && !nf.is_ctor && !nf.is_dtor
-                    && !nf.name.starts_with("operator ")
-                    && nf.name != "operator==" && nf.name != "operator<=>")
-                {
-                    self.tpl.lazy_class_tpl_methods.insert(new_fid)
+                let keep_eager_cmp = (nf.is_defaulted && (nf.name == "operator==" || nf.name == "operator<=>"))
+                    || nf.name.starts_with("operator ")
+                if lazy_ctor || (!nf.is_virtual && !nf.is_ctor && !keep_eager_cmp) {
+                    self.tpl.lazy_class_tpl_methods.insert(fid)
                 }
             }
             mi += 1
@@ -927,25 +923,28 @@ impl CheckedUnit {
             if self.tpl.sfinae_failed { 1 } else { 0 }
         )
         self.tpl.sfinae_failed = restored_sf == 1
-        self.leave_immediate_eval_phase(prev_mtd, prev_aab)
+        self.leave_immediate_eval_phase(prev_mtd, prev_aab, prev_prp)
         self.state.cur_eval_scopes = prev_inst_sc
     }
 
     /// Saves and resets member-typedef/alias-arg deferral phases so nested body completion or
     /// concept/variable-template evaluation (`_If<random_access_iterator<It>, ...>`) never defers
     /// trait/metafunction class templates whose `::value` is read immediately.
-    pub pure fn enter_immediate_eval_phase(inout self) (Int, Int) {
-        let pm = self.tpl.in_member_typedef_phase
-        let pa = self.tpl.in_alias_arg_bind
-        self.tpl.in_member_typedef_phase = 0
-        self.tpl.in_alias_arg_bind = 0
-        (pm, pa)
+    pub pure fn enter_immediate_eval_phase(inout self) (Int, Int, Int) {
+        let pm = self.tpl.ext.raw().in_member_typedef_phase
+        let pa = self.tpl.ext.raw().in_alias_arg_bind
+        let pp = self.tpl.ext.raw().in_ptr_ref_pass2
+        self.tpl.set_in_member_typedef_phase(0)
+        self.tpl.set_in_alias_arg_bind(0)
+        self.tpl.set_in_ptr_ref_pass2(0)
+        (pm, pa, pp)
     }
 
     /// Restores deferral phases saved by `enter_immediate_eval_phase`.
-    pub pure fn leave_immediate_eval_phase(inout self, prev_mtd Int, prev_aab Int) {
-        self.tpl.in_alias_arg_bind = prev_aab
-        self.tpl.in_member_typedef_phase = prev_mtd
+    pub pure fn leave_immediate_eval_phase(inout self, prev_mtd Int, prev_aab Int, prev_prp Int) {
+        self.tpl.set_in_ptr_ref_pass2(prev_prp)
+        self.tpl.set_in_alias_arg_bind(prev_aab)
+        self.tpl.set_in_member_typedef_phase(prev_mtd)
     }
 
     /// Completes any deferred class-template instantiations referenced by `r_tys` (e.g. before
@@ -958,64 +957,6 @@ impl CheckedUnit {
                 self.complete_deferred_class_inst(rt.rec_id)
             }
             ti += 1
-        }
-    }
-
-    /// Completes a specific deferred class template `target_rid` on demand (e.g. before member lookup).
-    pub pure fn complete_deferred_class_inst(inout self, target_rid Int) {
-        if !self.tpl.deferred_class_rids.contains(target_rid) { return }
-        var found_idx = -1
-        var i = 0
-        while i < self.tpl.deferred_class_insts.len() {
-            if self.tpl.deferred_class_insts[i].rid == target_rid {
-                found_idx = i
-                break
-            }
-            i += 1
-        }
-        discard self.tpl.deferred_class_rids.remove(target_rid)
-        if found_idx < 0 { return }
-        let dci = self.tpl.deferred_class_insts[found_idx]
-        var rest List[DeferredClassInst] = []
-        i = 0
-        while i < self.tpl.deferred_class_insts.len() {
-            if i != found_idx { rest.push(self.tpl.deferred_class_insts[i]) }
-            i += 1
-        }
-        self.tpl.deferred_class_insts = rest
-        self.complete_class_tpl_body(
-            dci.rid,
-            dci.nr_id,
-            dci.chosen_id,
-            dci.conc_name,
-            dci.canon_tpl_key,
-            dci.type_only_sig,
-            dci.use_sm,
-            dci.conc_mdecl_ids
-        )
-    }
-
-    /// Drains deferred class-template completions queued since `mark` during this record's `member_typedefs`.
-    pub pure fn drain_deferred_class_insts_to(inout self, mark Int) {
-        while self.tpl.deferred_class_insts.len() > mark {
-            match self.tpl.deferred_class_insts.pop() {
-                Some(dci) => {
-                    if self.tpl.deferred_class_rids.contains(dci.rid) {
-                        discard self.tpl.deferred_class_rids.remove(dci.rid)
-                        self.complete_class_tpl_body(
-                            dci.rid,
-                            dci.nr_id,
-                            dci.chosen_id,
-                            dci.conc_name,
-                            dci.canon_tpl_key,
-                            dci.type_only_sig,
-                            dci.use_sm,
-                            dci.conc_mdecl_ids
-                        )
-                    }
-                }
-                None => { break }
-            }
         }
     }
 
@@ -1226,7 +1167,7 @@ impl CheckedUnit {
         if scopes.len() == 0 { return false }
         let exp_sc = self.expand_scoped_typedef_prefix(scopes)
         match self.resolve_record_from_scope_path(exp_sc) {
-            Some(crid) => self.collect_method_candidates(crid, name).len() > 0
+            Some(crid) => self.collect_method_candidates_mut(crid, name).len() > 0
                 || self.tpl.template_methods.contains_key(f"{crid}:{name}")
             None => false
         }
@@ -1301,7 +1242,11 @@ impl CheckedUnit {
         var gi = 0
         while gi < self.syms.globals.len() {
             let g = self.syms.globals[gi]
+            if !g.is_extern {
+                self.mark_type_dtor_odr_used(g.type_id)
+            }
             if g.init_expr >= 0 {
+                self.state.bump_glob_inits_checked()
                 let prev_own = self.state.cur_owner_rec_id
                 if g.scopes.len() > 0 {
                     match self.syms.rec_by_name.get(g.scopes[g.scopes.len() - 1]) {

@@ -1,0 +1,683 @@
+// sema/checker_expr_call.taut — Call Expression Resolution & Overload Dispatch Helpers
+//
+// Split from `sema/checker_expr.taut` so each call-dispatch path (member call, unqualified call,
+// qualified/scoped call, functor/indirect call) verifies independently with minimal L0 premise
+// state and zero L1 bounds-check fallbacks.
+
+import std.collections
+import spec
+import abi
+import front
+
+impl CheckedUnit {
+    pure fn check_expr_call(inout self, inout ctx CheckCtx, expr_id Int, e front.ExprNode) Int {
+        var arg_tys List[Int] = []
+        var arg_lvals List[Bool] = []
+        var arg_xvals List[Bool] = []
+        var ai = 0
+        while ai < e.args.len() {
+            let aid = e.args[ai]
+            let aty = self.check_expr(ctx, aid)
+            arg_tys.push(aty)
+            arg_lvals.push(self.is_lvalue_expr(aid))
+            arg_xvals.push(self.is_xvalue_expr(aid))
+            ai += 1
+        }
+        if e.a < 0 || e.a >= self.unit.exprs.len() {
+            return self.tys.ty_int
+        }
+        let ce = self.unit.exprs[e.a]
+        if ce.kind == front.ExprKind.Member {
+            match self.check_expr_call_member(ctx, expr_id, e, ce, arg_tys, arg_lvals, arg_xvals) {
+                Some(rty) => { return rty }
+                None => {}
+            }
+        }
+        if ce.kind == front.ExprKind.Ident
+            || (ce.kind == front.ExprKind.ScopedIdent && ce.scopes.len() == 0)
+        {
+            let bty = self.check_builtin_call_type(ce.text_val, e.args)
+            if bty >= 0 {
+                return bty
+            }
+        }
+        if ce.kind == front.ExprKind.Ident {
+            match self.check_expr_call_ident(ctx, expr_id, e, ce, arg_tys, arg_lvals, arg_xvals) {
+                Some(rty) => { return rty }
+                None => {}
+            }
+        }
+        if ce.kind == front.ExprKind.ScopedIdent {
+            match self.check_expr_call_scoped(ctx, expr_id, e, ce, arg_tys, arg_lvals, arg_xvals) {
+                Some(rty) => { return rty }
+                None => {}
+            }
+        }
+        self.check_expr_call_functor_or_indirect(ctx, expr_id, e, ce, arg_tys, arg_lvals, arg_xvals)
+    }
+}
+
+impl CheckedUnit {
+    pure fn check_expr_call_member(
+        inout self,
+        inout ctx CheckCtx,
+        expr_id Int,
+        e front.ExprNode,
+        ce front.ExprNode,
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+    ) Option[Int] {
+        let bt_raw = self.check_expr(ctx, ce.a)
+        var obj_is_ref_var = false
+        var ce_a_is_deref = false
+        if ce.a >= 0 && ce.a < self.unit.exprs.len() {
+            let obj_e = self.unit.exprs[ce.a]
+            if obj_e.kind == front.ExprKind.Ident {
+                match ctx.lookup_mark_used(obj_e.text_val) {
+                    Some(lv) if self.is_ref(lv.type_id) => { obj_is_ref_var = true }
+                    _ => {}
+                }
+            } else if obj_e.kind == front.ExprKind.Unary && obj_e.op == "*" {
+                ce_a_is_deref = true
+            }
+        }
+        let bt_is_ref_or_ptr = obj_is_ref_var || self.is_ref(bt_raw) || ce.op == "->" || ce_a_is_deref
+        let bt = self.strip_ref(bt_raw)
+        let rec_t = self.resolve_member_base_record(e.a, ce.op, bt, false)
+        if rec_t.rec_id >= 0 {
+            let mname = if ce.text_val.starts_with("~") { "<dtor>" } else { ce.text_val }
+            var resolved_fid = -1
+            var resolved_adj = 0
+            // Explicit base qualification `obj.Base::foo()`
+            var target_rid = rec_t.rec_id
+            if ce.scopes.len() > 0 {
+                match self.resolve_record_from_scope_path(ce.scopes) {
+                    Some(brid) => {
+                        let (ok, boff) = self.is_derived_from(rec_t.rec_id, brid)
+                        if ok {
+                            target_rid = brid
+                            resolved_adj = boff
+                        }
+                    }
+                    None => {}
+                }
+            }
+            // Try member function template first if explicit template args given (including inherited base templates!)
+            let (tm_all_cands, tm_owner) = self.collect_template_methods_with_bases_mut(target_rid, mname)
+            if e.template_args.len() > 0 && tm_all_cands.len() > 0 {
+                resolved_fid = self.instantiate_func_template_cv(
+                    tm_all_cands,
+                    tm_owner,
+                    e.template_args,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    rec_t.is_const,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+                if resolved_fid >= 0 && tm_owner != target_rid {
+                    let (dok, dadj) = self.is_derived_from(target_rid, tm_owner)
+                    if dok { resolved_adj = resolved_adj.wrapping_add(dadj) }
+                }
+            }
+            var best_ord_score = 999999
+            if resolved_fid < 0 {
+                let mcands = self.collect_method_candidates_mut(target_rid, mname)
+                let (bfid, badj, bscore) = self.resolve_overload_with_score_cv(
+                    mcands, arg_tys, arg_lvals, arg_xvals, rec_t.is_const, rec_t.is_volatile
+                )
+                resolved_fid = bfid
+                resolved_adj = resolved_adj.wrapping_add(badj)
+                best_ord_score = bscore
+            }
+            if tm_all_cands.len() > 0
+                && (resolved_fid < 0 || (e.template_args.len() == 0 && best_ord_score > 0))
+            {
+                let tpl_score = if resolved_fid >= 0 {
+                    self.probe_best_func_template_conv_score(
+                        tm_all_cands,
+                        e.template_args,
+                        arg_tys,
+                        arg_lvals,
+                        arg_xvals,
+                        true,
+                        rec_t.is_const
+                    )
+                } else {
+                    0
+                }
+                if resolved_fid < 0 || tpl_score < best_ord_score {
+                    let tfid = self.instantiate_func_template_cv(
+                        tm_all_cands,
+                        tm_owner,
+                        e.template_args,
+                        arg_tys,
+                        arg_lvals,
+                        arg_xvals,
+                        rec_t.is_const,
+                        e.file,
+                        e.line,
+                        e.col
+                    )
+                    if tfid >= 0 {
+                        resolved_fid = tfid
+                        if tm_owner != target_rid {
+                            let (dok, dadj) = self.is_derived_from(target_rid, tm_owner)
+                            if dok { resolved_adj = dadj }
+                        }
+                    }
+                }
+            }
+            if resolved_fid < 0 {
+                resolved_fid = self.try_instantiate_deducing_this_method(
+                    target_rid,
+                    mname,
+                    e.template_args,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+            }
+            if resolved_fid >= 0 && resolved_fid < self.syms.funcs.len() {
+                let rf = self.syms.funcs[resolved_fid]
+                if rf.is_deleted {
+                    self.diags.error(
+                        "E_CXX_DELETED_FN",
+                        e.file,
+                        e.line,
+                        e.col,
+                        format_deleted_diag(f"call to deleted member function `{mname}`", rf.delete_reason),
+                    )
+                }
+                self.set_call_target(expr_id, resolved_fid)
+                self.ensure_call_arg_converting_ctors(
+                    resolved_fid,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+                discard self.check_consteval_call(ctx, expr_id, resolved_fid, e.file, e.line, e.col)
+                if resolved_adj != 0 {
+                    self.cxx.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
+                }
+                if rf.is_virtual && rf.vtable_slot >= 0 && rf.vtable_slot <= abi.MAX_VTABLE_SLOTS
+                    && ce.scopes.len() == 0 && bt_is_ref_or_ptr {
+                    self.cxx.expr_call_vslot.set(expr_id, abi.VtableSlotIdx.from(rf.vtable_slot))
+                }
+                let rty = self.func_ret_type(resolved_fid)
+                if self.type_of(rty).kind == SemaTypeKind.RValueRef {
+                    self.cxx.expr_is_xvalue.set(expr_id, true)
+                }
+                return Some(rty)
+            }
+        }
+        if self.opts.is_cxx && ce.text_val.starts_with("~") {
+            // C++ pseudo-destructor or trivial-class explicit destructor call `p->~T()`: no-op!
+            return Some(self.tys.ty_void)
+        }
+        None
+    }
+}
+
+impl CheckedUnit {
+    pure fn check_expr_call_ident(
+        inout self,
+        inout ctx CheckCtx,
+        expr_id Int,
+        e front.ExprNode,
+        ce front.ExprNode,
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+    ) Option[Int] {
+        let local_opt = ctx.lookup_mark_used(ce.text_val)
+        if local_opt.is_some() { return None }
+        var resolved_f = -1
+        var resolved_adj = 0
+        var tpl_cands = self.collect_visible_tpl_fns(ctx, ce.text_val)
+        if self.opts.is_cxx {
+            self.append_adl_tpl_fns(ce.text_val, arg_tys, tpl_cands)
+        }
+        if e.template_args.len() > 0 && tpl_cands.len() > 0 {
+            resolved_f = self.instantiate_func_template(
+                tpl_cands,
+                -1,
+                e.template_args,
+                arg_tys,
+                arg_lvals,
+                arg_xvals,
+                e.file,
+                e.line,
+                e.col
+            )
+        }
+        var best_ord_score = 999999
+        if resolved_f < 0 {
+            var fcands = self.collect_visible_fn_cands(ctx, ce.text_val)
+            if self.opts.is_cxx {
+                var adl_seen = collections.Set[Int].new()
+                var si = 0
+                while si < fcands.len() {
+                    let (cfid, _) = fcands[si]
+                    adl_seen.insert(cfid)
+                    si += 1
+                }
+                self.append_adl_fn_cands(ce.text_val, arg_tys, adl_seen, fcands)
+            }
+            let (bfid, badj, bscore) = self.resolve_overload_with_score(fcands, arg_tys, arg_lvals, arg_xvals, false)
+            resolved_f = bfid
+            resolved_adj = badj
+            best_ord_score = bscore
+        }
+        if tpl_cands.len() > 0
+            && (resolved_f < 0 || (e.template_args.len() == 0 && best_ord_score > 0))
+        {
+            let tpl_score = if resolved_f >= 0 {
+                self.probe_best_func_template_conv_score(
+                    tpl_cands,
+                    e.template_args,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    false,
+                    false
+                )
+            } else {
+                0
+            }
+            if resolved_f < 0 || tpl_score < best_ord_score {
+                let tfid = self.instantiate_func_template(
+                    tpl_cands,
+                    -1,
+                    e.template_args,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+                if tfid >= 0 {
+                    resolved_f = tfid
+                    resolved_adj = 0
+                }
+            }
+        }
+        if resolved_f < 0 && ctx.cur_rec_id >= 0 {
+            let tfid = self.try_instantiate_implicit_tpl_method(
+                ctx.cur_rec_id,
+                ce.text_val,
+                e.template_args,
+                arg_tys,
+                arg_lvals,
+                arg_xvals,
+                ctx.cur_is_const_meth,
+                e.file,
+                e.line,
+                e.col
+            )
+            if tfid >= 0 {
+                resolved_f = tfid
+                resolved_adj = 0
+            }
+        }
+        if resolved_f >= 0 && resolved_f < self.syms.funcs.len() {
+            let rf = self.syms.funcs[resolved_f]
+            if rf.is_deleted {
+                self.diags.error(
+                    "E_CXX_DELETED_FN",
+                    e.file,
+                    e.line,
+                    e.col,
+                    format_deleted_diag(f"call to deleted function `{ce.text_val}`", rf.delete_reason),
+                )
+            }
+            self.set_call_target(expr_id, resolved_f)
+            self.ensure_call_arg_converting_ctors(
+                resolved_f,
+                arg_tys,
+                arg_lvals,
+                arg_xvals,
+                e.file,
+                e.line,
+                e.col
+            )
+            discard self.check_consteval_call(ctx, expr_id, resolved_f, e.file, e.line, e.col)
+            if resolved_adj != 0 {
+                self.cxx.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
+            }
+            if rf.is_method && rf.is_virtual && rf.vtable_slot >= 0
+                && rf.vtable_slot <= abi.MAX_VTABLE_SLOTS
+            {
+                self.cxx.expr_call_vslot.set(expr_id, abi.VtableSlotIdx.from(rf.vtable_slot))
+            }
+            let rty = self.func_ret_type(resolved_f)
+            if self.type_of(rty).kind == SemaTypeKind.RValueRef {
+                self.cxx.expr_is_xvalue.set(expr_id, true)
+            }
+            return Some(rty)
+        }
+        if tpl_cands.len() > 0 && self.opts.flags.raw().cxx_concepts {
+            var had_con = false
+            var tci = 0
+            while tci < tpl_cands.len() {
+                let tdid = tpl_cands[tci]
+                if tdid >= 0 && tdid < self.unit.decls.len() {
+                    let td = self.unit.decls[tdid]
+                    if td.requires_expr >= 0 { had_con = true }
+                    var tpi = 0
+                    while tpi < td.template_params.len() {
+                        if !td.template_params[tpi].concept_name.is_empty() { had_con = true }
+                        tpi += 1
+                    }
+                }
+                tci += 1
+            }
+            if had_con {
+                if self.tpl.in_sfinae_probe {
+                    self.tpl.sfinae_failed = true
+                } else {
+                    self.diags.error(
+                        "E_CXX20_CONCEPT_UNSAT",
+                        e.file,
+                        e.line,
+                        e.col,
+                        f"constraints not satisfied for call to `{ce.text_val}`",
+                    )
+                }
+                return Some(self.tys.ty_int)
+            }
+        }
+        if self.opts.is_cxx && ctx.cur_rec_id >= 0 {
+            // Complete-class functional temporary construction (`__destroy_vector(*this)`)
+            // parsed as `Call` when nested class appears later in the class body!
+            match self.lookup_member_typedef_in_chain(ctx.cur_rec_id, ce.text_val) {
+                Some(cty) => {
+                    let ct = self.type_of(self.strip_ref(cty))
+                    if ct.rec_id >= 0 && ct.rec_id < self.syms.records.len() {
+                        let cfid = self.resolve_ctor_overload(
+                            ct.rec_id,
+                            arg_tys,
+                            arg_lvals,
+                            arg_xvals,
+                            false,
+                            e.file,
+                            e.line,
+                            e.col
+                        )
+                        if cfid >= 0 {
+                            self.cxx.expr_ctor_target.set(expr_id, cfid)
+                            self.mark_func_odr_used(cfid)
+                        }
+                        return Some(cty)
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+}
+
+impl CheckedUnit {
+    pure fn check_expr_call_scoped(
+        inout self,
+        inout ctx CheckCtx,
+        expr_id Int,
+        e front.ExprNode,
+        ce front.ExprNode,
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+    ) Option[Int] {
+        let qn = self.resolve_scoped_fn_qname(ctx, ce.scopes, ce.text_val)
+        var resolved_f = -1
+        // C++26 P2996R13 `std::meta::*` compile-time reflection metafunctions
+        match self.try_check_meta_query_call(ctx, expr_id, ce.text_val, ce.scopes, e.args) {
+            Some(mty) => { return Some(mty) }
+            None => {}
+        }
+        match self.try_check_std_move_or_forward_call(expr_id, ce, e, arg_tys, arg_lvals) {
+            Some(smf_ty) => { return Some(smf_ty) }
+            None => {}
+        }
+        var best_ord_score = 999999
+        let q_tpl_cands = self.collect_scoped_tpl_cands_inline(ce.scopes, ce.text_val, qn)
+        if e.template_args.len() > 0 && q_tpl_cands.len() > 0 {
+            resolved_f = self.instantiate_func_template(
+                q_tpl_cands,
+                -1,
+                e.template_args,
+                arg_tys,
+                arg_lvals,
+                arg_xvals,
+                e.file,
+                e.line,
+                e.col
+            )
+        }
+        if resolved_f < 0 {
+            match self.syms.fn_overloads.get(qn) {
+                Some(flst) => {
+                    let scands = self.filter_qualified_fn_cands(flst)
+                    let (
+                        bfid,
+                        _,
+                        bscore
+                    ) = self.resolve_overload_with_score(scands, arg_tys, arg_lvals, arg_xvals, false)
+                    resolved_f = bfid
+                    best_ord_score = bscore
+                }
+                None => {}
+            }
+        }
+        if q_tpl_cands.len() > 0
+            && (resolved_f < 0 || (e.template_args.len() == 0 && best_ord_score > 0))
+        {
+            let qt_cands = q_tpl_cands
+            let tpl_score = if resolved_f >= 0 {
+                self.probe_best_func_template_conv_score(
+                    qt_cands,
+                    e.template_args,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    false,
+                    false
+                )
+            } else {
+                0
+            }
+            if resolved_f < 0 || tpl_score < best_ord_score {
+                let tfid = self.instantiate_func_template(
+                    qt_cands,
+                    -1,
+                    e.template_args,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+                if tfid >= 0 {
+                    resolved_f = tfid
+                }
+            }
+        }
+        // Check static member method & static member function template (`ClassName::method(...)`, `__alloc_traits::max_size(...)`)
+        if resolved_f < 0 && ce.scopes.len() >= 1 {
+            var sc_eff = ce.scopes
+            if ce.template_args.len() > 0 {
+                let nsc = ce.scopes.len()
+                let tnm = self.resolve_nested_tpl_name(
+                    if nsc > 1 { ce.scopes[0..(nsc - 1)] } else { [] },
+                    ce.scopes[nsc - 1]
+                )
+                let ts_ty = self.instantiate_template_spec_type(
+                    tnm,
+                    ce.template_args,
+                    ce.file,
+                    ce.line,
+                    ce.col
+                )
+                let trid = self.type_of(ts_ty).rec_id
+                if trid >= 0 && trid < self.syms.records.len() {
+                    sc_eff = append_text(self.syms.records[trid].scopes, self.syms.records[trid].name)
+                }
+            } else {
+                sc_eff = self.expand_scoped_typedef_prefix(sc_eff)
+            }
+            if sc_eff.len() >= 1 {
+                match self.resolve_record_from_scope_path(sc_eff) {
+                    Some(rrid) => {
+                        let mcands = self.collect_method_candidates_mut(rrid, ce.text_val)
+                        let (bfid, _) = self.resolve_overload(mcands, arg_tys, arg_lvals, arg_xvals, false)
+                        resolved_f = bfid
+                        let tm_key = f"{rrid}:{ce.text_val}"
+                        if resolved_f < 0 && self.tpl.template_methods.contains_key(tm_key) {
+                            resolved_f = self.instantiate_func_template(
+                                self.tpl.template_methods.get(tm_key) ?? [],
+                                rrid,
+                                e.template_args,
+                                arg_tys,
+                                arg_lvals,
+                                arg_xvals,
+                                e.file,
+                                e.line,
+                                e.col
+                            )
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if resolved_f >= 0 && resolved_f < self.syms.funcs.len() {
+            let rf = self.syms.funcs[resolved_f]
+            if rf.is_deleted {
+                self.diags.error(
+                    "E_CXX_DELETED_FN",
+                    e.file,
+                    e.line,
+                    e.col,
+                    format_deleted_diag(f"call to deleted function `{qn}`", rf.delete_reason),
+                )
+            }
+            self.set_call_target(expr_id, resolved_f)
+            self.ensure_call_arg_converting_ctors(
+                resolved_f,
+                arg_tys,
+                arg_lvals,
+                arg_xvals,
+                e.file,
+                e.line,
+                e.col
+            )
+            discard self.check_consteval_call(ctx, expr_id, resolved_f, e.file, e.line, e.col)
+            let rty = self.func_ret_type(resolved_f)
+            if self.type_of(rty).kind == SemaTypeKind.RValueRef {
+                self.cxx.expr_is_xvalue.set(expr_id, true)
+            }
+            return Some(rty)
+        }
+        let td_ctor_ty = self.try_check_scoped_typedef_ctor_call(
+            ctx, expr_id, ce, arg_tys, arg_lvals, arg_xvals, e.file, e.line, e.col
+        )
+        if td_ctor_ty >= 0 {
+            return Some(td_ctor_ty)
+        }
+        None
+    }
+}
+
+impl CheckedUnit {
+    pure fn check_expr_call_functor_or_indirect(
+        inout self,
+        inout ctx CheckCtx,
+        expr_id Int,
+        e front.ExprNode,
+        ce front.ExprNode,
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+    ) Int {
+        // Functor / Lambda closure `operator()` or indirect call through function pointer
+        let callee_raw = self.check_expr(ctx, e.a)
+        let callee_ty_id = self.strip_ref(callee_raw)
+        let callee_ty = self.type_of(callee_ty_id)
+        if self.tpl.in_sfinae_probe && ce.kind == front.ExprKind.Ident
+            && ctx.vars.get(ce.text_val).is_none() && callee_ty.kind == SemaTypeKind.Func
+        {
+            self.tpl.sfinae_failed = true
+        }
+        if self.opts.is_cxx && callee_ty.rec_id >= 0 {
+            let rid = callee_ty.rec_id
+            let mcands = self.collect_method_candidates_mut(rid, "operator()")
+            var op_fid = -1
+            var op_score = 999999
+            if mcands.len() > 0 {
+                let (
+                    bfid,
+                    _,
+                    bsc
+                ) = self.resolve_overload_with_score(mcands, arg_tys, arg_lvals, arg_xvals, callee_ty.is_const)
+                op_fid = bfid
+                op_score = bsc
+            }
+            let (op_tm_cands, op_tm_owner) = self.collect_template_methods_with_bases_mut(rid, "operator()")
+            if (op_fid < 0 || op_score > 0) && op_tm_cands.len() > 0 {
+                let tfid = self.instantiate_func_template(
+                    op_tm_cands,
+                    op_tm_owner,
+                    e.template_args,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+                if tfid >= 0 { op_fid = tfid }
+                if op_fid >= 0 && op_tm_owner != rid {
+                    let (dok, dadj) = self.is_derived_from(rid, op_tm_owner)
+                    if dok && dadj != 0 {
+                        self.cxx.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(dadj))
+                    }
+                }
+            }
+            if op_fid >= 0 && op_fid < self.syms.funcs.len() {
+                let is_st = self.syms.funcs[op_fid].is_static
+                self.set_call_target(expr_id, op_fid)
+                self.cxx.expr_is_member_op.set(expr_id, !is_st)
+                return self.func_ret_type(op_fid)
+            }
+            let in_sf_i = if self.tpl.in_sfinae_probe { 1 } else { 0 }
+            if spec.functor_call_unresolved_fails_sfinae(1, 0, in_sf_i) == 1 {
+                self.tpl.sfinae_failed = true
+            }
+        }
+        let ft = if callee_ty.kind == SemaTypeKind.Ptr {
+            self.type_of(callee_ty.inner)
+        } else {
+            callee_ty
+        }
+        if ft.kind == SemaTypeKind.Func && ft.inner >= 0 {
+            ft.inner
+        } else {
+            if spec.unresolved_call_fails_sfinae(0, if self.tpl.in_sfinae_probe { 1 } else { 0 }) == 1 {
+                self.tpl.sfinae_failed = true
+            }
+            self.tys.ty_int
+        }
+    }
+}

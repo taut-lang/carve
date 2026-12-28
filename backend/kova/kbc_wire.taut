@@ -4,9 +4,25 @@
 // (`EXT_META`, `DATA_SYM_FLAGS`, `EH_PERSONALITY`, `WAVE7_META`, `EH_CLAUSES`, `CABI`)
 // directly onto `taut_kit.kova_sdk.KbcStreamBuf`, validated fail-closed via `KbcHeaderInfo.validate`.
 
+import std.collections
 import std.ffi
 import taut_kit.kova_sdk as ksdk
 import ir
+
+record KbcEncodedFn {
+    bytes       Bytes
+    nb          Int
+    vid_to_flat List[Int]
+    blocks      List[KbcWireBlock]
+    insts       List[KbcWireInst]
+    arg_pool    List[Int32]
+}
+
+record KbcLoweredMeta {
+    ir_bb_to_kbc List[Int]
+    val_map      collections.Map[Int, Int]
+    non_escaping collections.Set[Int]
+}
 
 /// Zero-cost nominal KBC SSA pointer-value ID handle (`D-54`, prevents mixing pointer VIDs with flags/align/args).
 @derive(Eq, Ord, Hash, Display)
@@ -536,9 +552,10 @@ impl KbcFnBuf {
         self.emit(ksdk.K_OP_BITCAST, ksdk.K_FLAG_NONE, ksdk.K_TY_I64, 0, pv, 0, KbcOpMode.A0Vid)
     }
 
-    /// Serializes this function cleanly into canonical `.kbc` v1 binary bytes via `ksdk.KbcStreamBuf`.
+    /// Serializes this function cleanly into canonical `.kbc` binary bytes via `ksdk.KbcStreamBuf`.
+    /// When `capture_layout` is `true`, also returns flat instruction/block/pool metadata for `.kbc` v2 `FACT`s.
     @deny(wildcard_match)
-    pure fn encode_bytes(inout self) Result[Bytes, Text] {
+    pure fn encode_bytes_ex(inout self, capture_layout Bool) Result[KbcEncodedFn, Text] {
         if self.cc < 0 || self.cc > 65535 {
             return Err(f"kbc_emit: calling convention {self.cc} out of range in `@{self.fn_name}`")
         }
@@ -547,15 +564,22 @@ impl KbcFnBuf {
             var ext_s = ksdk.KbcStreamBuf.new(64)
             ext_s.push_text_lp(self.fn_name)
             ext_s.push_u32_le(cc_word)
-            ext_s.push_u32_le(len(self.param_tys))
+            ext_s.push_u32_le(self.param_tys.len())
             for _, pt in self.param_tys { ext_s.push_u16_le(pt) }
-            ext_s.push_u32_le(len(self.ret_tys))
+            ext_s.push_u32_le(self.ret_tys.len())
             for _, rt in self.ret_tys { ext_s.push_u16_le(rt) }
             ext_s.push_u32_le(0)
             ext_s.push_u32_le(0)
             ext_s.push_u32_le(0)
             ext_s.push_u32_le(0)
-            return Ok(ext_s.finish())
+            return Ok(KbcEncodedFn {
+                    bytes = ext_s.finish(),
+                    nb = 0,
+                    vid_to_flat = [],
+                    blocks = [],
+                    insts = [],
+                    arg_pool = [],
+            })
         }
 
         let nb = len(self.blk_insts)
@@ -602,6 +626,7 @@ impl KbcFnBuf {
         }
 
         var flat_pool List[Int] = []
+        var wire_insts List[KbcWireInst] = []
         let inst_cap = if flat_total > 0 && flat_total <= 67108864 { flat_total * 16 + 16 } else { 16 }
         var inst_s = ksdk.KbcStreamBuf.new(inst_cap)
         b = 0
@@ -609,11 +634,19 @@ impl KbcFnBuf {
             let ptys = self.blk_param_tys[b]
             let pflags = self.blk_param_flags[b]
             var pi = 0
-            while pi < len(ptys) {
+            while pi < ptys.len() {
                 let ctx_p = f"`@{self.fn_name}`:bb{b}:param{pi}"
                 let w0 = kbc_pack_u16_checked(ksdk.K_OP_PARAM, pflags[pi], ctx_p)?
                 let w1 = kbc_pack_u16_checked(ptys[pi], 0, ctx_p)?
                 inst_s.push_inst_words(w0, w1, pi, b)
+                if capture_layout {
+                    wire_insts.push(KbcWireInst {
+                            op_flags = w0.wrapping_as(Int32),
+                            ty_extra = w1.wrapping_as(Int32),
+                            arg0 = pi.wrapping_as(Int32),
+                            arg1 = b.wrapping_as(Int32),
+                    })
+                }
                 pi += 1
             }
             let binsts = self.blk_insts[b]
@@ -826,6 +859,14 @@ impl KbcFnBuf {
                 let w0 = kbc_pack_u16_checked(ins.op, fl, ctx)?
                 let w1 = kbc_pack_u16_checked(ins.ty, ex, ctx)?
                 inst_s.push_inst_words(w0, w1, a0, a1)
+                if capture_layout {
+                    wire_insts.push(KbcWireInst {
+                            op_flags = w0.wrapping_as(Int32),
+                            ty_extra = w1.wrapping_as(Int32),
+                            arg0 = a0.wrapping_as(Int32),
+                            arg1 = a1.wrapping_as(Int32),
+                    })
+                }
                 ii += 1
             }
             b += 1
@@ -835,32 +876,55 @@ impl KbcFnBuf {
         var fn_s = ksdk.KbcStreamBuf.new(256)
         fn_s.push_text_lp(self.fn_name)
         fn_s.push_u32_le(cc_word)
-        fn_s.push_u32_le(len(self.param_tys))
+        fn_s.push_u32_le(self.param_tys.len())
         for _, pt in self.param_tys { fn_s.push_u16_le(pt) }
-        fn_s.push_u32_le(len(self.ret_tys))
+        fn_s.push_u32_le(self.ret_tys.len())
         for _, rt in self.ret_tys { fn_s.push_u16_le(rt) }
-        fn_s.push_u32_le(len(self.consts))
+        fn_s.push_u32_le(self.consts.len())
         for _, cv in self.consts { fn_s.push_u64_le(cv) }
-        fn_s.push_u32_le(len(flat_pool))
-        for _, pv in flat_pool { fn_s.push_u32_le(pv) }
+        fn_s.push_u32_le(flat_pool.len())
+        var wire_pool List[Int32] = []
+        for _, pv in flat_pool {
+            fn_s.push_u32_le(pv)
+            if capture_layout { wire_pool.push(pv.wrapping_as(Int32)) }
+        }
         fn_s.push_u32_le(nb)
+        var wire_blocks List[KbcWireBlock] = []
         var bi = 0
         while bi < nb {
             fn_s.push_block_header(blk_starts[bi], blk_counts[bi], blk_pcounts[bi], 0)
+            if capture_layout {
+                wire_blocks.push(KbcWireBlock {
+                        inst_start = blk_starts[bi].wrapping_as(Int32),
+                        inst_count = blk_counts[bi].wrapping_as(Int32),
+                        param_count = blk_pcounts[bi].wrapping_as(Int32),
+                        flags = 0i32,
+                })
+            }
             bi += 1
         }
         fn_s.push_u32_le(flat_total)
         fn_s.append_bytes(inst_bytes)
-        Ok(fn_s.finish())
+        Ok(KbcEncodedFn {
+                bytes = fn_s.finish(),
+                nb,
+                vid_to_flat = if capture_layout { vid_to_flat } else { [] },
+                blocks = wire_blocks,
+                insts = wire_insts,
+                arg_pool = wire_pool,
+        })
     }
 }
 
-/// Serializes all functions, data blobs, and optional `.kbc` v1 trailers into a validated byte buffer.
+/// Serializes all functions, data blobs, and optional `.kbc` v1/v2 trailers into a validated byte buffer.
 pure fn serialize_kbc_module(
     m ir.IrModule,
     inout funcs List[KbcFnBuf],
     blobs List[KbcBlobEntry],
     cc_default Int,
+    def_base_idx Int,
+    def_meta List[KbcLoweredMeta],
+    emit_v2_facts Bool,
 ) Result[Bytes, Text] {
     let nf = len(funcs)
     let nd = len(blobs)
@@ -900,15 +964,48 @@ pure fn serialize_kbc_module(
         64
     }
     var kbc = ksdk.KbcStreamBuf.new(mod_cap)
-    kbc.push_header(kbc_flags, nf, m.name)
+    if emit_v2_facts {
+        let v2_flags = kbc_flags | KBC_V2_FLAG_HAS_FACTS
+        if !kbc_v2_header_flags_valid(KBC_V2_VER_VAL, v2_flags) {
+            return Err(f"kbc_emit: invalid .kbc v2 header flags {v2_flags}")
+        }
+        kbc.push_u32_le(KBC_V2_MAGIC_LE)
+        kbc.push_u32_le(KBC_V2_VER_VAL)
+        kbc.push_u32_le(v2_flags)
+        kbc.push_u32_le(nf)
+        kbc.push_text_lp(m.name)
+    } else {
+        kbc.push_header(kbc_flags, nf, m.name)
+    }
 
     // Functions section
+    var all_facts List[List[KirFact]] = []
     var fi = 0
     while fi < nf {
         var fb = funcs[fi]
-        let fbytes = fb.encode_bytes()?
+        let is_def_fn = emit_v2_facts && fi >= def_base_idx && (fi - def_base_idx) < m.funcs.len()
+            && (fi - def_base_idx) < def_meta.len()
+        let enc = fb.encode_bytes_ex(is_def_fn)?
         funcs[fi] = fb
-        kbc.append_bytes(fbytes)
+        kbc.append_bytes(enc.bytes)
+        if emit_v2_facts {
+            if is_def_fn {
+                let d_i = fi - def_base_idx
+                let meta = def_meta[d_i]
+                let f_facts = extract_carve_kbc_v2_facts_for_func(
+                    m.funcs[d_i],
+                    m.globals,
+                    m.flags.raw().is_wrapv,
+                    meta.ir_bb_to_kbc,
+                    meta.val_map,
+                    meta.non_escaping,
+                    enc
+                )?
+                all_facts.push(f_facts)
+            } else {
+                all_facts.push([])
+            }
+        }
         fi += 1
     }
 
@@ -1041,6 +1138,13 @@ pure fn serialize_kbc_module(
             kbc.push_u32_le(0) // ret_attrs len
             csg += 1
         }
+    }
+
+    if emit_v2_facts {
+        kbc.append_bytes(encode_kbc_v2_facts_trailer(all_facts))
+        let final_v2 = kbc.finish()
+        discard parse_and_verify_kbc_v2_module(final_v2)?
+        return Ok(final_v2)
     }
 
     let final_kbc = kbc.finish()

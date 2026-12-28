@@ -1,0 +1,168 @@
+// proofs/protocols_semantics.taut — Tier-1 C++23 `<mdspan>` & `.kbc v2` FACT Propagation ModelCheck Protocols
+//
+// Extracted from `proofs/protocols.taut` to keep every module cleanly below the 1,300 LOC yellow line (`S062`).
+// Runs 4 exhaustive L2-b state-machine protocol checks (2 safety proofs + 2 adversarial negative-control fault models):
+//   - `mdspan_bounds_safe` & `mdspan_bounds_fault_oob`
+//   - `kbc_v2_fact_prop_safe` & `kbc_v2_fact_prop_fault_stale`
+
+import std.verify
+
+// =========================================================================
+// 11. C++23 `<mdspan>` Stride/Extents Bounds Protocol (`MdspanBoundsState`)
+// =========================================================================
+pub enum MdspanEvent { SetExt2x3, IncI0, IncI1, AccessChecked, FaultSkipExtentCheck }
+
+pub record MdspanBoundsState {
+    e0       Int // extent 0 (0..=2)
+    e1       Int // extent 1 (0..=3)
+    i0       Int // row index (0..=2)
+    i1       Int // col index (0..=3)
+    last_off Int // last accessed flat offset (0..=9)
+    oob_hit  Bool
+    where 0 <= self.e0 && self.e0 <= 2
+    where 0 <= self.e1 && self.e1 <= 3
+    where 0 <= self.i0 && self.i0 <= 2
+    where 0 <= self.i1 && self.i1 <= 3
+    where 0 <= self.last_off && self.last_off <= 9
+}
+
+pub pure fn init_mdspan_bounds() MdspanBoundsState {
+    MdspanBoundsState { e0 = 0, e1 = 0, i0 = 0, i1 = 0, last_off = 0, oob_hit = false }
+}
+
+pub pure fn mdspan_safe_events(s MdspanBoundsState) List[MdspanEvent] {
+    [SetExt2x3, IncI0, IncI1, AccessChecked]
+}
+
+pub pure fn mdspan_fault_events(s MdspanBoundsState) List[MdspanEvent] {
+    [SetExt2x3, IncI0, IncI1, AccessChecked, FaultSkipExtentCheck]
+}
+
+pub pure fn inv_mdspan_bounds_safe(s MdspanBoundsState) Bool
+    ensures result == (!s.oob_hit && (s.e0 == 0 || s.last_off < s.e0 * s.e1))
+{
+    !s.oob_hit && (s.e0 == 0 || s.last_off < s.e0 * s.e1)
+}
+
+@verify.model_check(
+    name = "mdspan_bounds_safe",
+    init = init_mdspan_bounds,
+    events = mdspan_safe_events,
+    invariants = [inv_mdspan_bounds_safe],
+    max_states = 256
+)
+@verify.model_check(
+    name = "mdspan_bounds_fault_oob",
+    baseline = mdspan_bounds_safe,
+    fault_action = FaultSkipExtentCheck,
+    init = init_mdspan_bounds,
+    events = mdspan_fault_events,
+    invariants = [inv_mdspan_bounds_safe],
+    expect_violation = "inv_mdspan_bounds_safe",
+    max_states = 256
+)
+impl StateMachine for MdspanBoundsState {
+    type Event = MdspanEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev MdspanEvent) Result[MdspanBoundsState, ProtoReject] {
+        match ev {
+            SetExt2x3 => if self.e0 == 0 {
+                Ok(MdspanBoundsState { ..self, e0 = 2, e1 = 3 })
+            } else { Err(Disabled) }
+            IncI0 => if self.e0 > 0 && self.i0 < 2 {
+                Ok(MdspanBoundsState { ..self, i0 = self.i0 + 1 })
+            } else { Err(Disabled) }
+            IncI1 => if self.e1 > 0 && self.i1 < 3 {
+                Ok(MdspanBoundsState { ..self, i1 = self.i1 + 1 })
+            } else { Err(Disabled) }
+            AccessChecked => if self.i0 < self.e0 && self.i1 < self.e1 {
+                Ok(MdspanBoundsState { ..self, last_off = self.i0 * self.e1 + self.i1 })
+            } else { Err(Disabled) }
+            FaultSkipExtentCheck => if self.e0 > 0 && (self.i0 >= self.e0 || self.i1 >= self.e1) {
+                let off = self.i0 * self.e1 + self.i1
+                Ok(MdspanBoundsState { ..self, last_off = if off <= 9 { off } else { 9 }, oob_hit = true })
+            } else { Err(Disabled) }
+        }
+    }
+}
+
+// =========================================================================
+// 12. `.kbc v2` FACT Propagation, Store Invalidation & DEF-295 Protocol (`KbcV2FactPropState`)
+// =========================================================================
+pub enum KbcFactEvent { AttachMemFact, AttachFiniteFp, DisjointStore, AliasStore, UseMemFact, FaultSkipAliasInv }
+
+pub record KbcV2FactPropState {
+    mem_valid   Bool
+    mem_dirty   Bool
+    finite_fp   Bool
+    fast_fp_set Bool
+    used_stale  Bool
+}
+
+pub pure fn init_kbc_fact_prop() KbcV2FactPropState {
+    KbcV2FactPropState {
+        mem_valid = false,
+        mem_dirty = false,
+        finite_fp = false,
+        fast_fp_set = false,
+        used_stale = false,
+    }
+}
+
+pub pure fn kbc_fact_safe_events(s KbcV2FactPropState) List[KbcFactEvent] {
+    [AttachMemFact, AttachFiniteFp, DisjointStore, AliasStore, UseMemFact]
+}
+
+pub pure fn kbc_fact_fault_events(s KbcV2FactPropState) List[KbcFactEvent] {
+    [AttachMemFact, AttachFiniteFp, DisjointStore, AliasStore, UseMemFact, FaultSkipAliasInv]
+}
+
+pub pure fn inv_kbc_v2_fact_sound(s KbcV2FactPropState) Bool
+    ensures result == (!s.used_stale && !s.fast_fp_set && !(s.mem_valid && s.mem_dirty))
+{
+    !s.used_stale && !s.fast_fp_set && !(s.mem_valid && s.mem_dirty)
+}
+
+@verify.model_check(
+    name = "kbc_v2_fact_prop_safe",
+    init = init_kbc_fact_prop,
+    events = kbc_fact_safe_events,
+    invariants = [inv_kbc_v2_fact_sound],
+    max_states = 128
+)
+@verify.model_check(
+    name = "kbc_v2_fact_prop_fault_stale",
+    baseline = kbc_v2_fact_prop_safe,
+    fault_action = FaultSkipAliasInv,
+    init = init_kbc_fact_prop,
+    events = kbc_fact_fault_events,
+    invariants = [inv_kbc_v2_fact_sound],
+    expect_violation = "inv_kbc_v2_fact_sound",
+    max_states = 128
+)
+impl StateMachine for KbcV2FactPropState {
+    type Event = KbcFactEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev KbcFactEvent) Result[KbcV2FactPropState, ProtoReject] {
+        match ev {
+            AttachMemFact => if !self.mem_valid {
+                Ok(KbcV2FactPropState { ..self, mem_valid = true, mem_dirty = false })
+            } else { Err(Disabled) }
+            AttachFiniteFp => if !self.finite_fp {
+                Ok(KbcV2FactPropState { ..self, finite_fp = true })
+            } else { Err(Disabled) }
+            DisjointStore => if self.mem_valid { Ok(self) } else { Err(Disabled) }
+            AliasStore => if self.mem_valid {
+                Ok(KbcV2FactPropState { ..self, mem_valid = false, mem_dirty = true })
+            } else { Err(Disabled) }
+            UseMemFact => if self.mem_valid {
+                Ok(KbcV2FactPropState { ..self, used_stale = self.mem_dirty })
+            } else { Err(Disabled) }
+            FaultSkipAliasInv => if self.mem_valid {
+                Ok(KbcV2FactPropState { ..self, mem_dirty = true })
+            } else { Err(Disabled) }
+        }
+    }
+}

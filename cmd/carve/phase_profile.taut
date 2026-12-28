@@ -1,0 +1,620 @@
+// cmd/carve/phase_profile.taut — Per-Phase Compile Profiler (`--time`) & Core TU Compile Pipeline
+//
+// Measures exact wall-clock nanoseconds per compilation stage across single-TU and multi-TU builds:
+//   pch-load (read+hash / deps / decode), preprocess, lex, parse, pch-save,
+//   sema-pass1 (types/templates), sema-pass2 (decls/vtables), sema-pass3 (bodies+template-inst),
+//   ir-lower, ir-verify, ir-opt, kbc-emit, kova-codegen, link.
+
+import std.collections
+import std.os.fs
+import std.os.io
+import std.time
+import options
+import preproc
+import front
+import sema
+import ir
+import backend.kova
+
+record PhaseProfile {
+    enabled           Bool
+    tu_count          Int
+    pch_hits          Int
+    mem_pch_hits      Int
+    pch_read_hash_ns  Int
+    pch_deps_ns       Int
+    pch_decode_ns     Int
+    preprocess_ns     Int
+    lex_ns            Int
+    parse_ns          Int
+    pch_save_ns       Int
+    sema_pass1_ns       Int
+    sema_pass2_ns       Int
+    sema_p2_decls_ns    Int
+    sema_p2_vtables_ns  Int
+    sema_p2_asserts_ns  Int
+    sema_pass3_ns       Int
+    sema_p3_prep_ns     Int
+    sema_p3_globs_ns    Int
+    sema_p3_bodies_ns   Int
+    ir_lower_ns         Int
+    ir_verify_ns      Int
+    ir_opt_ns         Int
+    kbc_emit_ns       Int
+    kova_codegen_ns   Int
+    link_ns           Int
+    used_kova_exe     Bool
+    ast_decls         Int
+    pch_decls         Int
+    sema_funcs        Int
+    tpl_rec_insts     Int
+    tpl_fn_insts      Int
+    ir_funcs_pre        Int
+    ir_funcs_post       Int
+    kbc_bytes_len       Int
+    cls_cloned          Int
+    cls_methods_cloned  Int
+    bodies_checked      Int
+    glob_inits_checked  Int
+    fn_tpl_probes       Int
+    ast_exprs_delta     Int
+    ast_stmts_delta     Int
+}
+
+impl PhaseProfile {
+    pure fn new(enabled Bool) PhaseProfile {
+        PhaseProfile {
+            enabled,
+            tu_count = 0,
+            pch_hits = 0,
+            mem_pch_hits = 0,
+            pch_read_hash_ns = 0,
+            pch_deps_ns = 0,
+            pch_decode_ns = 0,
+            preprocess_ns = 0,
+            lex_ns = 0,
+            parse_ns = 0,
+            pch_save_ns = 0,
+            sema_pass1_ns = 0,
+            sema_pass2_ns = 0,
+            sema_p2_decls_ns = 0,
+            sema_p2_vtables_ns = 0,
+            sema_p2_asserts_ns = 0,
+            sema_pass3_ns = 0,
+            sema_p3_prep_ns = 0,
+            sema_p3_globs_ns = 0,
+            sema_p3_bodies_ns = 0,
+            ir_lower_ns = 0,
+            ir_verify_ns = 0,
+            ir_opt_ns = 0,
+            kbc_emit_ns = 0,
+            kova_codegen_ns = 0,
+            link_ns = 0,
+            used_kova_exe = false,
+            ast_decls = 0,
+            pch_decls = 0,
+            sema_funcs = 0,
+            tpl_rec_insts = 0,
+            tpl_fn_insts = 0,
+            ir_funcs_pre = 0,
+            ir_funcs_post = 0,
+            kbc_bytes_len = 0,
+            cls_cloned = 0,
+            cls_methods_cloned = 0,
+            bodies_checked = 0,
+            glob_inits_checked = 0,
+            fn_tpl_probes = 0,
+            ast_exprs_delta = 0,
+            ast_stmts_delta = 0,
+        }
+    }
+
+    fn print_row(self, name Text, ns Int, total_ns Int) {
+        let ms = ns.as(Float) / 1000000.0
+        let pct = if total_ns > 0 { ns.as(Float) * 100.0 / total_ns.as(Float) } else { 0.0 }
+        io.eprintln(f"  {name} {ms:.2f} ms ({pct:.1f}%)")
+    }
+
+    fn print_report(self, label Text, opts options.LangOptions, total_ns Int) {
+        if !self.enabled { return }
+        let opt_s = match opts.opt_level {
+            options.OptLevel.O0 => "-O0"
+            options.OptLevel.O1 => "-O1"
+            options.OptLevel.O2 => "-O2"
+            options.OptLevel.O3 => "-O3"
+            options.OptLevel.Os => "-Os"
+            options.OptLevel.Oz => "-Oz"
+        }
+        let stl_s = if !opts.cxx_stdlib.is_empty() { opts.cxx_stdlib } else { "carve-builtin" }
+        let pch_load_ns = wrapping { self.pch_read_hash_ns + self.pch_deps_ns + self.pch_decode_ns }
+        let sema_total_ns = wrapping { self.sema_pass1_ns + self.sema_pass2_ns + self.sema_pass3_ns }
+        io.eprintln(
+            f"carve --time  {label} ({opt_s}, stdlib={stl_s}, tus={self.tu_count}, pch_hits={self.pch_hits}, mem_hits={self.mem_pch_hits})"
+        )
+        if pch_load_ns > 0 {
+            self.print_row("pch-load (total)     ", pch_load_ns, total_ns)
+            self.print_row("  pch-read+hash      ", self.pch_read_hash_ns, total_ns)
+            self.print_row("  pch-deps-verify    ", self.pch_deps_ns, total_ns)
+            self.print_row("  pch-decode         ", self.pch_decode_ns, total_ns)
+        }
+        self.print_row("preprocess           ", self.preprocess_ns, total_ns)
+        self.print_row("lex                  ", self.lex_ns, total_ns)
+        self.print_row("parse                ", self.parse_ns, total_ns)
+        if self.pch_save_ns > 0 {
+            self.print_row("pch-save             ", self.pch_save_ns, total_ns)
+        }
+        self.print_row("sema (total)         ", sema_total_ns, total_ns)
+        self.print_row("  sema-pass1 (types) ", self.sema_pass1_ns, total_ns)
+        self.print_row("  sema-pass2 (decls) ", self.sema_pass2_ns, total_ns)
+        self.print_row("    p2-decls         ", self.sema_p2_decls_ns, total_ns)
+        self.print_row("    p2-vtables       ", self.sema_p2_vtables_ns, total_ns)
+        self.print_row("    p2-asserts       ", self.sema_p2_asserts_ns, total_ns)
+        self.print_row("  sema-pass3 (body/t)", self.sema_pass3_ns, total_ns)
+        self.print_row("    p3-prep          ", self.sema_p3_prep_ns, total_ns)
+        self.print_row("    p3-global-inits  ", self.sema_p3_globs_ns, total_ns)
+        self.print_row("    p3-bodies        ", self.sema_p3_bodies_ns, total_ns)
+        self.print_row("ir-lower             ", self.ir_lower_ns, total_ns)
+        self.print_row("ir-verify            ", self.ir_verify_ns, total_ns)
+        self.print_row("ir-opt               ", self.ir_opt_ns, total_ns)
+        self.print_row("kbc-emit             ", self.kbc_emit_ns, total_ns)
+        let cg_label = if self.used_kova_exe { "kova-codegen+exe     " } else { "kova-codegen         " }
+        self.print_row(cg_label, self.kova_codegen_ns, total_ns)
+        if self.link_ns > 0 {
+            self.print_row("link                 ", self.link_ns, total_ns)
+        }
+        self.print_row("total                ", total_ns, total_ns)
+        io.eprintln(
+            f"  stats: ast_decls={self.ast_decls} (pch={self.pch_decls}), sema_funcs={self.sema_funcs}, tpl_insts=({self.tpl_rec_insts} cls, {self.tpl_fn_insts} fn), ir_funcs={self.ir_funcs_pre}->{self.ir_funcs_post}, kbc={self.kbc_bytes_len}B"
+        )
+        io.eprintln(
+            f"  sema-sub: cls_cloned={self.cls_cloned}, cls_meths_cloned={self.cls_methods_cloned}, bodies_chk={self.bodies_checked}, glob_inits={self.glob_inits_checked}, fn_probes={self.fn_tpl_probes}, +exprs={self.ast_exprs_delta}, +stmts={self.ast_stmts_delta}"
+        )
+    }
+}
+
+record CompiledUnit {
+    kir_text       Text
+    kbc_bytes      Bytes
+    kbc_v2_bytes   Bytes
+    has_kbc        Bool
+    has_kbc_v2     Bool
+    ir_mod         ir.IrModule
+    has_externs    Bool
+    needs_obj_link Bool
+    deps           List[Text]
+}
+
+pure fn make_empty_ir_mod(in_path Text, opts options.LangOptions) ir.IrModule {
+    ir.IrModule {
+        name = in_path,
+        target = opts.target,
+        flags = ir.IrModFlagsHandle.from(
+            ir.IrModFlags.new(
+                false,
+                opts.flags.raw().fast_math,
+                opts.allow_fp_contract_fast(),
+                opts.flags.raw().wrapv
+            )
+        ),
+        ext_data_syms = [],
+        lower_errors = [],
+        cabi_structs = [],
+        cabi_sigs = [],
+        globals = [],
+        funcs = [],
+        externs = [],
+    }
+}
+
+fn run_sema_checked_profiled(
+    unit front.AstUnit,
+    opts options.LangOptions,
+    initial_diags options.DiagBag,
+    pch_decl_count Int,
+    inout prof PhaseProfile
+) sema.CheckedUnit {
+    if !prof.enabled {
+        return sema.check_unit_with_pch(unit, opts, initial_diags, pch_decl_count)
+    }
+    wrapping {
+        prof.ast_decls += unit.decls.len()
+        prof.pch_decls += pch_decl_count
+    }
+    var cu = sema.CheckedUnit.new(unit, opts, initial_diags)
+    cu.set_pch_decl_count(pch_decl_count)
+    let e0 = cu.unit.exprs.len()
+    let s0 = cu.unit.stmts.len()
+    let t0 = time.monotonic_ns()
+    cu.run_pass1_types_phase()
+    let t1 = time.monotonic_ns()
+    let n_init = cu.run_pass2_decls_only()
+    let t2a = time.monotonic_ns()
+    cu.run_pass2_vtables_and_refresh()
+    let t2b = time.monotonic_ns()
+    cu.run_pass2_static_asserts(n_init)
+    let t2 = time.monotonic_ns()
+    cu.run_pass3_prepare(pch_decl_count)
+    let t3a = time.monotonic_ns()
+    cu.check_initial_global_inits()
+    let t3b = time.monotonic_ns()
+    cu.check_all_function_bodies()
+    let t3 = time.monotonic_ns()
+    let (rc, fc) = cu.tpl_inst_counts()
+    let e1 = cu.unit.exprs.len()
+    let s1 = cu.unit.stmts.len()
+    let nf = cu.syms.funcs.len()
+    let st_ext = cu.state.ext.raw()
+    wrapping {
+        prof.sema_pass1_ns += t1 - t0
+        prof.sema_pass2_ns += t2 - t1
+        prof.sema_p2_decls_ns += t2a - t1
+        prof.sema_p2_vtables_ns += t2b - t2a
+        prof.sema_p2_asserts_ns += t2 - t2b
+        prof.sema_pass3_ns += t3 - t2
+        prof.sema_p3_prep_ns += t3a - t2
+        prof.sema_p3_globs_ns += t3b - t3a
+        prof.sema_p3_bodies_ns += t3 - t3b
+        prof.sema_funcs += nf
+        prof.tpl_rec_insts += rc
+        prof.tpl_fn_insts += fc
+        prof.cls_cloned += st_ext.prof_cls_cloned
+        prof.cls_methods_cloned += st_ext.prof_cls_methods_cloned
+        prof.bodies_checked += st_ext.prof_bodies_checked
+        prof.glob_inits_checked += st_ext.prof_glob_inits_checked
+        prof.fn_tpl_probes += st_ext.prof_fn_tpl_probes
+        prof.ast_exprs_delta += e1 - e0
+        prof.ast_stmts_delta += s1 - s0
+    }
+    cu
+}
+
+fn build_sema_preamble_snapshot(
+    ast_u front.AstUnit,
+    opts options.LangOptions,
+    inout prof PhaseProfile
+) Option[(sema.CheckedUnit, Int, Int)] {
+    let empty_diags = options.DiagBag.new()
+    var cu = sema.CheckedUnit.new(ast_u, opts, empty_diags)
+    let pch_n = ast_u.decls.len()
+    cu.set_pch_decl_count(pch_n)
+    if !prof.enabled {
+        cu.run_pass1_types_phase()
+        cu.run_pass2_decls_and_vtables()
+        if cu.diags.has_errors() { return None }
+        return Some((cu, cu.unit.decls.len(), cu.syms.records.len()))
+    }
+    let t0 = time.monotonic_ns()
+    cu.run_pass1_types_phase()
+    let t1 = time.monotonic_ns()
+    let n_init = cu.run_pass2_decls_only()
+    let t2a = time.monotonic_ns()
+    cu.run_pass2_vtables_and_refresh()
+    let t2b = time.monotonic_ns()
+    cu.run_pass2_static_asserts(n_init)
+    let t2 = time.monotonic_ns()
+    wrapping {
+        prof.sema_pass1_ns += t1 - t0
+        prof.sema_pass2_ns += t2 - t1
+        prof.sema_p2_decls_ns += t2a - t1
+        prof.sema_p2_vtables_ns += t2b - t2a
+        prof.sema_p2_asserts_ns += t2 - t2b
+    }
+    if cu.diags.has_errors() { return None }
+    Some((cu, cu.unit.decls.len(), cu.syms.records.len()))
+}
+
+fn run_sema_from_preamble_snap_profiled(
+    snap_cu sema.CheckedUnit,
+    merged_unit front.AstUnit,
+    p_diags options.DiagBag,
+    base_decl_n Int,
+    base_rec_n Int,
+    inout prof PhaseProfile
+) sema.CheckedUnit {
+    var cu = snap_cu
+    cu.unit = merged_unit
+    cu.diags = p_diags
+    cu.sync_expr_types_len()
+    cu.set_pch_decl_count(base_decl_n)
+    if !prof.enabled {
+        cu.run_pass1_types_phase_range(base_decl_n)
+        let n_init = cu.run_pass2_decls_range(base_decl_n)
+        cu.run_pass2_vtables_range(base_rec_n)
+        cu.run_pass2_static_asserts_range(base_decl_n, n_init)
+        cu.run_pass3_bodies_and_inits(base_decl_n)
+        return cu
+    }
+    wrapping {
+        prof.ast_decls += cu.unit.decls.len()
+        prof.pch_decls += base_decl_n
+    }
+    let e0 = cu.unit.exprs.len()
+    let s0 = cu.unit.stmts.len()
+    let t0 = time.monotonic_ns()
+    cu.run_pass1_types_phase_range(base_decl_n)
+    let t1 = time.monotonic_ns()
+    let n_init = cu.run_pass2_decls_range(base_decl_n)
+    let t2a = time.monotonic_ns()
+    cu.run_pass2_vtables_range(base_rec_n)
+    let t2b = time.monotonic_ns()
+    cu.run_pass2_static_asserts_range(base_decl_n, n_init)
+    let t2 = time.monotonic_ns()
+    cu.run_pass3_prepare(base_decl_n)
+    let t3a = time.monotonic_ns()
+    cu.check_initial_global_inits()
+    let t3b = time.monotonic_ns()
+    cu.check_all_function_bodies()
+    let t3 = time.monotonic_ns()
+    let (rc, fc) = cu.tpl_inst_counts()
+    let e1 = cu.unit.exprs.len()
+    let s1 = cu.unit.stmts.len()
+    let nf = cu.syms.funcs.len()
+    let st_ext = cu.state.ext.raw()
+    wrapping {
+        prof.sema_pass1_ns += t1 - t0
+        prof.sema_pass2_ns += t2 - t1
+        prof.sema_p2_decls_ns += t2a - t1
+        prof.sema_p2_vtables_ns += t2b - t2a
+        prof.sema_p2_asserts_ns += t2 - t2b
+        prof.sema_pass3_ns += t3 - t2
+        prof.sema_p3_prep_ns += t3a - t2
+        prof.sema_p3_globs_ns += t3b - t3a
+        prof.sema_p3_bodies_ns += t3 - t3b
+        prof.sema_funcs += nf
+        prof.tpl_rec_insts += rc
+        prof.tpl_fn_insts += fc
+        prof.cls_cloned += st_ext.prof_cls_cloned
+        prof.cls_methods_cloned += st_ext.prof_cls_methods_cloned
+        prof.bodies_checked += st_ext.prof_bodies_checked
+        prof.glob_inits_checked += st_ext.prof_glob_inits_checked
+        prof.fn_tpl_probes += st_ext.prof_fn_tpl_probes
+        prof.ast_exprs_delta += e1 - e0
+        prof.ast_stmts_delta += s1 - s0
+    }
+    cu
+}
+
+fn stage_preproc_and_lex(
+    in_path Text,
+    opts options.LangOptions,
+    inout pcm_map collections.Map[Text, Text],
+    inout prof PhaseProfile
+) Result[(List[front.Token], options.DiagBag, List[Text]), Text] {
+    let src = match fs.read(in_path) {
+        Ok(s) => s
+        Err(e) => { return Err(f"cannot open `{in_path}`: {e.message()}") }
+    }
+    let t_pp0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let pp = preproc.preprocess_source(in_path, src, opts)
+    if prof.enabled { wrapping { prof.preprocess_ns += time.monotonic_ns() - t_pp0 } }
+    if pp.diags.has_errors() {
+        return Err(pp.diags.format_all())
+    }
+    let (eff_src, _, _) = match prepare_cxx20_module_source(pp.output, opts, pcm_map) {
+        Ok(v) => v
+        Err(msg) => { return Err(f"carve: module error in `{in_path}`: {msg}\n") }
+    }
+    var diags = pp.diags
+    let t_lx0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let toks = front.lex_c_tokens(eff_src, in_path, opts, diags)
+    if prof.enabled { wrapping { prof.lex_ns += time.monotonic_ns() - t_lx0 } }
+    if diags.has_errors() {
+        return Err(diags.format_all())
+    }
+    Ok((toks, diags, pp.deps))
+}
+
+fn stage_parse_unit(
+    in_path Text,
+    opts options.LangOptions,
+    inout pcm_map collections.Map[Text, Text],
+    inout prof PhaseProfile
+) Result[(front.AstUnit, options.DiagBag, List[Text]), Text] {
+    let (toks, diags, deps) = stage_preproc_and_lex(in_path, opts, pcm_map, prof)?
+    let t_pa0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let (ast_u, p_diags) = front.parse_translation_unit(in_path, toks, opts, diags)
+    if prof.enabled { wrapping { prof.parse_ns += time.monotonic_ns() - t_pa0 } }
+    if p_diags.has_errors() {
+        return Err(p_diags.format_all())
+    }
+    Ok((ast_u, p_diags, deps))
+}
+
+fn stage_check_and_lower(
+    in_path Text,
+    opts options.LangOptions,
+    emit_data_reloc Bool,
+    is_multi_tu Bool,
+    inout pcm_map collections.Map[Text, Text],
+    inout mem_pch PchMemCache,
+    inout prof PhaseProfile
+) Result[(ir.IrModule, List[Text]), Text] {
+    let (checked, deps) = stage_parse_and_check_with_pch(in_path, opts, is_multi_tu, pcm_map, mem_pch, prof)?
+    if checked.diags.has_errors() {
+        return Err(checked.diags.format_all())
+    }
+    if checked.diags.has_warnings() {
+        io.eprint(checked.diags.format_all())
+    }
+    if opts.stop_stage == options.PipelineStop.SyntaxOnly {
+        return Ok((make_empty_ir_mod(in_path, opts), deps))
+    }
+    let t_lo0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let ir_mod = ir.lower_unit(checked, emit_data_reloc)
+    if prof.enabled {
+        let dt_lo = wrapping { time.monotonic_ns() - t_lo0 }
+        let n_ir_pre = ir_mod.funcs.len()
+        wrapping {
+            prof.ir_lower_ns += dt_lo
+            prof.ir_funcs_pre += n_ir_pre
+        }
+    }
+    if ir_mod.lower_errors.len() > 0 {
+        var emsg = ""
+        var ei = 0
+        while ei < ir_mod.lower_errors.len() {
+            emsg = f"{emsg}{ir_mod.lower_errors[ei]}\n"
+            ei += 1
+        }
+        return Err(emsg)
+    }
+    Ok((ir_mod, deps))
+}
+
+fn compile_single_unit(
+    in_path Text,
+    raw_opts options.LangOptions,
+    auto_cxx_isystems List[Text],
+    emit_data_reloc Bool,
+    keep_ir_mod Bool,
+    allow_kbc_direct Bool,
+    is_multi_tu Bool,
+    inout pcm_map collections.Map[Text, Text],
+    inout mem_pch PchMemCache,
+    inout prof PhaseProfile
+) Result[CompiledUnit, Text] {
+    wrapping { prof.tu_count += 1 }
+    let opts = effective_unit_opts(raw_opts, in_path, auto_cxx_isystems)
+    let empty_mod = make_empty_ir_mod(in_path, opts)
+    if opts.stop_stage == options.PipelineStop.Preprocess {
+        let src = match fs.read(in_path) {
+            Ok(s) => s
+            Err(e) => { return Err(f"cannot open `{in_path}`: {e.message()}") }
+        }
+        let t_pp0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+        let pp = preproc.preprocess_source(in_path, src, opts)
+        if prof.enabled { wrapping { prof.preprocess_ns += time.monotonic_ns() - t_pp0 } }
+        if pp.diags.has_errors() {
+            return Err(pp.diags.format_all())
+        }
+        return Ok(CompiledUnit {
+                kir_text = pp.output,
+                kbc_bytes = Bytes.new(0),
+                kbc_v2_bytes = Bytes.new(0),
+                has_kbc = false,
+                has_kbc_v2 = false,
+                ir_mod = empty_mod,
+                has_externs = false,
+                needs_obj_link = false,
+                deps = pp.deps,
+        })
+    }
+
+    var (ir_mod, deps) = stage_check_and_lower(in_path, opts, emit_data_reloc, is_multi_tu, pcm_map, mem_pch, prof)?
+    if opts.stop_stage == options.PipelineStop.SyntaxOnly {
+        return Ok(CompiledUnit {
+                kir_text = "",
+                kbc_bytes = Bytes.new(0),
+                kbc_v2_bytes = Bytes.new(0),
+                has_kbc = false,
+                has_kbc_v2 = false,
+                ir_mod = empty_mod,
+                has_externs = false,
+                needs_obj_link = false,
+                deps,
+        })
+    }
+
+    let t_v1 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    match ir_mod.verify() {
+        Ok(_) => {}
+        Err(verrs) => {
+            var emsg = f"carve: internal MIR verification failed (pre-opt, {len(verrs)} error(s)):\n"
+            var vi = 0
+            while vi < verrs.len() && vi < 25 {
+                emsg = f"{emsg}  - {verrs[vi]}\n"
+                vi += 1
+            }
+            return Err(emsg)
+        }
+    }
+    if prof.enabled { wrapping { prof.ir_verify_ns += time.monotonic_ns() - t_v1 } }
+
+    let single_tu_exe = !emit_data_reloc && opts.stop_stage == options.PipelineStop.LinkExe
+        && !opts.flags.raw().shared_lib
+    let t_opt0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    ir_mod.optimize(single_tu_exe)
+    ir_mod.prune_unused_cabi_tables()
+    if opts.opt_level != options.OptLevel.O0 {
+        ir_mod.inline_tiny_leaf_funcs(single_tu_exe)
+        ir_mod.prune_dead_after_inline(single_tu_exe)
+        ir_mod.run_alias_and_assume_passes()
+        ir_mod.optimize_loops()
+    }
+    ir_mod.reclamp_folded_mem_aligns()
+    if prof.enabled {
+        let dt_opt = wrapping { time.monotonic_ns() - t_opt0 }
+        let n_ir_post = ir_mod.funcs.len()
+        wrapping {
+            prof.ir_opt_ns += dt_opt
+            prof.ir_funcs_post += n_ir_post
+        }
+    }
+
+    let t_v2 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    match ir_mod.verify() {
+        Ok(_) => {}
+        Err(verrs) => {
+            var emsg = f"carve: internal MIR verification failed (post-opt, {len(verrs)} error(s)):\n"
+            var vi = 0
+            while vi < verrs.len() && vi < 25 {
+                emsg = f"{emsg}  - {verrs[vi]}\n"
+                vi += 1
+            }
+            return Err(emsg)
+        }
+    }
+    if prof.enabled { wrapping { prof.ir_verify_ns += time.monotonic_ns() - t_v2 } }
+
+    let has_externs = ir_mod.externs.len() > 0
+    let needs_obj_link = ir_mod.flags.raw().has_tls || ir_mod.flags.raw().has_weak
+        || ir_mod.flags.raw().has_custom_section
+        || ir_mod.flags.raw().uses_cxx_eh || ir_mod.flags.raw().uses_rtti_abi || ir_mod.ext_data_syms.len() > 0
+        || ir_mod_needs_cxx_runtime_link(ir_mod)
+    let want_kir_text = opts.stop_stage == options.PipelineStop.EmitKir || !opts.emit_kir_path.is_empty()
+        || !allow_kbc_direct
+    let t_kbc0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let kbc_bytes = match kova.try_emit_kbc_module(ir_mod) {
+        Ok(kb) => kb
+        Err(msg) => { return Err(f"carve: binary KBC emission failed: {msg}\n") }
+    }
+    if prof.enabled {
+        let dt_kbc = wrapping { time.monotonic_ns() - t_kbc0 }
+        let n_kbc = kbc_bytes.len()
+        wrapping {
+            prof.kbc_emit_ns += dt_kbc
+            prof.kbc_bytes_len += n_kbc
+        }
+    }
+    let want_v2_facts = opts.flags.raw().emit_kbc_v2_facts
+        && (opts.stop_stage == options.PipelineStop.EmitKbc || !opts.emit_kbc_path.is_empty())
+    let kbc_v2_bytes = if want_v2_facts {
+        match kova.try_emit_kbc_v2_module(ir_mod) {
+            Ok(kb2) => kb2
+            Err(msg) => { return Err(f"carve: binary KBC v2 FACT emission failed: {msg}\n") }
+        }
+    } else {
+        Bytes.new(0)
+    }
+    let has_kbc = true
+    let kir_text = if want_kir_text {
+        match kova.disassemble_kbc_to_kir(kbc_bytes) {
+            Ok(k) => k
+            Err(msg) => { return Err(f"carve: internal KBC -> KIR disassembly failed: {msg}\n") }
+        }
+    } else {
+        ""
+    }
+    let out_mod = if keep_ir_mod { ir_mod } else { empty_mod }
+    Ok(CompiledUnit {
+            kir_text,
+            kbc_bytes,
+            kbc_v2_bytes,
+            has_kbc,
+            has_kbc_v2 = want_v2_facts,
+            ir_mod = out_mod,
+            has_externs,
+            needs_obj_link,
+            deps,
+    })
+}

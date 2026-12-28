@@ -2,15 +2,102 @@
 //
 // 100% general-purpose, target-agnostic, formally sound Carve IR loop optimization:
 //   1. Interprocedural greatest-fixed-point `(nc_addr, nc_deref0, nc_deref_rest, to_p0_a0, to_p0_ar, to_p0_d0, to_p0_dr)`
-//      escape analysis across all defined functions in `IrModule`:
-//        - Distinguishes direct pointer capture (`nc_addr`), field-0 deref capture (`nc_deref0`),
-//          nonzero-offset deref capture (`nc_deref_rest`), and constructor/sret writes solely into `*param0`
-//          (e.g. C++ RAII transaction/exception guards storing `this` at offset 0 of a local stack guard).
+//      escape analysis across all defined functions in `IrModule`.
 //   2. Dominator-based natural-loop discovery + invariant load hoisting for non-escaped `Alloca` fields
-//      (e.g. `std::vector::__begin_` / `__end_` / struct headers) with zero aliasing stores or calls inside
-//      the loop body, into a dedicated dominating preheader.
+//      with zero aliasing stores or calls inside the loop body, into a dedicated dominating preheader.
 
 import std.collections
+
+pure fn licm_get_i(xs List[Int], idx Int, def Int) Int {
+    if idx >= 0 && idx < xs.len() { xs[idx] } else { def }
+}
+
+pure fn licm_set_i(inout xs List[Int], idx Int, v Int) {
+    if idx >= 0 && idx < xs.len() { xs[idx] = v }
+}
+
+pure fn licm_or_i(inout xs List[Int], idx Int, bits Int) Bool {
+    if idx >= 0 && idx < xs.len() {
+        let cur = xs[idx]
+        let nxt = cur | bits
+        if nxt != cur {
+            xs[idx] = nxt
+            return true
+        }
+    }
+    false
+}
+
+pure fn licm_get_b(xs List[Bool], idx Int) Bool {
+    idx >= 0 && idx < xs.len() && xs[idx]
+}
+
+pure fn licm_set_b(inout xs List[Bool], idx Int, v Bool) {
+    if idx >= 0 && idx < xs.len() { xs[idx] = v }
+}
+
+pure fn licm_inc_i(inout xs List[Int], idx Int) {
+    if idx >= 0 && idx < xs.len() {
+        xs[idx] = wrapping { xs[idx] + 1 }
+    }
+}
+
+pure fn licm_push_pred(inout preds List[List[Int]], dst Int, src Int) {
+    if dst >= 0 && dst < preds.len() {
+        var ps = preds[dst]
+        ps.push(src)
+        preds[dst] = ps
+    }
+}
+
+pure fn licm_get_preds(preds List[List[Int]], bb Int) List[Int] {
+    if bb >= 0 && bb < preds.len() { preds[bb] } else { [] }
+}
+
+impl IrFunc {
+    /// Bounds-checked instruction lookup returning `Nop` for out-of-range IDs.
+    pub pure fn inst_at(self, idx Int) IrInst {
+        if idx >= 0 && idx < self.insts.len() {
+            self.insts[idx]
+        } else {
+            IrInst.new(-1, IrOp.Nop, IrTy.Void)
+        }
+    }
+
+    /// Bounds-checked block instruction-ID list lookup.
+    pub pure fn block_insts_at(self, bb Int) List[Int] {
+        if bb >= 0 && bb < self.blocks.len() { self.blocks[bb].insts } else { [] }
+    }
+
+    /// Bounds-checked block parameter-ID list lookup.
+    pub pure fn block_params_at(self, bb Int) List[Int] {
+        if bb >= 0 && bb < self.blocks.len() { self.blocks[bb].param_ids } else { [] }
+    }
+
+    /// Redirects all jumps/branches/switches from `pre_bbs` targeting `old_hdr` to `new_bb`.
+    pub pure fn redirect_pre_bbs(inout self, pre_bbs List[Int], old_hdr Int, new_bb Int) {
+        for _, p in pre_bbs {
+            let ptid = block_term_inst(self, p)
+            if ptid >= 0 && ptid < self.insts.len() {
+                var tins = self.insts[ptid]
+                if tins.op == IrOp.Jump && tins.a0 == old_hdr {
+                    tins.a0 = new_bb
+                } else if tins.op == IrOp.Branch {
+                    if tins.a1 == old_hdr { tins.a1 = new_bb }
+                    if tins.aux == old_hdr { tins.aux = new_bb }
+                } else if tins.op == IrOp.Switch {
+                    if tins.a1 == old_hdr { tins.a1 = new_bb }
+                    var si = 0
+                    while si < tins.sw_bbs.len() {
+                        if tins.sw_bbs[si] == old_hdr { tins.sw_bbs[si] = new_bb }
+                        si = wrapping { si + 1 }
+                    }
+                }
+                self.insts[ptid] = tins
+            }
+        }
+    }
+}
 
 /// Conservative C/C++ runtime `nocapture` summary `(nc_addr, nc_deref0, nc_deref_rest)` for known externs.
 /// `ret_unused` guards functions like `memset`/`memcpy` that return their `dst` pointer.
@@ -47,22 +134,20 @@ pure fn compute_inst_use_counts(f IrFunc) List[Int] {
     while i < n {
         let ins = f.insts[i]
         if ins.op != IrOp.Nop {
-            if ins.a0 >= 0 && ins.a0 < n && !ins.op.match(IrOp.Jump | IrOp.Invoke | IrOp.InvokeIndirect) {
-                cnt[ins.a0] = cnt[ins.a0] + 1
+            if !ins.op.match(IrOp.Jump | IrOp.Invoke | IrOp.InvokeIndirect) {
+                licm_inc_i(cnt, ins.a0)
             }
-            if ins.a1 >= 0 && ins.a1 < n
-                && !ins.op.match(IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Load)
-            {
-                cnt[ins.a1] = cnt[ins.a1] + 1
+            if !ins.op.match(IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Load) {
+                licm_inc_i(cnt, ins.a1)
             }
-            if ins.op == IrOp.InvokeIndirect && ins.int_val >= 0 && ins.int_val < n {
-                cnt[ins.int_val] = cnt[ins.int_val] + 1
+            if ins.op == IrOp.InvokeIndirect {
+                licm_inc_i(cnt, ins.int_val)
             }
             for _, av in ins.args {
-                if av >= 0 && av < n { cnt[av] = cnt[av] + 1 }
+                licm_inc_i(cnt, av)
             }
         }
-        i += 1
+        i = wrapping { i + 1 }
     }
     cnt
 }
@@ -76,13 +161,455 @@ pure fn single_bit(idx Int) Int {
 }
 
 record FnCapSummary {
-    nc_addr       Int // bit p = 1 iff `Param p` address itself never escapes
-    nc_deref0     Int // bit p = 1 iff `*(Param p + 0)` never escapes
-    nc_deref_rest Int // bit p = 1 iff `*(Param p + nonzero/dyn)` never escapes
-    to_p0_a0      Int // bit p = 1 iff `Param p` may be stored into `*(Param 0 + 0)`
-    to_p0_ar      Int // bit p = 1 iff `Param p` may be stored into `*(Param 0 + nonzero/dyn)`
-    to_p0_d0      Int // bit p = 1 iff `*(Param p + 0)` may be stored into `*(Param 0 + 0)`
-    to_p0_dr      Int // bit p = 1 iff `*(Param p + any)` may be stored into `*(Param 0 + nonzero/dyn)` or `*(p+rest)` into `*(p0+0)`
+    nc_addr       Int
+    nc_deref0     Int
+    nc_deref_rest Int
+    to_p0_a0      Int
+    to_p0_ar      Int
+    to_p0_d0      Int
+    to_p0_dr      Int
+}
+
+impl FnCapSummary {
+    pure fn zero() FnCapSummary {
+        FnCapSummary {
+            nc_addr = 0,
+            nc_deref0 = 0,
+            nc_deref_rest = 0,
+            to_p0_a0 = 0,
+            to_p0_ar = 0,
+            to_p0_d0 = 0,
+            to_p0_dr = 0,
+        }
+    }
+}
+
+record CapAnalysisState {
+    base_alloca List[Int]
+    is_off0     List[Bool]
+    is_p0_exact List[Bool]
+    is_p0_off0  List[Bool]
+    val_a       List[Int]
+    val_d0      List[Int]
+    val_dr      List[Int]
+    slot_a0     List[Int]
+    slot_ar     List[Int]
+    slot_d0     List[Int]
+    slot_dr     List[Int]
+    cap_a       Int
+    cap_d0      Int
+    cap_dr      Int
+    to_p0_a0    Int
+    to_p0_ar    Int
+    to_p0_d0    Int
+    to_p0_dr    Int
+}
+
+impl CapAnalysisState {
+    pure fn new(f IrFunc) CapAnalysisState {
+        let n = f.insts.len()
+        var base_alloca = List.filled(n, -1)
+        var is_off0 = List.filled(n, false)
+        var ptr_off = List.filled(n, 0)
+        var has_off = List.filled(n, false)
+        var is_p0_exact = List.filled(n, false)
+        var is_p0_off0 = List.filled(n, false)
+        var i = 0
+        while i < n {
+            let ins = f.insts[i]
+            if ins.op == IrOp.Alloca {
+                licm_set_i(base_alloca, i, i)
+                licm_set_b(has_off, i, true)
+                licm_set_i(ptr_off, i, 0)
+                licm_set_b(is_off0, i, true)
+            } else if ins.op == IrOp.Param {
+                licm_set_b(has_off, i, true)
+                licm_set_i(ptr_off, i, 0)
+                licm_set_b(is_off0, i, true)
+                if ins.int_val == 0 {
+                    licm_set_b(is_p0_exact, i, true)
+                    licm_set_b(is_p0_off0, i, true)
+                }
+            } else if ins.op == IrOp.PtrAddImm && ins.a0 >= 0 && ins.a0 < n {
+                let ba0 = licm_get_i(base_alloca, ins.a0, -1)
+                licm_set_i(base_alloca, i, ba0)
+                if licm_get_b(has_off, ins.a0) {
+                    let noff = wrapping { licm_get_i(ptr_off, ins.a0, 0) + ins.int_val }
+                    licm_set_b(has_off, i, true)
+                    licm_set_i(ptr_off, i, noff)
+                    licm_set_b(is_off0, i, noff == 0)
+                }
+                if licm_get_b(is_p0_exact, ins.a0) {
+                    licm_set_b(is_p0_exact, i, true)
+                    let off0_p0 = licm_get_b(has_off, i) && licm_get_i(ptr_off, i, 1) == 0
+                    licm_set_b(is_p0_off0, i, off0_p0)
+                }
+            } else if ins.op == IrOp.PtrAdd && ins.a0 >= 0 && ins.a0 < n {
+                let ba0 = licm_get_i(base_alloca, ins.a0, -1)
+                licm_set_i(base_alloca, i, ba0)
+                if licm_get_b(is_p0_exact, ins.a0) {
+                    licm_set_b(is_p0_exact, i, true)
+                    licm_set_b(is_p0_off0, i, false)
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+        CapAnalysisState {
+            base_alloca,
+            is_off0,
+            is_p0_exact,
+            is_p0_off0,
+            val_a = List.filled(n, 0),
+            val_d0 = List.filled(n, 0),
+            val_dr = List.filled(n, 0),
+            slot_a0 = List.filled(n, 0),
+            slot_ar = List.filled(n, 0),
+            slot_d0 = List.filled(n, 0),
+            slot_dr = List.filled(n, 0),
+            cap_a = 0,
+            cap_d0 = 0,
+            cap_dr = 0,
+            to_p0_a0 = 0,
+            to_p0_ar = 0,
+            to_p0_d0 = 0,
+            to_p0_dr = 0,
+        }
+    }
+
+    pure fn cap_val(inout self, v Int) {
+        self.cap_a = self.cap_a | licm_get_i(self.val_a, v, 0)
+        self.cap_d0 = self.cap_d0 | licm_get_i(self.val_d0, v, 0)
+        self.cap_dr = self.cap_dr | licm_get_i(self.val_dr, v, 0)
+    }
+
+    pure fn cap_alloca_all(inout self, ba Int) {
+        if ba >= 0 {
+            self.cap_a = self.cap_a | licm_get_i(self.slot_a0, ba, 0) | licm_get_i(self.slot_ar, ba, 0)
+            self.cap_d0 = self.cap_d0 | licm_get_i(self.slot_d0, ba, 0)
+            self.cap_dr = self.cap_dr | licm_get_i(self.slot_dr, ba, 0)
+        }
+    }
+
+    pure fn step_load(inout self, i Int, ins IrInst) Bool {
+        if ins.a0 < 0 || ins.a0 >= self.base_alloca.len() { return false }
+        let ba = licm_get_i(self.base_alloca, ins.a0, -1)
+        let off0 = licm_get_b(self.is_off0, ins.a0)
+        var ch = false
+        if ba >= 0 {
+            let add_a = if off0 { licm_get_i(self.slot_a0, ba, 0) } else { licm_get_i(self.slot_ar, ba, 0) }
+            let add_d0 = if off0 { licm_get_i(self.slot_d0, ba, 0) } else { 0 }
+            let add_dr = if off0 { 0 } else { licm_get_i(self.slot_dr, ba, 0) }
+            if licm_or_i(self.val_a, i, add_a) { ch = true }
+            if licm_or_i(self.val_d0, i, add_d0) { ch = true }
+            if licm_or_i(self.val_dr, i, add_dr) { ch = true }
+        } else {
+            let va0 = licm_get_i(self.val_a, ins.a0, 0)
+            if va0 != 0 {
+                if off0 {
+                    if licm_or_i(self.val_d0, i, va0) { ch = true }
+                } else {
+                    if licm_or_i(self.val_dr, i, va0) { ch = true }
+                }
+            }
+        }
+        ch
+    }
+
+    pure fn step_store(inout self, ins IrInst) Bool {
+        if ins.a0 < 0 || ins.a1 < 0 || ins.a0 >= self.base_alloca.len() || ins.a1 >= self.base_alloca.len() {
+            return false
+        }
+        let ba = licm_get_i(self.base_alloca, ins.a0, -1)
+        let src_ba = licm_get_i(self.base_alloca, ins.a1, -1)
+        if src_ba >= 0 { self.cap_alloca_all(src_ba) }
+        let va1 = licm_get_i(self.val_a, ins.a1, 0)
+        let vd0 = licm_get_i(self.val_d0, ins.a1, 0)
+        let vdr = licm_get_i(self.val_dr, ins.a1, 0)
+        var ch = false
+        if ba >= 0 {
+            if licm_get_b(self.is_off0, ins.a0) {
+                if licm_or_i(self.slot_a0, ba, va1) { ch = true }
+                if licm_or_i(self.slot_d0, ba, vd0) { ch = true }
+                if licm_or_i(self.slot_dr, ba, vdr) { ch = true }
+            } else {
+                if licm_or_i(self.slot_ar, ba, va1) { ch = true }
+                if licm_or_i(self.slot_dr, ba, vd0 | vdr) { ch = true }
+            }
+        } else if licm_get_b(self.is_p0_exact, ins.a0) {
+            if licm_get_b(self.is_p0_off0, ins.a0) {
+                self.to_p0_a0 = self.to_p0_a0 | va1
+                self.to_p0_d0 = self.to_p0_d0 | vd0
+                self.to_p0_dr = self.to_p0_dr | vdr
+            } else {
+                self.to_p0_ar = self.to_p0_ar | va1
+                self.to_p0_dr = self.to_p0_dr | vd0 | vdr
+            }
+        } else {
+            self.cap_a = self.cap_a | va1
+            self.cap_d0 = self.cap_d0 | vd0
+            self.cap_dr = self.cap_dr | vdr
+        }
+        ch
+    }
+}
+
+impl CapAnalysisState {
+    pure fn step_memcpy(inout self, ins IrInst) Bool {
+        var ch = false
+        if ins.a0 >= 0 && ins.a1 >= 0 && ins.a0 < self.base_alloca.len() && ins.a1 < self.base_alloca.len() {
+            let dst_ba = licm_get_i(self.base_alloca, ins.a0, -1)
+            let src_ba = licm_get_i(self.base_alloca, ins.a1, -1)
+            let only_off0 = ins.op == IrOp.Memcpy && ins.int_val > 0 && ins.int_val <= 8
+                && licm_get_b(self.is_off0, ins.a1)
+            if src_ba >= 0 {
+                let sa0 = licm_get_i(self.slot_a0, src_ba, 0)
+                let sar = licm_get_i(self.slot_ar, src_ba, 0)
+                let sd0 = licm_get_i(self.slot_d0, src_ba, 0)
+                let sdr = licm_get_i(self.slot_dr, src_ba, 0)
+                if dst_ba >= 0 {
+                    if only_off0 && licm_get_b(self.is_off0, ins.a0) {
+                        if licm_or_i(self.slot_a0, dst_ba, sa0) { ch = true }
+                        if licm_or_i(self.slot_d0, dst_ba, sd0) { ch = true }
+                    } else {
+                        if licm_or_i(self.slot_a0, dst_ba, sa0) { ch = true }
+                        if licm_or_i(self.slot_ar, dst_ba, sar) { ch = true }
+                        if licm_or_i(self.slot_d0, dst_ba, sd0) { ch = true }
+                        if licm_or_i(self.slot_dr, dst_ba, sdr) { ch = true }
+                    }
+                } else if licm_get_b(self.is_p0_exact, ins.a0) {
+                    self.to_p0_a0 = self.to_p0_a0 | sa0
+                    self.to_p0_d0 = self.to_p0_d0 | sd0
+                    if !(only_off0 && licm_get_b(self.is_p0_off0, ins.a0)) {
+                        self.to_p0_ar = self.to_p0_ar | sar
+                        self.to_p0_dr = self.to_p0_dr | sdr
+                    }
+                } else {
+                    self.cap_a = self.cap_a | sa0 | (if only_off0 { 0 } else { sar })
+                    self.cap_d0 = self.cap_d0 | sd0
+                    if !only_off0 { self.cap_dr = self.cap_dr | sdr }
+                }
+            } else {
+                let va1 = licm_get_i(self.val_a, ins.a1, 0)
+                if va1 != 0 {
+                    if dst_ba >= 0 {
+                        if licm_or_i(self.slot_d0, dst_ba, va1) { ch = true }
+                        if !(only_off0 && licm_get_b(self.is_off0, ins.a0)) {
+                            if licm_or_i(self.slot_dr, dst_ba, va1) { ch = true }
+                        }
+                    } else if licm_get_b(self.is_p0_exact, ins.a0) {
+                        self.to_p0_d0 = self.to_p0_d0 | va1
+                        if !(only_off0 && licm_get_b(self.is_p0_off0, ins.a0)) {
+                            self.to_p0_dr = self.to_p0_dr | va1
+                        }
+                    } else {
+                        self.cap_d0 = self.cap_d0 | va1
+                        if !only_off0 { self.cap_dr = self.cap_dr | va1 }
+                    }
+                }
+            }
+        }
+        for _, av in ins.args { self.cap_val(av) }
+        ch
+    }
+
+    pure fn apply_callee_to_p0(
+        inout self,
+        gs FnCapSummary,
+        ak Int,
+        av Int,
+        ba Int,
+        arg0_ba Int,
+        arg0_off0 Bool,
+        arg0_p0 Bool,
+        arg0_p0_off0 Bool
+    ) Bool {
+        let p0_a0 = bit_is_set(gs.to_p0_a0, ak)
+        let p0_ar = bit_is_set(gs.to_p0_ar, ak)
+        let p0_d0 = bit_is_set(gs.to_p0_d0, ak)
+        let p0_dr = bit_is_set(gs.to_p0_dr, ak)
+        if !p0_a0 && !p0_ar && !p0_d0 && !p0_dr { return false }
+        let va = licm_get_i(self.val_a, av, 0)
+        let vd0 = licm_get_i(self.val_d0, av, 0)
+        let vdr = licm_get_i(self.val_dr, av, 0)
+        let off0 = licm_get_b(self.is_off0, av)
+        var flow_a0 = 0
+        var flow_ar = 0
+        var flow_d0 = 0
+        var flow_dr = 0
+        if p0_a0 {
+            flow_a0 = flow_a0 | va
+            flow_d0 = flow_d0 | vd0
+            flow_dr = flow_dr | vdr
+        }
+        if p0_ar {
+            flow_ar = flow_ar | va
+            flow_dr = flow_dr | vd0 | vdr
+        }
+        if p0_d0 {
+            if ba >= 0 && off0 {
+                flow_a0 = flow_a0 | licm_get_i(self.slot_a0, ba, 0)
+                flow_d0 = flow_d0 | licm_get_i(self.slot_d0, ba, 0)
+            } else if ba >= 0 {
+                flow_ar = flow_ar | licm_get_i(self.slot_ar, ba, 0)
+                flow_dr = flow_dr | licm_get_i(self.slot_dr, ba, 0)
+            } else if off0 {
+                flow_d0 = flow_d0 | va
+            } else {
+                flow_dr = flow_dr | va
+            }
+        }
+        if p0_dr {
+            if ba >= 0 {
+                flow_ar = flow_ar | licm_get_i(self.slot_a0, ba, 0) | licm_get_i(self.slot_ar, ba, 0)
+                flow_dr = flow_dr | licm_get_i(self.slot_d0, ba, 0) | licm_get_i(self.slot_dr, ba, 0)
+            } else {
+                flow_dr = flow_dr | va
+            }
+        }
+        var ch = false
+        if arg0_ba >= 0 {
+            if arg0_off0 {
+                if licm_or_i(self.slot_a0, arg0_ba, flow_a0) { ch = true }
+                if licm_or_i(self.slot_ar, arg0_ba, flow_ar) { ch = true }
+                if licm_or_i(self.slot_d0, arg0_ba, flow_d0) { ch = true }
+                if licm_or_i(self.slot_dr, arg0_ba, flow_dr) { ch = true }
+            } else {
+                if licm_or_i(self.slot_ar, arg0_ba, flow_a0 | flow_ar) { ch = true }
+                if licm_or_i(self.slot_dr, arg0_ba, flow_d0 | flow_dr) { ch = true }
+            }
+        } else if arg0_p0 {
+            if arg0_p0_off0 {
+                self.to_p0_a0 = self.to_p0_a0 | flow_a0
+                self.to_p0_ar = self.to_p0_ar | flow_ar
+                self.to_p0_d0 = self.to_p0_d0 | flow_d0
+                self.to_p0_dr = self.to_p0_dr | flow_dr
+            } else {
+                self.to_p0_ar = self.to_p0_ar | flow_a0 | flow_ar
+                self.to_p0_dr = self.to_p0_dr | flow_d0 | flow_dr
+            }
+        } else {
+            self.cap_a = self.cap_a | flow_a0 | flow_ar
+            self.cap_d0 = self.cap_d0 | flow_d0
+            self.cap_dr = self.cap_dr | flow_dr
+        }
+        ch
+    }
+
+    pure fn step_call(
+        inout self,
+        i Int,
+        ins IrInst,
+        use_cnt List[Int],
+        fn_idx collections.Map[Text, Int],
+        sums List[FnCapSummary]
+    ) Bool {
+        let ret_unused = licm_get_i(use_cnt, i, 1) == 0
+        let arg0 = if ins.args.len() > 0 { ins.args[0] } else { -1 }
+        let arg0_ba = licm_get_i(self.base_alloca, arg0, -1)
+        let arg0_off0 = licm_get_b(self.is_off0, arg0)
+        let arg0_p0 = licm_get_b(self.is_p0_exact, arg0)
+        let arg0_p0_off0 = licm_get_b(self.is_p0_off0, arg0)
+        var ch = false
+        match fn_idx.get(ins.sym_name) {
+            Some(gi) if gi >= 0 && gi < sums.len() => {
+                let gs = sums[gi]
+                var ak = 0
+                while ak < ins.args.len() {
+                    let av = ins.args[ak]
+                    if av >= 0 && av < self.base_alloca.len() {
+                        let ok_a = bit_is_set(gs.nc_addr, ak)
+                        let ok_d0 = bit_is_set(gs.nc_deref0, ak)
+                        let ok_dr = bit_is_set(gs.nc_deref_rest, ak)
+                        let ba = licm_get_i(self.base_alloca, av, -1)
+                        let off0 = licm_get_b(self.is_off0, av)
+                        if !ok_a {
+                            self.cap_val(av)
+                            self.cap_alloca_all(ba)
+                        }
+                        if !ok_d0 {
+                            let va = licm_get_i(self.val_a, av, 0)
+                            if off0 { self.cap_d0 = self.cap_d0 | va } else { self.cap_dr = self.cap_dr | va }
+                            if ba >= 0 {
+                                if off0 {
+                                    self.cap_a = self.cap_a | licm_get_i(self.slot_a0, ba, 0)
+                                    self.cap_d0 = self.cap_d0 | licm_get_i(self.slot_d0, ba, 0)
+                                } else {
+                                    self.cap_a = self.cap_a | licm_get_i(self.slot_ar, ba, 0)
+                                    self.cap_dr = self.cap_dr | licm_get_i(self.slot_dr, ba, 0)
+                                }
+                            }
+                        }
+                        if !ok_dr {
+                            self.cap_dr = self.cap_dr | licm_get_i(self.val_a, av, 0)
+                            if ba >= 0 {
+                                self.cap_a = self.cap_a | licm_get_i(self.slot_ar, ba, 0)
+                                self.cap_dr = self.cap_dr | licm_get_i(self.slot_dr, ba, 0)
+                            }
+                        }
+                        if self.apply_callee_to_p0(gs, ak, av, ba, arg0_ba, arg0_off0, arg0_p0, arg0_p0_off0) {
+                            ch = true
+                        }
+                    }
+                    ak = wrapping { ak + 1 }
+                }
+            }
+            _ => {
+                var ak = 0
+                while ak < ins.args.len() {
+                    let av = ins.args[ak]
+                    if av >= 0 && av < self.base_alloca.len() {
+                        let (ok_a, ok_d0, ok_dr) = ext_param_nocapture(ins.sym_name, ak, ret_unused)
+                        let ba = licm_get_i(self.base_alloca, av, -1)
+                        let off0 = licm_get_b(self.is_off0, av)
+                        if !ok_a {
+                            self.cap_val(av)
+                            self.cap_alloca_all(ba)
+                        }
+                        if !ok_d0 {
+                            let va = licm_get_i(self.val_a, av, 0)
+                            if off0 { self.cap_d0 = self.cap_d0 | va } else { self.cap_dr = self.cap_dr | va }
+                            if ba >= 0 {
+                                let add_ba = if off0 {
+                                    licm_get_i(self.slot_a0, ba, 0)
+                                } else {
+                                    licm_get_i(self.slot_ar, ba, 0)
+                                }
+                                self.cap_a = self.cap_a | add_ba
+                                self.cap_d0 = self.cap_d0 | licm_get_i(self.slot_d0, ba, 0)
+                            }
+                        }
+                        if !ok_dr {
+                            self.cap_dr = self.cap_dr | licm_get_i(self.val_a, av, 0)
+                            if ba >= 0 {
+                                self.cap_a = self.cap_a | licm_get_i(self.slot_ar, ba, 0)
+                                self.cap_dr = self.cap_dr | licm_get_i(self.slot_dr, ba, 0)
+                            }
+                        }
+                    }
+                    ak = wrapping { ak + 1 }
+                }
+            }
+        }
+        ch
+    }
+
+    pure fn step_generic(inout self, ins IrInst) {
+        if ins.op != IrOp.InvokeIndirect {
+            self.cap_val(ins.a0)
+            self.cap_alloca_all(licm_get_i(self.base_alloca, ins.a0, -1))
+        }
+        if ins.op != IrOp.Switch && ins.op != IrOp.InvokeIndirect {
+            self.cap_val(ins.a1)
+            self.cap_alloca_all(licm_get_i(self.base_alloca, ins.a1, -1))
+        }
+        if ins.op == IrOp.InvokeIndirect {
+            self.cap_val(ins.int_val)
+        }
+        for _, av in ins.args {
+            self.cap_val(av)
+            self.cap_alloca_all(licm_get_i(self.base_alloca, av, -1))
+        }
+    }
 }
 
 /// Computes field-sensitive escape summary for `f` given current interprocedural summaries `sums`.
@@ -94,439 +621,57 @@ pure fn analyze_fn_param_capture(
 ) FnCapSummary {
     let n = f.insts.len()
     let np = f.param_tys.len()
-    if n == 0 || np == 0 {
-        return FnCapSummary { nc_addr = 0, nc_deref0 = 0, nc_deref_rest = 0, to_p0_a0 = 0, to_p0_ar = 0, to_p0_d0 = 0, to_p0_dr = 0 }
-    }
+    if n == 0 || np == 0 { return FnCapSummary.zero() }
     var full_mask = 0
     var pi = 0
     while pi < np && pi < 62 {
         full_mask = full_mask | (1 << pi)
-        pi += 1
+        pi = wrapping { pi + 1 }
     }
-    if full_mask == 0 {
-        return FnCapSummary { nc_addr = 0, nc_deref0 = 0, nc_deref_rest = 0, to_p0_a0 = 0, to_p0_ar = 0, to_p0_d0 = 0, to_p0_dr = 0 }
-    }
+    if full_mask == 0 { return FnCapSummary.zero() }
 
     let use_cnt = compute_inst_use_counts(f)
-    var base_alloca = List.filled(n, -1)
-    var is_off0 = List.filled(n, false)
-    var ptr_off = List.filled(n, 0)
-    var has_off = List.filled(n, false)
-    var is_p0_exact = List.filled(n, false)
-    var is_p0_off0 = List.filled(n, false)
-
-    var i = 0
-    while i < n {
-        let ins = f.insts[i]
-        if ins.op == IrOp.Alloca {
-            base_alloca[i] = i
-            has_off[i] = true
-            ptr_off[i] = 0
-            is_off0[i] = true
-        } else if ins.op == IrOp.Param {
-            has_off[i] = true
-            ptr_off[i] = 0
-            is_off0[i] = true
-            if ins.int_val == 0 {
-                is_p0_exact[i] = true
-                is_p0_off0[i] = true
-            }
-        } else if ins.op == IrOp.PtrAddImm && ins.a0 >= 0 && ins.a0 < n {
-            base_alloca[i] = base_alloca[ins.a0]
-            if has_off[ins.a0] {
-                has_off[i] = true
-                ptr_off[i] = ptr_off[ins.a0] + ins.int_val
-                is_off0[i] = ptr_off[i] == 0
-            }
-            if is_p0_exact[ins.a0] {
-                is_p0_exact[i] = true
-                is_p0_off0[i] = has_off[i] && ptr_off[i] == 0
-            }
-        } else if ins.op == IrOp.PtrAdd && ins.a0 >= 0 && ins.a0 < n {
-            base_alloca[i] = base_alloca[ins.a0]
-            if is_p0_exact[ins.a0] {
-                is_p0_exact[i] = true
-                is_p0_off0[i] = false
-            }
-        }
-        i += 1
-    }
-
-    var val_a = List.filled(n, 0)
-    var val_d0 = List.filled(n, 0)
-    var val_dr = List.filled(n, 0)
-    var slot_a0 = List.filled(n, 0)
-    var slot_ar = List.filled(n, 0)
-    var slot_d0 = List.filled(n, 0)
-    var slot_dr = List.filled(n, 0)
-
-    var cap_a = 0
-    var cap_d0 = 0
-    var cap_dr = 0
-    var to_p0_a0 = 0
-    var to_p0_ar = 0
-    var to_p0_d0 = 0
-    var to_p0_dr = 0
-
+    var st = CapAnalysisState.new(f)
     var sweep = 0
     while sweep < 4 {
         var changed = false
-        i = 0
+        var i = 0
         while i < n {
             let ins = f.insts[i]
             match ins.op {
                 IrOp.Nop | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr | IrOp.Alloca | IrOp.Jump
                     | IrOp.Trap | IrOp.Unreachable | IrOp.AtomicFence | IrOp.LandingPad
-                    | IrOp.LandingPadSel | IrOp.LoadExternSym | IrOp.BlockParam => {}
-                IrOp.Param => {
-                    let b = single_bit(ins.int_val)
-                    if (val_a[i] | b) != val_a[i] {
-                        val_a[i] = val_a[i] | b
-                        changed = true
-                    }
-                }
-                IrOp.PtrAdd | IrOp.PtrAddImm => {
-                    if ins.a0 >= 0 && ins.a0 < n {
-                        let na = val_a[i] | val_a[ins.a0]
-                        let nd0 = val_d0[i] | val_d0[ins.a0]
-                        let ndr = val_dr[i] | val_dr[ins.a0]
-                        if na != val_a[i] || nd0 != val_d0[i] || ndr != val_dr[i] {
-                            val_a[i] = na; val_d0[i] = nd0; val_dr[i] = ndr; changed = true
-                        }
-                    }
-                    if ins.op == IrOp.PtrAdd && ins.a1 >= 0 && ins.a1 < n {
-                        cap_a = cap_a | val_a[ins.a1]
-                        cap_d0 = cap_d0 | val_d0[ins.a1]
-                        cap_dr = cap_dr | val_dr[ins.a1]
-                    }
-                }
-                IrOp.Load | IrOp.AtomicLoad => {
-                    if ins.a0 >= 0 && ins.a0 < n {
-                        let ba = base_alloca[ins.a0]
-                        if ba >= 0 {
-                            let na = val_a[i] | (if is_off0[ins.a0] { slot_a0[ba] } else { slot_ar[ba] })
-                            let nd0 = val_d0[i] | (if is_off0[ins.a0] { slot_d0[ba] } else { 0 })
-                            let ndr = val_dr[i] | (if is_off0[ins.a0] { 0 } else { slot_dr[ba] })
-                            if na != val_a[i] || nd0 != val_d0[i] || ndr != val_dr[i] {
-                                val_a[i] = na; val_d0[i] = nd0; val_dr[i] = ndr; changed = true
-                            }
-                        } else if val_a[ins.a0] != 0 {
-                            if is_off0[ins.a0] {
-                                let nd0 = val_d0[i] | val_a[ins.a0]
-                                if nd0 != val_d0[i] {
-                                    val_d0[i] = nd0
-                                    changed = true
-                                }
-                            } else {
-                                let ndr = val_dr[i] | val_a[ins.a0]
-                                if ndr != val_dr[i] {
-                                    val_dr[i] = ndr
-                                    changed = true
-                                }
-                            }
-                        }
-                    }
-                }
-                IrOp.Store => {
-                    if ins.a0 >= 0 && ins.a0 < n && ins.a1 >= 0 && ins.a1 < n {
-                        let ba = base_alloca[ins.a0]
-                        let src_ba = base_alloca[ins.a1]
-                        if src_ba >= 0 {
-                            cap_a = cap_a | slot_a0[src_ba] | slot_ar[src_ba]
-                            cap_d0 = cap_d0 | slot_d0[src_ba]
-                            cap_dr = cap_dr | slot_dr[src_ba]
-                        }
-                        if ba >= 0 {
-                            if is_off0[ins.a0] {
-                                let na0 = slot_a0[ba] | val_a[ins.a1]
-                                let nd0 = slot_d0[ba] | val_d0[ins.a1]
-                                let ndr = slot_dr[ba] | val_dr[ins.a1]
-                                if na0 != slot_a0[ba] || nd0 != slot_d0[ba] || ndr != slot_dr[ba] {
-                                    slot_a0[ba] = na0; slot_d0[ba] = nd0; slot_dr[ba] = ndr; changed = true
-                                }
-                            } else {
-                                let nar = slot_ar[ba] | val_a[ins.a1]
-                                let ndr = slot_dr[ba] | val_d0[ins.a1] | val_dr[ins.a1]
-                                if nar != slot_ar[ba] || ndr != slot_dr[ba] {
-                                    slot_ar[ba] = nar; slot_dr[ba] = ndr; changed = true
-                                }
-                            }
-                        } else if is_p0_exact[ins.a0] {
-                            // Storing strictly into `*(Param 0 + off)` records a caller-propagatable `to_p0` edge!
-                            if is_p0_off0[ins.a0] {
-                                to_p0_a0 = to_p0_a0 | val_a[ins.a1]
-                                to_p0_d0 = to_p0_d0 | val_d0[ins.a1]
-                                to_p0_dr = to_p0_dr | val_dr[ins.a1]
-                            } else {
-                                to_p0_ar = to_p0_ar | val_a[ins.a1]
-                                to_p0_dr = to_p0_dr | val_d0[ins.a1] | val_dr[ins.a1]
-                            }
-                        } else {
-                            cap_a = cap_a | val_a[ins.a1]
-                            cap_d0 = cap_d0 | val_d0[ins.a1]
-                            cap_dr = cap_dr | val_dr[ins.a1]
-                        }
-                    }
-                }
-                IrOp.Memcpy | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn => {
-                    if ins.a0 >= 0 && ins.a0 < n && ins.a1 >= 0 && ins.a1 < n {
-                        let dst_ba = base_alloca[ins.a0]
-                        let src_ba = base_alloca[ins.a1]
-                        let only_off0 = ins.op == IrOp.Memcpy && ins.int_val > 0 && ins.int_val <= 8 && is_off0[ins.a1]
-                        if src_ba >= 0 {
-                            if dst_ba >= 0 {
-                                if only_off0 && is_off0[ins.a0] {
-                                    let na0 = slot_a0[dst_ba] | slot_a0[src_ba]
-                                    let nd0 = slot_d0[dst_ba] | slot_d0[src_ba]
-                                    if na0 != slot_a0[dst_ba] || nd0 != slot_d0[dst_ba] {
-                                        slot_a0[dst_ba] = na0; slot_d0[dst_ba] = nd0; changed = true
-                                    }
-                                } else {
-                                    let na0 = slot_a0[dst_ba] | slot_a0[src_ba]
-                                    let nar = slot_ar[dst_ba] | slot_ar[src_ba]
-                                    let nd0 = slot_d0[dst_ba] | slot_d0[src_ba]
-                                    let ndr = slot_dr[dst_ba] | slot_dr[src_ba]
-                                    if na0 != slot_a0[dst_ba] || nar != slot_ar[dst_ba]
-                                        || nd0 != slot_d0[dst_ba] || ndr != slot_dr[dst_ba]
-                                    {
-                                        slot_a0[dst_ba] = na0; slot_ar[dst_ba] = nar
-                                        slot_d0[dst_ba] = nd0; slot_dr[dst_ba] = ndr; changed = true
-                                    }
-                                }
-                            } else if is_p0_exact[ins.a0] {
-                                if only_off0 && is_p0_off0[ins.a0] {
-                                    to_p0_a0 = to_p0_a0 | slot_a0[src_ba]
-                                    to_p0_d0 = to_p0_d0 | slot_d0[src_ba]
-                                } else {
-                                    to_p0_a0 = to_p0_a0 | slot_a0[src_ba]
-                                    to_p0_ar = to_p0_ar | slot_ar[src_ba]
-                                    to_p0_d0 = to_p0_d0 | slot_d0[src_ba]
-                                    to_p0_dr = to_p0_dr | slot_dr[src_ba]
-                                }
-                            } else {
-                                cap_a = cap_a | slot_a0[src_ba] | (if only_off0 { 0 } else { slot_ar[src_ba] })
-                                cap_d0 = cap_d0 | slot_d0[src_ba]
-                                if !only_off0 { cap_dr = cap_dr | slot_dr[src_ba] }
-                            }
-                        } else if val_a[ins.a1] != 0 {
-                            if dst_ba >= 0 {
-                                if only_off0 && is_off0[ins.a0] {
-                                    let nd0 = slot_d0[dst_ba] | val_a[ins.a1]
-                                    if nd0 != slot_d0[dst_ba] {
-                                        slot_d0[dst_ba] = nd0
-                                        changed = true
-                                    }
-                                } else {
-                                    let nd0 = slot_d0[dst_ba] | val_a[ins.a1]
-                                    let ndr = slot_dr[dst_ba] | val_a[ins.a1]
-                                    if nd0 != slot_d0[dst_ba] || ndr != slot_dr[dst_ba] {
-                                        slot_d0[dst_ba] = nd0; slot_dr[dst_ba] = ndr; changed = true
-                                    }
-                                }
-                            } else if is_p0_exact[ins.a0] {
-                                if only_off0 && is_p0_off0[ins.a0] {
-                                    to_p0_d0 = to_p0_d0 | val_a[ins.a1]
-                                } else {
-                                    to_p0_d0 = to_p0_d0 | val_a[ins.a1]
-                                    to_p0_dr = to_p0_dr | val_a[ins.a1]
-                                }
-                            } else {
-                                cap_d0 = cap_d0 | val_a[ins.a1]
-                                if !only_off0 { cap_dr = cap_dr | val_a[ins.a1] }
-                            }
-                        }
-                    }
-                    for _, av in ins.args {
-                        if av >= 0 && av < n {
-                            cap_a = cap_a | val_a[av]
-                            cap_d0 = cap_d0 | val_d0[av]
-                            cap_dr = cap_dr | val_dr[av]
-                        }
-                    }
-                }
-                IrOp.Memset | IrOp.IntrinMemsetDyn => {
-                    if ins.a1 >= 0 && ins.a1 < n {
-                        cap_a = cap_a | val_a[ins.a1]
-                        cap_d0 = cap_d0 | val_d0[ins.a1]
-                        cap_dr = cap_dr | val_dr[ins.a1]
-                    }
-                    for _, av in ins.args {
-                        if av >= 0 && av < n {
-                            cap_a = cap_a | val_a[av]
-                            cap_d0 = cap_d0 | val_d0[av]
-                            cap_dr = cap_dr | val_dr[av]
-                        }
-                    }
-                }
-                IrOp.IntrinMemcmpDyn | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle
+                    | IrOp.LandingPadSel | IrOp.LoadExternSym | IrOp.BlockParam
+                    | IrOp.IntrinMemcmpDyn | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle
                     | IrOp.CmpSgt | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle | IrOp.CmpUgt
                     | IrOp.CmpUge | IrOp.Branch | IrOp.Assume | IrOp.LogicNot => {}
+                IrOp.Param => {
+                    if licm_or_i(st.val_a, i, single_bit(ins.int_val)) { changed = true }
+                }
+                IrOp.PtrAdd | IrOp.PtrAddImm => {
+                    if licm_or_i(st.val_a, i, licm_get_i(st.val_a, ins.a0, 0)) { changed = true }
+                    if licm_or_i(st.val_d0, i, licm_get_i(st.val_d0, ins.a0, 0)) { changed = true }
+                    if licm_or_i(st.val_dr, i, licm_get_i(st.val_dr, ins.a0, 0)) { changed = true }
+                    if ins.op == IrOp.PtrAdd { st.cap_val(ins.a1) }
+                }
+                IrOp.Load | IrOp.AtomicLoad => {
+                    if st.step_load(i, ins) { changed = true }
+                }
+                IrOp.Store => {
+                    if st.step_store(ins) { changed = true }
+                }
+                IrOp.Memcpy | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn => {
+                    if st.step_memcpy(ins) { changed = true }
+                }
+                IrOp.Memset | IrOp.IntrinMemsetDyn => {
+                    st.cap_val(ins.a1)
+                    for _, av in ins.args { st.cap_val(av) }
+                }
                 IrOp.Call | IrOp.Invoke => {
-                    let ret_unused = use_cnt[i] == 0
-                    let arg0 = if ins.args.len() > 0 { ins.args[0] } else { -1 }
-                    let arg0_ba = if arg0 >= 0 && arg0 < n { base_alloca[arg0] } else { -1 }
-                    let arg0_off0 = arg0 >= 0 && arg0 < n && is_off0[arg0]
-                    let arg0_p0 = arg0 >= 0 && arg0 < n && is_p0_exact[arg0]
-                    let arg0_p0_off0 = arg0 >= 0 && arg0 < n && is_p0_off0[arg0]
-                    match fn_idx.get(ins.sym_name) {
-                        Some(gi) => {
-                            let gs = sums[gi]
-                            var ak = 0
-                            while ak < ins.args.len() {
-                                let av = ins.args[ak]
-                                if av >= 0 && av < n {
-                                    let ok_a = bit_is_set(gs.nc_addr, ak)
-                                    let ok_d0 = bit_is_set(gs.nc_deref0, ak)
-                                    let ok_dr = bit_is_set(gs.nc_deref_rest, ak)
-                                    let ba = base_alloca[av]
-                                    if !ok_a {
-                                        cap_a = cap_a | val_a[av]
-                                        cap_d0 = cap_d0 | val_d0[av]
-                                        cap_dr = cap_dr | val_dr[av]
-                                        if ba >= 0 {
-                                            cap_a = cap_a | slot_a0[ba] | slot_ar[ba]
-                                            cap_d0 = cap_d0 | slot_d0[ba]
-                                            cap_dr = cap_dr | slot_dr[ba]
-                                        }
-                                    }
-                                    if !ok_d0 {
-                                        if is_off0[av] { cap_d0 = cap_d0 | val_a[av] } else { cap_dr = cap_dr | val_a[av] }
-                                        if ba >= 0 {
-                                            if is_off0[av] {
-                                                cap_a = cap_a | slot_a0[ba]
-                                                cap_d0 = cap_d0 | slot_d0[ba]
-                                            } else {
-                                                cap_a = cap_a | slot_ar[ba]
-                                                cap_dr = cap_dr | slot_dr[ba]
-                                            }
-                                        }
-                                    }
-                                    if !ok_dr {
-                                        cap_dr = cap_dr | val_a[av]
-                                        if ba >= 0 {
-                                            cap_a = cap_a | slot_ar[ba]
-                                            cap_dr = cap_dr | slot_dr[ba]
-                                        }
-                                    }
-                                    // Propagate callee's `to_p0` edges into caller's `arg0` (local alloca or Param 0)!
-                                    let p0_a0 = bit_is_set(gs.to_p0_a0, ak)
-                                    let p0_ar = bit_is_set(gs.to_p0_ar, ak)
-                                    let p0_d0 = bit_is_set(gs.to_p0_d0, ak)
-                                    let p0_dr = bit_is_set(gs.to_p0_dr, ak)
-                                    if p0_a0 || p0_ar || p0_d0 || p0_dr {
-                                        var flow_a0 = 0
-                                        var flow_ar = 0
-                                        var flow_d0 = 0
-                                        var flow_dr = 0
-                                        if p0_a0 {
-                                            flow_a0 = flow_a0 | val_a[av]
-                                            flow_d0 = flow_d0 | val_d0[av]
-                                            flow_dr = flow_dr | val_dr[av]
-                                        }
-                                        if p0_ar {
-                                            flow_ar = flow_ar | val_a[av]
-                                            flow_dr = flow_dr | val_d0[av] | val_dr[av]
-                                        }
-                                        if p0_d0 {
-                                            if ba >= 0 && is_off0[av] {
-                                                flow_a0 = flow_a0 | slot_a0[ba]; flow_d0 = flow_d0 | slot_d0[ba]
-                                            } else if ba >= 0 {
-                                                flow_ar = flow_ar | slot_ar[ba]; flow_dr = flow_dr | slot_dr[ba]
-                                            } else if is_off0[av] {
-                                                flow_d0 = flow_d0 | val_a[av]
-                                            } else {
-                                                flow_dr = flow_dr | val_a[av]
-                                            }
-                                        }
-                                        if p0_dr {
-                                            if ba >= 0 {
-                                                flow_ar = flow_ar | slot_a0[ba] | slot_ar[ba]
-                                                flow_dr = flow_dr | slot_d0[ba] | slot_dr[ba]
-                                            } else {
-                                                flow_dr = flow_dr | val_a[av]
-                                            }
-                                        }
-                                        if arg0_ba >= 0 {
-                                            if arg0_off0 {
-                                                let na0 = slot_a0[arg0_ba] | flow_a0
-                                                let nar = slot_ar[arg0_ba] | flow_ar
-                                                let nd0 = slot_d0[arg0_ba] | flow_d0
-                                                let ndr = slot_dr[arg0_ba] | flow_dr
-                                                if na0 != slot_a0[arg0_ba] || nar != slot_ar[arg0_ba]
-                                                    || nd0 != slot_d0[arg0_ba] || ndr != slot_dr[arg0_ba]
-                                                {
-                                                    slot_a0[arg0_ba] = na0; slot_ar[arg0_ba] = nar
-                                                    slot_d0[arg0_ba] = nd0; slot_dr[arg0_ba] = ndr; changed = true
-                                                }
-                                            } else {
-                                                let nar = slot_ar[arg0_ba] | flow_a0 | flow_ar
-                                                let ndr = slot_dr[arg0_ba] | flow_d0 | flow_dr
-                                                if nar != slot_ar[arg0_ba] || ndr != slot_dr[arg0_ba] {
-                                                    slot_ar[arg0_ba] = nar; slot_dr[arg0_ba] = ndr; changed = true
-                                                }
-                                            }
-                                        } else if arg0_p0 {
-                                            if arg0_p0_off0 {
-                                                to_p0_a0 = to_p0_a0 | flow_a0
-                                                to_p0_ar = to_p0_ar | flow_ar
-                                                to_p0_d0 = to_p0_d0 | flow_d0
-                                                to_p0_dr = to_p0_dr | flow_dr
-                                            } else {
-                                                to_p0_ar = to_p0_ar | flow_a0 | flow_ar
-                                                to_p0_dr = to_p0_dr | flow_d0 | flow_dr
-                                            }
-                                        } else {
-                                            cap_a = cap_a | flow_a0 | flow_ar
-                                            cap_d0 = cap_d0 | flow_d0
-                                            cap_dr = cap_dr | flow_dr
-                                        }
-                                    }
-                                }
-                                ak += 1
-                            }
-                        }
-                        None => {
-                            var ak = 0
-                            while ak < ins.args.len() {
-                                let av = ins.args[ak]
-                                if av >= 0 && av < n {
-                                    let (ok_a, ok_d0, ok_dr) = ext_param_nocapture(ins.sym_name, ak, ret_unused)
-                                    let ba = base_alloca[av]
-                                    if !ok_a {
-                                        cap_a = cap_a | val_a[av]; cap_d0 = cap_d0 | val_d0[av]; cap_dr = cap_dr | val_dr[av]
-                                        if ba >= 0 {
-                                            cap_a = cap_a | slot_a0[ba] | slot_ar[ba]
-                                            cap_d0 = cap_d0 | slot_d0[ba]; cap_dr = cap_dr | slot_dr[ba]
-                                        }
-                                    }
-                                    if !ok_d0 {
-                                        if is_off0[av] { cap_d0 = cap_d0 | val_a[av] } else { cap_dr = cap_dr | val_a[av] }
-                                        if ba >= 0 {
-                                            cap_a = cap_a | (if is_off0[av] { slot_a0[ba] } else { slot_ar[ba] })
-                                            cap_d0 = cap_d0 | slot_d0[ba]
-                                        }
-                                    }
-                                    if !ok_dr {
-                                        cap_dr = cap_dr | val_a[av]
-                                        if ba >= 0 {
-                                            cap_a = cap_a | slot_ar[ba]
-                                            cap_dr = cap_dr | slot_dr[ba]
-                                        }
-                                    }
-                                }
-                                ak += 1
-                            }
-                        }
-                    }
+                    if st.step_call(i, ins, use_cnt, fn_idx, sums) { changed = true }
                 }
                 IrOp.Ret => {
-                    for _, av in ins.args {
-                        if av >= 0 && av < n {
-                            cap_a = cap_a | val_a[av]
-                            cap_d0 = cap_d0 | val_d0[av]
-                            cap_dr = cap_dr | val_dr[av]
-                        }
-                    }
+                    for _, av in ins.args { st.cap_val(av) }
                 }
                 IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.SDiv | IrOp.UDiv | IrOp.SRem | IrOp.URem
                     | IrOp.Neg | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr
@@ -538,60 +683,33 @@ pure fn analyze_fn_param_capture(
                     | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas | IrOp.IntrinClz
                     | IrOp.IntrinCtz | IrOp.IntrinPopcnt | IrOp.IntrinBswap | IrOp.Resume
                     | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
-                    | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
-                    if ins.a0 >= 0 && ins.a0 < n && ins.op != IrOp.InvokeIndirect {
-                        cap_a = cap_a | val_a[ins.a0]; cap_d0 = cap_d0 | val_d0[ins.a0]; cap_dr = cap_dr | val_dr[ins.a0]
-                        let ba0 = base_alloca[ins.a0]
-                        if ba0 >= 0 {
-                            cap_a = cap_a | slot_a0[ba0] | slot_ar[ba0]
-                            cap_d0 = cap_d0 | slot_d0[ba0]; cap_dr = cap_dr | slot_dr[ba0]
-                        }
-                    }
-                    if ins.a1 >= 0 && ins.a1 < n && ins.op != IrOp.Switch && ins.op != IrOp.InvokeIndirect {
-                        cap_a = cap_a | val_a[ins.a1]; cap_d0 = cap_d0 | val_d0[ins.a1]; cap_dr = cap_dr | val_dr[ins.a1]
-                        let ba1 = base_alloca[ins.a1]
-                        if ba1 >= 0 {
-                            cap_a = cap_a | slot_a0[ba1] | slot_ar[ba1]
-                            cap_d0 = cap_d0 | slot_d0[ba1]; cap_dr = cap_dr | slot_dr[ba1]
-                        }
-                    }
-                    if ins.op == IrOp.InvokeIndirect && ins.int_val >= 0 && ins.int_val < n {
-                        cap_a = cap_a | val_a[ins.int_val]
-                        cap_d0 = cap_d0 | val_d0[ins.int_val]
-                        cap_dr = cap_dr | val_dr[ins.int_val]
-                    }
-                    for _, av in ins.args {
-                        if av >= 0 && av < n {
-                            cap_a = cap_a | val_a[av]; cap_d0 = cap_d0 | val_d0[av]; cap_dr = cap_dr | val_dr[av]
-                            let baa = base_alloca[av]
-                            if baa >= 0 {
-                                cap_a = cap_a | slot_a0[baa] | slot_ar[baa]
-                                cap_d0 = cap_d0 | slot_d0[baa]; cap_dr = cap_dr | slot_dr[baa]
-                            }
-                        }
-                    }
+                    | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 | IrOp.IntrinRotl
+                    | IrOp.IntrinRotr | IrOp.IntrinFsqrt | IrOp.IntrinFabs | IrOp.IntrinFfloor
+                    | IrOp.IntrinFceil | IrOp.IntrinFtrunc | IrOp.IntrinFma | IrOp.IntrinFmin
+                    | IrOp.IntrinFmax => {
+                    st.step_generic(ins)
                 }
             }
-            i += 1
+            i = wrapping { i + 1 }
         }
         if !changed { break }
-        sweep += 1
+        sweep = wrapping { sweep + 1 }
     }
     FnCapSummary {
-        nc_addr = full_mask & (full_mask ^ (cap_a & full_mask)),
-        nc_deref0 = full_mask & (full_mask ^ (cap_d0 & full_mask)),
-        nc_deref_rest = full_mask & (full_mask ^ (cap_dr & full_mask)),
-        to_p0_a0 = to_p0_a0 & full_mask,
-        to_p0_ar = to_p0_ar & full_mask,
-        to_p0_d0 = to_p0_d0 & full_mask,
-        to_p0_dr = to_p0_dr & full_mask,
+        nc_addr = full_mask & (full_mask ^ (st.cap_a & full_mask)),
+        nc_deref0 = full_mask & (full_mask ^ (st.cap_d0 & full_mask)),
+        nc_deref_rest = full_mask & (full_mask ^ (st.cap_dr & full_mask)),
+        to_p0_a0 = st.to_p0_a0 & full_mask,
+        to_p0_ar = st.to_p0_ar & full_mask,
+        to_p0_d0 = st.to_p0_d0 & full_mask,
+        to_p0_dr = st.to_p0_dr & full_mask,
     }
 }
 
 pure fn block_succs_of(f IrFunc, bb Int) List[Int] {
     var out List[Int] = []
     let tid = block_term_inst(f, bb)
-    if tid < 0 { return out }
+    if tid < 0 || tid >= f.insts.len() { return out }
     let nb = f.blocks.len()
     let t = f.insts[tid]
     if t.op == IrOp.Jump {
@@ -611,62 +729,92 @@ pure fn block_succs_of(f IrFunc, bb Int) List[Int] {
     out
 }
 
+pure fn build_cfg_preds(f IrFunc) List[List[Int]] {
+    let nb = f.blocks.len()
+    var preds List[List[Int]] = []
+    var bi = 0
+    while bi < nb {
+        preds.push([])
+        bi = wrapping { bi + 1 }
+    }
+    bi = 0
+    while bi < nb {
+        for _, s in block_succs_of(f, bi) {
+            licm_push_pred(preds, s, bi)
+        }
+        bi = wrapping { bi + 1 }
+    }
+    preds
+}
+
 pure fn dom_has(dom List[List[Int]], bb Int, cand Int) Bool {
+    if bb < 0 || bb >= dom.len() || cand < 0 { return false }
     let w = cand / 60
-    let b = cand - w * 60
-    ((dom[bb][w] >> b) & 1) != 0
+    let row = dom[bb]
+    if w < 0 || w >= row.len() { return false }
+    let b = wrapping { cand - w * 60 }
+    if b < 0 || b >= 60 { return false }
+    ((row[w] >> b) & 1) != 0
 }
 
 pure fn compute_dominators(nb Int, preds List[List[Int]]) List[List[Int]] {
-    let nw = (nb + 59) / 60
+    if nb <= 0 { return [] }
+    let nw = wrapping { (nb + 59) / 60 }
+    if nw <= 0 { return [] }
     let full_word = (1 << 60) - 1
     var dom List[List[Int]] = []
     var bi = 0
     while bi < nb {
         if bi == 0 {
             var d0 = List.filled(nw, 0)
-            d0[0] = 1
+            licm_set_i(d0, 0, 1)
             dom.push(d0)
         } else {
             dom.push(List.filled(nw, full_word))
         }
-        bi += 1
+        bi = wrapping { bi + 1 }
     }
     var iter = 0
     while iter < 64 {
         var changed = false
         bi = 1
-        while bi < nb {
-            let ps = preds[bi]
+        while bi < nb && bi < dom.len() {
+            let ps = licm_get_preds(preds, bi)
             if ps.len() > 0 {
                 var nd = List.filled(nw, full_word)
                 var pi = 0
                 while pi < ps.len() {
                     let p = ps[pi]
-                    var wi = 0
-                    while wi < nw {
-                        nd[wi] = nd[wi] & dom[p][wi]
-                        wi += 1
+                    if p >= 0 && p < dom.len() {
+                        let prow = dom[p]
+                        var wi = 0
+                        while wi < nw && wi < nd.len() && wi < prow.len() {
+                            nd[wi] = nd[wi] & prow[wi]
+                            wi = wrapping { wi + 1 }
+                        }
                     }
-                    pi += 1
+                    pi = wrapping { pi + 1 }
                 }
                 let sw = bi / 60
-                let sb = bi - sw * 60
-                nd[sw] = nd[sw] | (1 << sb)
+                let sb = wrapping { bi - sw * 60 }
+                if sw >= 0 && sw < nd.len() && sb >= 0 && sb < 60 {
+                    nd[sw] = nd[sw] | (1 << sb)
+                }
+                let cur_row = dom[bi]
                 var wi = 0
-                while wi < nw {
-                    if nd[wi] != dom[bi][wi] {
+                while wi < nw && wi < nd.len() && wi < cur_row.len() {
+                    if nd[wi] != cur_row[wi] {
                         dom[bi] = nd
                         changed = true
                         break
                     }
-                    wi += 1
+                    wi = wrapping { wi + 1 }
                 }
             }
-            bi += 1
+            bi = wrapping { bi + 1 }
         }
         if !changed { break }
-        iter += 1
+        iter = wrapping { iter + 1 }
     }
     dom
 }
@@ -679,276 +827,16 @@ record NatLoopInfo {
 }
 
 impl IrFunc {
-    /// Hoists loop-invariant non-volatile, non-atomic loads from non-escaped `Alloca` fields
-    /// out of reducible natural loops into dedicated dominating preheaders.
-    @deny(wildcard_match)
-    pure fn hoist_loop_invariant_alloca_loads_fn(
-        inout self,
-        fn_idx collections.Map[Text, Int],
-        sums List[FnCapSummary]
-    ) {
+    pure fn licm_discover_reducible_loops(
+        self,
+        preds List[List[Int]],
+        dom List[List[Int]],
+        outermost_first Bool
+    ) List[NatLoopInfo] {
         let nb = self.blocks.len()
-        let n = self.insts.len()
-        if nb < 3 || nb > 512 || n == 0 { return }
-
-        // 1. Track EVERY `Alloca` (in Carve IR all fixed `Alloca`s are statically hoisted by `kbc_emit`)
-        //    and record its defining block for exact Carve IR SSA dominance checks.
-        var def_bb = List.filled(n, -1)
-        var bi0 = 0
-        while bi0 < nb {
-            for _, iid in self.blocks[bi0].insts {
-                if iid >= 0 && iid < n { def_bb[iid] = bi0 }
-            }
-            bi0 += 1
-        }
-        var base_alloca = List.filled(n, -1)
-        var has_coff = List.filled(n, false)
-        var coff = List.filled(n, 0)
-        var i = 0
-        while i < n {
-            let ins = self.insts[i]
-            if ins.op == IrOp.Alloca && ins.int_val > 0 {
-                base_alloca[i] = i
-                has_coff[i] = true
-                coff[i] = 0
-            } else if ins.op == IrOp.PtrAddImm && ins.a0 >= 0 && ins.a0 < n && base_alloca[ins.a0] >= 0 {
-                base_alloca[i] = base_alloca[ins.a0]
-                if has_coff[ins.a0] {
-                    has_coff[i] = true
-                    coff[i] = coff[ins.a0] + ins.int_val
-                }
-            } else if ins.op == IrOp.PtrAdd && ins.a0 >= 0 && ins.a0 < n && base_alloca[ins.a0] >= 0 {
-                base_alloca[i] = base_alloca[ins.a0]
-            }
-            i += 1
-        }
-
-        // 2. Determine which local `Alloca`s NEVER escape their address (field-sensitive `off0` vs `rest`).
-        let use_cnt = compute_inst_use_counts(self)
-        var escaped = List.filled(n, false)
-        var held_off0 = collections.Map[Int, List[Int]].new()
-        var held_rest = collections.Map[Int, List[Int]].new()
-        i = 0
-        while i < n {
-            let ins = self.insts[i]
-            match ins.op {
-                IrOp.Nop | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr | IrOp.Param | IrOp.Alloca
-                    | IrOp.Jump | IrOp.Trap | IrOp.Unreachable | IrOp.AtomicFence | IrOp.LandingPad
-                    | IrOp.LandingPadSel | IrOp.LoadExternSym | IrOp.BlockParam | IrOp.Load
-                    | IrOp.IntrinMemcmpDyn | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle
-                    | IrOp.CmpSgt | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle | IrOp.CmpUgt
-                    | IrOp.CmpUge | IrOp.Branch | IrOp.Assume | IrOp.LogicNot => {}
-                IrOp.PtrAddImm => {}
-                IrOp.PtrAdd => {
-                    if ins.a1 >= 0 && ins.a1 < n && base_alloca[ins.a1] >= 0 {
-                        escaped[base_alloca[ins.a1]] = true
-                    }
-                }
-                IrOp.Store => {
-                    if ins.a1 >= 0 && ins.a1 < n && base_alloca[ins.a1] >= 0 {
-                        let src_a = base_alloca[ins.a1]
-                        if held_off0.contains_key(src_a) {
-                            for _, ha in held_off0.get(src_a) ?? [] { escaped[ha] = true }
-                        }
-                        if held_rest.contains_key(src_a) {
-                            for _, ha in held_rest.get(src_a) ?? [] { escaped[ha] = true }
-                        }
-                        let dst_a = if ins.a0 >= 0 && ins.a0 < n { base_alloca[ins.a0] } else { -1 }
-                        if dst_a >= 0 && dst_a != src_a {
-                            if has_coff[ins.a0] && coff[ins.a0] == 0 {
-                                var lst = held_off0.get(dst_a) ?? []
-                                lst.push(src_a)
-                                held_off0.set(dst_a, lst)
-                            } else {
-                                var lst = held_rest.get(dst_a) ?? []
-                                lst.push(src_a)
-                                held_rest.set(dst_a, lst)
-                            }
-                        } else {
-                            escaped[src_a] = true
-                        }
-                    }
-                }
-                IrOp.Memcpy | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn => {
-                    if ins.a1 >= 0 && ins.a1 < n && base_alloca[ins.a1] >= 0 {
-                        let src_a = base_alloca[ins.a1]
-                        for _, ha in held_off0.get(src_a) ?? [] { escaped[ha] = true }
-                        for _, ha in held_rest.get(src_a) ?? [] { escaped[ha] = true }
-                    }
-                    for _, av in ins.args {
-                        if av >= 0 && av < n && base_alloca[av] >= 0 { escaped[base_alloca[av]] = true }
-                    }
-                }
-                IrOp.Memset | IrOp.IntrinMemsetDyn => {
-                    if ins.a1 >= 0 && ins.a1 < n && base_alloca[ins.a1] >= 0 {
-                        escaped[base_alloca[ins.a1]] = true
-                    }
-                    for _, av in ins.args {
-                        if av >= 0 && av < n && base_alloca[av] >= 0 { escaped[base_alloca[av]] = true }
-                    }
-                }
-                IrOp.Call | IrOp.Invoke => {
-                    let ret_unused = use_cnt[i] == 0
-                    let arg0 = if ins.args.len() > 0 { ins.args[0] } else { -1 }
-                    let arg0_ba = if arg0 >= 0 && arg0 < n { base_alloca[arg0] } else { -1 }
-                    let arg0_off0 = arg0 >= 0 && arg0 < n && has_coff[arg0] && coff[arg0] == 0
-                    var ak = 0
-                    while ak < ins.args.len() {
-                        let av = ins.args[ak]
-                        if av >= 0 && av < n && base_alloca[av] >= 0 {
-                            let ba = base_alloca[av]
-                            let av_off0 = has_coff[av] && coff[av] == 0
-                            match fn_idx.get(ins.sym_name) {
-                                Some(gi) => {
-                                    let gs = sums[gi]
-                                    let ok_a = bit_is_set(gs.nc_addr, ak)
-                                    let ok_d0 = bit_is_set(gs.nc_deref0, ak)
-                                    let ok_dr = bit_is_set(gs.nc_deref_rest, ak)
-                                    if !ok_a { escaped[ba] = true }
-                                    if !ok_a || !ok_d0 {
-                                        if av_off0 {
-                                            for _, ha in held_off0.get(ba) ?? [] { escaped[ha] = true }
-                                        } else {
-                                            for _, ha in held_rest.get(ba) ?? [] { escaped[ha] = true }
-                                        }
-                                    }
-                                    if !ok_a || !ok_dr {
-                                        for _, ha in held_rest.get(ba) ?? [] { escaped[ha] = true }
-                                    }
-                                    if bit_is_set(gs.to_p0_a0, ak) {
-                                        if arg0_ba >= 0 && arg0_off0 {
-                                            var lst = held_off0.get(arg0_ba) ?? []
-                                            lst.push(ba); held_off0.set(arg0_ba, lst)
-                                        } else if arg0_ba >= 0 {
-                                            var lst = held_rest.get(arg0_ba) ?? []
-                                            lst.push(ba); held_rest.set(arg0_ba, lst)
-                                        } else {
-                                            escaped[ba] = true
-                                        }
-                                    }
-                                    if bit_is_set(gs.to_p0_ar, ak) {
-                                        if arg0_ba >= 0 {
-                                            var lst = held_rest.get(arg0_ba) ?? []
-                                            lst.push(ba); held_rest.set(arg0_ba, lst)
-                                        } else {
-                                            escaped[ba] = true
-                                        }
-                                    }
-                                    if bit_is_set(gs.to_p0_d0, ak) {
-                                        let srcs = if av_off0 { held_off0.get(ba) ?? [] } else { held_rest.get(ba) ?? [] }
-                                        if arg0_ba >= 0 && arg0_off0 {
-                                            var lst = held_off0.get(arg0_ba) ?? []
-                                            for _, ha in srcs { lst.push(ha) }
-                                            held_off0.set(arg0_ba, lst)
-                                        } else if arg0_ba >= 0 {
-                                            var lst = held_rest.get(arg0_ba) ?? []
-                                            for _, ha in srcs { lst.push(ha) }
-                                            held_rest.set(arg0_ba, lst)
-                                        } else {
-                                            for _, ha in srcs { escaped[ha] = true }
-                                        }
-                                    }
-                                    if bit_is_set(gs.to_p0_dr, ak) {
-                                        if arg0_ba >= 0 {
-                                            var lst = held_rest.get(arg0_ba) ?? []
-                                            for _, ha in held_off0.get(ba) ?? [] { lst.push(ha) }
-                                            for _, ha in held_rest.get(ba) ?? [] { lst.push(ha) }
-                                            held_rest.set(arg0_ba, lst)
-                                        } else {
-                                            for _, ha in held_off0.get(ba) ?? [] { escaped[ha] = true }
-                                            for _, ha in held_rest.get(ba) ?? [] { escaped[ha] = true }
-                                        }
-                                    }
-                                }
-                                None => {
-                                    let (ok_a, ok_d0, ok_dr) = ext_param_nocapture(ins.sym_name, ak, ret_unused)
-                                    if !ok_a { escaped[ba] = true }
-                                    if !ok_a || !ok_d0 {
-                                        for _, ha in held_off0.get(ba) ?? [] { escaped[ha] = true }
-                                    }
-                                    if !ok_a || !ok_dr {
-                                        for _, ha in held_rest.get(ba) ?? [] { escaped[ha] = true }
-                                    }
-                                }
-                            }
-                        }
-                        ak += 1
-                    }
-                }
-                IrOp.Ret | IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.SDiv | IrOp.UDiv | IrOp.SRem | IrOp.URem
-                    | IrOp.Neg | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr | IrOp.LShr
-                    | IrOp.BitNot | IrOp.FAdd | IrOp.FSub | IrOp.FMul | IrOp.FDiv | IrOp.FNeg | IrOp.FCmpEq
-                    | IrOp.FCmpNe | IrOp.FCmpLt | IrOp.FCmpLe | IrOp.FCmpGt | IrOp.FCmpGe | IrOp.Sitofp
-                    | IrOp.Uitofp | IrOp.Fptosi | IrOp.Fptoui | IrOp.Fext | IrOp.Ftrunc | IrOp.CallIndirect
-                    | IrOp.RetVal | IrOp.Switch | IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd
-                    | IrOp.AtomicXchg | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas | IrOp.IntrinClz
-                    | IrOp.IntrinCtz | IrOp.IntrinPopcnt | IrOp.IntrinBswap | IrOp.Resume
-                    | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
-                    | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
-                    if ins.a0 >= 0 && ins.a0 < n && ins.op != IrOp.InvokeIndirect && base_alloca[ins.a0] >= 0 {
-                        escaped[base_alloca[ins.a0]] = true
-                    }
-                    if ins.a1 >= 0 && ins.a1 < n && ins.op != IrOp.Switch && ins.op != IrOp.InvokeIndirect
-                        && base_alloca[ins.a1] >= 0
-                    {
-                        escaped[base_alloca[ins.a1]] = true
-                    }
-                    if ins.op == IrOp.InvokeIndirect && ins.int_val >= 0 && ins.int_val < n
-                        && base_alloca[ins.int_val] >= 0
-                    {
-                        escaped[base_alloca[ins.int_val]] = true
-                    }
-                    for _, av in ins.args {
-                        if av >= 0 && av < n && base_alloca[av] >= 0 { escaped[base_alloca[av]] = true }
-                    }
-                }
-            }
-            i += 1
-        }
-        // Conservatively propagate escapes from container allocas into any held inner allocas (2 rounds).
-        var ep = 0
-        while ep < 2 {
-            i = 0
-            while i < n {
-                let ins = self.insts[i]
-                if ins.op == IrOp.Load && ins.a0 >= 0 && ins.a0 < n && base_alloca[ins.a0] >= 0 {
-                    let da = base_alloca[ins.a0]
-                    if has_coff[ins.a0] && coff[ins.a0] == 0 {
-                        for _, ha in held_off0.get(da) ?? [] { escaped[ha] = true }
-                    } else {
-                        for _, ha in held_rest.get(da) ?? [] { escaped[ha] = true }
-                    }
-                }
-                if ins.op == IrOp.Alloca && escaped[i] {
-                    for _, ha in held_off0.get(i) ?? [] { escaped[ha] = true }
-                    for _, ha in held_rest.get(i) ?? [] { escaped[ha] = true }
-                }
-                i += 1
-            }
-            ep += 1
-        }
-
-        // 3. Build CFG predecessors & dominators, then discover reducible natural loops.
-        var preds List[List[Int]] = []
-        var bi = 0
-        while bi < nb {
-            preds.push([])
-            bi += 1
-        }
-        bi = 0
-        while bi < nb {
-            for _, s in block_succs_of(self, bi) {
-                var ps = preds[s]
-                ps.push(bi)
-                preds[s] = ps
-            }
-            bi += 1
-        }
-        let dom = compute_dominators(nb, preds)
-
         var hdr_latches = collections.Map[Int, List[Int]].new()
         var hdr_order List[Int] = []
-        bi = 0
+        var bi = 0
         while bi < nb {
             for _, s in block_succs_of(self, bi) {
                 if s > 0 && dom_has(dom, bi, s) {
@@ -958,51 +846,48 @@ impl IrFunc {
                     hdr_latches.set(s, ls)
                 }
             }
-            bi += 1
+            bi = wrapping { bi + 1 }
         }
-        if hdr_order.len() == 0 { return }
-
         var loops List[NatLoopInfo] = []
         for _, hdr in hdr_order {
-            if self.blocks[hdr].param_ids.len() > 0 { continue }
+            if self.block_params_at(hdr).len() > 0 { continue }
             var hdr_is_lpad = false
-            for _, iid in self.blocks[hdr].insts {
-                if iid >= 0 && iid < n && self.insts[iid].op == IrOp.LandingPad {
+            for _, iid in self.block_insts_at(hdr) {
+                if self.inst_at(iid).op == IrOp.LandingPad {
                     hdr_is_lpad = true
                     break
                 }
             }
             if hdr_is_lpad { continue }
-
             var in_loop = List.filled(nb, false)
-            in_loop[hdr] = true
+            licm_set_b(in_loop, hdr, true)
             var body List[Int] = [hdr]
             var stk List[Int] = []
             for _, lat in hdr_latches.get(hdr) ?? [] {
-                if !in_loop[lat] {
-                    in_loop[lat] = true
+                if !licm_get_b(in_loop, lat) {
+                    licm_set_b(in_loop, lat, true)
                     body.push(lat)
                     stk.push(lat)
                 }
             }
             while stk.len() > 0 {
-                let cur = stk[stk.len() - 1]
+                let top_idx = wrapping { stk.len() - 1 }
+                let cur = if top_idx >= 0 && top_idx < stk.len() { stk[top_idx] } else { -1 }
                 discard stk.pop()
-                for _, p in preds[cur] {
-                    if !in_loop[p] {
-                        in_loop[p] = true
+                for _, p in licm_get_preds(preds, cur) {
+                    if p >= 0 && p < nb && !licm_get_b(in_loop, p) {
+                        licm_set_b(in_loop, p, true)
                         body.push(p)
                         stk.push(p)
                     }
                 }
             }
-
             var reducible = true
             var pre_bbs List[Int] = []
-            for _, p in preds[hdr] {
-                if !in_loop[p] {
+            for _, p in licm_get_preds(preds, hdr) {
+                if !licm_get_b(in_loop, p) {
                     let ptid = block_term_inst(self, p)
-                    if ptid < 0 || self.insts[ptid].op.match(IrOp.Invoke | IrOp.InvokeIndirect) {
+                    if ptid < 0 || self.inst_at(ptid).op.match(IrOp.Invoke | IrOp.InvokeIndirect) {
                         reducible = false
                         break
                     }
@@ -1012,8 +897,8 @@ impl IrFunc {
             if !reducible || pre_bbs.len() == 0 { continue }
             for _, b in body {
                 if b == hdr { continue }
-                for _, p in preds[b] {
-                    if !in_loop[p] {
+                for _, p in licm_get_preds(preds, b) {
+                    if !licm_get_b(in_loop, p) {
                         reducible = false
                         break
                     }
@@ -1023,158 +908,168 @@ impl IrFunc {
             if !reducible { continue }
             loops.push(NatLoopInfo { hdr, body, in_loop, pre_bbs })
         }
-        if loops.len() == 0 { return }
-
-        // Sort loops outermost-first (descending body size) via insertion sort.
         var li = 1
         while li < loops.len() {
             let cur_l = loops[li]
-            var lj = li - 1
-            while lj >= 0 && loops[lj].body.len() < cur_l.body.len() {
-                loops[lj + 1] = loops[lj]
-                lj -= 1
+            var lj Int = wrapping { li - 1 }
+            while lj >= 0 && lj < loops.len() {
+                let cmp = if outermost_first {
+                    loops[lj].body.len() < cur_l.body.len()
+                } else {
+                    loops[lj].body.len() > cur_l.body.len()
+                }
+                if !cmp { break }
+                let dst_j = wrapping { lj + 1 }
+                if dst_j >= 0 && dst_j < loops.len() { loops[dst_j] = loops[lj] }
+                lj = wrapping { lj - 1 }
             }
-            loops[lj + 1] = cur_l
-            li += 1
+            let ins_j = wrapping { lj + 1 }
+            if ins_j >= 0 && ins_j < loops.len() { loops[ins_j] = cur_l }
+            li = wrapping { li + 1 }
         }
+        loops
+    }
 
-        // 4. Hoist loop-invariant non-escaped `Alloca` field loads into dominating preheaders!
-        var repl = List.filled(n, -1)
-        var hoisted_done = List.filled(n, false)
-        var any_hoisted = false
-
-        for _, lp in loops {
-            var dirty = collections.Set[Int].new()
-            var cand_lds List[Int] = []
-            for _, b in lp.body {
-                for _, iid in self.blocks[b].insts {
-                    if iid < 0 || iid >= n || hoisted_done[iid] { continue }
-                    let ins = self.insts[iid]
-                    if ins.op == IrOp.Nop { continue }
-                    if ins.op.match(
-                        IrOp.Store | IrOp.Memcpy | IrOp.Memset | IrOp.IntrinMemcpyDyn
-                        | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.AtomicLoad
-                        | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg | IrOp.AtomicAnd
-                        | IrOp.AtomicOr | IrOp.AtomicCas
-                    ) {
-                        if ins.a0 >= 0 && ins.a0 < n && base_alloca[ins.a0] >= 0 {
-                            dirty.insert(base_alloca[ins.a0])
+    pure fn licm_hoist_single_loop(
+        inout self,
+        lp NatLoopInfo,
+        nb Int,
+        n Int,
+        info AllocaEscapeInfo,
+        dom List[List[Int]],
+        inout repl List[Int],
+        inout hoisted_done List[Bool]
+    ) Bool {
+        var dirty = collections.Set[Int].new()
+        var cand_lds List[Int] = []
+        for _, b in lp.body {
+            for _, iid in self.block_insts_at(b) {
+                if iid < 0 || iid >= n || licm_get_b(hoisted_done, iid) { continue }
+                let ins = self.inst_at(iid)
+                if ins.op == IrOp.Nop { continue }
+                if ins.op.match(
+                    IrOp.Store | IrOp.Memcpy | IrOp.Memset | IrOp.IntrinMemcpyDyn
+                    | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.AtomicLoad
+                    | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg | IrOp.AtomicAnd
+                    | IrOp.AtomicOr | IrOp.AtomicCas
+                ) {
+                    let ba = licm_get_i(info.base_alloca, ins.a0, -1)
+                    if ba >= 0 { dirty.insert(ba) }
+                } else if ins.op.match(IrOp.Call | IrOp.Invoke | IrOp.CallIndirect | IrOp.InvokeIndirect) {
+                    for _, av in ins.args {
+                        let ba = licm_get_i(info.base_alloca, av, -1)
+                        if ba >= 0 {
+                            dirty.insert(ba)
+                            for _, ha in info.held_off0.get(ba) ?? [] { dirty.insert(ha) }
+                            for _, ha in info.held_rest.get(ba) ?? [] { dirty.insert(ha) }
                         }
-                    } else if ins.op.match(IrOp.Call | IrOp.Invoke | IrOp.CallIndirect | IrOp.InvokeIndirect) {
-                        for _, av in ins.args {
-                            if av >= 0 && av < n && base_alloca[av] >= 0 {
-                                let ba = base_alloca[av]
-                                dirty.insert(ba)
-                                for _, ha in held_off0.get(ba) ?? [] { dirty.insert(ha) }
-                                for _, ha in held_rest.get(ba) ?? [] { dirty.insert(ha) }
-                            }
-                        }
-                    } else if ins.op == IrOp.Load && ins.mem.may_opt_elide()
-                        && ins.a0 >= 0 && ins.a0 < n && base_alloca[ins.a0] >= 0 && has_coff[ins.a0]
+                    }
+                } else if ins.op == IrOp.Load && ins.mem.may_opt_elide() && licm_get_b(info.has_coff, ins.a0) {
+                    let ba = licm_get_i(info.base_alloca, ins.a0, -1)
+                    let ba_bb = licm_get_i(info.def_bb, ba, -1)
+                    if ba >= 0 && !licm_get_b(info.escaped, ba) && ba_bb >= 0 && ba_bb < nb
+                        && !licm_get_b(lp.in_loop, ba_bb) && dom_has(dom, lp.hdr, ba_bb)
                     {
-                        let ba = base_alloca[ins.a0]
-                        let ba_bb = def_bb[ba]
-                        if !escaped[ba] && ba_bb >= 0 && ba_bb < nb && !lp.in_loop[ba_bb]
-                            && dom_has(dom, lp.hdr, ba_bb)
-                        {
-                            let off = coff[ins.a0]
-                            let w = if ins.res_ty == IrTy.F32 {
-                                4
-                            } else if ins.res_ty == IrTy.F64 {
-                                8
-                            } else if ins.aux > 0 {
-                                ins.aux
-                            } else {
-                                8
-                            }
-                            if off >= 0 && w > 0 && off + w <= self.insts[ba].int_val {
-                                cand_lds.push(iid)
-                            }
-                        }
-                    }
-                }
-            }
-
-            var live_cands List[Int] = []
-            for _, cid in cand_lds {
-                let ba = base_alloca[self.insts[cid].a0]
-                if !dirty.contains(ba) {
-                    live_cands.push(cid)
-                }
-            }
-            if live_cands.len() == 0 { continue }
-
-            let pre_bb = self.add_block()
-            for _, p in lp.pre_bbs {
-                let ptid = block_term_inst(self, p)
-                if ptid >= 0 {
-                    var tins = self.insts[ptid]
-                    if tins.op == IrOp.Jump && tins.a0 == lp.hdr {
-                        tins.a0 = pre_bb
-                    } else if tins.op == IrOp.Branch {
-                        if tins.a1 == lp.hdr { tins.a1 = pre_bb }
-                        if tins.aux == lp.hdr { tins.aux = pre_bb }
-                    } else if tins.op == IrOp.Switch {
-                        if tins.a1 == lp.hdr { tins.a1 = pre_bb }
-                        var si = 0
-                        while si < tins.sw_bbs.len() {
-                            if tins.sw_bbs[si] == lp.hdr { tins.sw_bbs[si] = pre_bb }
-                            si += 1
-                        }
-                    }
-                    self.insts[ptid] = tins
-                }
-            }
-
-            var addr_cache = collections.Map[Text, Int].new()
-            var load_cache = collections.Map[Text, Int].new()
-            for _, cid in live_cands {
-                let ins = self.insts[cid]
-                let ba = base_alloca[ins.a0]
-                let off = coff[ins.a0]
-                let w = if ins.res_ty == IrTy.F32 { 4 } else if ins.res_ty == IrTy.F64 { 8 } else { ins.aux }
-                let lkey = f"{ba}:{off}:{w}:{ins.res_ty.tag()}:{ins.int_val}"
-                let hid = match load_cache.get(lkey) {
-                    Some(existing) => existing
-                    None => {
-                        let ptr_id = if off == 0 {
-                            ba
+                        let off = licm_get_i(info.coff, ins.a0, -1)
+                        let w = if ins.res_ty == IrTy.F32 {
+                            4
+                        } else if ins.res_ty == IrTy.F64 {
+                            8
+                        } else if ins.aux > 0 {
+                            ins.aux
                         } else {
-                            let akey = f"{ba}:{off}"
-                            match addr_cache.get(akey) {
-                                Some(ex_a) => ex_a
-                                None => {
-                                    var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
-                                    pa.a0 = ba; pa.int_val = off
-                                    let pid = self.emit_in(pre_bb, pa)
-                                    addr_cache.set(akey, pid)
-                                    pid
-                                }
-                            }
+                            8
                         }
-                        var hld = IrInst.new(0, IrOp.Load, ins.res_ty)
-                        hld.a0 = ptr_id
-                        hld.aux = ins.aux
-                        hld.int_val = ins.int_val
-                        hld.mem = ins.mem
-                        let nid = self.emit_in(pre_bb, hld)
-                        load_cache.set(lkey, nid)
-                        nid
+                        if off >= 0 && w > 0 && wrapping { off + w } <= self.inst_at(ba).int_val {
+                            cand_lds.push(iid)
+                        }
                     }
                 }
-                repl[cid] = hid
-                hoisted_done[cid] = true
+            }
+        }
+        var live_cands List[Int] = []
+        for _, cid in cand_lds {
+            let ba = licm_get_i(info.base_alloca, self.inst_at(cid).a0, -1)
+            if ba >= 0 && !dirty.contains(ba) { live_cands.push(cid) }
+        }
+        if live_cands.len() == 0 { return false }
+
+        let pre_bb = self.add_block()
+        self.redirect_pre_bbs(lp.pre_bbs, lp.hdr, pre_bb)
+        var addr_cache = collections.Map[Text, Int].new()
+        var load_cache = collections.Map[Text, Int].new()
+        var any = false
+        for _, cid in live_cands {
+            let ins = self.inst_at(cid)
+            let ba = licm_get_i(info.base_alloca, ins.a0, -1)
+            let off = licm_get_i(info.coff, ins.a0, 0)
+            let w = if ins.res_ty == IrTy.F32 { 4 } else if ins.res_ty == IrTy.F64 { 8 } else { ins.aux }
+            let lkey = f"{ba}:{off}:{w}:{ins.res_ty.tag()}:{ins.int_val}"
+            let hid = match load_cache.get(lkey) {
+                Some(existing) => existing
+                None => {
+                    let ptr_id = if off == 0 {
+                        ba
+                    } else {
+                        let akey = f"{ba}:{off}"
+                        match addr_cache.get(akey) {
+                            Some(ex_a) => ex_a
+                            None => {
+                                var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                                pa.a0 = ba; pa.int_val = off
+                                let pid = self.emit_in(pre_bb, pa)
+                                addr_cache.set(akey, pid)
+                                pid
+                            }
+                        }
+                    }
+                    var hld = IrInst.new(0, IrOp.Load, ins.res_ty)
+                    hld.a0 = ptr_id; hld.aux = ins.aux; hld.int_val = ins.int_val; hld.mem = ins.mem
+                    let nid = self.emit_in(pre_bb, hld)
+                    load_cache.set(lkey, nid)
+                    nid
+                }
+            }
+            licm_set_i(repl, cid, hid)
+            licm_set_b(hoisted_done, cid, true)
+            if cid >= 0 && cid < self.insts.len() {
                 var dead = self.insts[cid]
                 dead.op = IrOp.Nop
                 dead.a0 = -1; dead.a1 = -1; dead.args = []
                 self.insts[cid] = dead
+            }
+            any = true
+        }
+        var jmp = IrInst.new(0, IrOp.Jump, IrTy.Void)
+        jmp.a0 = lp.hdr
+        discard self.emit_in(pre_bb, jmp)
+        any
+    }
+
+    /// Hoists loop-invariant non-volatile, non-atomic loads from non-escaped `Alloca` fields
+    /// out of reducible natural loops into dedicated dominating preheaders.
+    pure fn hoist_loop_invariant_alloca_loads_fn(
+        inout self,
+        fn_idx collections.Map[Text, Int],
+        sums List[FnCapSummary]
+    ) {
+        let nb = self.blocks.len()
+        let n = self.insts.len()
+        if nb < 3 || nb > 512 || n == 0 { return }
+        let info = self.licm_analyze_alloca_escapes(fn_idx, sums)
+        let preds = build_cfg_preds(self)
+        let dom = compute_dominators(nb, preds)
+        let loops = self.licm_discover_reducible_loops(preds, dom, true)
+        if loops.len() == 0 { return }
+
+        var repl = List.filled(n, -1)
+        var hoisted_done = List.filled(n, false)
+        var any_hoisted = false
+        for _, lp in loops {
+            if self.licm_hoist_single_loop(lp, nb, n, info, dom, repl, hoisted_done) {
                 any_hoisted = true
             }
-            var jmp = IrInst.new(0, IrOp.Jump, IrTy.Void)
-            jmp.a0 = lp.hdr
-            discard self.emit_in(pre_bb, jmp)
         }
-
         if any_hoisted {
             self.rewrite_inst_uses_flat(repl)
             self.dce_pure_insts()
@@ -1199,7 +1094,7 @@ impl IrModule {
             var pi = 0
             while pi < f.param_tys.len() && pi < 62 {
                 full = full | (1 << pi)
-                pi += 1
+                pi = wrapping { pi + 1 }
             }
             sums.push(FnCapSummary {
                     nc_addr = full,
@@ -1210,15 +1105,14 @@ impl IrModule {
                     to_p0_d0 = 0,
                     to_p0_dr = 0,
             })
-            fi += 1
+            fi = wrapping { fi + 1 }
         }
 
-        // Monotonic fixed point: `nc_*` shrinks (`&`) and `to_p0_*` grows (`|`) until convergence.
         var round = 0
         while round < 8 {
             var changed = false
             fi = 0
-            while fi < nf {
+            while fi < nf && fi < sums.len() {
                 let f = self.funcs[fi]
                 if f.param_tys.len() > 0 && f.insts.len() > 0 {
                     let cur = sums[fi]
@@ -1241,10 +1135,10 @@ impl IrModule {
                         changed = true
                     }
                 }
-                fi += 1
+                fi = wrapping { fi + 1 }
             }
             if !changed { break }
-            round += 1
+            round = wrapping { round + 1 }
         }
 
         fi = 0
@@ -1253,7 +1147,7 @@ impl IrModule {
             self.funcs[fi] = IrFunc.new_def("", [], [])
             f.hoist_loop_invariant_alloca_loads_fn(fn_idx, sums)
             self.funcs[fi] = f
-            fi += 1
+            fi = wrapping { fi + 1 }
         }
     }
 }

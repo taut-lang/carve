@@ -6,1317 +6,14 @@ import abi
 import front
 
 impl CheckedUnit {
-    pure fn check_expr(inout self, inout ctx CheckCtx, expr_id Int) Int {
-        if expr_id < 0 || expr_id >= self.unit.exprs.len() { return self.tys.ty_int }
-        self.sync_expr_arrays()
-        let e = self.unit.exprs[expr_id]
-        let ty = match e.kind {
-            front.ExprKind.IntLit => self.int_lit_type(e)
-            front.ExprKind.FloatLit => {
-                if e.int_suf == front.IntSuffix.ImagF32 {
-                    self.tys.ty_cfloat
-                } else if e.int_suf == front.IntSuffix.ImagF64 {
-                    self.tys.ty_cdouble
-                } else if e.is_f32 {
-                    self.tys.ty_float
-                } else {
-                    self.tys.ty_double
-                }
-            }
-            front.ExprKind.StrLit => self.str_lit_sema_type(e.text_val, e.int_suf)
-            front.ExprKind.BoolLit => if self.opts.bool_keyword { self.tys.ty_bool } else { self.tys.ty_int }
-            front.ExprKind.NullPtr => self.tys.ty_nullptr
-            front.ExprKind.This => {
-                if ctx.cur_rec_id >= 0 {
-                    let eff_rid = self.effective_this_rec_id(ctx.cur_rec_id)
-                    let base_rty = self.make_record_sema_type(eff_rid)
-                    let eff_rty = self.qualify_sema_type_cv(base_rty, false, ctx.cur_is_volatile_meth)
-                    self.make_ptr(eff_rty)
-                } else {
-                    self.tys.ty_void_ptr
-                }
-            }
-            front.ExprKind.Ident => {
-                if self.opts.cxx_concepts && e.template_args.len() > 0 && self.is_concept_ref_name(e.text_val, []) {
-                    return self.check_concept_or_var_tpl_expr(expr_id, e.text_val, [], e.template_args)
-                }
-                match ctx.lookup_mark_used(e.text_val) {
-                    Some(lv) => self.strip_ref(lv.type_id)
-                    None => {
-                        // Implicit `this->field` or static field inside C++ member functions (or lambdas capturing `this`)!
-                        let found_mem = self.lookup_implicit_member_ty_cv(
-                            ctx.cur_rec_id, e.text_val, false, ctx.cur_is_volatile_meth
-                        )
-                        if found_mem >= 0 {
-                            if ctx.cur_rec_id >= 0 && ctx.cur_rec_id < self.syms.records.len() {
-                                let mr = self.syms.records[ctx.cur_rec_id]
-                                let mqn = join_scopes(append_text(mr.scopes, mr.name), e.text_val)
-                                match self.syms.global_by_name.get(mqn) {
-                                    Some(gid) => { self.mark_global_odr_used(gid) }
-                                    None => {}
-                                }
-                            }
-                            found_mem
-                        } else if self.syms.enumerator_vals.get(e.text_val).is_some()
-                            && !self.syms.global_by_name.contains_key(join_scopes(ctx.fn_scopes, e.text_val))
-                            && !self.syms.global_by_name.contains_key(e.text_val)
-                        {
-                            self.tys.ty_int
-                        } else {
-                            var found_ty = -1
-                            // Search enclosing class hierarchy (`enclosing_rec_id`) for static data members / class enums FIRST!
-                            if ctx.cur_rec_id >= 0 {
-                                var walk_rid = ctx.cur_rec_id
-                                var wd = 0
-                                while walk_rid >= 0 && walk_rid < self.syms.records.len() && wd < 8 && found_ty < 0 {
-                                    let owr = self.syms.records[walk_rid]
-                                    let own_qn = join_scopes(append_text(owr.scopes, owr.name), e.text_val)
-                                    match self.syms.enumerator_vals.get(own_qn) {
-                                        Some(_) => { found_ty = self.tys.ty_int }
-                                        None => match self.syms.global_by_name.get(own_qn) {
-                                            Some(gid) => {
-                                                self.mark_global_odr_used(gid)
-                                                found_ty = self.strip_ref(self.syms.globals[gid].type_id)
-                                            }
-                                            None => {}
-                                        }
-                                    }
-                                    walk_rid = owr.enclosing_rec_id
-                                    wd += 1
-                                }
-                            }
-                            if found_ty < 0 {
-                                found_ty = self.lookup_ident_in_enclosing_scopes(ctx.fn_scopes, e.text_val)
-                            }
-                            // Search `using namespace` scopes (with inline-namespace expansion)!
-                            if found_ty < 0 {
-                                found_ty = self.lookup_ident_in_using_ns(expr_id, ctx.using_ns, e.text_val)
-                            }
-                            if found_ty >= 0 {
-                                found_ty
-                            } else if self.collect_visible_tpl_fns(ctx, e.text_val).len() > 0 {
-                                self.try_instantiate_tpl_fn_value(
-                                    expr_id,
-                                    self.collect_visible_tpl_fns(ctx, e.text_val),
-                                    e.template_args,
-                                    e.file,
-                                    e.line,
-                                    e.col
-                                )
-                            } else {
-                                self.diags.error(
-                                    "E_SEMA_UNDEF",
-                                    e.file,
-                                    e.line,
-                                    e.col,
-                                    f"use of undeclared identifier `{e.text_val}`"
-                                )
-                                self.tys.ty_int
-                            }
-                        }
-                    }
-                }
-            }
-            front.ExprKind.ScopedIdent => {
-                if self.opts.cxx_concepts && e.template_args.len() > 0
-                    && self.is_concept_ref_name(e.text_val, e.scopes) {
-                    return self.check_concept_or_var_tpl_expr(expr_id, e.text_val, e.scopes, e.template_args)
-                }
-                let eff_scopes = self.resolve_scoped_ident_eff_scopes(e)
-                // Build candidate scope prefixes: direct, inline-namespace extensions, enclosing scopes, and active `using namespace`s.
-                var cand_scopes = self.expand_inline_ns_candidates(eff_scopes)
-                var plen = ctx.fn_scopes.len()
-                while plen > 0 {
-                    var sc_cur List[Text] = []
-                    var ni = 0
-                    while ni < plen {
-                        sc_cur.push(ctx.fn_scopes[ni])
-                        ni += 1
-                    }
-                    ni = 0
-                    while ni < eff_scopes.len() {
-                        sc_cur.push(eff_scopes[ni])
-                        ni += 1
-                    }
-                    let exp_cur = self.expand_inline_ns_candidates(sc_cur)
-                    var ei = 0
-                    while ei < exp_cur.len() {
-                        cand_scopes.push(exp_cur[ei])
-                        ei += 1
-                    }
-                    plen -= 1
-                }
-                var ui = 0
-                while ui < ctx.using_ns.len() {
-                    var sc_u List[Text] = []
-                    var ki = 0
-                    while ki < ctx.using_ns[ui].len() {
-                        sc_u.push(ctx.using_ns[ui][ki])
-                        ki += 1
-                    }
-                    ki = 0
-                    while ki < eff_scopes.len() {
-                        sc_u.push(eff_scopes[ki])
-                        ki += 1
-                    }
-                    let exp_u = self.expand_inline_ns_candidates(sc_u)
-                    var eui = 0
-                    while eui < exp_u.len() {
-                        cand_scopes.push(exp_u[eui])
-                        eui += 1
-                    }
-                    ui += 1
-                }
-                var found_ty = -1
-                var found_scopes = eff_scopes
-                var ci = 0
-                while ci < cand_scopes.len() && found_ty < 0 {
-                    let qn = join_scopes(cand_scopes[ci], e.text_val)
-                    match self.syms.global_by_name.get(qn) {
-                        Some(gid) => {
-                            self.mark_global_odr_used(gid)
-                            self.cxx.expr_global_id.set(expr_id, gid)
-                            found_ty = self.strip_ref(self.syms.globals[gid].type_id)
-                            found_scopes = cand_scopes[ci]
-                        }
-                        None => match self.syms.enumerator_vals.get(qn) {
-                            Some(_) => {
-                                found_ty = self.resolve_scoped_enumerator_type(cand_scopes[ci])
-                                found_scopes = cand_scopes[ci]
-                            }
-                            None => match self.syms.fn_by_name.get(qn) {
-                                Some(fid) => {
-                                    self.mark_func_odr_used(fid)
-                                    found_ty = self.func_sema_type(fid)
-                                    found_scopes = cand_scopes[ci]
-                                }
-                                None => {
-                                    if self.tpl.template_funcs.contains_key(qn)
-                                        && self.filter_qualified_tpl_cands(self.tpl.template_funcs.get(qn) ?? []).len() > 0
-                                    {
-                                        let qcands = self.filter_qualified_tpl_cands(self.tpl.template_funcs.get(qn) ?? [])
-                                        found_ty = if e.int_val == 0 { self.try_instantiate_tpl_fn_value(expr_id, qcands, e.template_args, e.file, e.line, e.col) } else { self.tys.ty_int }
-                                        found_scopes = cand_scopes[ci]
-                                    } else if cand_scopes[ci].len() >= 1 {
-                                        match self.resolve_record_from_scope_path(cand_scopes[ci]) {
-                                            Some(crid) => {
-                                                let mcands = self.collect_method_candidates(crid, e.text_val)
-                                                if mcands.len() > 0 {
-                                                    let (mfid, _) = mcands[0]
-                                                    self.mark_func_odr_used(mfid)
-                                                    found_ty = self.func_sema_type(mfid)
-                                                    found_scopes = self.syms.funcs[mfid].scopes
-                                                } else if self.tpl.template_methods.contains_key(f"{crid}:{e.text_val}") {
-                                                    found_ty = self.tys.ty_int
-                                                    found_scopes = cand_scopes[ci]
-                                                } else {
-                                                    let bfty = self.resolve_scoped_base_field_ty(ctx, crid, e.text_val)
-                                                    if bfty >= 0 {
-                                                        found_ty = bfty
-                                                        let cr = self.syms.records[crid]
-                                                        found_scopes = append_text(cr.scopes, cr.name)
-                                                    }
-                                                }
-                                            }
-                                            None => {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ci += 1
-                }
-                if found_ty >= 0 {
-                    self.unit.exprs[expr_id].scopes = found_scopes
-                    found_ty
-                } else {
-                    let qn = join_scopes(eff_scopes, e.text_val)
-                    self.diags.error(
-                        "E_SEMA_UNDEF",
-                        e.file,
-                        e.line,
-                        e.col,
-                        f"use of undeclared scoped identifier `{qn}`"
-                    )
-                    self.tys.ty_int
-                }
-            }
-            front.ExprKind.Unary => {
-                if e.op == "&" && e.a >= 0 && e.a < self.unit.exprs.len() {
-                    let sub_e = self.unit.exprs[e.a]
-                    let mptr_ty = self.try_resolve_member_ptr_addr(expr_id, sub_e)
-                    if mptr_ty >= 0 {
-                        self.cxx.expr_types[expr_id] = mptr_ty
-                        return mptr_ty
-                    }
-                }
-                let sub_raw = self.check_expr(ctx, e.a)
-                let sub = self.strip_ref(sub_raw)
-                if self.opts.is_cxx && self.is_aggregate(sub) && e.op != "&" {
-                    let op_nm = if e.op == "++pre" || e.op == "++post" {
-                        "operator++"
-                    } else if e.op == "--pre" || e.op == "--post" {
-                        "operator--"
-                    } else {
-                        f"operator{e.op}"
-                    }
-                    let is_post = if e.op == "++post" || e.op == "--post" { 1 } else { 0 }
-                    let is_unary_op = spec.postfix_incdec_takes_dummy_int(is_post) == 0
-                    let (op_fid0, is_mem0) = self.resolve_operator_overload(op_nm, sub, self.tys.ty_int, self.is_lvalue_expr(e.a), false, false, is_unary_op)
-                    let (op_fid, is_mem) = if op_fid0 >= 0 {
-                        (op_fid0, is_mem0)
-                    } else {
-                        self.try_resolve_template_unary_op(
-                            op_nm,
-                            sub,
-                            self.is_lvalue_expr(e.a),
-                            is_unary_op,
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                    }
-                    if op_fid >= 0 {
-                        if self.syms.funcs[op_fid].is_deleted {
-                            self.diags.error(
-                                "E_CXX_DELETED_FN",
-                                e.file,
-                                e.line,
-                                e.col,
-                                f"attempt to use deleted operator `{op_nm}`"
-                            )
-                        }
-                        self.set_call_target(expr_id, op_fid)
-                        self.cxx.expr_is_member_op.set(expr_id, is_mem)
-                        let rty = self.syms.funcs[op_fid].ret_type
-                        self.cxx.expr_types[expr_id] = rty
-                        return rty
-                    }
-                }
-                if e.op == "&" {
-                    self.make_ptr(sub)
-                } else if e.op == "*" {
-                    let dec_sub = self.decay_type(sub)
-                    let dt = self.type_of(dec_sub)
-                    if dt.kind == SemaTypeKind.Ptr && dt.inner >= 0 { dt.inner } else { self.tys.ty_int }
-                } else if e.op == "!" {
-                    if self.opts.is_cxx { self.tys.ty_bool } else { self.tys.ty_int }
-                } else if e.op == "__real__" || e.op == "__imag__" {
-                    let sk = self.type_of(sub).kind
-                    if sk == SemaTypeKind.ComplexFloat {
-                        self.tys.ty_float
-                    } else if sk == SemaTypeKind.ComplexDouble {
-                        self.tys.ty_double
-                    } else {
-                        sub
-                    }
-                } else if e.op.match("++pre" | "--pre" | "++post" | "--post") {
-                    sub
-                } else {
-                    if self.is_float(sub) || self.is_complex(sub) { sub } else { self.promote_expr_type(e.a, sub) }
-                }
-            }
-            front.ExprKind.Binary => {
-                // Unwind left-associative binary chains iteratively so 4096+ term sums use O(1) call stack (P2-04)!
-                var spine List[Int] = []
-                var cur_b = expr_id
-                while cur_b >= 0 && cur_b < self.unit.exprs.len()
-                    && self.unit.exprs[cur_b].kind == front.ExprKind.Binary {
-                    spine.push(cur_b)
-                    cur_b = self.unit.exprs[cur_b].a
-                }
-                var acc_lt = self.check_expr(ctx, cur_b)
-                var si = spine.len() - 1
-                while si >= 0 {
-                    let bid = spine[si]
-                    let be = self.unit.exprs[bid]
-                    let lt_raw = self.strip_ref(acc_lt)
-                    let rt_chk = self.check_expr(ctx, be.b)
-                    let rt_raw = self.strip_ref(rt_chk)
-                    var res_t = self.tys.ty_int
-                    var done_b = false
-                    if self.opts.is_cxx && (be.op == ".*" || be.op == "->*") {
-                        res_t = self.check_mptr_deref_qual(be.op, lt_raw, rt_raw, be.file, be.line, be.col)
-                        done_b = true
-                    }
-                    if !done_b && self.opts.is_cxx && (self.is_aggregate(lt_raw) || self.is_aggregate(rt_raw)) {
-                        let op_nm = f"operator{be.op}"
-                        let (op_fid, is_mem) = self.resolve_best_binary_operator(
-                            op_nm,
-                            lt_raw,
-                            rt_raw,
-                            self.is_lvalue_expr(be.a),
-                            self.is_lvalue_expr(be.b),
-                            self.is_xvalue_expr(be.b),
-                            be.file,
-                            be.line,
-                            be.col
-                        )
-                        if op_fid >= 0 {
-                            if self.syms.funcs[op_fid].is_deleted {
-                                self.diags.error(
-                                    "E_CXX_DELETED_FN",
-                                    be.file,
-                                    be.line,
-                                    be.col,
-                                    f"attempt to use deleted operator `{op_nm}`"
-                                )
-                            }
-                            self.set_call_target(bid, op_fid)
-                            self.cxx.expr_is_member_op.set(bid, is_mem)
-                            res_t = self.syms.funcs[op_fid].ret_type
-                            done_b = true
-                        }
-                    }
-                    if !done_b && self.opts.cxx_spaceship
-                        && be.op.match("<=>" | "==" | "!=" | "<" | "<=" | ">" | ">=")
-                    {
-                        let r_sp = self.try_resolve_cxx20_cmp_op(bid, be, lt_raw, rt_raw)
-                        if r_sp >= 0 {
-                            res_t = r_sp
-                            done_b = true
-                        }
-                    }
-                    if !done_b {
-                        let lt = self.decay_type(lt_raw)
-                        let rt = self.decay_type(rt_raw)
-                        let lt_p = self.promote_expr_type(be.a, lt)
-                        let rt_p = self.promote_expr_type(be.b, rt)
-                        res_t = if be.op.match("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
-                            if self.opts.is_cxx { self.tys.ty_bool } else { self.tys.ty_int }
-                        } else if be.op == "+" {
-                            if self.type_of(lt).kind == SemaTypeKind.Ptr { self.unqual_sema_type(lt) }
-                            else if self.type_of(rt).kind == SemaTypeKind.Ptr { self.unqual_sema_type(rt) }
-                            else { self.usual_arith_conv(lt_p, rt_p) }
-                        } else if be.op == "-" {
-                            if self.type_of(lt).kind == SemaTypeKind.Ptr && self.type_of(rt).kind == SemaTypeKind.Ptr {
-                                if self.opts.target.ptr_size == 8 {
-                                    if self.opts.target.long_size == 8 { self.tys.ty_long } else { self.tys.ty_llong }
-                                } else {
-                                    self.tys.ty_int
-                                }
-                            } else if self.type_of(lt).kind == SemaTypeKind.Ptr {
-                                self.unqual_sema_type(lt)
-                            } else {
-                                self.usual_arith_conv(lt_p, rt_p)
-                            }
-                        } else if be.op == "<<" || be.op == ">>" {
-                            lt_p
-                        } else {
-                            self.usual_arith_conv(lt_p, rt_p)
-                        }
-                    }
-                    self.cxx.expr_types[bid] = res_t
-                    acc_lt = res_t
-                    si -= 1
-                }
-                acc_lt
-            }
-            front.ExprKind.Assign => {
-                let lt_chk = self.check_expr(ctx, e.a)
-                let lt = self.strip_ref(lt_chk)
-                let rt = self.check_expr(ctx, e.b)
-                if self.opts.is_cxx && self.is_aggregate(lt) {
-                    let op_nm = f"operator{e.op}"
-                    let (op_fid0, is_mem0) = self.resolve_operator_overload(op_nm, lt, rt, true, self.is_lvalue_expr(e.b), self.is_xvalue_expr(e.b), false)
-                    let (op_fid, is_mem) = if op_fid0 >= 0
-                        || (e.op == "=" && self.types_equal_unqual(lt, self.strip_ref(rt))) {
-                        (op_fid0, is_mem0)
-                    } else {
-                        self.try_resolve_template_binary_op(
-                            op_nm,
-                            lt,
-                            rt,
-                            true,
-                            self.is_lvalue_expr(e.b),
-                            self.is_xvalue_expr(e.b),
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                    }
-                    if op_fid >= 0 {
-                        if self.syms.funcs[op_fid].is_deleted {
-                            self.diags.error(
-                                "E_CXX_DELETED_FN",
-                                e.file,
-                                e.line,
-                                e.col,
-                                f"attempt to use deleted `{op_nm}`"
-                            )
-                        }
-                        self.set_call_target(expr_id, op_fid)
-                        self.cxx.expr_is_member_op.set(expr_id, is_mem)
-                        let rty = self.syms.funcs[op_fid].ret_type
-                        self.cxx.expr_types[expr_id] = rty
-                        return rty
-                    }
-                    self.mark_assign_converting_ctor_used(
-                        e.op,
-                        lt,
-                        rt,
-                        self.is_lvalue_expr(e.b),
-                        self.is_xvalue_expr(e.b),
-                        e.file,
-                        e.line,
-                        e.col
-                    )
-                    let lt_rid = self.type_of(lt).rec_id
-                    if e.op == "=" && lt_rid >= 0 && self.is_cxx_record_nontrivial_for_abi(lt_rid) {
-                        let is_mv = self.is_xvalue_expr(e.b) || !self.is_lvalue_expr(e.b)
-                        self.mark_implicit_assign_subobjs_used(lt_rid, is_mv, 0)
-                    }
-                }
-                lt
-            }
-            front.ExprKind.Cond => {
-                let ct = self.check_expr(ctx, e.a)
-                let tt_raw = if e.b < 0 { ct } else { self.check_expr(ctx, e.b) }
-                let tt = self.decay_type(tt_raw)
-                let ft_raw = self.check_expr(ctx, e.c)
-                let ft = self.decay_type(ft_raw)
-                if self.type_of(tt).kind == SemaTypeKind.Void || self.type_of(ft).kind == SemaTypeKind.Void {
-                    self.tys.ty_void
-                } else if self.type_of(tt).kind == SemaTypeKind.Ptr {
-                    tt
-                } else if self.type_of(ft).kind == SemaTypeKind.Ptr {
-                    ft
-                } else if self.is_aggregate(tt) {
-                    tt
-                } else {
-                    self.usual_arith_conv(tt, ft)
-                }
-            }
-            front.ExprKind.Comma => {
-                discard self.check_expr(ctx, e.a)
-                self.check_expr(ctx, e.b)
-            }
-            front.ExprKind.Index => {
-                let bt_chk = self.check_expr(ctx, e.a)
-                let bt_raw = self.strip_ref(bt_chk)
-                if self.opts.is_cxx && self.is_aggregate(bt_raw) && e.args.len() >= 2 {
-                    var iatys List[Int] = []
-                    var ialvs List[Bool] = []
-                    var iaxvs List[Bool] = []
-                    var k = 0
-                    while k < e.args.len() {
-                        iatys.push(self.check_expr(ctx, e.args[k]))
-                        ialvs.push(self.is_lvalue_expr(e.args[k]))
-                        iaxvs.push(self.is_xvalue_expr(e.args[k]))
-                        k += 1
-                    }
-                    let rid = self.type_of(bt_raw).rec_id
-                    let mcands = self.collect_method_candidates(rid, "operator[]")
-                    let (bfid0, _) = self.resolve_overload(mcands, iatys, ialvs, iaxvs, self.type_of(bt_raw).is_const)
-                    var bfid = bfid0
-                    let tm_ix_key = f"{rid}:operator[]"
-                    if bfid < 0 && self.tpl.template_methods.contains_key(tm_ix_key) {
-                        bfid = self.instantiate_func_template_cv(
-                            self.tpl.template_methods.get(tm_ix_key) ?? [],
-                            rid,
-                            [],
-                            iatys,
-                            ialvs,
-                            iaxvs,
-                            self.type_of(bt_raw).is_const,
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                    }
-                    if bfid >= 0 {
-                        self.set_call_target(expr_id, bfid)
-                        self.ensure_call_arg_converting_ctors(bfid, iatys, ialvs, iaxvs, e.file, e.line, e.col)
-                        self.cxx.expr_is_member_op.set(expr_id, !self.syms.funcs[bfid].is_static)
-                        let rty = self.syms.funcs[bfid].ret_type
-                        self.cxx.expr_types[expr_id] = rty
-                        return rty
-                    }
-                }
-                let it_chk = self.check_expr(ctx, e.b)
-                let it_raw = self.strip_ref(it_chk)
-                if self.opts.is_cxx && self.is_aggregate(bt_raw) {
-                    let (op_fid, is_mem) = self.resolve_operator_overload("operator[]", bt_raw, it_raw, self.is_lvalue_expr(e.a), self.is_lvalue_expr(e.b), self.is_xvalue_expr(e.b), false)
-                    if op_fid >= 0 {
-                        self.set_call_target(expr_id, op_fid)
-                        self.ensure_call_arg_converting_ctors(
-                            op_fid,
-                            [it_raw],
-                            [self.is_lvalue_expr(e.b)],
-                            [self.is_xvalue_expr(e.b)],
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                        self.cxx.expr_is_member_op.set(expr_id, is_mem && !self.syms.funcs[op_fid].is_static)
-                        let rty = self.syms.funcs[op_fid].ret_type
-                        self.cxx.expr_types[expr_id] = rty
-                        return rty
-                    }
-                }
-                let bt = self.decay_type(bt_raw)
-                let it = self.decay_type(it_raw)
-                if self.type_of(bt).kind == SemaTypeKind.Ptr && self.type_of(bt).inner >= 0 {
-                    self.type_of(bt).inner
-                } else if self.type_of(it).kind == SemaTypeKind.Ptr && self.type_of(it).inner >= 0 {
-                    self.type_of(it).inner
-                } else {
-                    self.tys.ty_int
-                }
-            }
-            front.ExprKind.Member => {
-                let bt_chk = self.check_expr(ctx, e.a)
-                let bt = self.strip_ref(bt_chk)
-                var base_t = self.type_of(bt)
-                // Smart-pointer `operator->` support (`p->field`)!
-                if self.opts.is_cxx && e.op == "->" && base_t.rec_id >= 0 {
-                    let (op_fid, _) = self.resolve_operator_overload("operator->", bt, self.tys.ty_int, true, false, false, true)
-                    if op_fid >= 0 {
-                        self.set_call_target(expr_id, op_fid)
-                        self.cxx.expr_is_member_op.set(expr_id, true)
-                        base_t = self.type_of(self.syms.funcs[op_fid].ret_type)
-                    }
-                }
-                let rec_t = if e.op == "->" && (base_t.kind == SemaTypeKind.Ptr || base_t.kind == SemaTypeKind.Array) {
-                    self.type_of(base_t.inner)
-                } else {
-                    base_t
-                }
-                if rec_t.rec_id >= 0 {
-                    match self.find_field(rec_t.rec_id, e.text_val) {
-                        Some(f) => {
-                            if f.is_bitfield && f.bit_width > 0 {
-                                self.cxx.expr_bitfield_bits.set(expr_id, (f.bit_width << 1) | (if f.is_signed { 1 } else { 0 }))
-                            }
-                            self.qualify_member_field_type(rec_t, f)
-                        }
-                        None => {
-                            let cands = self.collect_method_candidates(rec_t.rec_id, e.text_val)
-                            if cands.len() > 0 {
-                                let (fid0, _) = cands[0]
-                                self.func_sema_type(fid0)
-                            } else {
-                                let sr = self.syms.records[rec_t.rec_id]
-                                let sqn = join_scopes(append_text(sr.scopes, sr.name), e.text_val)
-                                match self.syms.global_by_name.get(sqn) {
-                                    Some(gid) => {
-                                        self.mark_global_odr_used(gid)
-                                        self.strip_ref(self.syms.globals[gid].type_id)
-                                    }
-                                    None => {
-                                        self.diags.error(
-                                            "E_SEMA_MEMBER",
-                                            e.file,
-                                            e.line,
-                                            e.col,
-                                            f"no member named `{e.text_val}`"
-                                        )
-                                        self.tys.ty_int
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    self.tys.ty_int
-                }
-            }
-            front.ExprKind.Call => {
-                var arg_tys List[Int] = []
-                var arg_lvals List[Bool] = []
-                var arg_xvals List[Bool] = []
-                var ai = 0
-                while ai < e.args.len() {
-                    let aty = self.check_expr(ctx, e.args[ai])
-                    arg_tys.push(aty)
-                    arg_lvals.push(self.is_lvalue_expr(e.args[ai]))
-                    arg_xvals.push(self.is_xvalue_expr(e.args[ai]))
-                    ai += 1
-                }
-                let ce = self.unit.exprs[e.a]
-                if ce.kind == front.ExprKind.Member {
-                    let bt_raw = self.check_expr(ctx, ce.a)
-                    var obj_is_ref_var = false
-                    if ce.a >= 0 && ce.a < self.unit.exprs.len() && self.unit.exprs[ce.a].kind == front.ExprKind.Ident {
-                        match ctx.lookup_mark_used(self.unit.exprs[ce.a].text_val) {
-                            Some(lv) if self.is_ref(lv.type_id) => { obj_is_ref_var = true }
-                            _ => {}
-                        }
-                    }
-                    let bt_is_ref_or_ptr = obj_is_ref_var || self.is_ref(bt_raw) || ce.op == "->"
-                        || (self.unit.exprs[ce.a].kind == front.ExprKind.Unary && self.unit.exprs[ce.a].op == "*")
-                    let bt = self.strip_ref(bt_raw)
-                    var base_t = self.type_of(bt)
-                    if self.opts.is_cxx && ce.op == "->" && base_t.rec_id >= 0 {
-                        let (op_fid, _) = self.resolve_operator_overload("operator->", bt, self.tys.ty_int, true, false, false, true)
-                        if op_fid >= 0 {
-                            self.set_call_target(e.a, op_fid)
-                            self.cxx.expr_is_member_op.set(e.a, true)
-                            base_t = self.type_of(self.syms.funcs[op_fid].ret_type)
-                        }
-                    }
-                    let rec_t = if ce.op == "->" && base_t.kind == SemaTypeKind.Ptr {
-                        self.type_of(base_t.inner)
-                    } else {
-                        base_t
-                    }
-                    if rec_t.rec_id >= 0 {
-                        let mname = if ce.text_val.starts_with("~") { "<dtor>" } else { ce.text_val }
-                        var resolved_fid = -1
-                        var resolved_adj = 0
-                        // Explicit base qualification `obj.Base::foo()`
-                        var target_rid = rec_t.rec_id
-                        if ce.scopes.len() > 0 {
-                            match self.resolve_record_from_scope_path(ce.scopes) {
-                                Some(brid) => {
-                                    let (ok, boff) = self.is_derived_from(rec_t.rec_id, brid)
-                                    if ok {
-                                        target_rid = brid
-                                        resolved_adj = boff
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
-                        // Try member function template first if explicit template args given (including inherited base templates!)
-                        let (tm_all_cands, tm_owner) = self.collect_template_methods_with_bases(target_rid, mname)
-                        if e.template_args.len() > 0 && tm_all_cands.len() > 0 {
-                            resolved_fid = self.instantiate_func_template_cv(
-                                tm_all_cands,
-                                tm_owner,
-                                e.template_args,
-                                arg_tys,
-                                arg_lvals,
-                                arg_xvals,
-                                rec_t.is_const,
-                                e.file,
-                                e.line,
-                                e.col
-                            )
-                            if resolved_fid >= 0 && tm_owner != target_rid {
-                                let (dok, dadj) = self.is_derived_from(target_rid, tm_owner)
-                                if dok { resolved_adj += dadj }
-                            }
-                        }
-                        var best_ord_score = 999999
-                        if resolved_fid < 0 {
-                            let mcands = self.collect_method_candidates(target_rid, mname)
-                            let (
-                                bfid,
-                                badj,
-                                bscore
-                            ) = self.resolve_overload_with_score_cv(
-                                mcands, arg_tys, arg_lvals, arg_xvals, rec_t.is_const, rec_t.is_volatile
-                            )
-                            resolved_fid = bfid
-                            resolved_adj += badj
-                            best_ord_score = bscore
-                        }
-                        if tm_all_cands.len() > 0
-                            && (resolved_fid < 0 || (e.template_args.len() == 0 && best_ord_score > 0))
-                        {
-                            let tpl_score = if resolved_fid >= 0 {
-                                self.probe_best_func_template_conv_score(
-                                    tm_all_cands,
-                                    e.template_args,
-                                    arg_tys,
-                                    arg_lvals,
-                                    arg_xvals,
-                                    true,
-                                    rec_t.is_const
-                                )
-                            } else {
-                                0
-                            }
-                            if resolved_fid < 0 || tpl_score < best_ord_score {
-                                let tfid = self.instantiate_func_template_cv(
-                                    tm_all_cands,
-                                    tm_owner,
-                                    e.template_args,
-                                    arg_tys,
-                                    arg_lvals,
-                                    arg_xvals,
-                                    rec_t.is_const,
-                                    e.file,
-                                    e.line,
-                                    e.col
-                                )
-                                if tfid >= 0 {
-                                    resolved_fid = tfid
-                                    if tm_owner != target_rid {
-                                        let (dok, dadj) = self.is_derived_from(target_rid, tm_owner)
-                                        if dok { resolved_adj = dadj }
-                                    }
-                                }
-                            }
-                        }
-                        if resolved_fid < 0 {
-                            resolved_fid = self.try_instantiate_deducing_this_method(
-                                target_rid,
-                                mname,
-                                e.template_args,
-                                arg_tys,
-                                arg_lvals,
-                                arg_xvals,
-                                e.file,
-                                e.line,
-                                e.col
-                            )
-                        }
-                        if resolved_fid >= 0 {
-                            let rf = self.syms.funcs[resolved_fid]
-                            if rf.is_deleted {
-                                self.diags.error(
-                                    "E_CXX_DELETED_FN",
-                                    e.file,
-                                    e.line,
-                                    e.col,
-                                    format_deleted_diag(f"call to deleted member function `{mname}`", rf.delete_reason),
-                                )
-                            }
-                            self.set_call_target(expr_id, resolved_fid)
-                            self.ensure_call_arg_converting_ctors(
-                                resolved_fid,
-                                arg_tys,
-                                arg_lvals,
-                                arg_xvals,
-                                e.file,
-                                e.line,
-                                e.col
-                            )
-                            discard self.check_consteval_call(ctx, expr_id, resolved_fid, e.file, e.line, e.col)
-                            if resolved_adj != 0 {
-                                self.cxx.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
-                            }
-                            if rf.is_virtual && rf.vtable_slot >= 0 && rf.vtable_slot <= abi.MAX_VTABLE_SLOTS
-                                && ce.scopes.len() == 0 && bt_is_ref_or_ptr {
-                                self.cxx.expr_call_vslot.set(expr_id, abi.VtableSlotIdx.from(rf.vtable_slot))
-                            }
-                            if self.type_of(rf.ret_type).kind == SemaTypeKind.RValueRef {
-                                self.cxx.expr_is_xvalue.set(expr_id, true)
-                            }
-                            self.cxx.expr_types[expr_id] = rf.ret_type
-                            return rf.ret_type
-                        }
-                    }
-                    if self.opts.is_cxx && ce.text_val.starts_with("~") {
-                        // C++ pseudo-destructor or trivial-class explicit destructor call `p->~T()`: no-op!
-                        self.cxx.expr_types[expr_id] = self.tys.ty_void
-                        return self.tys.ty_void
-                    }
-                }
-                if ce.kind == front.ExprKind.Ident
-                    || (ce.kind == front.ExprKind.ScopedIdent && ce.scopes.len() == 0)
-                {
-                    let bty = self.check_builtin_call_type(ce.text_val, e.args)
-                    if bty >= 0 {
-                        self.cxx.expr_types[expr_id] = bty
-                        return bty
-                    }
-                }
-                if ce.kind == front.ExprKind.Ident {
-                    let local_opt = ctx.lookup_mark_used(ce.text_val)
-                    if local_opt.is_none() {
-                        var resolved_f = -1
-                        var resolved_adj = 0
-                        var tpl_cands = self.collect_visible_tpl_fns(ctx, ce.text_val)
-                        if self.opts.is_cxx {
-                            self.append_adl_tpl_fns(ce.text_val, arg_tys, tpl_cands)
-                        }
-                        if e.template_args.len() > 0 && tpl_cands.len() > 0 {
-                            resolved_f = self.instantiate_func_template(
-                                tpl_cands,
-                                -1,
-                                e.template_args,
-                                arg_tys,
-                                arg_lvals,
-                                arg_xvals,
-                                e.file,
-                                e.line,
-                                e.col
-                            )
-                        }
-                        var best_ord_score = 999999
-                        if resolved_f < 0 {
-                            var fcands = self.collect_visible_fn_cands(ctx, ce.text_val)
-                            if self.opts.is_cxx {
-                                var adl_seen = collections.Set[Int].new()
-                                var si = 0
-                                while si < fcands.len() {
-                                    let (cfid, _) = fcands[si]
-                                    adl_seen.insert(cfid)
-                                    si += 1
-                                }
-                                self.append_adl_fn_cands(ce.text_val, arg_tys, adl_seen, fcands)
-                            }
-                            let (
-                                bfid,
-                                badj,
-                                bscore
-                            ) = self.resolve_overload_with_score(fcands, arg_tys, arg_lvals, arg_xvals, false)
-                            resolved_f = bfid
-                            resolved_adj = badj
-                            best_ord_score = bscore
-                        }
-                        if tpl_cands.len() > 0
-                            && (resolved_f < 0 || (e.template_args.len() == 0 && best_ord_score > 0)) {
-                            let tpl_score = if resolved_f >= 0 {
-                                self.probe_best_func_template_conv_score(
-                                    tpl_cands,
-                                    e.template_args,
-                                    arg_tys,
-                                    arg_lvals,
-                                    arg_xvals,
-                                    false,
-                                    false
-                                )
-                            } else {
-                                0
-                            }
-                            if resolved_f < 0 || tpl_score < best_ord_score {
-                                let tfid = self.instantiate_func_template(
-                                    tpl_cands,
-                                    -1,
-                                    e.template_args,
-                                    arg_tys,
-                                    arg_lvals,
-                                    arg_xvals,
-                                    e.file,
-                                    e.line,
-                                    e.col
-                                )
-                                if tfid >= 0 {
-                                    resolved_f = tfid
-                                    resolved_adj = 0
-                                }
-                            }
-                        }
-                        if resolved_f < 0 && ctx.cur_rec_id >= 0 {
-                            let tfid = self.try_instantiate_implicit_tpl_method(
-                                ctx.cur_rec_id,
-                                ce.text_val,
-                                e.template_args,
-                                arg_tys,
-                                arg_lvals,
-                                arg_xvals,
-                                ctx.cur_is_const_meth,
-                                e.file,
-                                e.line,
-                                e.col
-                            )
-                            if tfid >= 0 {
-                                resolved_f = tfid
-                                resolved_adj = 0
-                            }
-                        }
-                        if resolved_f >= 0 {
-                            let rf = self.syms.funcs[resolved_f]
-                            if rf.is_deleted {
-                                self.diags.error(
-                                    "E_CXX_DELETED_FN",
-                                    e.file,
-                                    e.line,
-                                    e.col,
-                                    format_deleted_diag(f"call to deleted function `{ce.text_val}`", rf.delete_reason),
-                                )
-                            }
-                            self.set_call_target(expr_id, resolved_f)
-                            self.ensure_call_arg_converting_ctors(
-                                resolved_f,
-                                arg_tys,
-                                arg_lvals,
-                                arg_xvals,
-                                e.file,
-                                e.line,
-                                e.col
-                            )
-                            discard self.check_consteval_call(ctx, expr_id, resolved_f, e.file, e.line, e.col)
-                            if resolved_adj != 0 {
-                                self.cxx.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
-                            }
-                            if rf.is_method && rf.is_virtual && rf.vtable_slot >= 0
-                                && rf.vtable_slot <= abi.MAX_VTABLE_SLOTS {
-                                self.cxx.expr_call_vslot.set(expr_id, abi.VtableSlotIdx.from(rf.vtable_slot))
-                            }
-                            if self.type_of(rf.ret_type).kind == SemaTypeKind.RValueRef {
-                                self.cxx.expr_is_xvalue.set(expr_id, true)
-                            }
-                            self.cxx.expr_types[expr_id] = rf.ret_type
-                            return rf.ret_type
-                        } else if tpl_cands.len() > 0 && self.opts.cxx_concepts {
-                            var had_con = false
-                            var tci = 0
-                            while tci < tpl_cands.len() {
-                                let td = self.unit.decls[tpl_cands[tci]]
-                                if td.requires_expr >= 0 { had_con = true }
-                                var tpi = 0
-                                while tpi < td.template_params.len() {
-                                    if !td.template_params[tpi].concept_name.is_empty() { had_con = true }
-                                    tpi += 1
-                                }
-                                tci += 1
-                            }
-                            if had_con {
-                                if self.tpl.in_sfinae_probe {
-                                    self.tpl.sfinae_failed = true
-                                } else {
-                                    self.diags.error(
-                                        "E_CXX20_CONCEPT_UNSAT",
-                                        e.file,
-                                        e.line,
-                                        e.col,
-                                        f"constraints not satisfied for call to `{ce.text_val}`",
-                                    )
-                                }
-                                self.cxx.expr_types[expr_id] = self.tys.ty_int
-                                return self.tys.ty_int
-                            }
-                        } else if self.opts.is_cxx && ctx.cur_rec_id >= 0 {
-                            // Complete-class functional temporary construction (`__destroy_vector(*this)`)
-                            // parsed as `Call` when nested class appears later in the class body!
-                            match self.lookup_member_typedef_in_chain(ctx.cur_rec_id, ce.text_val) {
-                                Some(cty) => {
-                                    let ct = self.type_of(self.strip_ref(cty))
-                                    if ct.rec_id >= 0 && ct.rec_id < self.syms.records.len() {
-                                        let cfid = self.resolve_ctor_overload(
-                                            ct.rec_id,
-                                            arg_tys,
-                                            arg_lvals,
-                                            arg_xvals,
-                                            false,
-                                            e.file,
-                                            e.line,
-                                            e.col
-                                        )
-                                        if cfid >= 0 {
-                                            self.cxx.expr_ctor_target.set(expr_id, cfid)
-                                            self.mark_func_odr_used(cfid)
-                                        }
-                                        self.cxx.expr_types[expr_id] = cty
-                                        return cty
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
-                    }
-                }
-                if ce.kind == front.ExprKind.ScopedIdent {
-                    let qn = self.resolve_scoped_fn_qname(ctx, ce.scopes, ce.text_val)
-                    var resolved_f = -1
-                    // C++26 P2996R13 `std::meta::*` compile-time reflection metafunctions
-                    match self.try_check_meta_query_call(ctx, expr_id, ce.text_val, ce.scopes, e.args) {
-                        Some(mty) => {
-                            self.cxx.expr_types[expr_id] = mty
-                            return mty
-                        }
-                        None => {}
-                    }
-                    // Special fast-path for `std::move(x)` -> always returns `T&&` xvalue!
-                    if ce.text_val == "move" && ce.scopes.len() == 1 && ce.scopes[0] == "std" && arg_tys.len() == 1 {
-                        let rref_ty = self.make_ref(self.strip_ref(arg_tys[0]), true)
-                        self.cxx.expr_is_xvalue.set(expr_id, true)
-                        self.cxx.expr_types[expr_id] = rref_ty
-                        return rref_ty
-                    }
-                    var best_ord_score = 999999
-                    let q_tpl_cands = self.collect_scoped_tpl_cands_inline(ce.scopes, ce.text_val, qn)
-                    if e.template_args.len() > 0 && q_tpl_cands.len() > 0 {
-                        resolved_f = self.instantiate_func_template(
-                            q_tpl_cands,
-                            -1,
-                            e.template_args,
-                            arg_tys,
-                            arg_lvals,
-                            arg_xvals,
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                    }
-                    if resolved_f < 0 {
-                        match self.syms.fn_overloads.get(qn) {
-                            Some(flst) => {
-                                let scands = self.filter_qualified_fn_cands(flst)
-                                let (
-                                    bfid,
-                                    _,
-                                    bscore
-                                ) = self.resolve_overload_with_score(scands, arg_tys, arg_lvals, arg_xvals, false)
-                                resolved_f = bfid
-                                best_ord_score = bscore
-                            }
-                            None => {}
-                        }
-                    }
-                    if q_tpl_cands.len() > 0
-                        && (resolved_f < 0 || (e.template_args.len() == 0 && best_ord_score > 0))
-                    {
-                        let qt_cands = q_tpl_cands
-                        let tpl_score = if resolved_f >= 0 {
-                            self.probe_best_func_template_conv_score(
-                                qt_cands,
-                                e.template_args,
-                                arg_tys,
-                                arg_lvals,
-                                arg_xvals,
-                                false,
-                                false
-                            )
-                        } else {
-                            0
-                        }
-                        if resolved_f < 0 || tpl_score < best_ord_score {
-                            let tfid = self.instantiate_func_template(
-                                qt_cands,
-                                -1,
-                                e.template_args,
-                                arg_tys,
-                                arg_lvals,
-                                arg_xvals,
-                                e.file,
-                                e.line,
-                                e.col
-                            )
-                            if tfid >= 0 {
-                                resolved_f = tfid
-                            }
-                        }
-                    }
-                    // Check static member method & static member function template (`ClassName::method(...)`, `__alloc_traits::max_size(...)`)
-                    if resolved_f < 0 && ce.scopes.len() >= 1 {
-                        var sc_eff = ce.scopes
-                        if ce.template_args.len() > 0 {
-                            let tnm = self.resolve_nested_tpl_name(
-                                if ce.scopes.len() > 1 { ce.scopes[0..(ce.scopes.len() - 1)] } else { [] },
-                                ce.scopes[ce.scopes.len() - 1]
-                            )
-                            let ts_ty = self.instantiate_template_spec_type(
-                                tnm,
-                                ce.template_args,
-                                ce.file,
-                                ce.line,
-                                ce.col
-                            )
-                            let trid = self.type_of(ts_ty).rec_id
-                            if trid >= 0 && trid < self.syms.records.len() {
-                                sc_eff = append_text(self.syms.records[trid].scopes, self.syms.records[trid].name)
-                            }
-                        } else {
-                            sc_eff = self.expand_scoped_typedef_prefix(sc_eff)
-                        }
-                        if sc_eff.len() >= 1 {
-                            match self.resolve_record_from_scope_path(sc_eff) {
-                                Some(rrid) => {
-                                    let mcands = self.collect_method_candidates(rrid, ce.text_val)
-                                    let (bfid, _) = self.resolve_overload(mcands, arg_tys, arg_lvals, arg_xvals, false)
-                                    resolved_f = bfid
-                                    let tm_key = f"{rrid}:{ce.text_val}"
-                                    if resolved_f < 0 && self.tpl.template_methods.contains_key(tm_key) {
-                                        resolved_f = self.instantiate_func_template(
-                                            self.tpl.template_methods.get(tm_key) ?? [],
-                                            rrid,
-                                            e.template_args,
-                                            arg_tys,
-                                            arg_lvals,
-                                            arg_xvals,
-                                            e.file,
-                                            e.line,
-                                            e.col
-                                        )
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
-                    }
-                    if resolved_f >= 0 {
-                        let rf = self.syms.funcs[resolved_f]
-                        if rf.is_deleted {
-                            self.diags.error(
-                                "E_CXX_DELETED_FN",
-                                e.file,
-                                e.line,
-                                e.col,
-                                format_deleted_diag(f"call to deleted function `{qn}`", rf.delete_reason),
-                            )
-                        }
-                        self.set_call_target(expr_id, resolved_f)
-                        self.ensure_call_arg_converting_ctors(
-                            resolved_f,
-                            arg_tys,
-                            arg_lvals,
-                            arg_xvals,
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                        discard self.check_consteval_call(ctx, expr_id, resolved_f, e.file, e.line, e.col)
-                        if self.type_of(rf.ret_type).kind == SemaTypeKind.RValueRef {
-                            self.cxx.expr_is_xvalue.set(expr_id, true)
-                        }
-                        self.cxx.expr_types[expr_id] = rf.ret_type
-                        return rf.ret_type
-                    }
-                    let td_ctor_ty = self.try_check_scoped_typedef_ctor_call(
-                        ctx, expr_id, ce, arg_tys, arg_lvals, arg_xvals, e.file, e.line, e.col
-                    )
-                    if td_ctor_ty >= 0 {
-                        self.cxx.expr_types[expr_id] = td_ctor_ty
-                        return td_ctor_ty
-                    }
-                }
-                // Functor / Lambda closure `operator()` or indirect call through function pointer
-                let callee_raw = self.check_expr(ctx, e.a)
-                let callee_ty_id = self.strip_ref(callee_raw)
-                let callee_ty = self.type_of(callee_ty_id)
-                if self.tpl.in_sfinae_probe && ce.kind == front.ExprKind.Ident
-                    && ctx.vars.get(ce.text_val).is_none() && callee_ty.kind == SemaTypeKind.Func
-                {
-                    self.tpl.sfinae_failed = true
-                }
-                if self.opts.is_cxx && callee_ty.rec_id >= 0 {
-                    let rid = callee_ty.rec_id
-                    let mcands = self.collect_method_candidates(rid, "operator()")
-                    var op_fid = -1
-                    var op_score = 999999
-                    if mcands.len() > 0 {
-                        let (
-                            bfid,
-                            _,
-                            bsc
-                        ) = self.resolve_overload_with_score(mcands, arg_tys, arg_lvals, arg_xvals, callee_ty.is_const)
-                        op_fid = bfid; op_score = bsc
-                    }
-                    let (op_tm_cands, op_tm_owner) = self.collect_template_methods_with_bases(rid, "operator()")
-                    if (op_fid < 0 || op_score > 0) && op_tm_cands.len() > 0 {
-                        let tfid = self.instantiate_func_template(
-                            op_tm_cands,
-                            op_tm_owner,
-                            e.template_args,
-                            arg_tys,
-                            arg_lvals,
-                            arg_xvals,
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                        if tfid >= 0 { op_fid = tfid }
-                        if op_fid >= 0 && op_tm_owner != rid {
-                            let (dok, dadj) = self.is_derived_from(rid, op_tm_owner)
-                            if dok && dadj != 0 {
-                                self.cxx.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(dadj))
-                            }
-                        }
-                    }
-                    if op_fid >= 0 {
-                        self.set_call_target(expr_id, op_fid)
-                        self.cxx.expr_is_member_op.set(expr_id, !self.syms.funcs[op_fid].is_static)
-                        let rty = self.syms.funcs[op_fid].ret_type
-                        self.cxx.expr_types[expr_id] = rty
-                        return rty
-                    }
-                    let in_sf_i = if self.tpl.in_sfinae_probe { 1 } else { 0 }
-                    if spec.functor_call_unresolved_fails_sfinae(1, 0, in_sf_i) == 1 {
-                        self.tpl.sfinae_failed = true
-                    }
-                }
-                let ft = if callee_ty.kind == SemaTypeKind.Ptr {
-                    self.type_of(callee_ty.inner)
-                } else {
-                    callee_ty
-                }
-                if ft.kind == SemaTypeKind.Func && ft.inner >= 0 {
-                    ft.inner
-                } else {
-                    if spec.unresolved_call_fails_sfinae(0, if self.tpl.in_sfinae_probe { 1 } else { 0 }) == 1 {
-                        self.tpl.sfinae_failed = true
-                    }
-                    self.tys.ty_int
-                }
-            }
-            front.ExprKind.Cast => {
-                let src_ty = self.check_expr(ctx, e.a)
-                let target_ty = self.resolve_ast_type(e.type_id)
-                self.try_resolve_cast_conv_op(expr_id, src_ty, target_ty)
-                if self.type_of(target_ty).kind == SemaTypeKind.RValueRef {
-                    self.cxx.expr_is_xvalue.set(expr_id, true)
-                }
-                target_ty
-            }
-            front.ExprKind.CompoundLit => {
-                if self.try_disambig_compound_lit_as_call(ctx, expr_id) {
-                    return self.check_expr(ctx, expr_id)
-                }
-                let ct = self.resolve_compound_lit_type(ctx, e.type_id, e.a)
-                let it = self.check_expr(ctx, e.a)
-                let final_ct = self.deduce_array_or_auto_type(e.type_id, ct, e.a, it)
-                let fct = self.type_of(final_ct)
-                if self.opts.is_cxx && fct.rec_id >= 0 && fct.rec_id < self.syms.records.len() {
-                    let rec = self.syms.records[fct.rec_id]
-                    if rec.is_abstract {
-                        self.diags.error(
-                            "E_CXX_ABSTRACT",
-                            e.file,
-                            e.line,
-                            e.col,
-                            f"cannot instantiate abstract class `{rec.name}`"
-                        )
-                    }
-                    if e.op == "ctor" && e.a >= 0
-                        && (rec.ctor_ids.len() > 0 || self.tpl.template_methods.contains_key(f"{fct.rec_id}:<ctor>")
-                        || rec.has_inherited_ctors)
-                    {
-                        let il = self.unit.exprs[e.a]
-                        var catys List[Int] = []
-                        var calvs List[Bool] = []
-                        var caxvs List[Bool] = []
-                        var k = 0
-                        while k < il.init_elems.len() {
-                            let ev = il.init_elems[k].value
-                            catys.push(self.cxx.expr_types[ev])
-                            calvs.push(self.is_lvalue_expr(ev))
-                            caxvs.push(self.is_xvalue_expr(ev))
-                            k += 1
-                        }
-                        let cfid = self.resolve_ctor_overload(
-                            fct.rec_id,
-                            catys,
-                            calvs,
-                            caxvs,
-                            false,
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                        if cfid >= 0 {
-                            if self.syms.funcs[cfid].is_deleted {
-                                self.diags.error(
-                                    "E_CXX_DELETED_FN",
-                                    e.file,
-                                    e.line,
-                                    e.col,
-                                    f"call to deleted constructor of `{rec.name}`"
-                                )
-                            }
-                            self.cxx.expr_ctor_target.set(expr_id, cfid)
-                            self.mark_func_odr_used(cfid)
-                        } else if catys.len() == 1 {
-                            self.try_resolve_cast_conv_op(expr_id, catys[0], final_ct)
-                        }
-                    }
-                }
-                final_ct
-            }
-            front.ExprKind.InitList => {
-                var ii = 0
-                while ii < e.init_elems.len() {
-                    discard self.check_expr(ctx, e.init_elems[ii].value)
-                    ii += 1
-                }
-                self.tys.ty_init_list
-            }
+    pure fn set_expr_type(inout self, expr_id Int, ty Int) {
+        if expr_id >= 0 && expr_id < self.cxx.expr_types.len() {
+            self.cxx.expr_types[expr_id] = ty
+        }
+    }
+
+    pure fn check_expr_special_ext(inout self, inout ctx CheckCtx, expr_id Int, e front.ExprNode) Int {
+        match e.kind {
             front.ExprKind.SizeofType | front.ExprKind.AlignofType => {
                 var cur_ty = self.resolve_ast_type(e.type_id)
                 self.cache_sizeof_alignof_const(expr_id, cur_ty, e.kind == front.ExprKind.AlignofType)
@@ -1329,13 +26,15 @@ impl CheckedUnit {
                             discard self.check_expr(ctx, vt.vla_len_expr)
                         }
                         cur_ty = vt.inner
-                        depth += 1
+                        depth = wrapping { depth + 1 }
                     }
                 }
                 self.size_t_sema_type()
             }
             front.ExprKind.SizeofExpr | front.ExprKind.AlignofExpr => {
+                self.tpl.add_in_unevaluated_expr(1)
                 let sub_ty = self.check_expr(ctx, e.a)
+                self.tpl.add_in_unevaluated_expr(-1)
                 self.cache_sizeof_alignof_const(expr_id, sub_ty, e.kind == front.ExprKind.AlignofExpr)
                 self.size_t_sema_type()
             }
@@ -1344,21 +43,7 @@ impl CheckedUnit {
                 let sel = self.resolve_generic_selection(expr_id)
                 if sel >= 0 { self.check_expr(ctx, sel) } else { self.tys.ty_int }
             }
-            front.ExprKind.StmtExpr => {
-                self.check_stmt(ctx, e.stmt_id)
-                // Type of GNU `({ ...; last_expr; })` is the type of the final expression statement
-                if e.stmt_id >= 0 && e.stmt_id < self.unit.stmts.len() {
-                    let blk = self.unit.stmts[e.stmt_id]
-                    if blk.stmts.len() > 0 {
-                        let last_s = self.unit.stmts[blk.stmts[blk.stmts.len() - 1]]
-                        if last_s.kind == front.StmtKind.Expr && last_s.expr_a >= 0 {
-                            self.cxx.expr_types[expr_id] = self.cxx.expr_types[last_s.expr_a]
-                            return self.cxx.expr_types[last_s.expr_a]
-                        }
-                    }
-                }
-                self.tys.ty_void
-            }
+            front.ExprKind.StmtExpr => self.check_expr_stmt_expr(ctx, e)
             front.ExprKind.RequiresExpr => {
                 let ok = self.eval_requires_expr(expr_id)
                 self.cxx.expr_const_bool.set(expr_id, if ok { 1 } else { 0 })
@@ -1374,7 +59,7 @@ impl CheckedUnit {
                 self.resolve_ast_type(e.type_id)
             }
             front.ExprKind.Throw => {
-                self.cxx.uses_exceptions = true
+                self.cxx.set_uses_exceptions(true)
                 if e.a >= 0 {
                     let raw_t = self.check_expr(ctx, e.a)
                     self.mark_throw_expr_odr_used(raw_t)
@@ -1387,12 +72,15 @@ impl CheckedUnit {
             front.ExprKind.DeleteExpr => self.check_delete_expr(ctx, expr_id, e.a)
             front.ExprKind.LambdaExpr => self.check_cxx_lambda(ctx, expr_id)
             front.ExprKind.NoexceptExpr => {
-                if e.a >= 0 { discard self.check_expr(ctx, e.a) }
+                if e.a >= 0 {
+                    self.tpl.add_in_unevaluated_expr(1)
+                    discard self.check_expr(ctx, e.a)
+                    self.tpl.add_in_unevaluated_expr(-1)
+                }
                 self.tys.ty_bool
             }
             front.ExprKind.SizeofPack => self.size_t_sema_type()
-            front.ExprKind.FoldExpr | front.ExprKind.PackExpand => self.tys.ty_int
-            front.ExprKind.AddrOfLabel => self.tys.ty_void_ptr
+            front.ExprKind.AddrOfLabel => self.tys.ext.raw().ty_void_ptr
             front.ExprKind.Offsetof => {
                 discard self.resolve_ast_type(e.type_id)
                 var oi = 0
@@ -1400,7 +88,7 @@ impl CheckedUnit {
                     if !e.desigs[oi].is_field && e.desigs[oi].idx_expr >= 0 {
                         discard self.check_expr(ctx, e.desigs[oi].idx_expr)
                     }
-                    oi += 1
+                    oi = wrapping { oi + 1 }
                 }
                 self.size_t_sema_type()
             }
@@ -1418,12 +106,806 @@ impl CheckedUnit {
             front.ExprKind.PackIndexExpr => self.check_pack_index_expr(ctx, e)
             front.ExprKind.Reflect => {
                 discard self.eval_refl_handle(expr_id)
-                self.tys.ty_ullong
+                self.tys.ext.raw().ty_ullong
             }
             front.ExprKind.SpliceExpr => self.check_cxx26_splice_expr(ctx, expr_id)
-            front.ExprKind.MetaQuery => self.tys.ty_ullong
+            front.ExprKind.MetaQuery => self.tys.ext.raw().ty_ullong
+            // @allow(wildcard_match: subset helper dispatched only for C++ extension ExprKinds)
+            _ => self.tys.ty_int
         }
-        self.cxx.expr_types[expr_id] = ty
+    }
+
+    pure fn check_expr(inout self, inout ctx CheckCtx, expr_id Int) Int {
+        if expr_id < 0 || expr_id >= self.unit.exprs.len() { return self.tys.ty_int }
+        self.sync_expr_arrays()
+        let e = self.unit.exprs[expr_id]
+        let ty = match e.kind {
+            front.ExprKind.IntLit => self.int_lit_type(e)
+            front.ExprKind.FloatLit => {
+                if e.int_suf == front.IntSuffix.ImagF32 {
+                    self.tys.ext.raw().ty_cfloat
+                } else if e.int_suf == front.IntSuffix.ImagF64 {
+                    self.tys.ext.raw().ty_cdouble
+                } else if e.is_f32 {
+                    self.tys.ext.raw().ty_float
+                } else {
+                    self.tys.ext.raw().ty_double
+                }
+            }
+            front.ExprKind.StrLit => self.str_lit_sema_type(e.text_val, e.int_suf)
+            front.ExprKind.BoolLit => if self.opts.flags.raw().bool_keyword { self.tys.ty_bool } else { self.tys.ty_int }
+            front.ExprKind.NullPtr => self.tys.ext.raw().ty_nullptr
+            front.ExprKind.This => {
+                if ctx.cur_rec_id >= 0 {
+                    let eff_rid = self.effective_this_rec_id(ctx.cur_rec_id)
+                    let base_rty = self.make_record_sema_type(eff_rid)
+                    let eff_rty = self.qualify_sema_type_cv(base_rty, false, ctx.cur_is_volatile_meth)
+                    self.make_ptr(eff_rty)
+                } else {
+                    self.tys.ext.raw().ty_void_ptr
+                }
+            }
+            front.ExprKind.Ident => self.check_expr_ident(ctx, expr_id, e)
+            front.ExprKind.ScopedIdent => self.check_expr_scoped_ident(ctx, expr_id, e)
+            front.ExprKind.Unary => self.check_expr_unary(ctx, expr_id, e)
+            front.ExprKind.Binary => self.check_expr_binary(ctx, expr_id)
+            front.ExprKind.Assign => self.check_expr_assign(ctx, expr_id, e)
+            front.ExprKind.Cond => self.check_expr_cond(ctx, e)
+            front.ExprKind.Comma => {
+                discard self.check_expr(ctx, e.a)
+                self.check_expr(ctx, e.b)
+            }
+            front.ExprKind.Index => self.check_expr_index(ctx, expr_id, e)
+            front.ExprKind.Member => self.check_expr_member(ctx, expr_id, e)
+            front.ExprKind.Call => self.check_expr_call(ctx, expr_id, e)
+            front.ExprKind.Cast => {
+                let src_ty = self.check_expr(ctx, e.a)
+                let target_ty = self.resolve_ast_type(e.type_id)
+                self.try_resolve_cast_conv_op(expr_id, src_ty, target_ty)
+                if self.type_of(target_ty).kind == SemaTypeKind.RValueRef {
+                    self.cxx.expr_is_xvalue.set(expr_id, true)
+                }
+                target_ty
+            }
+            front.ExprKind.CompoundLit => self.check_expr_compound_lit(ctx, expr_id, e)
+            front.ExprKind.InitList => {
+                var ii = 0
+                while ii < e.init_elems.len() {
+                    discard self.check_expr(ctx, e.init_elems[ii].value)
+                    ii = wrapping { ii + 1 }
+                }
+                self.tys.ext.raw().ty_init_list
+            }
+            front.ExprKind.FoldExpr | front.ExprKind.PackExpand => self.tys.ty_int
+            front.ExprKind.SizeofType | front.ExprKind.AlignofType | front.ExprKind.SizeofExpr
+                | front.ExprKind.AlignofExpr | front.ExprKind.GenericSel | front.ExprKind.StmtExpr
+                | front.ExprKind.RequiresExpr | front.ExprKind.VaStart | front.ExprKind.VaEnd
+                | front.ExprKind.VaCopy | front.ExprKind.VaArg | front.ExprKind.Throw
+                | front.ExprKind.TypeidType | front.ExprKind.TypeidExpr | front.ExprKind.DynamicCast
+                | front.ExprKind.NewExpr | front.ExprKind.DeleteExpr | front.ExprKind.LambdaExpr
+                | front.ExprKind.NoexceptExpr | front.ExprKind.SizeofPack | front.ExprKind.AddrOfLabel
+                | front.ExprKind.Offsetof | front.ExprKind.CoAwait | front.ExprKind.CoYield
+                | front.ExprKind.TypeTrait | front.ExprKind.AutoDecayCopy | front.ExprKind.PackIndexExpr
+                | front.ExprKind.Reflect | front.ExprKind.SpliceExpr | front.ExprKind.MetaQuery => {
+                self.check_expr_special_ext(ctx, expr_id, e)
+            }
+        }
+        self.set_expr_type(expr_id, ty)
         ty
+    }
+}
+
+impl CheckedUnit {
+    pure fn check_expr_ident(inout self, inout ctx CheckCtx, expr_id Int, e front.ExprNode) Int {
+        if self.opts.flags.raw().cxx_concepts && e.template_args.len() > 0 && self.is_concept_ref_name(e.text_val, []) {
+            return self.check_concept_or_var_tpl_expr(expr_id, e.text_val, [], e.template_args)
+        }
+        match ctx.lookup_mark_used(e.text_val) {
+            Some(lv) => { return self.strip_ref(lv.type_id) }
+            None => {}
+        }
+        // Implicit `this->field` or static field inside C++ member functions (or lambdas capturing `this`)!
+        let found_mem = self.lookup_implicit_member_ty_cv(
+            ctx.cur_rec_id, e.text_val, false, ctx.cur_is_volatile_meth
+        )
+        if found_mem >= 0 {
+            if ctx.cur_rec_id >= 0 && ctx.cur_rec_id < self.syms.records.len() {
+                let mr = self.syms.records[ctx.cur_rec_id]
+                let mqn = join_scopes(append_text(mr.scopes, mr.name), e.text_val)
+                match self.syms.global_by_name.get(mqn) {
+                    Some(gid) => { self.mark_global_odr_used(gid) }
+                    None => {}
+                }
+            }
+            return found_mem
+        }
+        if self.syms.enumerator_vals.get(e.text_val).is_some()
+            && !self.syms.global_by_name.contains_key(join_scopes(ctx.fn_scopes, e.text_val))
+            && !self.syms.global_by_name.contains_key(e.text_val)
+        {
+            return self.tys.ty_int
+        }
+        self.ensure_lazy_using_and_free_fns(e.text_val)
+        var found_ty = -1
+        // Search enclosing class hierarchy (`enclosing_rec_id`) for static data members / class enums FIRST!
+        if ctx.cur_rec_id >= 0 {
+            var walk_rid = ctx.cur_rec_id
+            var wd = 0
+            while walk_rid >= 0 && walk_rid < self.syms.records.len() && wd < 8 && found_ty < 0 {
+                let owr = self.syms.records[walk_rid]
+                let own_qn = join_scopes(append_text(owr.scopes, owr.name), e.text_val)
+                match self.syms.enumerator_vals.get(own_qn) {
+                    Some(_) => { found_ty = self.tys.ty_int }
+                    None => match self.syms.global_by_name.get(own_qn) {
+                        Some(gid) => {
+                            self.mark_global_odr_used(gid)
+                            if gid >= 0 && gid < self.syms.globals.len() {
+                                found_ty = self.strip_ref(self.syms.globals[gid].type_id)
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                walk_rid = owr.enclosing_rec_id
+                wd += 1
+            }
+        }
+        if found_ty < 0 {
+            found_ty = self.lookup_ident_in_enclosing_scopes(ctx.fn_scopes, e.text_val)
+        }
+        // Search `using namespace` scopes (with inline-namespace expansion)!
+        if found_ty < 0 {
+            found_ty = self.lookup_ident_in_using_ns(expr_id, ctx.using_ns, e.text_val)
+        }
+        if found_ty >= 0 {
+            return found_ty
+        }
+        let vt_fns = self.collect_visible_tpl_fns(ctx, e.text_val)
+        if vt_fns.len() > 0 {
+            return self.try_instantiate_tpl_fn_value(
+                expr_id,
+                vt_fns,
+                e.template_args,
+                e.file,
+                e.line,
+                e.col
+            )
+        }
+        self.diags.error(
+            "E_SEMA_UNDEF",
+            e.file,
+            e.line,
+            e.col,
+            f"use of undeclared identifier `{e.text_val}`"
+        )
+        self.tys.ty_int
+    }
+
+    pure fn check_expr_scoped_ident(inout self, inout ctx CheckCtx, expr_id Int, e front.ExprNode) Int {
+        if self.opts.flags.raw().cxx_concepts && e.template_args.len() > 0
+            && self.is_concept_ref_name(e.text_val, e.scopes)
+        {
+            return self.check_concept_or_var_tpl_expr(expr_id, e.text_val, e.scopes, e.template_args)
+        }
+        let eff_scopes = self.resolve_scoped_ident_eff_scopes(e)
+        // Build candidate scope prefixes: direct, inline-namespace extensions, enclosing scopes, and active `using namespace`s.
+        var cand_scopes = self.expand_inline_ns_candidates(eff_scopes)
+        let n_fn_sc = ctx.fn_scopes.len()
+        var plen = n_fn_sc
+        while plen > 0 {
+            var sc_cur List[Text] = []
+            var ni = 0
+            while ni < plen && ni < ctx.fn_scopes.len() {
+                sc_cur.push(ctx.fn_scopes[ni])
+                ni += 1
+            }
+            ni = 0
+            while ni < eff_scopes.len() {
+                sc_cur.push(eff_scopes[ni])
+                ni += 1
+            }
+            let exp_cur = self.expand_inline_ns_candidates(sc_cur)
+            var ei = 0
+            while ei < exp_cur.len() {
+                cand_scopes.push(exp_cur[ei])
+                ei += 1
+            }
+            plen -= 1
+        }
+        var ui = 0
+        while ui < ctx.using_ns.len() {
+            let uns_entry = ctx.using_ns[ui]
+            var sc_u List[Text] = []
+            var ki = 0
+            while ki < uns_entry.len() {
+                sc_u.push(uns_entry[ki])
+                ki += 1
+            }
+            ki = 0
+            while ki < eff_scopes.len() {
+                sc_u.push(eff_scopes[ki])
+                ki += 1
+            }
+            let exp_u = self.expand_inline_ns_candidates(sc_u)
+            var eui = 0
+            while eui < exp_u.len() {
+                cand_scopes.push(exp_u[eui])
+                eui += 1
+            }
+            ui += 1
+        }
+        self.ensure_lazy_using_and_free_fns(e.text_val)
+        var found_ty = -1
+        var found_scopes = eff_scopes
+        var ci = 0
+        while ci < cand_scopes.len() && found_ty < 0 {
+            let cand_sc = cand_scopes[ci]
+            let qn = join_scopes(cand_sc, e.text_val)
+            match self.syms.global_by_name.get(qn) {
+                Some(gid) => {
+                    self.mark_global_odr_used(gid)
+                    self.cxx.expr_global_id.set(expr_id, gid)
+                    if gid >= 0 && gid < self.syms.globals.len() {
+                        found_ty = self.strip_ref(self.syms.globals[gid].type_id)
+                    }
+                    found_scopes = cand_sc
+                }
+                None => match self.syms.enumerator_vals.get(qn) {
+                    Some(_) => {
+                        found_ty = self.resolve_scoped_enumerator_type(cand_sc)
+                        found_scopes = cand_sc
+                    }
+                    None => match self.syms.fn_by_name.get(qn) {
+                        Some(fid) => {
+                            self.mark_func_odr_used(fid)
+                            found_ty = self.func_sema_type(fid)
+                            found_scopes = cand_sc
+                        }
+                        None => {
+                            if self.tpl.template_funcs.contains_key(qn)
+                                && self.filter_qualified_tpl_cands(self.tpl.template_funcs.get(qn) ?? []).len() > 0
+                            {
+                                let qcands = self.filter_qualified_tpl_cands(self.tpl.template_funcs.get(qn) ?? [])
+                                found_ty = if e.int_val == 0 {
+                                    self.try_instantiate_tpl_fn_value(
+                                        expr_id,
+                                        qcands,
+                                        e.template_args,
+                                        e.file,
+                                        e.line,
+                                        e.col
+                                    )
+                                } else {
+                                    self.tys.ty_int
+                                }
+                                found_scopes = cand_sc
+                            } else if cand_sc.len() >= 1 {
+                                match self.resolve_record_from_scope_path(cand_sc) {
+                                    Some(crid) => {
+                                        let mcands = self.collect_method_candidates_mut(crid, e.text_val)
+                                        if mcands.len() > 0 {
+                                            let (mfid, _) = mcands[0]
+                                            self.mark_func_odr_used(mfid)
+                                            found_ty = self.func_sema_type(mfid)
+                                            if mfid >= 0 && mfid < self.syms.funcs.len() {
+                                                found_scopes = self.syms.funcs[mfid].scopes
+                                            }
+                                        } else if self.tpl.template_methods.contains_key(f"{crid}:{e.text_val}") {
+                                            found_ty = self.tys.ty_int
+                                            found_scopes = cand_sc
+                                        } else {
+                                            let bfty = self.resolve_scoped_base_field_ty(ctx, crid, e.text_val)
+                                            if bfty >= 0 {
+                                                found_ty = bfty
+                                                if crid >= 0 && crid < self.syms.records.len() {
+                                                    let cr = self.syms.records[crid]
+                                                    found_scopes = append_text(cr.scopes, cr.name)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ci += 1
+        }
+        if found_ty >= 0 {
+            if expr_id >= 0 && expr_id < self.unit.exprs.len() {
+                self.unit.exprs[expr_id].scopes = found_scopes
+            }
+            found_ty
+        } else {
+            let qn = join_scopes(eff_scopes, e.text_val)
+            self.diags.error(
+                "E_SEMA_UNDEF",
+                e.file,
+                e.line,
+                e.col,
+                f"use of undeclared scoped identifier `{qn}`"
+            )
+            self.tys.ty_int
+        }
+    }
+}
+
+impl CheckedUnit {
+    pure fn check_expr_unary(inout self, inout ctx CheckCtx, expr_id Int, e front.ExprNode) Int {
+        if e.op == "&" && e.a >= 0 && e.a < self.unit.exprs.len() {
+            let sub_e = self.unit.exprs[e.a]
+            let mptr_ty = self.try_resolve_member_ptr_addr(expr_id, sub_e)
+            if mptr_ty >= 0 {
+                return mptr_ty
+            }
+        }
+        let sub_raw = self.check_expr(ctx, e.a)
+        let sub = self.strip_ref(sub_raw)
+        if self.opts.is_cxx && self.is_aggregate(sub) && e.op != "&" {
+            let op_nm = if e.op == "++pre" || e.op == "++post" {
+                "operator++"
+            } else if e.op == "--pre" || e.op == "--post" {
+                "operator--"
+            } else {
+                f"operator{e.op}"
+            }
+            let is_post = if e.op == "++post" || e.op == "--post" { 1 } else { 0 }
+            let is_unary_op = spec.postfix_incdec_takes_dummy_int(is_post) == 0
+            let (op_fid0, is_mem0) = self.resolve_operator_overload(
+                op_nm, sub, self.tys.ty_int, self.is_lvalue_expr(e.a), false, false, is_unary_op
+            )
+            let (op_fid, is_mem) = if op_fid0 >= 0 {
+                (op_fid0, is_mem0)
+            } else {
+                self.try_resolve_template_unary_op(
+                    op_nm,
+                    sub,
+                    self.is_lvalue_expr(e.a),
+                    is_unary_op,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+            }
+            if op_fid >= 0 && op_fid < self.syms.funcs.len() {
+                let ofn = self.syms.funcs[op_fid]
+                if ofn.is_deleted {
+                    self.diags.error(
+                        "E_CXX_DELETED_FN",
+                        e.file,
+                        e.line,
+                        e.col,
+                        f"attempt to use deleted operator `{op_nm}`"
+                    )
+                }
+                self.set_call_target(expr_id, op_fid)
+                self.cxx.expr_is_member_op.set(expr_id, is_mem)
+                return self.func_ret_type(op_fid)
+            }
+        }
+        if e.op == "&" {
+            self.make_ptr(sub)
+        } else if e.op == "*" {
+            let dec_sub = self.decay_type(sub)
+            let dt = self.type_of(dec_sub)
+            if dt.kind == SemaTypeKind.Ptr && dt.inner >= 0 { dt.inner } else { self.tys.ty_int }
+        } else if e.op == "!" {
+            if self.opts.is_cxx { self.tys.ty_bool } else { self.tys.ty_int }
+        } else if e.op == "__real__" || e.op == "__imag__" {
+            let sk = self.type_of(sub).kind
+            if sk == SemaTypeKind.ComplexFloat {
+                self.tys.ext.raw().ty_float
+            } else if sk == SemaTypeKind.ComplexDouble {
+                self.tys.ext.raw().ty_double
+            } else {
+                sub
+            }
+        } else if e.op.match("++pre" | "--pre" | "++post" | "--post") {
+            sub
+        } else {
+            if self.is_float(sub) || self.is_complex(sub) { sub } else { self.promote_expr_type(e.a, sub) }
+        }
+    }
+
+    pure fn check_expr_binary(inout self, inout ctx CheckCtx, expr_id Int) Int {
+        // Unwind left-associative binary chains iteratively so 4096+ term sums use O(1) call stack (P2-04)!
+        var spine List[Int] = []
+        var cur_b = expr_id
+        while cur_b >= 0 && cur_b < self.unit.exprs.len()
+            && self.unit.exprs[cur_b].kind == front.ExprKind.Binary
+        {
+            spine.push(cur_b)
+            cur_b = self.unit.exprs[cur_b].a
+        }
+        var acc_lt = self.check_expr(ctx, cur_b)
+        var si = spine.len() - 1
+        while si >= 0 {
+            let bid = spine[si]
+            if bid >= 0 && bid < self.unit.exprs.len() {
+                let be = self.unit.exprs[bid]
+                let lt_raw = self.strip_ref(acc_lt)
+                let rt_chk = self.check_expr(ctx, be.b)
+                let rt_raw = self.strip_ref(rt_chk)
+                var res_t = self.tys.ty_int
+                var done_b = false
+                if self.opts.is_cxx && (be.op == ".*" || be.op == "->*") {
+                    res_t = self.check_mptr_deref_qual(be.op, lt_raw, rt_raw, be.file, be.line, be.col)
+                    done_b = true
+                }
+                if !done_b && self.opts.is_cxx && (self.is_aggregate(lt_raw) || self.is_aggregate(rt_raw)) {
+                    let op_nm = f"operator{be.op}"
+                    let (op_fid, is_mem) = self.resolve_best_binary_operator(
+                        op_nm,
+                        lt_raw,
+                        rt_raw,
+                        self.is_lvalue_expr(be.a),
+                        self.is_lvalue_expr(be.b),
+                        self.is_xvalue_expr(be.b),
+                        be.file,
+                        be.line,
+                        be.col
+                    )
+                    if op_fid >= 0 && op_fid < self.syms.funcs.len() {
+                        let ofn = self.syms.funcs[op_fid]
+                        if ofn.is_deleted {
+                            self.diags.error(
+                                "E_CXX_DELETED_FN",
+                                be.file,
+                                be.line,
+                                be.col,
+                                f"attempt to use deleted operator `{op_nm}`"
+                            )
+                        }
+                        self.set_call_target(bid, op_fid)
+                        self.ensure_binary_op_arg_converting_ctors(
+                            op_fid, is_mem, lt_raw, rt_raw,
+                            self.is_lvalue_expr(be.a), self.is_xvalue_expr(be.a),
+                            self.is_lvalue_expr(be.b), self.is_xvalue_expr(be.b),
+                            be.file, be.line, be.col
+                        )
+                        self.cxx.expr_is_member_op.set(bid, is_mem)
+                        res_t = self.func_ret_type(op_fid)
+                        done_b = true
+                    }
+                }
+                if !done_b && self.opts.flags.raw().cxx_spaceship
+                    && be.op.match("<=>" | "==" | "!=" | "<" | "<=" | ">" | ">=")
+                {
+                    let r_sp = self.try_resolve_cxx20_cmp_op(bid, be, lt_raw, rt_raw)
+                    if r_sp >= 0 {
+                        res_t = r_sp
+                        done_b = true
+                    }
+                }
+                if !done_b {
+                    let lt = self.decay_type(lt_raw)
+                    let rt = self.decay_type(rt_raw)
+                    let lt_p = self.promote_expr_type(be.a, lt)
+                    let rt_p = self.promote_expr_type(be.b, rt)
+                    res_t = if be.op.match("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
+                        if self.opts.is_cxx { self.tys.ty_bool } else { self.tys.ty_int }
+                    } else if be.op == "+" {
+                        if self.type_of(lt).kind == SemaTypeKind.Ptr { self.unqual_sema_type(lt) }
+                        else if self.type_of(rt).kind == SemaTypeKind.Ptr { self.unqual_sema_type(rt) }
+                        else { self.usual_arith_conv(lt_p, rt_p) }
+                    } else if be.op == "-" {
+                        if self.type_of(lt).kind == SemaTypeKind.Ptr && self.type_of(rt).kind == SemaTypeKind.Ptr {
+                            if self.opts.target.ptr_size == 8 {
+                                if self.opts.target.long_size == 8 { self.tys.ext.raw().ty_long } else { self.tys.ext.raw().ty_llong }
+                            } else {
+                                self.tys.ty_int
+                            }
+                        } else if self.type_of(lt).kind == SemaTypeKind.Ptr {
+                            self.unqual_sema_type(lt)
+                        } else {
+                            self.usual_arith_conv(lt_p, rt_p)
+                        }
+                    } else if be.op == "<<" || be.op == ">>" {
+                        lt_p
+                    } else {
+                        self.usual_arith_conv(lt_p, rt_p)
+                    }
+                }
+                self.set_expr_type(bid, res_t)
+                acc_lt = res_t
+            }
+            si -= 1
+        }
+        acc_lt
+    }
+}
+
+impl CheckedUnit {
+    pure fn check_expr_assign(inout self, inout ctx CheckCtx, expr_id Int, e front.ExprNode) Int {
+        let lt_chk = self.check_expr(ctx, e.a)
+        let lt = self.strip_ref(lt_chk)
+        let rt = self.check_expr(ctx, e.b)
+        if self.opts.is_cxx && self.is_aggregate(lt) {
+            let op_nm = f"operator{e.op}"
+            let (op_fid0, is_mem0) = self.resolve_operator_overload(
+                op_nm, lt, rt, true, self.is_lvalue_expr(e.b), self.is_xvalue_expr(e.b), false
+            )
+            let (op_fid, is_mem) = if op_fid0 >= 0
+                || (e.op == "=" && self.types_equal_unqual(lt, self.strip_ref(rt)))
+            {
+                (op_fid0, is_mem0)
+            } else {
+                self.try_resolve_template_binary_op(
+                    op_nm,
+                    lt,
+                    rt,
+                    true,
+                    self.is_lvalue_expr(e.b),
+                    self.is_xvalue_expr(e.b),
+                    e.file,
+                    e.line,
+                    e.col
+                )
+            }
+            if op_fid >= 0 && op_fid < self.syms.funcs.len() {
+                let ofn = self.syms.funcs[op_fid]
+                if ofn.is_deleted {
+                    self.diags.error(
+                        "E_CXX_DELETED_FN",
+                        e.file,
+                        e.line,
+                        e.col,
+                        f"attempt to use deleted `{op_nm}`"
+                    )
+                }
+                self.set_call_target(expr_id, op_fid)
+                self.ensure_binary_op_arg_converting_ctors(
+                    op_fid, is_mem, lt, rt, true, false,
+                    self.is_lvalue_expr(e.b), self.is_xvalue_expr(e.b),
+                    e.file, e.line, e.col
+                )
+                self.cxx.expr_is_member_op.set(expr_id, is_mem)
+                return self.func_ret_type(op_fid)
+            }
+            self.mark_assign_converting_ctor_used(
+                e.op,
+                lt,
+                rt,
+                self.is_lvalue_expr(e.b),
+                self.is_xvalue_expr(e.b),
+                e.file,
+                e.line,
+                e.col
+            )
+            let lt_rid = self.type_of(lt).rec_id
+            if e.op == "=" && lt_rid >= 0 && self.is_cxx_record_nontrivial_for_abi(lt_rid) {
+                let is_mv = self.is_xvalue_expr(e.b) || !self.is_lvalue_expr(e.b)
+                self.mark_implicit_assign_subobjs_used(lt_rid, is_mv, 0)
+            }
+        }
+        lt
+    }
+
+    pure fn check_expr_cond(inout self, inout ctx CheckCtx, e front.ExprNode) Int {
+        let ct = self.check_expr(ctx, e.a)
+        let tt_raw = if e.b < 0 { ct } else { self.check_expr(ctx, e.b) }
+        let tt = self.decay_type(tt_raw)
+        let ft_raw = self.check_expr(ctx, e.c)
+        let ft = self.decay_type(ft_raw)
+        if self.type_of(tt).kind == SemaTypeKind.Void || self.type_of(ft).kind == SemaTypeKind.Void {
+            self.tys.ty_void
+        } else if self.type_of(tt).kind == SemaTypeKind.Ptr {
+            tt
+        } else if self.type_of(ft).kind == SemaTypeKind.Ptr {
+            ft
+        } else if self.is_aggregate(tt) {
+            tt
+        } else {
+            self.usual_arith_conv(tt, ft)
+        }
+    }
+
+    pure fn check_expr_index(inout self, inout ctx CheckCtx, expr_id Int, e front.ExprNode) Int {
+        let bt_chk = self.check_expr(ctx, e.a)
+        let bt_raw = self.strip_ref(bt_chk)
+        if self.opts.is_cxx && self.is_aggregate(bt_raw) && e.args.len() >= 2 {
+            var iatys List[Int] = []
+            var ialvs List[Bool] = []
+            var iaxvs List[Bool] = []
+            var k = 0
+            while k < e.args.len() {
+                let aid = e.args[k]
+                iatys.push(self.check_expr(ctx, aid))
+                ialvs.push(self.is_lvalue_expr(aid))
+                iaxvs.push(self.is_xvalue_expr(aid))
+                k += 1
+            }
+            let rid = self.type_of(bt_raw).rec_id
+            let mcands = self.collect_method_candidates_mut(rid, "operator[]")
+            let (bfid0, _) = self.resolve_overload(mcands, iatys, ialvs, iaxvs, self.type_of(bt_raw).is_const)
+            var bfid = bfid0
+            let tm_ix_key = f"{rid}:operator[]"
+            if bfid < 0 && self.tpl.template_methods.contains_key(tm_ix_key) {
+                bfid = self.instantiate_func_template_cv(
+                    self.tpl.template_methods.get(tm_ix_key) ?? [],
+                    rid,
+                    [],
+                    iatys,
+                    ialvs,
+                    iaxvs,
+                    self.type_of(bt_raw).is_const,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+            }
+            if bfid >= 0 && bfid < self.syms.funcs.len() {
+                let is_st = self.syms.funcs[bfid].is_static
+                self.set_call_target(expr_id, bfid)
+                self.ensure_call_arg_converting_ctors(bfid, iatys, ialvs, iaxvs, e.file, e.line, e.col)
+                self.cxx.expr_is_member_op.set(expr_id, !is_st)
+                return self.func_ret_type(bfid)
+            }
+        }
+        let it_chk = self.check_expr(ctx, e.b)
+        let it_raw = self.strip_ref(it_chk)
+        if self.opts.is_cxx && self.is_aggregate(bt_raw) {
+            let (op_fid, is_mem) = self.resolve_operator_overload(
+                "operator[]", bt_raw, it_raw, self.is_lvalue_expr(e.a), self.is_lvalue_expr(e.b), self.is_xvalue_expr(e.b), false
+            )
+            if op_fid >= 0 && op_fid < self.syms.funcs.len() {
+                let is_st = self.syms.funcs[op_fid].is_static
+                self.set_call_target(expr_id, op_fid)
+                self.ensure_call_arg_converting_ctors(
+                    op_fid,
+                    [it_raw],
+                    [self.is_lvalue_expr(e.b)],
+                    [self.is_xvalue_expr(e.b)],
+                    e.file,
+                    e.line,
+                    e.col
+                )
+                self.cxx.expr_is_member_op.set(expr_id, is_mem && !is_st)
+                return self.func_ret_type(op_fid)
+            }
+        }
+        let bt = self.decay_type(bt_raw)
+        let it = self.decay_type(it_raw)
+        if self.type_of(bt).kind == SemaTypeKind.Ptr && self.type_of(bt).inner >= 0 {
+            self.type_of(bt).inner
+        } else if self.type_of(it).kind == SemaTypeKind.Ptr && self.type_of(it).inner >= 0 {
+            self.type_of(it).inner
+        } else {
+            self.tys.ty_int
+        }
+    }
+
+    pure fn check_expr_member(inout self, inout ctx CheckCtx, expr_id Int, e front.ExprNode) Int {
+        let bt_chk = self.check_expr(ctx, e.a)
+        let bt = self.strip_ref(bt_chk)
+        let rec_t = self.resolve_member_base_record(expr_id, e.op, bt, true)
+        if rec_t.rec_id < 0 { return self.tys.ty_int }
+        match self.find_field(rec_t.rec_id, e.text_val) {
+            Some(f) => {
+                if f.is_bitfield && f.bit_width > 0 {
+                    self.cxx.expr_bitfield_bits.set(expr_id, (f.bit_width << 1) | (if f.is_signed { 1 } else { 0 }))
+                }
+                return self.qualify_member_field_type(rec_t, f)
+            }
+            None => {}
+        }
+        let cands = self.collect_method_candidates_mut(rec_t.rec_id, e.text_val)
+        if cands.len() > 0 {
+            let (fid0, _) = cands[0]
+            return self.func_sema_type(fid0)
+        }
+        if rec_t.rec_id >= 0 && rec_t.rec_id < self.syms.records.len() {
+            let sr = self.syms.records[rec_t.rec_id]
+            let sqn = join_scopes(append_text(sr.scopes, sr.name), e.text_val)
+            match self.syms.global_by_name.get(sqn) {
+                Some(gid) => {
+                    self.mark_global_odr_used(gid)
+                    if gid >= 0 && gid < self.syms.globals.len() {
+                        return self.strip_ref(self.syms.globals[gid].type_id)
+                    }
+                    return self.tys.ty_int
+                }
+                None => {}
+            }
+        }
+        self.diags.error(
+            "E_SEMA_MEMBER",
+            e.file,
+            e.line,
+            e.col,
+            f"no member named `{e.text_val}`"
+        )
+        self.tys.ty_int
+    }
+
+    pure fn check_expr_compound_lit(inout self, inout ctx CheckCtx, expr_id Int, e front.ExprNode) Int {
+        if self.try_disambig_compound_lit_as_call(ctx, expr_id) {
+            return self.check_expr(ctx, expr_id)
+        }
+        let ct = self.resolve_compound_lit_type(ctx, e.type_id, e.a)
+        let it = self.check_expr(ctx, e.a)
+        let final_ct = self.deduce_array_or_auto_type(e.type_id, ct, e.a, it)
+        self.mark_type_dtor_odr_used(final_ct)
+        let fct = self.type_of(final_ct)
+        if self.opts.is_cxx && fct.rec_id >= 0 && fct.rec_id < self.syms.records.len() {
+            let rec = self.syms.records[fct.rec_id]
+            if rec.is_abstract {
+                self.diags.error(
+                    "E_CXX_ABSTRACT",
+                    e.file,
+                    e.line,
+                    e.col,
+                    f"cannot instantiate abstract class `{rec.name}`"
+                )
+            }
+            if e.op == "ctor" && e.a >= 0 && e.a < self.unit.exprs.len()
+                && (rec.ctor_ids.len() > 0 || self.tpl.template_methods.contains_key(f"{fct.rec_id}:<ctor>")
+                || rec.has_inherited_ctors)
+            {
+                let il = self.unit.exprs[e.a]
+                var catys List[Int] = []
+                var calvs List[Bool] = []
+                var caxvs List[Bool] = []
+                var k = 0
+                while k < il.init_elems.len() {
+                    let ev = il.init_elems[k].value
+                    let ev_ty = if ev >= 0
+                        && ev < self.cxx.expr_types.len() { self.cxx.expr_types[ev] } else { self.tys.ty_int }
+                    catys.push(ev_ty)
+                    calvs.push(self.is_lvalue_expr(ev))
+                    caxvs.push(self.is_xvalue_expr(ev))
+                    k += 1
+                }
+                let cfid = self.resolve_ctor_overload(
+                    fct.rec_id,
+                    catys,
+                    calvs,
+                    caxvs,
+                    false,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+                if cfid >= 0 && cfid < self.syms.funcs.len() {
+                    if self.syms.funcs[cfid].is_deleted {
+                        self.diags.error(
+                            "E_CXX_DELETED_FN",
+                            e.file,
+                            e.line,
+                            e.col,
+                            f"call to deleted constructor of `{rec.name}`"
+                        )
+                    }
+                    self.cxx.expr_ctor_target.set(expr_id, cfid)
+                    self.mark_func_odr_used(cfid)
+                } else if catys.len() == 1 {
+                    self.try_resolve_cast_conv_op(expr_id, catys[0], final_ct)
+                }
+            }
+        }
+        final_ct
+    }
+
+    pure fn check_expr_stmt_expr(inout self, inout ctx CheckCtx, e front.ExprNode) Int {
+        self.check_stmt(ctx, e.stmt_id)
+        // Type of GNU `({ ...; last_expr; })` is the type of the final expression statement
+        if e.stmt_id >= 0 && e.stmt_id < self.unit.stmts.len() {
+            let blk = self.unit.stmts[e.stmt_id]
+            let n_st = blk.stmts.len()
+            if n_st > 0 {
+                let last_sid = blk.stmts[n_st - 1]
+                if last_sid >= 0 && last_sid < self.unit.stmts.len() {
+                    let last_s = self.unit.stmts[last_sid]
+                    if last_s.kind == front.StmtKind.Expr
+                        && last_s.expr_a >= 0 && last_s.expr_a < self.cxx.expr_types.len()
+                    {
+                        return self.cxx.expr_types[last_s.expr_a]
+                    }
+                }
+            }
+        }
+        self.tys.ty_void
     }
 }

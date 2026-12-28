@@ -122,8 +122,8 @@ pub record SemaField {
     pub storage_size Int
     pub is_bitfield  Bool
     pub is_signed    Bool
-    access       front.AccessSpec
-    is_mutable   Bool
+    access           front.AccessSpec
+    pub is_mutable   Bool
     pub init_expr       Int    // in-class default member initializer (-1 if none)
     pub owner_rec_id    Int    // originating record (for inherited fields)
     pub vbase_idx       Int    // -1 if static offset; >= 0 index into owning record's `vbases` for dynamic vptr lookup
@@ -393,15 +393,72 @@ impl CheckedUnit {
         }
     }
 
+    /// Marks the destructor of a value-typed record (peeling array dimensions) ODR-used.
+    pub pure fn mark_type_dtor_odr_used(inout self, ty_id Int) {
+        if !self.opts.is_cxx || ty_id < 0 || ty_id >= self.tys.types.len() { return }
+        var t = self.type_of(ty_id)
+        if t.kind == SemaTypeKind.Ref || t.kind == SemaTypeKind.RValueRef { return }
+        var ad = 0
+        while t.kind == SemaTypeKind.Array && t.inner >= 0 && ad < 8 {
+            t = self.type_of(t.inner)
+            ad += 1
+        }
+        if t.rec_id >= 0 && t.rec_id < self.syms.records.len() {
+            let dfid = self.syms.records[t.rec_id].dtor_fn_id
+            if dfid >= 0 {
+                self.mark_func_odr_used(dfid)
+            }
+        }
+    }
+
     pub pure fn mark_func_odr_used(inout self, fid Int) {
         if fid < 0 || fid >= self.syms.funcs.len() { return }
+        if spec.odr_use_is_evaluated(
+            if self.tpl.in_sfinae_probe { 1 } else { 0 },
+            if self.tpl.ext.raw().in_unevaluated_expr > 0 { 1 } else { 0 }
+        ) == 0 {
+            return
+        }
         let newly_used = self.tpl.lazy_class_tpl_methods.contains(fid) && !self.tpl.odr_used_tpl_methods.contains(fid)
         if newly_used {
             self.tpl.odr_used_tpl_methods.insert(fid)
+            self.tpl.odr_worklist.push(fid)
+        }
+        if self.syms.funcs[fid].is_ctor && self.tpl.deferred_method_bodies.contains_key(fid) {
+            self.materialize_deferred_method_body(fid)
         }
         // ISO C++ [basic.def.odr]/8: ODR-using a constructor ODR-uses its vtable slots, class dtor,
-        // and (for copy/move ctors) base/member copy/move constructors.
+        // and (for copy/move ctors) base/member copy/move constructors; ODR-using a dtor marks subobject dtors!
         let sf = self.syms.funcs[fid]
+        if newly_used && sf.is_dtor && sf.owner_rec_id >= 0 && sf.owner_rec_id < self.syms.records.len() {
+            let dr = self.syms.records[sf.owner_rec_id]
+            var dbi = 0
+            while dbi < dr.bases.len() {
+                let brid = dr.bases[dbi].base_rec_id
+                if brid >= 0 && brid < self.syms.records.len() && brid != sf.owner_rec_id {
+                    let bdf = self.syms.records[brid].dtor_fn_id
+                    if bdf >= 0 { self.mark_func_odr_used(bdf) }
+                }
+                dbi += 1
+            }
+            var dvbi = 0
+            while dvbi < dr.vbases.len() {
+                let vrid = dr.vbases[dvbi].base_rec_id
+                if vrid >= 0 && vrid < self.syms.records.len() && vrid != sf.owner_rec_id {
+                    let vdf = self.syms.records[vrid].dtor_fn_id
+                    if vdf >= 0 { self.mark_func_odr_used(vdf) }
+                }
+                dvbi += 1
+            }
+            var dfi = 0
+            while dfi < dr.fields.len() {
+                let fld = dr.fields[dfi]
+                if fld.owner_rec_id == sf.owner_rec_id && !fld.in_union && fld.name != "__vptr" {
+                    self.mark_type_dtor_odr_used(fld.type_id)
+                }
+                dfi += 1
+            }
+        }
         if sf.is_ctor && sf.owner_rec_id >= 0 && sf.owner_rec_id < self.syms.records.len() {
             let r = self.syms.records[sf.owner_rec_id]
             let is_copy = fid == r.copy_ctor_id
@@ -492,6 +549,7 @@ impl CheckedUnit {
                         && !self.tpl.odr_used_tpl_methods.contains(vfid)
                     {
                         self.tpl.odr_used_tpl_methods.insert(vfid)
+                        self.tpl.odr_worklist.push(vfid)
                     }
                     si += 1
                 }
@@ -527,9 +585,18 @@ impl CheckedUnit {
         self.cxx.call_target_fn.set(expr_id, fid)
         self.mark_func_odr_used(fid)
         self.ensure_auto_ret_deduced(fid)
+        if fid >= 0 && fid < self.syms.funcs.len() {
+            self.mark_type_dtor_odr_used(self.syms.funcs[fid].ret_type)
+        }
     }
 
-    pub pure fn add_type(inout self, ty SemaType) Int {
+    pub pure fn func_ret_type(self, fid Int) Int {
+        if fid >= 0 && fid < self.syms.funcs.len() { self.syms.funcs[fid].ret_type } else { self.tys.ty_int }
+    }
+
+    pub pure fn add_type(inout self, ty SemaType) Int
+        ensures result >= 0
+    {
         let id = self.tys.types.len()
         self.tys.types.push(ty)
         if (ty.kind == SemaTypeKind.Struct || ty.kind == SemaTypeKind.Union) && ty.rec_id >= 0 {
@@ -634,28 +701,27 @@ impl CheckedUnit {
         }
     }
 
-    pub pure fn make_array(inout self, elem Int, count Int) Int {
-        // Canonical fixed-array interning (`P1-17`; VLAs and arrays-of-VLA are never interned)
-        if count >= 0 && !self.is_vla_type(elem) {
-            let key = f"{elem}:{count}"
+    pub pure fn make_array(inout self, elem Int, count Int) Int
+        ensures result >= 0
+    {
+        let is_fixed = count >= 0 && !self.is_vla_type(elem)
+        let key = if is_fixed { f"{elem}:{count}" } else { "" }
+        var out = -1
+        if is_fixed {
             match self.tys.array_cache.get(key) {
-                Some(cached) => { return cached }
+                Some(c) => { if c >= 0 { out = c } }
                 None => {}
             }
-            let et = self.tys.types[elem]
-            let sz = et.size * count
-            var at = SemaType.new(SemaTypeKind.Array, sz, et.align, false)
-            at.inner = elem
-            at.array_len = count
-            let tid = self.add_type(at)
-            self.tys.array_cache.set(key, tid)
-            return tid
         }
-        let et = self.tys.types[elem]
-        var at = SemaType.new(SemaTypeKind.Array, 0, et.align, false)
-        at.inner = elem
-        at.array_len = count
-        self.add_type(at)
+        if out < 0 {
+            let et = self.type_of(elem)
+            let sz = if is_fixed { layout.safe_array_total_bytes(et.size, count) } else { 0 }
+            let at = SemaType { ..SemaType.new(SemaTypeKind.Array, sz, et.align, false), inner = elem, array_len = count }
+            let tid = self.add_type(at)
+            out = if tid >= 0 { tid } else { 0 }
+            if is_fixed { self.tys.array_cache.set(key, out) }
+        }
+        if out >= 0 { out } else { 0 }
     }
 
     /// Recursively checks whether `ty_id` is a variably-modified array type (including fixed outer dims
@@ -691,7 +757,7 @@ impl CheckedUnit {
                     return self.tys.ty_int
                 }
                 if bw == 32 {
-                    return if is_s { self.tys.ty_int } else { self.tys.ty_uint }
+                    return if is_s { self.tys.ty_int } else { self.tys.ext.raw().ty_uint }
                 }
             }
             None => {}
@@ -822,8 +888,8 @@ impl CheckedUnit {
                 | SemaTypeKind.UChar | SemaTypeKind.Char8 | SemaTypeKind.Short | SemaTypeKind.UShort => self.tys.ty_int
             SemaTypeKind.Enum => {
                 if t.size < 4 { self.tys.ty_int }
-                else if t.size == 4 { if t.is_signed { self.tys.ty_int } else { self.tys.ty_uint } }
-                else { if t.is_signed { self.tys.ty_llong } else { self.tys.ty_ullong } }
+                else if t.size == 4 { if t.is_signed { self.tys.ty_int } else { self.tys.ext.raw().ty_uint } }
+                else { if t.is_signed { self.tys.ext.raw().ty_llong } else { self.tys.ext.raw().ty_ullong } }
             }
             SemaTypeKind.Void | SemaTypeKind.Int | SemaTypeKind.UInt | SemaTypeKind.Long
                 | SemaTypeKind.ULong | SemaTypeKind.LLong | SemaTypeKind.ULLong | SemaTypeKind.Float
@@ -839,19 +905,19 @@ impl CheckedUnit {
         let ta = self.type_of(a)
         let tb = self.type_of(b)
         if ta.kind == SemaTypeKind.ComplexDouble || tb.kind == SemaTypeKind.ComplexDouble {
-            return self.tys.ty_cdouble
+            return self.tys.ext.raw().ty_cdouble
         }
         if ta.kind == SemaTypeKind.ComplexFloat || tb.kind == SemaTypeKind.ComplexFloat {
             if ta.kind == SemaTypeKind.Double || tb.kind == SemaTypeKind.Double
                 || ta.kind == SemaTypeKind.LDouble || tb.kind == SemaTypeKind.LDouble
             {
-                return self.tys.ty_cdouble
+                return self.tys.ext.raw().ty_cdouble
             }
-            return self.tys.ty_cfloat
+            return self.tys.ext.raw().ty_cfloat
         }
-        if ta.kind == SemaTypeKind.LDouble || tb.kind == SemaTypeKind.LDouble { return self.tys.ty_ldouble }
-        if ta.kind == SemaTypeKind.Double || tb.kind == SemaTypeKind.Double { return self.tys.ty_double }
-        if ta.kind == SemaTypeKind.Float || tb.kind == SemaTypeKind.Float { return self.tys.ty_float }
+        if ta.kind == SemaTypeKind.LDouble || tb.kind == SemaTypeKind.LDouble { return self.tys.ext.raw().ty_ldouble }
+        if ta.kind == SemaTypeKind.Double || tb.kind == SemaTypeKind.Double { return self.tys.ext.raw().ty_double }
+        if ta.kind == SemaTypeKind.Float || tb.kind == SemaTypeKind.Float { return self.tys.ext.raw().ty_float }
 
         let pa = self.promote_integer(a)
         let pb = self.promote_integer(b)
@@ -887,8 +953,8 @@ impl CheckedUnit {
         }
         // Signed type cannot represent all values of unsigned type -> unsigned counterpart of signed type
         match self.type_of(s_id).kind {
-            SemaTypeKind.Long => self.tys.ty_ulong
-            SemaTypeKind.LLong => self.tys.ty_ullong
+            SemaTypeKind.Long => self.tys.ext.raw().ty_ulong
+            SemaTypeKind.LLong => self.tys.ext.raw().ty_ullong
             SemaTypeKind.Void | SemaTypeKind.Bool | SemaTypeKind.Char | SemaTypeKind.SChar
                 | SemaTypeKind.UChar | SemaTypeKind.Char8 | SemaTypeKind.Short
                 | SemaTypeKind.UShort | SemaTypeKind.Int | SemaTypeKind.UInt | SemaTypeKind.ULong
@@ -897,7 +963,7 @@ impl CheckedUnit {
                 | SemaTypeKind.Array | SemaTypeKind.Func | SemaTypeKind.Struct
                 | SemaTypeKind.Union | SemaTypeKind.Enum | SemaTypeKind.NullPtr
                 | SemaTypeKind.Ref | SemaTypeKind.RValueRef | SemaTypeKind.MemberPtr
-                | SemaTypeKind.ComplexFloat | SemaTypeKind.ComplexDouble => self.tys.ty_uint
+                | SemaTypeKind.ComplexFloat | SemaTypeKind.ComplexDouble => self.tys.ext.raw().ty_uint
         }
     }
 

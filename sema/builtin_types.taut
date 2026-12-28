@@ -1,0 +1,253 @@
+// sema/builtin_types.taut — Compiler Builtin Call Return Type Resolution (`__builtin_*` & `__atomic_*`)
+//
+// Extracted from `sema/cxx20_coro_mod.taut` (`A-10`) to keep every semantic module compact and
+// provide a single source of truth for GNU/Clang/C++20 `<bit>`/`<cmath>`/`<stdatomic.h>` builtin types.
+
+import std.collections
+import spec
+import options
+
+/// Returns `true` iff `name` is a bit-manipulation compiler builtin eligible for `constexpr` evaluation.
+pub pure fn is_const_bit_builtin_name(name Text) Bool {
+    name.match(
+        "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" | "__builtin_popcountg"
+        | "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" | "__builtin_clzg"
+        | "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" | "__builtin_ctzg"
+        | "__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64" | "__builtin_bswapg"
+        | "__builtin_rotateleft8" | "__builtin_rotateleft16"
+        | "__builtin_rotateleft32" | "__builtin_rotateleft64"
+        | "__builtin_rotateright8" | "__builtin_rotateright16"
+        | "__builtin_rotateright32" | "__builtin_rotateright64"
+    )
+}
+
+pure fn bit_width_mask_u64(bits Int) UInt64 {
+    if bits == 8 {
+        255u64
+    } else if bits == 16 {
+        65535u64
+    } else if bits == 32 {
+        4294967295u64
+    } else {
+        18446744073709551615u64
+    }
+}
+
+pure fn eval_const_bit_width(name Text, arg_bytes Int, long_bytes Int) Int
+    ensures result == 8 || result == 16 || result == 32 || result == 64
+{
+    if name.ends_with("g") {
+        if arg_bytes == 1 { 8 } else if arg_bytes == 2 { 16 } else if arg_bytes == 8 { 64 } else { 32 }
+    } else if name.ends_with("8") {
+        8
+    } else if name.ends_with("16") {
+        16
+    } else if name.ends_with("32") {
+        32
+    } else if name.ends_with("64") || name.ends_with("ll") {
+        64
+    } else if name.ends_with("l") {
+        if long_bytes == 4 { 32 } else { 64 }
+    } else {
+        32
+    }
+}
+
+pure fn eval_const_popcnt_u64(v UInt64, bits Int) Int {
+    var cnt = 0
+    var bi = 0
+    while bi < bits {
+        if ((v >> bi.wrapping_as(UInt64)) & 1u64) != 0u64 { cnt += 1 }
+        bi += 1
+    }
+    cnt
+}
+
+pure fn eval_const_clz_u64(v UInt64, bits Int) Int {
+    if v == 0u64 { return bits }
+    var cnt = 0
+    var bi = bits - 1
+    while bi >= 0 {
+        if ((v >> bi.wrapping_as(UInt64)) & 1u64) != 0u64 { break }
+        cnt += 1
+        bi -= 1
+    }
+    cnt
+}
+
+pure fn eval_const_ctz_u64(v UInt64, bits Int) Int {
+    if v == 0u64 { return bits }
+    var cnt = 0
+    var bi = 0
+    while bi < bits {
+        if ((v >> bi.wrapping_as(UInt64)) & 1u64) != 0u64 { break }
+        cnt += 1
+        bi += 1
+    }
+    cnt
+}
+
+pure fn eval_const_bswap_u64(v UInt64, bits Int) UInt64 {
+    let nbytes = bits / 8
+    var out = 0u64
+    var bi = 0
+    while bi < nbytes {
+        let b = (v >> (bi * 8).wrapping_as(UInt64)) & 255u64
+        out = out | (b << ((nbytes - 1 - bi) * 8).wrapping_as(UInt64))
+        bi += 1
+    }
+    out
+}
+
+impl CheckedUnit {
+    /// Evaluates `__builtin_{popcount,clz,ctz,bswap,rotateleft,rotateright}*` in C/C++ `constexpr` contexts.
+    pure fn eval_const_bit_builtin(
+        inout self,
+        bname Text,
+        args List[Int],
+        local_consts collections.Map[Text, Int]
+    ) Option[Int] {
+        let av = self.eval_const_int(args[0], local_consts)?
+        let aty_id = self.infer_expr_type_quick(args[0])
+        let aty = self.type_of(aty_id)
+        let bits = eval_const_bit_width(bname, aty.size, self.opts.target.long_size)
+        let mask = bit_width_mask_u64(bits)
+        let uv = av.wrapping_as(UInt64) & mask
+
+        if bname.starts_with("__builtin_popcount") {
+            return Some(eval_const_popcnt_u64(uv, bits))
+        }
+        if bname.starts_with("__builtin_clz") {
+            if uv == 0u64 && args.len() >= 2 {
+                return self.eval_const_int(args[1], local_consts)
+            }
+            return Some(eval_const_clz_u64(uv, bits))
+        }
+        if bname.starts_with("__builtin_ctz") {
+            if uv == 0u64 && args.len() >= 2 {
+                return self.eval_const_int(args[1], local_consts)
+            }
+            return Some(eval_const_ctz_u64(uv, bits))
+        }
+        if bname.starts_with("__builtin_bswap") {
+            let sw = eval_const_bswap_u64(uv, bits).wrapping_as(Int)
+            if bname == "__builtin_bswapg" {
+                return Some(cast_const_int(sw, aty))
+            }
+            return Some(sw)
+        }
+        if (bname.starts_with("__builtin_rotateleft") || bname.starts_with("__builtin_rotateright"))
+            && args.len() >= 2
+        {
+            let sv = self.eval_const_int(args[1], local_consts)?
+            let eff_s = if sv >= -1048576 && sv <= 1048576 && bits.match(8 | 16 | 32 | 64) {
+                spec.bit_rotate_shift_effective(sv, bits)
+            } else {
+                let r = sv % bits
+                if r < 0 { r + bits } else { r }
+            }
+            if eff_s == 0 {
+                return Some(uv.wrapping_as(Int))
+            }
+            let su = eff_s.wrapping_as(UInt64)
+            let inv_u = (bits - eff_s).wrapping_as(UInt64)
+            let rot = if bname.starts_with("__builtin_rotateleft") {
+                ((uv << su) | (uv >> inv_u)) & mask
+            } else {
+                ((uv >> su) | (uv << inv_u)) & mask
+            }
+            return Some(rot.wrapping_as(Int))
+        }
+        None
+    }
+
+    pure fn check_builtin_call_type(inout self, name Text, args List[Int]) Int {
+        match name {
+            "__carve_atomic_load" | "__carve_atomic_xchg"
+                | "__carve_atomic_fetch_add" | "__carve_atomic_fetch_sub"
+                | "__carve_atomic_fetch_and" | "__carve_atomic_fetch_or"
+                | "__carve_atomic_fetch_xor"
+                | "__atomic_load_n" | "__atomic_exchange_n"
+                | "__atomic_add_fetch" | "__atomic_sub_fetch"
+                | "__atomic_fetch_add" | "__atomic_fetch_sub"
+                | "__atomic_and_fetch" | "__atomic_or_fetch" | "__atomic_xor_fetch"
+                | "__atomic_fetch_and" | "__atomic_fetch_or" | "__atomic_fetch_xor" => {
+                if args.len() > 0 {
+                    let pt = self.type_of(self.cxx.expr_types[args[0]])
+                    if pt.kind == SemaTypeKind.Ptr && pt.inner >= 0 {
+                        return pt.inner
+                    }
+                }
+                self.tys.ty_int
+            }
+            "__carve_atomic_store" | "__carve_atomic_fence"
+                | "__atomic_store_n" | "__atomic_load" | "__atomic_store" | "__atomic_exchange"
+                | "__atomic_thread_fence" | "__atomic_signal_fence"
+                | "__builtin_operator_delete"
+                | "__carve_coro_resume" | "__carve_coro_destroy"
+                | "__builtin_unreachable" | "__builtin_trap" => self.tys.ty_void
+            "__carve_atomic_cas" | "__atomic_compare_exchange_n" | "__atomic_compare_exchange"
+                | "__atomic_always_lock_free" | "__atomic_is_lock_free"
+                | "__carve_coro_done" | "__builtin_add_overflow"
+                | "__builtin_sub_overflow" | "__builtin_mul_overflow"
+                | "__builtin_is_constant_evaluated" => self.tys.ty_bool
+            "__builtin_source_location" => self.tys.ext.raw().ty_void_ptr
+            "__builtin_constant_p" => self.tys.ty_int
+            "__builtin_strlen" => self.tys.ext.raw().ty_ulong
+            "__builtin_addressof" => {
+                if args.len() > 0 {
+                    self.make_ptr(self.strip_ref(self.cxx.expr_types[args[0]]))
+                } else {
+                    self.tys.ext.raw().ty_void_ptr
+                }
+            }
+            "__builtin_expect" | "__builtin_launder" | "__builtin_assume_aligned" => {
+                if args.len() > 0 { self.cxx.expr_types[args[0]] } else { self.tys.ext.raw().ty_long }
+            }
+            "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" | "__builtin_clzg"
+                | "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" | "__builtin_ctzg"
+                | "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" | "__builtin_popcountg"
+                | "__builtin_isnan" | "__builtin_isinf" | "__builtin_isfinite" | "__builtin_isnormal"
+                | "__builtin_signbit" | "__builtin_memcmp" | "__builtin_strcmp" => self.tys.ty_int
+            "__builtin_fabs" | "__builtin_fabsl" | "__builtin_creal" | "__builtin_creall"
+                | "__builtin_cimag" | "__builtin_cimagl" => self.tys.ext.raw().ty_double
+            "__builtin_fabsf" | "__builtin_crealf" | "__builtin_cimagf" => self.tys.ext.raw().ty_float
+            "__builtin_conj" | "__builtin_conjl" => self.tys.ext.raw().ty_cdouble
+            "__builtin_conjf" => self.tys.ext.raw().ty_cfloat
+            "__builtin_complex" => {
+                if args.len() >= 2 {
+                    let t0 = self.type_of(self.strip_ref(self.cxx.expr_types[args[0]]))
+                    let t1 = self.type_of(self.strip_ref(self.cxx.expr_types[args[1]]))
+                    if t0.kind == SemaTypeKind.Float && t1.kind == SemaTypeKind.Float {
+                        return self.tys.ext.raw().ty_cfloat
+                    }
+                }
+                self.tys.ext.raw().ty_cdouble
+            }
+            "__builtin_bswap16" | "__builtin_rotateleft16" | "__builtin_rotateright16" => self.tys.ext.raw().ty_ushort
+            "__builtin_bswap32" | "__builtin_rotateleft32" | "__builtin_rotateright32" => self.tys.ext.raw().ty_uint
+            "__builtin_bswap64" | "__builtin_rotateleft64" | "__builtin_rotateright64" => self.tys.ext.raw().ty_ullong
+            "__builtin_rotateleft8" | "__builtin_rotateright8" => self.tys.ext.raw().ty_uchar
+            "__builtin_bswapg" => {
+                if args.len() > 0 {
+                    self.strip_ref(self.cxx.expr_types[args[0]])
+                } else {
+                    self.tys.ext.raw().ty_uint
+                }
+            }
+            "__builtin_alloca" | "__builtin_memcpy" | "__builtin_memmove"
+                | "__builtin_memset" | "__builtin_memchr" | "__builtin_operator_new" => self.tys.ext.raw().ty_void_ptr
+            _ => {
+                let (_, rk, _) = options.lookup_math_builtin(name)
+                match rk {
+                    1 | 6 | 8 => self.tys.ext.raw().ty_float
+                    2 | 7 | 9 => self.tys.ext.raw().ty_double
+                    3 => self.tys.ty_int
+                    4 => self.tys.ext.raw().ty_long
+                    5 => self.tys.ext.raw().ty_llong
+                    _ => -1
+                }
+            }
+        }
+    }
+}

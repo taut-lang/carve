@@ -1,0 +1,594 @@
+// ir/lower_stmt.taut — Statement, Local Variable Declaration & Control-Flow Lowering
+
+import std.collections
+import spec
+import front
+import sema
+
+// =========================================================================
+// Block 1: Local Variable Declaration Helpers
+// =========================================================================
+impl LowerCtx {
+    pure fn lower_var_decl_static(
+        inout self, stmt_id Int, di Int, d front.LocalVarItem, vty Int, vt sema.SemaType
+    ) {
+        if self.try_lower_cxx_guarded_static_local(stmt_id, di, d, vty) { return }
+        var ax = self.aux.raw()
+        let sc = ax.static_counter.raw()
+        let sym = f"__carve_static_{self.cur_f.name}_{d.name}_{sc}"
+        ax.static_counter = StaticSymId.from(wrapping { sc + 1 })
+        self.aux = LowerAuxHandle.from(ax)
+        let sz = if vt.size > 0 { vt.size } else { 8 }
+        var al = if vt.align > 0 { vt.align } else { 8 }
+        if d.align_expr >= 0 {
+            match self.cu.eval_const_int(d.align_expr, collections.Map[Text, Int].new()) {
+                Some(av) => { if av > al { al = av } }
+                None => {}
+            }
+        }
+        var buf = Bytes.new(0)
+        var relocs List[IrGlobalReloc] = []
+        if d.init_expr >= 0 || d.is_thread_local {
+            buf = Bytes.with_capacity(sz)
+            var zi = 0
+            while zi < sz {
+                buf.push(0u8)
+                zi = wrapping { zi + 1 }
+            }
+            if d.init_expr >= 0 {
+                self.serialize_init_into(d.init_expr, vty, 0, buf, relocs)
+            }
+        }
+        let gk = if d.is_thread_local {
+            self.mod.set_has_tls(true)
+            IrGlobalKind.Tls
+        } else if relocs.len() == 0 && (buf.len() == 0 || is_all_zero(buf)) {
+            buf = Bytes.new(0)
+            IrGlobalKind.Bss
+        } else {
+            IrGlobalKind.Data
+        }
+        self.mod.globals.push(IrGlobal {
+                name = sym,
+                kind = gk,
+                size = sz,
+                align = al,
+                data = buf,
+                is_local = true,
+                is_weak = false,
+                is_hidden = false,
+                is_common = false,
+                section_name = "",
+                relocs,
+        })
+        self.define_local(d.name, LocalSlot {
+                addr_val = IrAddrId.from(-1),
+                type_id = vty,
+                is_static = true,
+                is_vla = false,
+                vla_size_val = -1,
+                sym_name = sym,
+        })
+    }
+
+    pure fn lower_var_decl_ref(
+        inout self, slot Int, d front.LocalVarItem, vty Int, init_temps Bool, prev_td Int
+    ) {
+        if init_temps {
+            self.raii_scopes.push([])
+            self.in_call_temp_scope = true
+        }
+        let inner_ty = self.cu.strip_ref(vty)
+        let inner_t = self.cu.type_of(inner_ty)
+        let init_ty = self.expr_ty(d.init_expr)
+        let arg_raw_ty = self.cu.strip_ref(init_ty)
+        let arg_t = self.cu.type_of(arg_raw_ty)
+        var ext_temp_addr = -1
+        var r_addr = if self.cu.is_xvalue_expr(d.init_expr) {
+            self.lower_expr(d.init_expr).0
+        } else if self.cu.is_lvalue_expr(d.init_expr) {
+            self.lower_lval_addr(d.init_expr)
+        } else if self.cu.is_aggregate(arg_raw_ty) {
+            let (av, _) = self.lower_expr(d.init_expr)
+            if !self.cu.is_ref(init_ty) {
+                ext_temp_addr = av
+                self.register_local_raii(av, arg_raw_ty)
+            }
+            av
+        } else {
+            let (av, aty) = self.lower_expr(d.init_expr)
+            let tsz = if inner_t.size > 0 { inner_t.size } else { 8 }
+            let tal = if inner_t.align > 0 { inner_t.align } else { 8 }
+            let tmp = self.cur_f.alloca_in(self.cur_bb, tsz, tal)
+            self.store_ty(IrAddrId.from(tmp), av, aty, inner_ty)
+            tmp
+        }
+        if init_temps {
+            self.in_call_temp_scope = false
+            self.pop_full_expr_temps_promote(prev_td, IrAddrId.from(ext_temp_addr), true)
+        }
+        if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
+            r_addr = self.lower_adjust_derived_to_base_ptr(
+                IrAddrId.from(r_addr), arg_t.rec_id, inner_t.rec_id, false
+            )
+        }
+        var sr = IrInst.new(0, IrOp.Store, IrTy.Void)
+        sr.a0 = slot; sr.a1 = r_addr; sr.aux = self.cu.opts.target.ptr_size
+        discard self.cur_f.emit_in(self.cur_bb, sr)
+    }
+
+    pure fn lower_var_decl_ctor(
+        inout self,
+        stmt_id Int,
+        di Int,
+        slot Int,
+        sz Int,
+        d front.LocalVarItem,
+        vty Int,
+        vt sema.SemaType,
+        var_ctor Int,
+        init_temps Bool,
+        prev_td Int
+    ) {
+        if init_temps {
+            self.raii_scopes.push([])
+            self.in_call_temp_scope = true
+        }
+        var elided_prvalue = false
+        var elided_addr = -1
+        if d.init_expr >= 0 && d.init_expr < self.cu.unit.exprs.len()
+            && vt.rec_id >= 0 && vt.rec_id < self.cu.syms.records.len()
+        {
+            let prec = self.cu.syms.records[vt.rec_id]
+            let is_copy_or_move = var_ctor == prec.copy_ctor_id || var_ctor == prec.move_ctor_id
+            let ie = self.cu.unit.exprs[d.init_expr]
+            let init_ty = self.expr_ty(d.init_expr)
+            if is_copy_or_move && !self.cu.is_ref(init_ty)
+                && self.cu.type_of(init_ty).rec_id == vt.rec_id
+                && (ie.kind == front.ExprKind.Call || ie.kind == front.ExprKind.CompoundLit)
+            {
+                self.sret_target_slot = slot
+                self.sret_target_ty = vty
+                let (pv_addr, _) = self.lower_expr(d.init_expr)
+                self.sret_target_slot = -1
+                self.sret_target_ty = -1
+                if pv_addr != slot {
+                    var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+                    mc.a0 = slot; mc.a1 = pv_addr; mc.int_val = sz
+                    discard self.cur_f.emit_in(self.cur_bb, mc)
+                    elided_addr = pv_addr
+                }
+                elided_prvalue = true
+            }
+        }
+        if !elided_prvalue {
+            var cargs List[Int] = []
+            if d.init_expr >= 0 && d.init_expr < self.cu.unit.exprs.len() {
+                let ie = self.cu.unit.exprs[d.init_expr]
+                if ie.kind == front.ExprKind.InitList && !self.cu.is_initializer_list_ctor(var_ctor) {
+                    var k = 0
+                    while k < ie.init_elems.len() {
+                        cargs.push(ie.init_elems[k].value)
+                        k = wrapping { k + 1 }
+                    }
+                } else {
+                    cargs.push(d.init_expr)
+                }
+            }
+            self.lower_call_ctor(IrAddrId.from(slot), var_ctor, cargs)
+        }
+        if init_temps {
+            self.in_call_temp_scope = false
+            self.pop_full_expr_temps_promote(prev_td, IrAddrId.from(elided_addr), false)
+        }
+        self.register_local_raii_with_coro(stmt_id, di, slot, vty)
+    }
+
+    pure fn lower_var_decl_plain(
+        inout self,
+        stmt_id Int,
+        di Int,
+        slot Int,
+        sz Int,
+        d front.LocalVarItem,
+        vty Int,
+        vt sema.SemaType,
+        init_temps Bool,
+        prev_td Int
+    ) {
+        if d.init_expr >= 0 {
+            if d.is_constexpr && !self.cu.is_aggregate(vty)
+                && self.cu.meta.expr_meta_int.contains_key(d.init_expr)
+            {
+                let cv = self.cu.meta.expr_meta_int.get(d.init_expr) ?? 0
+                let cv_id = self.cur_f.const_i64_in(self.cur_bb, cv)
+                self.store_ty(IrAddrId.from(slot), cv_id, self.cu.tys.ext.raw().ty_llong, vty)
+            } else {
+                if init_temps {
+                    self.raii_scopes.push([])
+                    self.in_call_temp_scope = true
+                }
+                var keep_elided = -1
+                let init_ty = self.expr_ty(d.init_expr)
+                let can_elide = d.init_expr < self.cu.unit.exprs.len()
+                    && self.cu.opts.is_cxx && self.cu.is_aggregate(vty)
+                    && (self.cu.unit.exprs[d.init_expr].kind == front.ExprKind.Call
+                    || self.cu.unit.exprs[d.init_expr].kind == front.ExprKind.CompoundLit)
+                    && !self.cu.is_ref(init_ty)
+                    && self.cu.type_of(init_ty).rec_id == vt.rec_id
+                if can_elide {
+                    self.sret_target_slot = slot
+                    self.sret_target_ty = vty
+                    let (pv_addr, _) = self.lower_expr(d.init_expr)
+                    self.sret_target_slot = -1
+                    self.sret_target_ty = -1
+                    if pv_addr != slot {
+                        var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+                        mc.a0 = slot; mc.a1 = pv_addr; mc.int_val = sz
+                        discard self.cur_f.emit_in(self.cur_bb, mc)
+                        keep_elided = pv_addr
+                    }
+                } else {
+                    self.lower_local_init(slot, vty, d.init_expr)
+                }
+                if init_temps {
+                    self.in_call_temp_scope = false
+                    self.pop_full_expr_temps_promote(prev_td, IrAddrId.from(keep_elided), false)
+                }
+            }
+        } else if !self.cu.is_ref(vty) && vt.kind != sema.SemaTypeKind.Func && sz > 0 && sz <= 4096 {
+            let yr = if self.cu.opts.std_year >= 1989 && self.cu.opts.std_year <= 2026 {
+                self.cu.opts.std_year
+            } else {
+                1989
+            }
+            if spec.erroneous_init_active(
+                if self.cu.opts.is_cxx { 1 } else { 0 },
+                yr,
+                if d.is_indeterminate { 1 } else { 0 }
+            ) == 1 {
+                var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
+                ms.a0 = slot
+                ms.a1 = self.cur_f.const_i64_in(self.cur_bb, 170)
+                ms.int_val = sz
+                discard self.cur_f.emit_in(self.cur_bb, ms)
+            }
+        }
+        self.register_local_raii_with_coro(stmt_id, di, slot, vty)
+    }
+
+    pure fn lower_stmt_var_decl(inout self, stmt_id Int, s front.StmtNode) {
+        var di = 0
+        while di < s.decls.len() {
+            let d = s.decls[di]
+            if d.is_typedef {
+                di = wrapping { di + 1 }
+                continue
+            }
+            let key = f"{stmt_id}:{di}"
+            let vty = self.cu.cxx.local_var_types.get(key) ?? self.cu.tys.ty_int
+            let vt = self.cu.type_of(vty)
+            if vt.kind == sema.SemaTypeKind.Func {
+                di = wrapping { di + 1 }
+                continue
+            }
+            if d.is_static || d.is_thread_local {
+                self.lower_var_decl_static(stmt_id, di, d, vty, vt)
+            } else if self.cu.is_vla_type(vty) {
+                let total_bytes = self.lower_runtime_type_size_cache(vty, true)
+                let vla_ptr = self.lower_dynamic_alloc(total_bytes, true)
+                self.define_local(d.name, LocalSlot {
+                        addr_val = IrAddrId.from(vla_ptr),
+                        type_id = vty,
+                        is_static = false,
+                        is_vla = true,
+                        vla_size_val = total_bytes,
+                        sym_name = "",
+                })
+            } else {
+                let sz = if vt.size > 0 { vt.size } else { 8 }
+                var al = if vt.align > 0 { vt.align } else { 8 }
+                if d.align_expr >= 0 {
+                    match self.cu.eval_const_int(d.align_expr, collections.Map[Text, Int].new()) {
+                        Some(av) => { if av > al { al = av } }
+                        None => {}
+                    }
+                }
+                let is_nrvo_var = !self.coro.is_active() && self.cur_sret_val >= 0 && !self.nrvo_var_name.is_empty()
+                    && d.name == self.nrvo_var_name && self.local_scopes.len() == 2
+                let slot = if is_nrvo_var { self.cur_sret_val } else { self.coro_or_stack_var_slot(stmt_id, di, sz, al) }
+                let bind_nm = self.cu.meta.placeholder_names.get(key) ?? d.name
+                self.define_local(bind_nm, LocalSlot {
+                        addr_val = IrAddrId.from(slot),
+                        type_id = vty,
+                        is_static = false,
+                        is_vla = false,
+                        vla_size_val = -1,
+                        sym_name = "",
+                })
+                let var_ctor = self.cu.cxx.stmt_var_ctor.get(key) ?? -1
+                let init_temps = self.cu.opts.is_cxx && !self.coro.is_active() && !self.in_call_temp_scope
+                let prev_td = self.raii_scopes.len()
+                if self.cu.is_ref(vty) && d.init_expr >= 0 {
+                    self.lower_var_decl_ref(slot, d, vty, init_temps, prev_td)
+                } else if var_ctor >= 0 {
+                    self.lower_var_decl_ctor(stmt_id, di, slot, sz, d, vty, vt, var_ctor, init_temps, prev_td)
+                } else if self.cu.cxx.stmt_var_conv_op.contains_key(key) && d.init_expr >= 0 {
+                    let var_conv = self.cu.cxx.stmt_var_conv_op.get(key) ?? -1
+                    self.lower_var_conv_op_init(slot, vty, sz, var_conv, d.init_expr)
+                    self.register_local_raii_with_coro(stmt_id, di, slot, vty)
+                } else if self.lower_cxx_array_construct_and_register(IrAddrId.from(slot), vty, d.init_expr, true) {
+                    // C++ object array constructed + RAII-registered!
+                } else {
+                    self.lower_var_decl_plain(stmt_id, di, slot, sz, d, vty, vt, init_temps, prev_td)
+                }
+            }
+            di = wrapping { di + 1 }
+        }
+    }
+}
+
+// =========================================================================
+// Block 2: Control-Flow Statement Dispatcher (`lower_stmt`)
+// =========================================================================
+impl LowerCtx {
+    pure fn lower_stmt_switch(inout self, s front.StmtNode) {
+        let (sv, st) = self.lower_full_expr(s.expr_a)
+        let sval = self.lower_coerce(sv, st, self.cu.tys.ext.raw().ty_llong)
+        let end_bb = self.cur_f.add_block()
+        var sw = SwitchCtx {
+            case_bbs = sema.FastMap[Int, Int].new(),
+            case_vals = [],
+            case_targs = [],
+            default_bb = IrBlockId.from(end_bb),
+            end_bb = IrBlockId.from(end_bb),
+        }
+        self.prescan_switch_cases(s.stmt_a, sw)
+        self.emit_switch_dispatch(sval, sw)
+
+        self.break_stack.push(end_bb)
+        self.break_scope_depths.push(self.raii_scopes.len())
+        self.switch_stack.push(sw)
+        let dead_start = self.cur_f.add_block()
+        self.cur_bb = dead_start
+        self.lower_stmt(s.stmt_a)
+        self.cur_f.jmp_in(self.cur_bb, end_bb)
+        discard self.switch_stack.pop()
+        discard self.break_stack.pop()
+        discard self.break_scope_depths.pop()
+        self.cur_bb = end_bb
+    }
+
+    pure fn lower_stmt_loops(inout self, s front.StmtNode) {
+        if s.kind == front.StmtKind.While {
+            let cond_bb = self.cur_f.add_block()
+            let body_bb = self.cur_f.add_block()
+            let end_bb = self.cur_f.add_block()
+            self.cur_f.jmp_in(self.cur_bb, cond_bb)
+            self.cur_bb = cond_bb
+            self.lower_cond_branch(s.expr_a, body_bb, end_bb)
+            self.break_stack.push(end_bb)
+            self.break_scope_depths.push(self.raii_scopes.len())
+            self.cont_stack.push(cond_bb)
+            self.cont_scope_depths.push(self.raii_scopes.len())
+            self.cur_bb = body_bb
+            self.lower_stmt(s.stmt_a)
+            self.cur_f.jmp_in(self.cur_bb, cond_bb)
+            discard self.break_stack.pop()
+            discard self.break_scope_depths.pop()
+            discard self.cont_stack.pop()
+            discard self.cont_scope_depths.pop()
+            self.cur_bb = end_bb
+            return
+        }
+        if s.kind == front.StmtKind.DoWhile {
+            let body_bb = self.cur_f.add_block()
+            let cond_bb = self.cur_f.add_block()
+            let end_bb = self.cur_f.add_block()
+            self.cur_f.jmp_in(self.cur_bb, body_bb)
+            self.break_stack.push(end_bb)
+            self.break_scope_depths.push(self.raii_scopes.len())
+            self.cont_stack.push(cond_bb)
+            self.cont_scope_depths.push(self.raii_scopes.len())
+            self.cur_bb = body_bb
+            self.lower_stmt(s.stmt_a)
+            self.cur_f.jmp_in(self.cur_bb, cond_bb)
+            discard self.break_stack.pop()
+            discard self.break_scope_depths.pop()
+            discard self.cont_stack.pop()
+            discard self.cont_scope_depths.pop()
+            self.cur_bb = cond_bb
+            self.lower_cond_branch(s.expr_a, body_bb, end_bb)
+            self.cur_bb = end_bb
+            return
+        }
+        self.push_scope()
+        if s.stmt_a >= 0 { self.lower_stmt(s.stmt_a) }
+        if s.expr_a >= 0 { discard self.lower_full_expr(s.expr_a) }
+        let cond_bb = self.cur_f.add_block()
+        let body_bb = self.cur_f.add_block()
+        let step_bb = self.cur_f.add_block()
+        let end_bb = self.cur_f.add_block()
+        self.cur_f.jmp_in(self.cur_bb, cond_bb)
+        self.cur_bb = cond_bb
+        if s.expr_b >= 0 {
+            self.lower_cond_branch(s.expr_b, body_bb, end_bb)
+        } else {
+            self.cur_f.jmp_in(self.cur_bb, body_bb)
+        }
+        self.break_stack.push(end_bb)
+        self.break_scope_depths.push(self.raii_scopes.len())
+        self.cont_stack.push(step_bb)
+        self.cont_scope_depths.push(self.raii_scopes.len())
+        self.cur_bb = body_bb
+        self.lower_stmt(s.stmt_b)
+        self.cur_f.jmp_in(self.cur_bb, step_bb)
+        discard self.break_stack.pop()
+        discard self.break_scope_depths.pop()
+        discard self.cont_stack.pop()
+        discard self.cont_scope_depths.pop()
+        self.cur_bb = step_bb
+        if s.expr_c >= 0 { discard self.lower_full_expr(s.expr_c) }
+        self.cur_f.jmp_in(self.cur_bb, cond_bb)
+        self.cur_bb = end_bb
+        self.pop_scope()
+    }
+
+    pure fn lower_stmt_jumps_and_labels(inout self, stmt_id Int, s front.StmtNode) {
+        match s.kind {
+            front.StmtKind.Case | front.StmtKind.Default => {
+                match self.stmt_case_bbs.get(stmt_id) {
+                    Some(bb) => {
+                        self.cur_f.jmp_in(self.cur_bb, bb)
+                        self.cur_bb = bb
+                    }
+                    None => {}
+                }
+                self.lower_stmt(s.stmt_a)
+            }
+            front.StmtKind.Break => {
+                if self.break_stack.len() > 0 {
+                    if self.break_scope_depths.len() > 0 {
+                        let bd = self.break_scope_depths[self.break_scope_depths.len() - 1]
+                        self.emit_raii_dtors_down_to(bd)
+                        self.win64_eh_pop_try_frames_above(bd)
+                    }
+                    let tgt = self.break_stack[self.break_stack.len() - 1]
+                    self.cur_f.jmp_in(self.cur_bb, tgt)
+                    self.cur_bb = self.cur_f.add_block()
+                }
+            }
+            front.StmtKind.Continue => {
+                if self.cont_stack.len() > 0 {
+                    if self.cont_scope_depths.len() > 0 {
+                        let cd = self.cont_scope_depths[self.cont_scope_depths.len() - 1]
+                        self.emit_raii_dtors_down_to(cd)
+                        self.win64_eh_pop_try_frames_above(cd)
+                    }
+                    let tgt = self.cont_stack[self.cont_stack.len() - 1]
+                    self.cur_f.jmp_in(self.cur_bb, tgt)
+                    self.cur_bb = self.cur_f.add_block()
+                }
+            }
+            front.StmtKind.Goto => {
+                match self.labels.get(s.label_name) {
+                    Some(bb) => {
+                        let target_d = self.label_depths.get(s.label_name) ?? 0
+                        if target_d < self.raii_scopes.len() {
+                            self.emit_raii_dtors_down_to(target_d)
+                            self.win64_eh_pop_try_frames_above(target_d)
+                        }
+                        match self.label_raii_counts.get(s.label_name) {
+                            Some(target_cnt) => {
+                                if target_d > 0 && target_d <= self.raii_scopes.len() {
+                                    self.emit_raii_dtors_in_scope_above(wrapping { target_d - 1 }, target_cnt)
+                                }
+                            }
+                            None => {}
+                        }
+                        self.cur_f.jmp_in(self.cur_bb, bb)
+                        self.cur_bb = self.cur_f.add_block()
+                    }
+                    None => {}
+                }
+            }
+            front.StmtKind.IndirectGoto => {
+                let (pv, _) = self.lower_expr(s.expr_a)
+                var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
+                ld.a0 = pv; ld.aux = 4; ld.int_val = 0
+                let tag_v = self.cur_f.emit_in(self.cur_bb, ld)
+                let trap_bb = self.cur_f.add_block()
+                var sw_ins = IrInst.new(0, IrOp.Switch, IrTy.Void)
+                sw_ins.a0 = tag_v
+                sw_ins.a1 = trap_bb
+                sw_ins.sw_vals = self.label_tag_vals
+                sw_ins.sw_bbs = self.label_tag_bbs
+                discard self.cur_f.emit_in(self.cur_bb, sw_ins)
+                self.cur_bb = trap_bb
+                var tr = IrInst.new(0, IrOp.Trap, IrTy.Void)
+                tr.int_val = 2
+                discard self.cur_f.emit_in(self.cur_bb, tr)
+                self.cur_bb = self.cur_f.add_block()
+            }
+            front.StmtKind.Label => {
+                match self.labels.get(s.label_name) {
+                    Some(bb) => {
+                        self.cur_f.jmp_in(self.cur_bb, bb)
+                        self.cur_bb = bb
+                    }
+                    None => {}
+                }
+                let ld = self.raii_scopes.len()
+                self.label_depths.set(s.label_name, ld)
+                let cnt = if ld > 0 { self.raii_scopes[ld - 1].len() } else { 0 }
+                self.label_raii_counts.set(s.label_name, cnt)
+                self.lower_stmt(s.stmt_a)
+            }
+            // @allow(wildcard_match: subset helper dispatched only for jump/label StmtKinds)
+            _ => {}
+        }
+    }
+
+    pure fn lower_stmt(inout self, stmt_id Int) {
+        if stmt_id < 0 || stmt_id >= self.cu.unit.stmts.len() { return }
+        let s = self.cu.unit.stmts[stmt_id]
+        match s.kind {
+            front.StmtKind.Empty | front.StmtKind.StaticAssert | front.StmtKind.UsingEnum => {}
+            front.StmtKind.UsingDir => {
+                if s.bind_names.len() > 0 { self.cu.syms.using_namespaces.push(s.bind_names) }
+            }
+            front.StmtKind.Expr => { discard self.lower_full_expr(s.expr_a) }
+            front.StmtKind.Block => {
+                self.push_scope()
+                var i = 0
+                while i < s.stmts.len() {
+                    self.lower_stmt(s.stmts[i])
+                    i = wrapping { i + 1 }
+                }
+                self.pop_scope()
+            }
+            front.StmtKind.VarDecl => self.lower_stmt_var_decl(stmt_id, s)
+            front.StmtKind.If => {
+                let then_bb = self.cur_f.add_block()
+                let else_bb = if s.stmt_b >= 0 { self.cur_f.add_block() } else { -1 }
+                let end_bb = self.cur_f.add_block()
+                self.lower_cond_branch(s.expr_a, then_bb, if else_bb >= 0 { else_bb } else { end_bb })
+                self.cur_bb = then_bb
+                self.lower_stmt(s.stmt_a)
+                self.cur_f.jmp_in(self.cur_bb, end_bb)
+                if else_bb >= 0 {
+                    self.cur_bb = else_bb
+                    self.lower_stmt(s.stmt_b)
+                    self.cur_f.jmp_in(self.cur_bb, end_bb)
+                }
+                self.cur_bb = end_bb
+            }
+            front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For => self.lower_stmt_loops(s)
+            front.StmtKind.Switch => self.lower_stmt_switch(s)
+            front.StmtKind.Case | front.StmtKind.Default | front.StmtKind.Break | front.StmtKind.Continue
+                | front.StmtKind.Goto | front.StmtKind.IndirectGoto | front.StmtKind.Label => {
+                self.lower_stmt_jumps_and_labels(stmt_id, s)
+            }
+            front.StmtKind.Return => {
+                self.lower_return_stmt(s.expr_a)
+                self.cur_bb = self.cur_f.add_block()
+            }
+            front.StmtKind.TryCatch => self.lower_cxx_try_catch(stmt_id)
+            front.StmtKind.IfConstexpr => {
+                let taken = self.cu.cxx.if_constexpr_taken.get(stmt_id) ?? 0
+                if taken != 0 {
+                    self.lower_stmt(s.stmt_a)
+                } else if s.stmt_b >= 0 {
+                    self.lower_stmt(s.stmt_b)
+                }
+            }
+            front.StmtKind.RangeFor => self.lower_cxx_range_for(stmt_id)
+            front.StmtKind.StructBind => self.lower_cxx_struct_bind(stmt_id)
+            front.StmtKind.CoReturn => self.lower_coro_co_return(s.expr_a)
+            front.StmtKind.IfConsteval => self.lower_cxx23_if_consteval(s)
+            front.StmtKind.Assume => self.lower_cxx23_assume_stmt(s.expr_a)
+            front.StmtKind.ContractAssert => self.lower_cxx26_contract_check(s.expr_a, false, "", -1, self.cu.tys.ty_void)
+            front.StmtKind.TemplateFor => self.lower_cxx26_template_for(stmt_id)
+        }
+    }
+}

@@ -257,6 +257,136 @@ impl Runner {
         self.passed += 1
     }
 
+    fn run_multitu_shared_pch_mem_cache_case(inout self) {
+        let t0 = time.monotonic_ns()
+        let cache_dir = f"{self.out_dir}/pch_multitu_e2e_{t0}"
+        discard fs.mkdir_all(cache_dir)
+        let f1 = f"{self.out_dir}/mtu_pch_1.cpp"
+        let f2 = f"{self.out_dir}/mtu_pch_2.cpp"
+        let f3 = f"{self.out_dir}/mtu_pch_main.cpp"
+        let exe = f"{self.out_dir}/mtu_pch_bin{exe_suffix()}"
+        discard fs.write(f1, "#include <cstdint>\n#include <cstdio>\nint64_t f1_val(int64_t x) { return x * 2 + 1; }\n")
+        discard fs.write(f2, "#include <cstdint>\n#include <cstdio>\nint64_t f2_val(int64_t x) { return x * 3 + 7; }\n")
+        discard fs.write(f3, "#include <cstdint>\n#include <cstdio>\nint64_t f1_val(int64_t); int64_t f2_val(int64_t);\nint main() { std::printf(\"%lld\\n\", (long long)(f1_val(10) + f2_val(10))); return 0; }\n")
+        let cr = process.Process.spawn_capture(
+            self.carvexx_bin,
+            ["-std=c++23", "-O2", "--pch-cache-dir", cache_dir, "--time", f1, f2, f3, "-o", exe]
+        )
+        if !cr.is_ok() {
+            io.eprintln(f"FAIL [MULTITU-PCH-COMPILE]: {cr.stderr}")
+            self.failed += 1
+            return
+        }
+        let rr = process.Process.spawn_capture(exe, [])
+        discard fs.remove_file(f1)
+        discard fs.remove_file(f2)
+        discard fs.remove_file(f3)
+        discard fs.remove_file(exe)
+        if !rr.is_ok() || rr.stdout.trim() != "58" || !cr.stderr.contains("mem_hits=2") {
+            io.eprintln(f"FAIL [MULTITU-PCH-CHECK]: out=`{rr.stdout.trim()}` stderr=`{cr.stderr}`")
+            self.failed += 1
+            return
+        }
+        let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+        io.println(f"PASS multitu_shared_pch_mem_cache ({dt_ms:.1f}ms) [3 TUs, mem_hits=2, out=58]")
+        self.passed += 1
+    }
+
+    fn run_carve_run_cache_and_invalidation_case(inout self) {
+        let t0 = time.monotonic_ns()
+        let rdir = f"{self.out_dir}/run_cache_e2e_{t0}"
+        discard fs.mkdir_all(rdir)
+        let hdr = f"{self.out_dir}/run_e2e_hdr.h"
+        let src = f"{self.out_dir}/run_e2e_prog.c"
+        discard fs.write(hdr, "#define RUN_K 10\n")
+        discard fs.write(
+            src,
+            "#include <stdio.h>\n#include \"run_e2e_hdr.h\"\nint main(int argc, char **argv) { printf(\"k=%d,n=%d,a1=%s\\n\", RUN_K, argc - 1, argc > 1 ? argv[1] : \"none\"); return 0; }\n"
+        )
+        // 1. Cold compile + run + arg forwarding
+        let r1 = process.Process.spawn_capture(
+            self.carve_bin,
+            ["run", "--run-cache-dir", rdir, "--time", "-O2", src, "alpha", "beta"]
+        )
+        if !r1.is_ok() || r1.stdout.trim() != "k=10,n=2,a1=alpha" || r1.stderr.contains("run-cache HIT") {
+            io.eprintln(f"FAIL [CARVE-RUN-COLD]: code={r1.exit_code} out=`{r1.stdout.trim()}` err=`{r1.stderr}`")
+            self.failed += 1
+            return
+        }
+        // 2. Warm cache hit (must skip compile & still forward new args!)
+        let r2 = process.Process.spawn_capture(
+            self.carve_bin,
+            ["run", "--run-cache-dir", rdir, "--time", "-O2", src, "gamma"]
+        )
+        if !r2.is_ok() || r2.stdout.trim() != "k=10,n=1,a1=gamma" || !r2.stderr.contains("run-cache HIT") {
+            io.eprintln(f"FAIL [CARVE-RUN-HIT]: code={r2.exit_code} out=`{r2.stdout.trim()}` err=`{r2.stderr}`")
+            self.failed += 1
+            return
+        }
+        // 3. Negative control: 1-byte header edit MUST invalidate run-cache and recompile!
+        discard fs.write(hdr, "#define RUN_K 25\n")
+        let r3 = process.Process.spawn_capture(
+            self.carve_bin,
+            ["run", "--run-cache-dir", rdir, "--time", "-O2", src, "delta"]
+        )
+        // 4. Negative control: source edit MUST invalidate run-cache and recompile!
+        discard fs.write(
+            src,
+            "#include <stdio.h>\n#include \"run_e2e_hdr.h\"\nint main(int argc, char **argv) { printf(\"k=%d,n=%d,a1=%s!\\n\", RUN_K + 1, argc - 1, argc > 1 ? argv[1] : \"none\"); return 0; }\n"
+        )
+        let r4 = process.Process.spawn_capture(
+            self.carve_bin,
+            ["run", "--run-cache-dir", rdir, "--time", "-O2", src, "eps"]
+        )
+        discard fs.remove_file(hdr)
+        discard fs.remove_file(src)
+        if !r3.is_ok() || r3.stdout.trim() != "k=25,n=1,a1=delta" || r3.stderr.contains("run-cache HIT") {
+            io.eprintln(f"FAIL [CARVE-RUN-HDR-INVAL]: out=`{r3.stdout.trim()}` err=`{r3.stderr}`")
+            self.failed += 1
+            return
+        }
+        if !r4.is_ok() || r4.stdout.trim() != "k=26,n=1,a1=eps!" || r4.stderr.contains("run-cache HIT") {
+            io.eprintln(f"FAIL [CARVE-RUN-SRC-INVAL]: out=`{r4.stdout.trim()}` err=`{r4.stderr}`")
+            self.failed += 1
+            return
+        }
+        let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+        io.println(f"PASS carve_run_cache_and_invalidation ({dt_ms:.1f}ms) [cold+hit+hdr_inval+src_inval OK]")
+        self.passed += 1
+    }
+
+    fn run_diff_opt_pass_and_drift_case(inout self) {
+        let t0 = time.monotonic_ns()
+        let src_ok = f"{self.out_dir}/diffopt_ok.c"
+        let src_drift = f"{self.out_dir}/diffopt_drift.cpp"
+        discard fs.write(
+            src_ok,
+            "#include <stdio.h>\nint main(void) { int s = 0; for (int i = 1; i <= 10; ++i) s += i * i; printf(\"%d\\n\", s); return 0; }\n"
+        )
+        // Genuine C++23 violated `[[assume]]` UB negative control: prints 10 at -O0 vs 64 at -O2!
+        discard fs.write(
+            src_drift,
+            "#include <cstdio>\nint main() { int x = 10; [[assume(x == 64)]]; std::printf(\"%d\\n\", x); return 0; }\n"
+        )
+        let p_ok = process.Process.spawn_capture(self.carve_bin, ["--diff-opt", "-std=c23", src_ok])
+        let p_drift = process.Process.spawn_capture(self.carvexx_bin, ["--diff-opt", "-std=c++23", src_drift])
+        discard fs.remove_file(src_ok)
+        discard fs.remove_file(src_drift)
+        if !p_ok.is_ok() || !p_ok.stderr.contains("PASS") {
+            io.eprintln(f"FAIL [DIFF-OPT-PASS]: code={p_ok.exit_code} err=`{p_ok.stderr}`")
+            self.failed += 1
+            return
+        }
+        if p_drift.is_ok() || !p_drift.stderr.contains("DRIFT DETECTED") {
+            io.eprintln(f"FAIL [DIFF-OPT-DRIFT-NEG]: expected non-zero drift, got code={p_drift.exit_code} err=`{p_drift.stderr}`")
+            self.failed += 1
+            return
+        }
+        let dt_ms = (time.monotonic_ns() - t0).as(Float) / 1000000.0
+        io.println(f"PASS carve_diff_opt_pass_and_drift_negative ({dt_ms:.1f}ms) [PASS + fail-closed DRIFT]")
+        self.passed += 1
+    }
+
     pub fn run_libcxx_cxx23_expansion_suite(inout self) {
         self.run_upstream_libcxx_o0_o2_case(
             "upstream_libcxx_hash_containers_runtime",
@@ -303,6 +433,9 @@ impl Runner {
         self.run_upstream_libcxx_cxx23_20hdrs()
         self.run_pch_roundtrip_and_negative_controls()
         self.run_pch_auto_preamble_cache_case()
+        self.run_multitu_shared_pch_mem_cache_case()
+        self.run_carve_run_cache_and_invalidation_case()
+        self.run_diff_opt_pass_and_drift_case()
 
         let has_z3 = process.Process.spawn_capture("z3", ["--version"]).is_ok()
         if exe_suffix().is_empty() || has_z3 {

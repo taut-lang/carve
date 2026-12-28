@@ -27,7 +27,18 @@ pub pure fn kbc_can_emit_multi_tu(m ir.IrModule) Bool {
 /// Emits a validated Kova `.kbc` v1 binary module directly from `ir.IrModule` via `taut_kit.kova_sdk`,
 /// failing closed with `Err` on any malformed IR opcode, width, target, or metadata invariant.
 pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
+    emit_kbc_module_core(m, false)
+}
+
+/// Opt-in A-11 v2 (`OPT-10`) emitter: emits a verified `.kbc` v2 binary module with SHA-256-sealed
+/// `FACT` trailer (`NoSignedOverflow`, `NonZero`, `InBounds`, `FiniteFloat`, `DisjointRegion`).
+pub pure fn try_emit_kbc_v2_module(m ir.IrModule) Result[Bytes, Text] {
+    emit_kbc_module_core(m, true)
+}
+
+pure fn emit_kbc_module_core(m ir.IrModule, emit_v2_facts Bool) Result[Bytes, Text] {
     let _triple = ir_target_to_ksdk_triple(m.target.id)?
+    let caps = m.target.caps()
     let cc_default = kbc_cc_from_name(m.target.kova_cc_name())?
     let allow_weak = !m.target.is_windows
 
@@ -77,7 +88,7 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
             var ri = 0
             while ri < len(g.relocs) {
                 let rel = g.relocs[ri]
-                let emit_static = if m.emit_data_reloc {
+                let emit_static = if m.flags.raw().emit_data_reloc {
                     rel.addend == 0
                 } else {
                     ir.reloc_is_static_elidable(ptr_size, rel.addend, rel.sym_name, static_targets)
@@ -151,9 +162,10 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
             ei += 1
             continue
         }
-        let ex_cc = if ex.is_stdcall && m.target.is_windows { ksdk.K_CC_STDCALL } else { cc_default }
+        let ex_fl = ex.flags.raw()
+        let ex_cc = if ex_fl.is_stdcall && m.target.is_windows { ksdk.K_CC_STDCALL } else { cc_default }
         var sflags = ksdk.K_SYM_NONE
-        if ex.is_returns_twice { sflags = sflags | ksdk.K_SYM_RETURNS_TWICE }
+        if ex_fl.is_returns_twice { sflags = sflags | ksdk.K_SYM_RETURNS_TWICE }
         let pattrs = encode_ir_param_attrs(
             ex.param_tys,
             ex.param_attrs,
@@ -189,10 +201,11 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
     }
 
     // 4. Emit every defined function directly into `KbcFnBuf`
+    var def_meta List[KbcLoweredMeta] = []
     fi = 0
-    while fi < len(m.funcs) {
+    while fi < m.funcs.len() {
         let f = m.funcs[fi]
-        let fb = emit_kbc_func(
+        let (fb, meta) = emit_kbc_func(
             f,
             m.funcs,
             def_fn_pos,
@@ -200,21 +213,23 @@ pub pure fn try_emit_kbc_module(m ir.IrModule) Result[Bytes, Text] {
             allow_weak,
             m.target.is_windows,
             m.target.ptr_size,
-            m.fast_math,
+            m.flags.raw().fast_math,
+            caps,
             n_cabi_structs,
             fn_idx_map,
             data_idx_map,
             cabi_sig_idx_map,
         )?
-        let fid = len(funcs)
+        let fid = funcs.len()
         if fid != def_base_idx + fi {
             return Err(f"kbc_emit: internal function index mismatch for `@{f.name}`")
         }
         funcs.push(fb)
+        if emit_v2_facts { def_meta.push(meta) }
         fi += 1
     }
 
-    serialize_kbc_module(m, funcs, blobs, cc_default)
+    serialize_kbc_module(m, funcs, blobs, cc_default, def_base_idx, def_meta, emit_v2_facts)
 }
 
 pure fn register_kbc_helpers(
@@ -329,24 +344,26 @@ pure fn emit_kbc_func(
     is_win Bool,
     ptr_size Int,
     fast_math Bool,
+    caps layout.TargetCaps,
     n_cabi_structs Int,
     fn_idx_map collections.Map[Text, Int],
     data_idx_map collections.Map[Text, Int],
     cabi_sig_idx_map collections.Map[Text, Int],
-) Result[KbcFnBuf, Text] {
+) Result[(KbcFnBuf, KbcLoweredMeta), Text] {
     var sflags = ksdk.K_SYM_NONE
-    if f.is_local { sflags = sflags | ksdk.K_SYM_LINK_LOCAL }
-    if allow_weak && f.is_weak { sflags = sflags | ksdk.K_SYM_LINK_WEAK }
-    if f.is_hidden { sflags = sflags | ksdk.K_SYM_VIS_HIDDEN }
-    if f.is_ctor { sflags = sflags | ksdk.K_SYM_INIT_CTOR }
-    if f.is_returns_twice { sflags = sflags | ksdk.K_SYM_RETURNS_TWICE }
+    let ff = f.flags.raw()
+    if ff.is_local { sflags = sflags | ksdk.K_SYM_LINK_LOCAL }
+    if allow_weak && ff.is_weak { sflags = sflags | ksdk.K_SYM_LINK_WEAK }
+    if ff.is_hidden { sflags = sflags | ksdk.K_SYM_VIS_HIDDEN }
+    if ff.is_ctor { sflags = sflags | ksdk.K_SYM_INIT_CTOR }
+    if ff.is_returns_twice { sflags = sflags | ksdk.K_SYM_RETURNS_TWICE }
     let inl_mode = f.inline_hint_mode()
     if inl_mode == 2 {
         sflags = sflags | ksdk.K_SYM_NO_INLINE
     } else if inl_mode == 1 {
         sflags = sflags | ksdk.K_SYM_ALWAYS_INLINE
     }
-    let fn_cc = if f.is_stdcall && is_win { ksdk.K_CC_STDCALL } else { cc_default }
+    let fn_cc = if ff.is_stdcall && is_win { ksdk.K_CC_STDCALL } else { cc_default }
     let pattrs = encode_ir_param_attrs(
         f.param_tys,
         f.param_attrs,
@@ -549,6 +566,7 @@ pure fn emit_kbc_func(
                 cmp_i1,
                 nval,
                 fast_math,
+                caps,
             )?
             if ins.op.is_terminator() {
                 terminated = true
@@ -561,7 +579,7 @@ pure fn emit_kbc_func(
         }
         ri += 1
     }
-    Ok(fb)
+    Ok((fb, KbcLoweredMeta { ir_bb_to_kbc, val_map, non_escaping }))
 }
 
 @deny(wildcard_match)
@@ -623,128 +641,6 @@ pure fn kbc_coerce_call_arg(
     Ok(coerced)
 }
 
-pure fn kbc_chunk_ptr(inout fb KbcFnBuf, base_v Int, is_ptr Bool, off Int) Int {
-    if off == 0 {
-        if is_ptr { base_v } else { fb.emit_int_to_ptr(base_v) }
-    } else if is_ptr {
-        fb.ptr_add_off(base_v, off)
-    } else {
-        let oc = fb.const_i64(off)
-        let addr = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, base_v, oc)
-        fb.emit_int_to_ptr(addr)
-    }
-}
-
-pure fn emit_kbc_memcpy(
-    inout fb KbcFnBuf,
-    ins ir.IrInst,
-    f ir.IrFunc,
-    direct_ptr collections.Set[Int],
-    fn_idx_map collections.Map[Text, Int],
-    val_map collections.Map[Int, Int],
-) Result[Bool, Text] {
-    let dst = kbc_lookup_vid(val_map, ins.a0, f.name)?
-    let src = kbc_lookup_vid(val_map, ins.a1, f.name)?
-    let dst_is_ptr = direct_ptr.contains(ins.a0)
-    let src_is_ptr = direct_ptr.contains(ins.a1)
-    let total = ins.int_val
-    let vfl = if ins.mem.is_volatile { ksdk.K_FLAG_VOLATILE } else { ksdk.K_FLAG_NONE }
-    if total > 0 && total <= 1024 {
-        var off = 0
-        while off < total {
-            let rem = total - off
-            let chunk = if rem >= 8 { 8 } else if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 }
-            let kty = if chunk == 8 { ksdk.K_TY_I64 } else if chunk == 4 { ksdk.K_TY_I32 } else if chunk == 2 { ksdk.K_TY_I16 } else { ksdk.K_TY_I8 }
-            let sp = KbcPtrVid.from(kbc_chunk_ptr(fb, src, src_is_ptr, off))
-            let dp = KbcPtrVid.from(kbc_chunk_ptr(fb, dst, dst_is_ptr, off))
-            let lv = fb.load_ty_flags(sp, kty, 1, vfl)
-            fb.store_ty_flags(dp, lv, 1, vfl)
-            off += chunk
-        }
-    } else if total > 0 {
-        let dp = fb.emit_int_to_ptr(dst)
-        let sp = fb.emit_int_to_ptr(src)
-        let lc = fb.const_i64(total)
-        if ins.mem.is_volatile {
-            let hidx = match fn_idx_map.get("__carve_volatile_memcpy") {
-                Some(i) => i
-                None => { return Err("kbc_emit: missing helper `@__carve_volatile_memcpy`") }
-            }
-            discard fb.emit_call(hidx, ksdk.K_TY_VOID, [dp, sp, lc])
-        } else {
-            discard fb.emit_intrin(ksdk.K_INTRIN_MEMCPY, ksdk.K_TY_VOID, [dp, sp, lc])
-        }
-    }
-    Ok(true)
-}
-
-pure fn emit_kbc_memset(
-    inout fb KbcFnBuf,
-    ins ir.IrInst,
-    f ir.IrFunc,
-    direct_ptr collections.Set[Int],
-    fn_idx_map collections.Map[Text, Int],
-    val_map collections.Map[Int, Int],
-) Result[Bool, Text] {
-    let dst = kbc_lookup_vid(val_map, ins.a0, f.name)?
-    let dst_is_ptr = direct_ptr.contains(ins.a0)
-    let bval = kbc_lookup_vid(val_map, ins.a1, f.name)?
-    let total = ins.int_val
-    let vfl = if ins.mem.is_volatile { ksdk.K_FLAG_VOLATILE } else { ksdk.K_FLAG_NONE }
-    if total > 0 && total <= 1024 {
-        let is_const_b = ins.a1 >= 0 && ins.a1 < len(f.insts) && f.insts[ins.a1].op == ir.IrOp.ConstInt
-        let cbyte = if is_const_b { f.insts[ins.a1].int_val & 255 } else { -1 }
-        var z64 = -1
-        var z32 = -1
-        var z16 = -1
-        var z8 = -1
-        if cbyte == 0 {
-            z64 = fb.const_i64(0)
-            z32 = fb.const_int(ksdk.K_TY_I32, 0u64)
-            z16 = fb.const_int(ksdk.K_TY_I16, 0u64)
-            z8 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I8, bval)
-        } else if cbyte > 0 {
-            let v16 = (cbyte << 8) | cbyte
-            let v32 = (v16 << 16) | v16
-            let v64 = (v32 << 32) | v32
-            z64 = fb.const_i64(v64)
-            z32 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, z64)
-            z16 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I16, z64)
-            z8 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I8, z64)
-        } else {
-            let m255 = fb.const_i64(255)
-            let mb = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, bval, m255)
-            let rep = fb.const_i64(72340172838076673)
-            z64 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, mb, rep)
-            z32 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, z64)
-            z16 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I16, z64)
-            z8 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I8, bval)
-        }
-        var off = 0
-        while off < total {
-            let rem = total - off
-            let chunk = if rem >= 8 { 8 } else if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 }
-            let dp = KbcPtrVid.from(kbc_chunk_ptr(fb, dst, dst_is_ptr, off))
-            let zv = if chunk == 8 { z64 } else if chunk == 4 { z32 } else if chunk == 2 { z16 } else { z8 }
-            fb.store_ty_flags(dp, zv, 1, vfl)
-            off += chunk
-        }
-    } else if total > 0 {
-        let dp = fb.emit_int_to_ptr(dst)
-        let lc = fb.const_i64(total)
-        if ins.mem.is_volatile {
-            let hidx = match fn_idx_map.get("__carve_volatile_memset") {
-                Some(i) => i
-                None => { return Err("kbc_emit: missing helper `@__carve_volatile_memset`") }
-            }
-            discard fb.emit_call(hidx, ksdk.K_TY_VOID, [dp, bval, lc])
-        } else {
-            discard fb.emit_intrin(ksdk.K_INTRIN_MEMSET, ksdk.K_TY_VOID, [dp, bval, lc])
-        }
-    }
-    Ok(true)
-}
-
 @deny(wildcard_match)
 pure fn emit_kbc_inst(
     inout fb KbcFnBuf,
@@ -761,6 +657,7 @@ pure fn emit_kbc_inst(
     inout cmp_i1 collections.Map[Int, Int],
     needs_val Bool,
     fast_math Bool,
+    caps layout.TargetCaps,
 ) Result[Bool, Text] {
     let vid = ins.id
     match ins.op {
@@ -1237,20 +1134,13 @@ pure fn emit_kbc_inst(
                 KbcOpMode.Raw
             )
         }
-        ir.IrOp.IntrinClz | ir.IrOp.IntrinCtz | ir.IrOp.IntrinPopcnt | ir.IrOp.IntrinBswap => {
-            let iid = kbc_bit_intrin_id(ins.op)?
-            let a0 = kbc_lookup_vid(val_map, ins.a0, f.name)?
-            if ins.aux == 16 {
-                let tv = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I16, a0)
-                let r = fb.emit_intrin(iid, ksdk.K_TY_I16, [tv])
-                val_map.set(vid, fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, r))
-            } else if ins.aux == 32 {
-                let tv = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, a0)
-                let r = fb.emit_intrin(iid, ksdk.K_TY_I32, [tv])
-                val_map.set(vid, fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, r))
-            } else {
-                val_map.set(vid, fb.emit_intrin(iid, ksdk.K_TY_I64, [a0]))
-            }
+        ir.IrOp.IntrinClz | ir.IrOp.IntrinCtz | ir.IrOp.IntrinPopcnt | ir.IrOp.IntrinBswap
+            | ir.IrOp.IntrinRotl | ir.IrOp.IntrinRotr => {
+            discard emit_kbc_bit_intrin(fb, ins, f, caps, val_map)?
+        }
+        ir.IrOp.IntrinFsqrt | ir.IrOp.IntrinFabs | ir.IrOp.IntrinFfloor | ir.IrOp.IntrinFceil
+            | ir.IrOp.IntrinFtrunc | ir.IrOp.IntrinFma | ir.IrOp.IntrinFmin | ir.IrOp.IntrinFmax => {
+            discard emit_kbc_fp_intrin(fb, ins, f, caps, val_map)?
         }
         ir.IrOp.IntrinMemcpyDyn | ir.IrOp.IntrinMemmoveDyn => {
             let fn_nm = if ins.op == ir.IrOp.IntrinMemcpyDyn { "__carve_builtin_memcpy" } else { "__carve_builtin_memmove" }

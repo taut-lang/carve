@@ -16,6 +16,8 @@ import options
 import preproc
 import abi
 import front
+import sema
+import ir
 import verify_c
 
 @test
@@ -112,12 +114,58 @@ fn test_pch_spec_and_codec_roundtrip() {
     var bad_apos = 0
     assert front.decode_pch_ast_and_parser(bad_ast, bad_apos).is_err()
 
-    // 5. CLI flag parsing & deterministic `pch_flags_fingerprint` sensitivity
+    // 5. CLI flag parsing & deterministic `pch_flags_fingerprint` negative controls
     let o_a = must_opts("carve++", ["-std=c++23", "-DFOO=1", "-O2", "a.cpp"])
     let o_b = must_opts("carve++", ["-std=c++23", "-DFOO=2", "-O2", "a.cpp"])
     assert o_a.pch_flags_fingerprint() != o_b.pch_flags_fingerprint()
+    let o_c20 = must_opts("carve++", ["-std=c++20", "-O2", "a.cpp"])
+    assert o_a.pch_flags_fingerprint() != o_c20.pch_flags_fingerprint()
+    let o_pic = must_opts("carve++", ["-std=c++23", "-DFOO=1", "-fPIC", "-O2", "a.cpp"])
+    assert o_a.pch_flags_fingerprint() != o_pic.pch_flags_fingerprint()
+    let o_pie = must_opts("carve++", ["-std=c++23", "-DFOO=1", "-fPIE", "-O2", "a.cpp"])
+    assert o_a.pch_flags_fingerprint() != o_pie.pch_flags_fingerprint()
+    let o_lc = must_opts("carve++", ["-std=c++23", "-DFOO=1", "-stdlib=libc++", "-O2", "a.cpp"])
+    assert o_a.pch_flags_fingerprint() != o_lc.pch_flags_fingerprint()
+    let o_tgt_lin = must_opts("carve++", ["--target", "linux-amd64", "-std=c++23", "-DFOO=1", "-O2", "a.cpp"])
+    let o_tgt_dar = must_opts("carve++", ["--target", "darwin-arm64", "-std=c++23", "-DFOO=1", "-O2", "a.cpp"])
+    assert o_tgt_lin.pch_flags_fingerprint() != o_tgt_dar.pch_flags_fingerprint()
     let o_emit = must_opts("carve++", ["-x", "c++-header", "-std=c++23", "h.hpp", "-o", "h.pch"])
     assert o_emit.stop_stage == options.PipelineStop.EmitPch
+
+    // 6. Formally verified lazy header free-fn deferral, `carve run` cache, & `--diff-opt` kernels
+    assert spec.lazy_header_free_fn_ok(1, 1, 1, 0) == 1
+    assert spec.lazy_header_free_fn_ok(0, 1, 1, 0) == 0 // TU decl never deferred
+    assert spec.lazy_header_free_fn_ok(1, 0, 1, 0) == 0 // member method never deferred
+    assert spec.lazy_header_free_fn_ok(1, 1, 0, 0) == 0 // non-inline definition never deferred
+    assert spec.lazy_header_free_fn_ok(1, 1, 1, 1) == 0 // special entry (`main`/operator/ctor) never deferred
+
+    assert spec.run_cache_entry_valid(1, 1, 1, 1, 1, 1) == 1
+    assert spec.run_cache_entry_valid(0, 1, 1, 1, 1, 1) == 0 // bad magic
+    assert spec.run_cache_entry_valid(1, 0, 1, 1, 1, 1) == 0 // bad schema
+    assert spec.run_cache_entry_valid(1, 1, 0, 1, 1, 1) == 0 // flags mismatch
+    assert spec.run_cache_entry_valid(1, 1, 1, 0, 1, 1) == 0 // source changed
+    assert spec.run_cache_entry_valid(1, 1, 1, 1, 0, 1) == 0 // header dependency changed
+    assert spec.run_cache_entry_valid(1, 1, 1, 1, 1, 0) == 0 // cached exe deleted
+
+    assert spec.diff_opt_verdict_ok(0, 0, 1, 1) == 1
+    assert spec.diff_opt_verdict_ok(42, 42, 1, 1) == 1
+    assert spec.diff_opt_verdict_ok(0, 1, 1, 1) == 0 // exit code drift
+    assert spec.diff_opt_verdict_ok(0, 0, 0, 1) == 0 // stdout drift
+    assert spec.diff_opt_verdict_ok(0, 0, 1, 0) == 0 // stderr drift
+
+    // 7. `carve run`, `--time`, `--diff-opt`, & `run_cache_flags_fingerprint` CLI parsing + sensitivity
+    let o_run = must_opts("carve", ["run", "--time", "-O2", "--run-cache-dir", "/tmp/rc", "prog.c", "--foo", "bar"])
+    assert o_run.flags.raw().run_mode && o_run.flags.raw().show_time && o_run.flags.raw().run_cache_enabled
+    assert o_run.run_cache_dir == "/tmp/rc"
+    assert o_run.input_files.len() == 1 && o_run.input_files[0] == "prog.c"
+    assert o_run.run_args.len() == 2 && o_run.run_args[0] == "--foo" && o_run.run_args[1] == "bar"
+
+    let o_run_o0 = must_opts("carve", ["run", "--no-run-cache", "-O0", "prog.c"])
+    assert o_run_o0.flags.raw().run_mode && !o_run_o0.flags.raw().run_cache_enabled
+    assert o_run.run_cache_flags_fingerprint() != o_run_o0.run_cache_flags_fingerprint()
+
+    let o_diff = must_opts("carve++", ["--diff-opt", "-std=c++23", "-O3", "prog.cpp"])
+    assert o_diff.flags.raw().diff_opt_mode && !o_diff.flags.raw().run_mode
 }
 
 @test
@@ -164,4 +212,148 @@ fn test_svcomp27_spec_and_itanium_std_self_subst() {
     == "_ZNSt13exception_ptraSEOS_"
     assert abi.mangle_itanium_fn(["std", "exception"], "<dtor>", [], false, false)
     == "_ZNSt9exceptionD1Ev"
+}
+
+@test
+fn test_pr38_lazy_sema_odr_and_strict_cxx_diags() {
+    // 1. Formally verified PR #38 spec kernels (positive + fail-closed negative controls)
+    assert spec.lazy_class_tpl_method_reg_ok(0, 0, 0, 0, 0, 0) == 1
+    assert spec.lazy_class_tpl_method_reg_ok(1, 0, 0, 0, 0, 0) == 0 // virtual
+    assert spec.lazy_class_tpl_method_reg_ok(0, 1, 0, 0, 0, 0) == 0 // ctor
+    assert spec.lazy_class_tpl_method_reg_ok(0, 0, 1, 0, 0, 0) == 0 // dtor
+    assert spec.lazy_class_tpl_method_reg_ok(0, 0, 0, 1, 0, 0) == 0 // special operator
+    assert spec.lazy_class_tpl_method_reg_ok(0, 0, 0, 0, 1, 0) == 0 // hidden friend
+    assert spec.lazy_class_tpl_method_reg_ok(0, 0, 0, 0, 0, 1) == 0 // static constexpr
+
+    assert spec.lazy_tpl_method_body_ok(1, 0) == 1
+    assert spec.lazy_tpl_method_body_ok(0, 0) == 0 // bodyless
+    assert spec.lazy_tpl_method_body_ok(1, 1) == 0 // dtor never deferred
+
+    assert spec.linkonce_odr_prune_eligible(1, 0, 0, 0) == 1 // TU-local
+    assert spec.linkonce_odr_prune_eligible(0, 1, 0, 0) == 1 // linkonce_odr C++ inline
+    assert spec.linkonce_odr_prune_eligible(0, 0, 0, 0) == 0 // strong external preserved!
+    assert spec.linkonce_odr_prune_eligible(1, 1, 1, 0) == 0 // global ctor preserved!
+    assert spec.linkonce_odr_prune_eligible(1, 1, 0, 1) == 0 // custom section preserved!
+
+    assert spec.lazy_header_extern_c_decl_ok(1, 1, 1, 0, 0, 0) == 1
+    assert spec.lazy_header_extern_c_decl_ok(0, 1, 1, 0, 0, 0) == 0 // user TU decl
+    assert spec.lazy_header_extern_c_decl_ok(1, 1, 1, 1, 0, 0) == 0 // defined body
+    assert spec.lazy_header_extern_c_decl_ok(1, 1, 1, 0, 1, 0) == 0 // template
+
+    assert spec.lazy_header_using_sym_ok(1, 1, 0) == 1
+    assert spec.lazy_header_using_sym_ok(0, 1, 0) == 0 // non-header
+    assert spec.lazy_header_using_sym_ok(1, 1, 1) == 0 // already registered
+
+    assert spec.odr_use_is_evaluated(0, 0) == 1
+    assert spec.odr_use_is_evaluated(1, 0) == 0 // SFINAE probe
+    assert spec.odr_use_is_evaluated(0, 1) == 0 // unevaluated operand (`sizeof`/`decltype`/`noexcept`)
+
+    assert spec.ir_inline_wrapper_eligible(1, 24, 2, 0, 0, 0) == 1
+    assert spec.ir_inline_wrapper_eligible(4, 24, 1, 0, 0, 0) == 1
+    assert spec.ir_inline_wrapper_eligible(4, 25, 1, 0, 0, 0) == 0 // over tiny-wrapper budget
+    assert spec.ir_inline_wrapper_eligible(6, 56, 2, 0, 0, 1) == 1 // single-callsite allowed
+    assert spec.ir_inline_wrapper_eligible(6, 57, 2, 0, 0, 1) == 0 // over single-callsite budget
+    assert spec.ir_inline_wrapper_eligible(1, 10, 1, 1, 0, 1) == 0 // forbidden op (setjmp/EH)
+    assert spec.ir_inline_wrapper_eligible(1, 10, 1, 0, 1, 1) == 0 // self-recursive
+    assert spec.ir_inline_wrapper_eligible(0, 10, 1, 0, 0, 1) == 0 // zero blocks
+
+    // 2. ISO C++ `[temp.inst]/2` & `[basic.def.odr]/5` + strict C++23 diagnostic preservation
+    let tgt = layout.TargetSpec.for_target(layout.TargetId.DarwinArm64)
+    let opts = options.LangOptions.for_std(options.LangStd.Cxx23, tgt)
+
+    // 2a. Unused ill-formed class-template method MUST NOT fail; ODR-used ill-formed method MUST fail!
+    let src_unused_ok = "template<class T> struct Box { T v; int ok() const { return v; } int broken() const { return undeclared_sym + v; } }; int main() { Box<int> b{42}; return b.ok(); }\n"
+    let pp_u = preproc.preprocess_source("u_ok.cpp", src_unused_ok, opts)
+    var d_u = pp_u.diags
+    let t_u = front.lex_c_tokens(pp_u.output, "u_ok.cpp", opts, d_u)
+    let (a_u, pd_u) = front.parse_translation_unit("u_ok.cpp", t_u, opts, d_u)
+    let cu_u = sema.check_unit(a_u, opts, pd_u)
+    assert !cu_u.diags.has_errors()
+
+    let src_used_err = "template<class T> struct Box { T v; int broken() const { return undeclared_sym + v; } }; int main() { Box<int> b{42}; return b.broken(); }\n"
+    let pp_e = preproc.preprocess_source("u_err.cpp", src_used_err, opts)
+    var d_e = pp_e.diags
+    let t_e = front.lex_c_tokens(pp_e.output, "u_err.cpp", opts, d_e)
+    let (a_e, pd_e) = front.parse_translation_unit("u_err.cpp", t_e, opts, d_e)
+    let cu_e = sema.check_unit(a_e, opts, pd_e)
+    assert cu_e.diags.has_errors()
+
+    // 2b. Non-template ill-formed function MUST still be rejected strictly!
+    let src_nontpl_err = "int bad_fn() { return nonexistent_var; } int main() { return 0; }\n"
+    let pp_nt = preproc.preprocess_source("nt_err.cpp", src_nontpl_err, opts)
+    var d_nt = pp_nt.diags
+    let t_nt = front.lex_c_tokens(pp_nt.output, "nt_err.cpp", opts, d_nt)
+    let (a_nt, pd_nt) = front.parse_translation_unit("nt_err.cpp", t_nt, opts, d_nt)
+    let cu_nt = sema.check_unit(a_nt, opts, pd_nt)
+    assert cu_nt.diags.has_errors()
+
+    // 2c. Unevaluated `sizeof(b.broken())` MUST NOT ODR-use `broken()` (`[basic.def.odr]/5`)!
+    let src_uneval = "template<class T> struct Box { T v; int broken() const { return undeclared_sym + v; } }; int main() { Box<int> b{1}; return (int)sizeof(b.broken()); }\n"
+    let pp_ue = preproc.preprocess_source("ue_ok.cpp", src_uneval, opts)
+    var d_ue = pp_ue.diags
+    let t_ue = front.lex_c_tokens(pp_ue.output, "ue_ok.cpp", opts, d_ue)
+    let (a_ue, pd_ue) = front.parse_translation_unit("ue_ok.cpp", t_ue, opts, d_ue)
+    let cu_ue = sema.check_unit(a_ue, opts, pd_ue)
+    assert !cu_ue.diags.has_errors()
+
+    // 2d. Incremental `SemaPreambleSnapshot` multi-TU reuse rejects malformed TU while valid TU passes
+    let pre_src = "namespace m { template<class T> struct Wrap { T v; T get() const { return v; } }; }\n"
+    let (pp_p, pp_snap) = preproc.preprocess_source_with_snapshot("pre.hpp", pre_src, opts, true)
+    var d_p = pp_p.diags
+    let t_p = front.lex_c_tokens(pp_p.output, "pre.hpp", opts, d_p)
+    let (a_p, p_snap, pd_p) = front.parse_translation_unit_with_snapshot("pre.hpp", t_p, opts, d_p)
+    let base_dn = a_p.decls.len()
+    var snap_cu = sema.CheckedUnit.new(a_p, opts, pd_p)
+    snap_cu.set_pch_decl_count(base_dn)
+    snap_cu.run_pass1_types_phase_range(0)
+    let n_init_p = snap_cu.run_pass2_decls_range(0)
+    snap_cu.run_pass2_vtables_range(0)
+    snap_cu.run_pass2_static_asserts_range(0, n_init_p)
+    let base_rn = snap_cu.syms.records.len()
+
+    let tu1_pp = preproc.preprocess_from_snapshot(
+        "tu1.cpp",
+        "int ok_tu() { m::Wrap<int> w{7}; return w.get(); }\n",
+        1,
+        opts,
+        pp_snap
+    )
+    var d1 = tu1_pp.diags
+    let t1 = front.lex_c_tokens(tu1_pp.output, "tu1.cpp", opts, d1)
+    let (a1, pd1) = front.parse_translation_unit_from_snapshot("tu1.cpp", t1, opts, d1, snap_cu.unit, p_snap)
+    var cu1 = snap_cu
+    cu1.unit = a1
+    cu1.diags = pd1
+    cu1.sync_expr_types_len()
+    cu1.set_pch_decl_count(base_dn)
+    cu1.run_pass1_types_phase_range(base_dn)
+    let n_init_1 = cu1.run_pass2_decls_range(base_dn)
+    cu1.run_pass2_vtables_range(base_rn)
+    cu1.run_pass2_static_asserts_range(base_dn, n_init_1)
+    cu1.run_pass3_bodies_and_inits(base_dn)
+    assert !cu1.diags.has_errors()
+    let ir1 = ir.lower_unit(cu1, false)
+    assert ir1.funcs.len() > 0
+
+    let tu2_pp = preproc.preprocess_from_snapshot(
+        "tu2.cpp",
+        "int bad_tu() { return missing_in_tu2; }\n",
+        1,
+        opts,
+        pp_snap
+    )
+    var d2 = tu2_pp.diags
+    let t2 = front.lex_c_tokens(tu2_pp.output, "tu2.cpp", opts, d2)
+    let (a2, pd2) = front.parse_translation_unit_from_snapshot("tu2.cpp", t2, opts, d2, snap_cu.unit, p_snap)
+    var cu2 = snap_cu
+    cu2.unit = a2
+    cu2.diags = pd2
+    cu2.sync_expr_types_len()
+    cu2.set_pch_decl_count(base_dn)
+    cu2.run_pass1_types_phase_range(base_dn)
+    let n_init_2 = cu2.run_pass2_decls_range(base_dn)
+    cu2.run_pass2_vtables_range(base_rn)
+    cu2.run_pass2_static_asserts_range(base_dn, n_init_2)
+    cu2.run_pass3_bodies_and_inits(base_dn)
+    assert cu2.diags.has_errors()
 }

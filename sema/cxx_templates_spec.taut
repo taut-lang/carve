@@ -19,6 +19,10 @@ impl CheckedUnit {
     /// Reconstructs an `AstType` ID representing a resolved concrete `SemaType` ID.
     @deny(wildcard_match)
     pub pure fn sema_type_to_ast_type(inout self, sema_tid Int) Int {
+        match self.tpl.sema_to_ast_cache.get(sema_tid) {
+            Some(cached_ast) => { return cached_ast }
+            None => {}
+        }
         let st = self.type_of(sema_tid)
         var at = match st.kind {
             SemaTypeKind.Void => front.AstType.simple(front.AstTypeKind.Void)
@@ -124,7 +128,9 @@ impl CheckedUnit {
         at.is_volatile = st.is_volatile
         at.is_atomic = st.is_atomic
         self.sync_expr_arrays()
-        self.unit.add_type(at)
+        let out_ast = self.unit.add_type(at)
+        self.tpl.sema_to_ast_cache.set(sema_tid, out_ast)
+        out_ast
     }
 
     /// Returns true iff explicit specialization `cand` matches the primary template instantiation `(prim, sm, key_codes)`.
@@ -201,6 +207,11 @@ impl CheckedUnit {
             if did >= 0 && did < self.unit.decls.len() {
                 let cand = self.unit.decls[did]
                 if !cand.is_template_spec {
+                    let (pre_ok, _, _) = self.fn_tpl_probe_precheck_ok(cand, explicit_targs, arg_tys)
+                    if !pre_ok {
+                        di += 1
+                        continue
+                    }
                     let (
                         ok,
                         _,
@@ -249,6 +260,10 @@ impl CheckedUnit {
     /// using `spec.tpl_spec_select_rank(0, has_def)` so definitions ALWAYS outrank forward decls,
     /// while merging any default template arguments declared on earlier forward declarations!
     pub pure fn select_primary_class_tpl(self, decl_ids List[Int]) (Int, List[front.TemplateParam]) {
+        if decl_ids.len() == 1 {
+            let d0 = decl_ids[0]
+            return (d0, self.unit.decls[d0].template_params)
+        }
         var prim_id = decl_ids[0]
         var best_rank = -1
         var di = 0
@@ -420,7 +435,7 @@ impl CheckedUnit {
                 {
                     let lv = if ai < arg_lvals.len() { arg_lvals[ai] } else { false }
                     let xv = if ai < arg_xvals.len() { arg_xvals[ai] } else { false }
-                    self.mark_implicit_copy_move_subobjs_used(pt.rec_id, xv || !lv, 0)
+                    self.mark_record_copy_move_ctor_used(pt.rec_id, xv || !lv)
                 }
                 if has_ctor_cands && !same_or_der && at.rec_id >= 0 {
                     let clst = self.syms.conv_op_methods.get(at.rec_id) ?? []
@@ -445,6 +460,36 @@ impl CheckedUnit {
                 self.ensure_default_arg_converting_ctor(fid, ai, file, line, col)
             }
             ai += 1
+        }
+    }
+
+    /// Marks converting/copy/move constructors ODR-used for arguments of a resolved binary/assign/cmp operator.
+    pub pure fn ensure_binary_op_arg_converting_ctors(
+        inout self,
+        op_fid Int,
+        is_mem Bool,
+        lt_raw Int,
+        rt_raw Int,
+        lhs_lv Bool,
+        lhs_xv Bool,
+        rhs_lv Bool,
+        rhs_xv Bool,
+        file Text,
+        line Int,
+        col Int
+    ) {
+        if is_mem {
+            self.ensure_call_arg_converting_ctors(op_fid, [rt_raw], [rhs_lv], [rhs_xv], file, line, col)
+        } else {
+            self.ensure_call_arg_converting_ctors(
+                op_fid,
+                [lt_raw, rt_raw],
+                [lhs_lv, rhs_lv],
+                [lhs_xv, rhs_xv],
+                file,
+                line,
+                col
+            )
         }
     }
 
@@ -805,5 +850,328 @@ impl CheckedUnit {
         let cv = self.eval_const_int(expr_id, empty_c) ?? 0
         sm.val_map.set(tp.name, cv)
         (abi.mangle_nontype_int_arg(cv), -1, cv)
+    }
+
+    /// Clones fields, bases, member typedefs, and methods for a class-template instantiation
+    /// (called immediately or lazily from `complete_deferred_class_inst`), then finalizes its body.
+    pub pure fn clone_and_complete_class_tpl(
+        inout self,
+        lookup_name Text,
+        dci DeferredClassInst
+    ) {
+        self.state.bump_cls_cloned()
+        let prev_prp = self.tpl.ext.raw().in_ptr_ref_pass2
+        self.tpl.set_in_ptr_ref_pass2(0)
+        let chosen = self.unit.decls[dci.chosen_id]
+        var use_sm = dci.use_sm
+        let rid = dci.rid
+        let conc_name = dci.conc_name
+        let base_leaf = dci.base_leaf
+
+        var self_td = front.AstType.simple(front.AstTypeKind.TypedefRef)
+        self_td.tag_name = conc_name
+        self_td.scopes = chosen.scopes
+        let self_ast_id = self.unit.add_type(self_td)
+        use_sm.type_map.set(base_leaf, self_ast_id)
+        if !lookup_name.is_empty() {
+            match self.tpl.member_tpl_leaf_name.get(lookup_name) {
+                Some(leaf_nm) => { use_sm.type_map.set(leaf_nm, self_ast_id) }
+                None => {}
+            }
+        }
+        self.bind_enclosing_injected_class_names(base_leaf, use_sm)
+
+        var nr = chosen
+        nr.name = conc_name
+        nr.template_params = []
+        nr.spec_targs = []
+        nr.is_template_spec = false
+        nr.align_expr = self.subst_ast_expr(chosen.align_expr, use_sm)
+        var nfields List[front.FieldItem] = []
+        var fi = 0
+        while fi < chosen.fields.len() {
+            let fl = chosen.fields[fi]
+            nfields.push(front.FieldItem {
+                    name = fl.name,
+                    type_id = self.subst_ast_type(fl.type_id, use_sm),
+                    is_bitfield = fl.is_bitfield,
+                    bit_width_expr = self.subst_ast_expr(fl.bit_width_expr, use_sm),
+                    align_expr = self.subst_ast_expr(fl.align_expr, use_sm),
+                    access = fl.access,
+                    is_static = fl.is_static,
+                    is_mutable = fl.is_mutable,
+                    is_no_unique_address = fl.is_no_unique_address,
+                    init_expr = self.subst_ast_expr(fl.init_expr, use_sm),
+            })
+            fi += 1
+        }
+        nr.fields = nfields
+        nr.bases = self.subst_base_specs(chosen.bases, use_sm)
+        var n_mtds List[front.MemberTypedefItem] = []
+        var mti = 0
+        while mti < chosen.member_typedefs.len() {
+            let mtd = chosen.member_typedefs[mti]
+            n_mtds.push(front.MemberTypedefItem {
+                    name = mtd.name,
+                    type_id = self.subst_ast_type(mtd.type_id, use_sm),
+            })
+            mti += 1
+        }
+        nr.member_typedefs = n_mtds
+        nr.member_enum_decls = self.subst_member_enum_decls(chosen.member_enum_decls, use_sm, chosen.scopes, conc_name)
+        nr.member_tpl_aliases = self.subst_member_tpl_aliases(
+            chosen.member_tpl_aliases,
+            use_sm,
+            chosen.scopes,
+            conc_name
+        )
+
+        let ool_qkey_pre = join_scopes(chosen.scopes, chosen.name)
+        let has_ool_pre = self.tpl.out_of_line_tpl_methods.contains_key(ool_qkey_pre)
+            || self.tpl.out_of_line_tpl_methods.contains_key(chosen.name)
+        let owner_may_be_poly = if chosen.method_decls.len() > 0 || has_ool_pre {
+            self.bases_may_be_polymorphic(nr.bases)
+        } else {
+            false
+        }
+        var conc_mdecl_ids List[Int] = []
+        var mi = 0
+        while mi < chosen.method_decls.len() {
+            let orig_did = chosen.method_decls[mi]
+            let orig_md = self.unit.decls[orig_did]
+            let n_cls_tp = chosen.template_params.len()
+            let is_mtpl = orig_md.template_params.len() > n_cls_tp
+            if decl_lazy_class_tpl_reg_ok(orig_md, if is_mtpl { false } else { owner_may_be_poly }) {
+                let lkey = f"{rid}:{orig_md.name}"
+                var llst = self.tpl.lazy_class_methods.get(lkey) ?? []
+                llst.push(LazyClassMethodRecipe {
+                        orig_decl_id = orig_did,
+                        sm = use_sm,
+                        is_member_tpl = is_mtpl,
+                        n_cls_tp,
+                        conc_name,
+                        scopes = chosen.scopes,
+                        is_ool = false,
+                })
+                self.tpl.lazy_class_methods.set(lkey, llst)
+            } else if is_mtpl {
+                var own_tps List[front.TemplateParam] = []
+                var k = n_cls_tp
+                while k < orig_md.template_params.len() {
+                    own_tps.push(self.subst_template_param(orig_md.template_params[k], use_sm))
+                    k += 1
+                }
+                var msub = self.subst_func_decl(orig_md, use_sm)
+                msub.template_params = own_tps
+                if spec.friend_tpl_in_ns_scope(if orig_md.is_friend { 1 } else { 0 }) == 1 {
+                    msub.owner_record = if spec.friend_tpl_preserves_owner_scope(1, if !conc_name.is_empty() { 1 } else { 0 }) == 1 {
+                        conc_name
+                    } else {
+                        ""
+                    }
+                    msub.scopes = chosen.scopes
+                    let mid = self.unit.add_decl(msub)
+                    let fqn = join_scopes(chosen.scopes, msub.name)
+                    var flst = self.tpl.template_funcs.get(fqn) ?? []
+                    flst.push(mid)
+                    self.tpl.template_funcs.set(fqn, flst)
+                    if fqn != msub.name {
+                        var blst = self.tpl.template_funcs.get(msub.name) ?? []
+                        blst.push(mid)
+                        self.tpl.template_funcs.set(msub.name, blst)
+                    }
+                } else {
+                    msub.owner_record = conc_name
+                    msub.scopes = append_text(chosen.scopes, conc_name)
+                    let mid = self.unit.add_decl(msub)
+                    let mkey = f"{rid}:{msub.name}"
+                    var mlst = self.tpl.template_methods.get(mkey) ?? []
+                    mlst.push(mid)
+                    self.tpl.template_methods.set(mkey, mlst)
+                }
+            } else {
+                self.state.bump_cls_methods_cloned()
+                let defer_b = spec.lazy_tpl_method_body_ok(
+                    if orig_md.has_body && (orig_md.body_stmt >= 0 || orig_md.member_inits.len() > 0) { 1 } else { 0 },
+                    if orig_md.is_dtor { 1 } else { 0 }
+                ) == 1
+                var msub = orig_md
+                var b_sm = use_sm
+                if defer_b {
+                    let (sd, ssm) = self.subst_func_decl_sig_only(orig_md, use_sm)
+                    msub = sd
+                    b_sm = ssm
+                } else {
+                    msub = self.subst_func_decl(orig_md, use_sm)
+                }
+                msub.owner_record = conc_name
+                msub.scopes = if orig_md.is_friend { chosen.scopes } else { append_text(chosen.scopes, conc_name) }
+                let mid = self.unit.add_decl(msub)
+                if defer_b {
+                    self.tpl.deferred_decl_bodies.set(
+                        mid,
+                        DeferredMethodBody { orig_decl_id = orig_did, sm = b_sm }
+                    )
+                }
+                conc_mdecl_ids.push(mid)
+            }
+            mi += 1
+        }
+        self.attach_out_of_line_tpl_methods(
+            chosen,
+            rid,
+            conc_name,
+            dci.arg_is_ty,
+            dci.arg_sema_tys,
+            dci.arg_vals,
+            dci.arg_ttp_asts,
+            owner_may_be_poly,
+            conc_mdecl_ids
+        )
+        nr.method_decls = conc_mdecl_ids
+        let nr_id = self.unit.add_decl(nr)
+
+        self.complete_class_tpl_body(
+            rid,
+            nr_id,
+            dci.chosen_id,
+            conc_name,
+            dci.canon_tpl_key,
+            dci.type_only_sig,
+            use_sm,
+            conc_mdecl_ids
+        )
+        if dci.found_full_spec {
+            self.drain_lazy_spec_ool_methods(base_leaf, dci.prim_tparams, dci.key_codes)
+        }
+        self.tpl.set_in_ptr_ref_pass2(prev_prp)
+    }
+
+    pure fn drain_lazy_spec_ool_methods(
+        inout self,
+        owner_name Text,
+        prim_tparams List[front.TemplateParam],
+        key_codes List[Text]
+    ) {
+        let dids = match self.syms.lazy_spec_ool_methods.get(owner_name) {
+            Some(lst) => lst
+            None => { return }
+        }
+        var keep List[Int] = []
+        var matched List[Int] = []
+        var i = 0
+        while i < dids.len() {
+            let di = dids[i]
+            let fdecl = self.unit.decls[di]
+            if self.explicit_spec_matches_key_codes(fdecl, prim_tparams, key_codes) {
+                matched.push(di)
+            } else {
+                keep.push(di)
+            }
+            i += 1
+        }
+        if matched.len() == 0 { return }
+        if keep.len() == 0 {
+            discard self.syms.lazy_spec_ool_methods.remove(owner_name)
+        } else {
+            self.syms.lazy_spec_ool_methods.set(owner_name, keep)
+        }
+        var mi = 0
+        while mi < matched.len() {
+            let di = matched[mi]
+            let prev_fn_n = self.syms.funcs.len()
+            let fdecl = self.unit.decls[di]
+            self.register_func_decl(fdecl, di)
+            let pch_n = if self.syms.meta.raw().pch_decl_count_active > 0
+                && self.syms.meta.raw().pch_decl_count_active <= 1048576 {
+                self.syms.meta.raw().pch_decl_count_active
+            } else {
+                0
+            }
+            if pch_n > 0 && self.syms.funcs.len() > prev_fn_n {
+                let fid = self.syms.funcs.len() - 1
+                let f = self.syms.funcs[fid]
+                let is_im = if (f.is_inline || f.is_static || f.is_method || (self.opts.is_cxx && f.is_constexpr))
+                    && !f.is_virtual && !f.is_synthesized && !f.is_defaulted
+                    && !f.name.starts_with("operator ") && f.name != "operator==" && f.name != "operator<=>"
+                    && f.has_body && !f.is_deleted && !f.is_pure_virtual && f.name != "main"
+                {
+                    1
+                } else {
+                    0
+                }
+                let did = if f.decl_id >= -1 && f.decl_id <= 1048576 { f.decl_id } else { -1 }
+                if spec.pch_decl_body_skippable(did, pch_n, is_im, 0) == 1 {
+                    self.tpl.lazy_class_tpl_methods.insert(fid)
+                }
+            }
+            mi += 1
+        }
+    }
+
+    /// Completes a specific deferred class template `target_rid` on demand (e.g. before member lookup).
+    pub pure fn complete_deferred_class_inst(inout self, target_rid Int) {
+        if !self.tpl.deferred_class_rids.contains(target_rid) { return }
+        var found_idx = -1
+        var i = 0
+        while i < self.tpl.deferred_class_insts.len() {
+            if self.tpl.deferred_class_insts[i].rid == target_rid {
+                found_idx = i
+                break
+            }
+            i += 1
+        }
+        discard self.tpl.deferred_class_rids.remove(target_rid)
+        if found_idx < 0 { return }
+        let dci = self.tpl.deferred_class_insts[found_idx]
+        var rest List[DeferredClassInst] = []
+        i = 0
+        while i < self.tpl.deferred_class_insts.len() {
+            if i != found_idx { rest.push(self.tpl.deferred_class_insts[i]) }
+            i += 1
+        }
+        self.tpl.deferred_class_insts = rest
+        if dci.nr_id < 0 {
+            self.clone_and_complete_class_tpl(dci.lookup_name, dci)
+        } else {
+            self.complete_class_tpl_body(
+                dci.rid,
+                dci.nr_id,
+                dci.chosen_id,
+                dci.conc_name,
+                dci.canon_tpl_key,
+                dci.type_only_sig,
+                dci.use_sm,
+                dci.conc_mdecl_ids
+            )
+        }
+    }
+
+    /// Drains deferred class-template completions queued since `mark` during this record's `member_typedefs`.
+    pub pure fn drain_deferred_class_insts_to(inout self, mark Int) {
+        while self.tpl.deferred_class_insts.len() > mark {
+            match self.tpl.deferred_class_insts.pop() {
+                Some(dci) => {
+                    if self.tpl.deferred_class_rids.contains(dci.rid) {
+                        discard self.tpl.deferred_class_rids.remove(dci.rid)
+                        if dci.nr_id < 0 {
+                            self.clone_and_complete_class_tpl("", dci)
+                        } else {
+                            self.complete_class_tpl_body(
+                                dci.rid,
+                                dci.nr_id,
+                                dci.chosen_id,
+                                dci.conc_name,
+                                dci.canon_tpl_key,
+                                dci.type_only_sig,
+                                dci.use_sm,
+                                dci.conc_mdecl_ids
+                            )
+                        }
+                    }
+                }
+                None => { break }
+            }
+        }
     }
 }

@@ -71,7 +71,7 @@ impl LowerCtx {
         let cond = self.lower_to_bool_i64(cv, ct)
         var ins = IrInst.new(0, IrOp.Assume, IrTy.Void)
         ins.a0 = cond
-        discard self.emit(ins)
+        discard self.cur_f.emit_in(self.cur_bb, ins)
     }
 
     /// Lowers C++23 `if consteval` / `if !consteval` at runtime (outside constant evaluation).
@@ -94,7 +94,7 @@ impl LowerCtx {
         res_val Int,
         res_ty Int
     ) {
-        if !self.cu.opts.cxx_contracts || cond_expr < 0 { return }
+        if !self.cu.opts.flags.raw().cxx_contracts || cond_expr < 0 { return }
         let sem = self.cu.opts.contract_semantic
         if sem == options.ContractSemantic.Ignore { return }
         let mode = sem.tag().as(Int)
@@ -135,7 +135,7 @@ impl LowerCtx {
             discard self.emit(tr)
         } else {
             // `observe` semantic: log violation if hosted, then continue!
-            if !self.cu.opts.freestanding {
+            if !self.cu.opts.flags.raw().freestanding {
                 self.uses_stdio = true
                 self.ensure_puts_extern()
                 let sym = self.intern_str("[carve:contract] violation observed")
@@ -215,16 +215,16 @@ impl LowerCtx {
         match self.cu.meta.expr_meta_str.get(expr_id) {
             Some(ms) => {
                 let sym = self.intern_str(ms)
-                return Some((self.sym_addr(sym), self.cu.tys.ty_char_ptr))
+                return Some((self.sym_addr(sym), self.cu.tys.ext.raw().ty_char_ptr))
             }
             None => {}
         }
         match self.cu.meta.expr_meta_int.get(expr_id) {
-            Some(mv) => { return Some((self.const_i64(mv), ty_id)) }
+            Some(mv) => { return Some((self.cur_f.const_i64_in(self.cur_bb, mv), ty_id)) }
             None => {}
         }
         match self.cu.meta.expr_reflect_id.get(expr_id) {
-            Some(rid) => { return Some((self.const_i64(rid.raw()), ty_id)) }
+            Some(rid) => { return Some((self.cur_f.const_i64_in(self.cur_bb, rid.raw()), ty_id)) }
             None => {}
         }
         None
@@ -247,16 +247,16 @@ impl LowerCtx {
                         let (pv, _) = self.lower_expr(e.a)
                         pv
                     }
-                    let f_addr = self.ptr_add_imm(base_addr, fl.byte_offset)
+                    let f_addr = self.cur_f.ptr_add_imm_in(self.cur_bb, base_addr, fl.byte_offset)
                     if self.cu.is_ref(fl.type_id) {
-                        return self.load_ty(IrAddrId.from(f_addr), self.cu.tys.ty_void_ptr)
+                        return self.load_ty(IrAddrId.from(f_addr), self.cu.tys.ext.raw().ty_void_ptr)
                     }
                     return f_addr
                 }
             }
             None => {}
         }
-        self.const_i64(0)
+        self.cur_f.const_i64_in(self.cur_bb, 0)
     }
 
     /// Computes the memory address of a C++26 structured binding pack element `rest...[I]`.
@@ -269,7 +269,7 @@ impl LowerCtx {
                     match self.lookup_local(names[idx]) {
                         Some(sl) => {
                             if self.cu.is_ref(sl.type_id) {
-                                return self.load_ty(sl.addr_val, self.cu.tys.ty_void_ptr)
+                                return self.load_ty(sl.addr_val, self.cu.tys.ext.raw().ty_void_ptr)
                             }
                             return sl.addr_val.raw()
                         }
@@ -279,7 +279,7 @@ impl LowerCtx {
             }
             None => {}
         }
-        self.const_i64(0)
+        self.cur_f.const_i64_in(self.cur_bb, 0)
     }
 
     /// Lowers C++23/C++26 expressions (`AutoDecayCopy`, `Reflect`, `SpliceExpr`, `PackIndexExpr`, `MetaQuery`).
@@ -290,10 +290,14 @@ impl LowerCtx {
                 let stripped = self.cu.strip_ref(raw_t)
                 if self.cu.is_aggregate(stripped) {
                     let st = self.cu.type_of(stripped)
-                    let tmp = self.alloca(if st.size > 0 { st.size } else { 8 }, if st.align > 0 { st.align } else { 8 })
+                    let tmp = self.cur_f.alloca_in(
+                        self.cur_bb,
+                        if st.size > 0 { st.size } else { 8 },
+                        if st.align > 0 { st.align } else { 8 }
+                    )
                     var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
                     mc.a0 = tmp; mc.a1 = raw_v; mc.int_val = st.size
-                    discard self.emit(mc)
+                    discard self.cur_f.emit_in(self.cur_bb, mc)
                     return (tmp, stripped)
                 }
                 if self.cu.is_ref(raw_t) {
@@ -306,7 +310,7 @@ impl LowerCtx {
                     Some(r) => r.raw()
                     None => 0
                 }
-                (self.const_i64(rv), ty_id)
+                (self.cur_f.const_i64_in(self.cur_bb, rv), ty_id)
             }
             front.ExprKind.SpliceExpr => {
                 match self.cu.meta.splice_field_info.get(expr_id) {
@@ -332,7 +336,7 @@ impl LowerCtx {
                         return (self.sym_addr(fsym), ty_id)
                     }
                 }
-                (self.const_i64(0), ty_id)
+                (self.cur_f.const_i64_in(self.cur_bb, 0), ty_id)
             }
             front.ExprKind.PackIndexExpr => {
                 let addr = self.lower_cxx26_pack_index_lval_addr(expr_id)
@@ -347,31 +351,33 @@ impl LowerCtx {
             }
             front.ExprKind.SizeofPack => {
                 match self.cu.meta.struct_bind_packs.get(e.text_val) {
-                    Some(names) => (self.const_i64(len(names)), ty_id)
-                    None => (self.const_i64(0), ty_id)
+                    Some(names) => (self.cur_f.const_i64_in(self.cur_bb, names.len()), ty_id)
+                    None => (self.cur_f.const_i64_in(self.cur_bb, 0), ty_id)
                 }
             }
             front.ExprKind.FoldExpr => self.lower_cxx26_struct_bind_fold(e, ty_id)
             // @allow(wildcard_match: C++26-specific expression subset helper; non-C++26 ExprKinds default to 0)
-            _ => (self.const_i64(0), ty_id)
+            _ => (self.cur_f.const_i64_in(self.cur_bb, 0), ty_id)
         }
     }
 
     /// Lowers a C++26 fold expression over a structured binding pack (e.g. `(rest + ...)`).
     pure fn lower_cxx26_struct_bind_fold(inout self, e front.ExprNode, ty_id Int) (Int, Int) {
         let pack_expr = if e.a >= 0 { e.a } else { e.b }
-        if pack_expr < 0 || pack_expr >= len(self.cu.unit.exprs) { return (self.const_i64(0), ty_id) }
+        if pack_expr < 0 || pack_expr >= self.cu.unit.exprs.len() {
+            return (self.cur_f.const_i64_in(self.cur_bb, 0), ty_id)
+        }
         let pe = self.cu.unit.exprs[pack_expr]
-        if pe.kind != front.ExprKind.Ident { return (self.const_i64(0), ty_id) }
+        if pe.kind != front.ExprKind.Ident { return (self.cur_f.const_i64_in(self.cur_bb, 0), ty_id) }
         let pnames = self.cu.meta.struct_bind_packs.get(pe.text_val).unwrap_or([])
         if len(pnames) == 0 {
             if e.a >= 0 && e.b >= 0 {
                 let init_e = if pack_expr == e.a { e.b } else { e.a }
                 return self.lower_expr(init_e)
             }
-            return (self.const_i64(if e.op == "*" || e.op == "&&" { 1 } else { 0 }), ty_id)
+            return (self.cur_f.const_i64_in(self.cur_bb, if e.op == "*" || e.op == "&&" { 1 } else { 0 }), ty_id)
         }
-        var acc = self.const_i64(0)
+        var acc = self.cur_f.const_i64_in(self.cur_bb, 0)
         var has_acc = false
         if e.a >= 0 && e.b >= 0 {
             let init_e = if pack_expr == e.a { e.b } else { e.a }
@@ -381,12 +387,12 @@ impl LowerCtx {
         }
         var i = 0
         while i < len(pnames) {
-            var ev = self.const_i64(0)
+            var ev = self.cur_f.const_i64_in(self.cur_bb, 0)
             match self.lookup_local(pnames[i]) {
                 Some(sl) => {
                     let raw_t = self.cu.strip_ref(sl.type_id)
                     let addr = if self.cu.is_ref(sl.type_id) {
-                        self.load_ty(sl.addr_val, self.cu.tys.ty_void_ptr)
+                        self.load_ty(sl.addr_val, self.cu.tys.ext.raw().ty_void_ptr)
                     } else {
                         sl.addr_val.raw()
                     }
@@ -410,7 +416,7 @@ impl LowerCtx {
                 }
                 var ins = IrInst.new(0, iop, IrTy.I64)
                 ins.a0 = acc; ins.a1 = ev
-                acc = self.emit(ins)
+                acc = self.cur_f.emit_in(self.cur_bb, ins)
             }
             i += 1
         }
@@ -463,13 +469,13 @@ impl LowerCtx {
     }
 
     pure fn bind_one_struct_elem(inout self, base_addr IrAddrId, off Int, bty Int, name Text, is_ref_bind Bool) {
-        let f_addr = self.ptr_add_imm(base_addr.raw(), off)
+        let f_addr = self.cur_f.ptr_add_imm_in(self.cur_bb, base_addr.raw(), off)
         if is_ref_bind {
             let rty = self.cu.make_ref(bty, false)
-            let rslot = self.alloca(8, 8)
+            let rslot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
             var sr = IrInst.new(0, IrOp.Store, IrTy.Void)
             sr.a0 = rslot; sr.a1 = f_addr; sr.aux = 8
-            discard self.emit(sr)
+            discard self.cur_f.emit_in(self.cur_bb, sr)
             self.define_local(name, LocalSlot {
                     addr_val = IrAddrId.from(rslot),
                     type_id = rty,
@@ -482,11 +488,11 @@ impl LowerCtx {
             let bt = self.cu.type_of(bty)
             let sz = if bt.size > 0 { bt.size } else { 8 }
             let al = if bt.align > 0 { bt.align } else { 8 }
-            let vslot = self.alloca(sz, al)
+            let vslot = self.cur_f.alloca_in(self.cur_bb, sz, al)
             if self.cu.is_aggregate(bty) {
                 var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
                 mc.a0 = vslot; mc.a1 = f_addr; mc.int_val = sz
-                discard self.emit(mc)
+                discard self.cur_f.emit_in(self.cur_bb, mc)
             } else {
                 let loaded = self.load_ty(IrAddrId.from(f_addr), bty)
                 self.store_ty(IrAddrId.from(vslot), loaded, bty, bty)
@@ -607,8 +613,8 @@ impl LowerCtx {
     }
 
     pure fn prescan_labels(inout self, stmt_id Int) {
-        self.label_depths = collections.Map[Text, Int].new()
-        self.label_raii_counts = collections.Map[Text, Int].new()
+        self.label_depths = sema.FastMap[Text, Int].new()
+        self.label_raii_counts = sema.FastMap[Text, Int].new()
         var label_order List[(Text, Int)] = []
         var uses_addr = false
         self.prescan_labels_at(stmt_id, len(self.raii_scopes), label_order, uses_addr)

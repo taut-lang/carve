@@ -1,27 +1,18 @@
 // ir/opt_loop_block.taut — General Loop Canonicalization & Outer-Loop Register-Blocked SIMD Hoisting
 //
 // Two target-independent, fail-closed, semantics-preserving Carve IR loop passes:
-//   1. `canonicalize_counted_ult_loops`:
-//        Rewrites bounded non-wrapping unsigned `size_t` counted loop comparisons
-//        (`iv + 1 <u const_L` -> `iv <s const_L - 1`, `iv <u const_L` -> `iv <s const_L`)
-//        when `iv` is a local non-escaped counter initialized to `0 <= init < const_L <= 2^60`
-//        and incremented by `+1`, unlocking Kova's `ICMP_SLT` loop auto-vectorizer on `size_t` loops.
-//   2. `block_outer_f64_accum_loops`:
-//        For general nested counted FMA accumulation loops (`for (k = ...) { ... for (j = j0; j < j0 + B; ++j)
-//        c[j] += s * b[j]; }` with constant even tile width `B in {4, 8, 16}` and provably disjoint global
-//        provenance `root(c) != root(other_loads)`), hoists `c[j0..j0+B-1]` into `B/2` live `v128`
-//        register-blocked accumulators across the outer `k` loop (0-trip safe, zero `c` memory traffic inside `k`).
+//   1. `canonicalize_counted_ult_loops`: rewrites bounded non-wrapping unsigned `size_t` counted loops to `CmpSlt`.
+//   2. `block_outer_f64_accum_loops`: hoists disjoint `f64` tile accumulators into `v128` BlockParams across `k`.
 
 import std.collections
 import layout
 
 pure fn strip_sext32(f IrFunc, id Int) Int {
-    if id < 0 || id >= f.insts.len() { return id }
-    let ins = f.insts[id]
+    let ins = f.inst_at(id)
     if ins.op == IrOp.AShr {
         let (ok_r, cr) = f.is_const_int(ins.a1)
-        if ok_r && cr == 32 && ins.a0 >= 0 && ins.a0 < f.insts.len() {
-            let shl = f.insts[ins.a0]
+        if ok_r && cr == 32 && ins.a0 >= 0 {
+            let shl = f.inst_at(ins.a0)
             let (ok_l, cl) = f.is_const_int(shl.a1)
             if shl.op == IrOp.Shl && ok_l && cl == 32 && shl.a0 >= 0 {
                 return shl.a0
@@ -31,11 +22,9 @@ pure fn strip_sext32(f IrFunc, id Int) Int {
     id
 }
 
+@deny(wildcard_match)
 pure fn single_store_for_slot(f IrFunc, slot_id Int) (Bool, Int, Int) {
-    // Returns `(ok, store_inst_id, store_bb)` iff `slot_id` is an `Alloca` with exactly 1 `Store` and no address escape.
-    if slot_id < 0 || slot_id >= f.insts.len() || f.insts[slot_id].op != IrOp.Alloca {
-        return (false, -1, -1)
-    }
+    if slot_id < 0 || f.inst_at(slot_id).op != IrOp.Alloca { return (false, -1, -1) }
     var st_id = -1
     var st_bb = -1
     var st_cnt = 0
@@ -45,27 +34,23 @@ pure fn single_store_for_slot(f IrFunc, slot_id Int) (Bool, Int, Int) {
         var k = 0
         while k < blk.insts.len() {
             let iid = blk.insts[k]
-            let ins = f.insts[iid]
+            let ins = f.inst_at(iid)
             if ins.op == IrOp.Nop {
-                k += 1
+                k = wrapping { k + 1 }
                 continue
             }
             match ins.op {
                 IrOp.Store => {
                     if ins.a1 == slot_id { return (false, -1, -1) }
                     if ins.a0 == slot_id {
-                        if !ins.mem.may_opt_elide() {
-                            return (false, -1, -1)
-                        }
-                        st_cnt += 1
+                        if !ins.mem.may_opt_elide() { return (false, -1, -1) }
+                        st_cnt = wrapping { st_cnt + 1 }
                         st_id = iid
                         st_bb = bi
                     }
                 }
                 IrOp.Load => {
-                    if ins.a0 == slot_id && !ins.mem.may_opt_elide() {
-                        return (false, -1, -1)
-                    }
+                    if ins.a0 == slot_id && !ins.mem.may_opt_elide() { return (false, -1, -1) }
                 }
                 IrOp.Jump | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr
                     | IrOp.BlockParam => {}
@@ -86,7 +71,10 @@ pure fn single_store_for_slot(f IrFunc, slot_id Int) (Bool, Int, Int) {
                     | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn | IrOp.Invoke | IrOp.LandingPad
                     | IrOp.LandingPadSel | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
                     | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
-                    | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
+                    | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 | IrOp.IntrinRotl
+                    | IrOp.IntrinRotr | IrOp.IntrinFsqrt | IrOp.IntrinFabs | IrOp.IntrinFfloor
+                    | IrOp.IntrinFceil | IrOp.IntrinFtrunc | IrOp.IntrinFma | IrOp.IntrinFmin
+                    | IrOp.IntrinFmax => {
                     if ins.a0 == slot_id && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect {
                         return (false, -1, -1)
                     }
@@ -95,19 +83,15 @@ pure fn single_store_for_slot(f IrFunc, slot_id Int) (Bool, Int, Int) {
                     {
                         return (false, -1, -1)
                     }
-                    if ins.op == IrOp.InvokeIndirect && ins.int_val == slot_id {
-                        return (false, -1, -1)
-                    }
-                    var ak = 0
-                    while ak < ins.args.len() {
-                        if ins.args[ak] == slot_id { return (false, -1, -1) }
-                        ak += 1
+                    if ins.op == IrOp.InvokeIndirect && ins.int_val == slot_id { return (false, -1, -1) }
+                    for _, av in ins.args {
+                        if av == slot_id { return (false, -1, -1) }
                     }
                 }
             }
-            k += 1
+            k = wrapping { k + 1 }
         }
-        bi += 1
+        bi = wrapping { bi + 1 }
     }
     if st_cnt == 1 { (true, st_id, st_bb) } else { (false, -1, -1) }
 }
@@ -115,21 +99,18 @@ pure fn single_store_for_slot(f IrFunc, slot_id Int) (Bool, Int, Int) {
 @deny(wildcard_match)
 pure fn root_sym_of(f IrFunc, id Int, depth Int) Text {
     if depth > 8 || id < 0 || id >= f.insts.len() { return "" }
+    let nd = wrapping { depth + 1 }
     let ins = f.insts[id]
     match ins.op {
         IrOp.SymAddr => ins.sym_name
-        IrOp.PtrAdd | IrOp.PtrAddImm => root_sym_of(f, ins.a0, depth + 1)
+        IrOp.PtrAdd | IrOp.PtrAddImm => root_sym_of(f, ins.a0, nd)
         IrOp.Add => {
-            let r0 = root_sym_of(f, ins.a0, depth + 1)
-            if !r0.is_empty() { r0 } else { root_sym_of(f, ins.a1, depth + 1) }
+            let r0 = root_sym_of(f, ins.a0, nd)
+            if !r0.is_empty() { r0 } else { root_sym_of(f, ins.a1, nd) }
         }
         IrOp.Load => {
             let (ok, st_id, _) = single_store_for_slot(f, ins.a0)
-            if ok && st_id >= 0 {
-                root_sym_of(f, f.insts[st_id].a1, depth + 1)
-            } else {
-                ""
-            }
+            if ok && st_id >= 0 { root_sym_of(f, f.inst_at(st_id).a1, nd) } else { "" }
         }
         IrOp.Nop | IrOp.ConstInt | IrOp.ConstFloat | IrOp.Param | IrOp.Alloca | IrOp.Store
             | IrOp.Memcpy | IrOp.Memset | IrOp.Sub | IrOp.Mul | IrOp.SDiv | IrOp.UDiv
@@ -148,7 +129,10 @@ pure fn root_sym_of(f IrFunc, id Int, depth Int) Text {
             | IrOp.IntrinMemcmpDyn | IrOp.Invoke | IrOp.LandingPad | IrOp.LandingPadSel
             | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume | IrOp.InvokeIndirect
             | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64 | IrOp.V128FmaF64
-            | IrOp.BlockParam | IrOp.V128MulF64 | IrOp.V128AddF64 => ""
+            | IrOp.BlockParam | IrOp.V128MulF64 | IrOp.V128AddF64 | IrOp.IntrinRotl
+            | IrOp.IntrinRotr | IrOp.IntrinFsqrt | IrOp.IntrinFabs | IrOp.IntrinFfloor
+            | IrOp.IntrinFceil | IrOp.IntrinFtrunc | IrOp.IntrinFma | IrOp.IntrinFmin
+            | IrOp.IntrinFmax => ""
     }
 }
 
@@ -156,60 +140,17 @@ pure fn block_dominates(f IrFunc, dom_bb Int, target_bb Int) Bool {
     if dom_bb == target_bb || dom_bb == 0 { return true }
     let nb = f.blocks.len()
     if dom_bb < 0 || target_bb < 0 || dom_bb >= nb || target_bb >= nb { return false }
-    var visited List[Bool] = []
-    var i = 0
-    while i < nb {
-        visited.push(false)
-        i += 1
-    }
+    var visited = List.filled(nb, false)
     var queue List[Int] = [0]
-    visited[0] = true
+    licm_set_b(visited, 0, true)
     var qh = 0
     while qh < queue.len() {
         let cur = queue[qh]
-        qh += 1
+        qh = wrapping { qh + 1 }
         if cur == target_bb { return false }
-        let tid = block_term_inst(f, cur)
-        if tid < 0 { continue }
-        let t = f.insts[tid]
-        var succs List[Int] = []
-        match t.op {
-            IrOp.Jump => { succs.push(t.a0) }
-            IrOp.Branch => {
-                succs.push(t.a1)
-                succs.push(t.aux)
-            }
-            IrOp.Invoke | IrOp.InvokeIndirect => {
-                succs.push(t.a0)
-                succs.push(t.a1)
-            }
-            IrOp.Switch => {
-                succs.push(t.a1)
-                for _, sb in t.sw_bbs { succs.push(sb) }
-            }
-            IrOp.Ret | IrOp.Trap | IrOp.Unreachable | IrOp.Resume
-                | IrOp.Nop | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr | IrOp.Param
-                | IrOp.Alloca | IrOp.PtrAdd | IrOp.PtrAddImm | IrOp.Load | IrOp.Store
-                | IrOp.Memcpy | IrOp.Memset | IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.SDiv
-                | IrOp.UDiv | IrOp.SRem | IrOp.URem | IrOp.Neg | IrOp.BitAnd | IrOp.BitOr
-                | IrOp.BitXor | IrOp.Shl | IrOp.AShr | IrOp.LShr | IrOp.BitNot | IrOp.LogicNot
-                | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle | IrOp.CmpSgt
-                | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle | IrOp.CmpUgt | IrOp.CmpUge
-                | IrOp.FAdd | IrOp.FSub | IrOp.FMul | IrOp.FDiv | IrOp.FNeg | IrOp.FCmpEq
-                | IrOp.FCmpNe | IrOp.FCmpLt | IrOp.FCmpLe | IrOp.FCmpGt | IrOp.FCmpGe
-                | IrOp.Sitofp | IrOp.Uitofp | IrOp.Fptosi | IrOp.Fptoui | IrOp.Fext
-                | IrOp.Ftrunc | IrOp.Call | IrOp.CallIndirect | IrOp.RetVal | IrOp.AtomicLoad
-                | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg | IrOp.AtomicAnd
-                | IrOp.AtomicOr | IrOp.AtomicCas | IrOp.AtomicFence | IrOp.IntrinClz
-                | IrOp.IntrinCtz | IrOp.IntrinPopcnt | IrOp.IntrinBswap | IrOp.IntrinMemcpyDyn
-                | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
-                | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.LoadExternSym | IrOp.Assume
-                | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64 | IrOp.V128FmaF64
-                | IrOp.BlockParam | IrOp.V128MulF64 | IrOp.V128AddF64 => {}
-        }
-        for _, nxt in succs {
-            if nxt >= 0 && nxt < nb && nxt != dom_bb && !visited[nxt] {
-                visited[nxt] = true
+        for _, nxt in block_succs_of(f, cur) {
+            if nxt >= 0 && nxt < nb && nxt != dom_bb && !licm_get_b(visited, nxt) {
+                licm_set_b(visited, nxt, true)
                 queue.push(nxt)
             }
         }
@@ -220,20 +161,20 @@ pure fn block_dominates(f IrFunc, dom_bb Int, target_bb Int) Bool {
 pure fn match_const_or_single_store_const(f IrFunc, id Int, at_bb Int) (Bool, Int) {
     let (ok0, v0) = f.is_const_int(id)
     if ok0 { return (true, v0) }
-    if id >= 0 && id < f.insts.len() && f.insts[id].op == IrOp.Load && f.insts[id].mem.may_opt_elide() {
-        let slot = f.insts[id].a0
+    let ins = f.inst_at(id)
+    if ins.op == IrOp.Load && ins.mem.may_opt_elide() {
+        let slot = ins.a0
         let (ok_s, st_id, st_bb) = single_store_for_slot(f, slot)
         if ok_s && st_id >= 0 {
-            let (ok_c, cv) = f.is_const_int(f.insts[st_id].a1)
+            let (ok_c, cv) = f.is_const_int(f.inst_at(st_id).a1)
             if ok_c { return (true, cv) }
-            // Also check dominating `[[assume(slot == const_v)]]` (`IrOp.Assume(CmpEq(Load(slot), ConstInt))`).
             var bi = 0
             while bi < f.blocks.len() {
                 if block_dominates(f, st_bb, bi) && block_dominates(f, bi, at_bb) {
                     for _, iid in f.blocks[bi].insts {
-                        let ains = f.insts[iid]
-                        if ains.op == IrOp.Assume && ains.a0 >= 0 && ains.a0 < f.insts.len() {
-                            let c = f.insts[ains.a0]
+                        let ains = f.inst_at(iid)
+                        if ains.op == IrOp.Assume {
+                            let c = f.inst_at(ains.a0)
                             if c.op == IrOp.CmpEq {
                                 let (ok1, v1) = f.is_const_int(c.a1)
                                 if ok1 && match_load_of_slot(f, c.a0, slot) { return (true, v1) }
@@ -243,7 +184,7 @@ pure fn match_const_or_single_store_const(f IrFunc, id Int, at_bb Int) (Bool, In
                         }
                     }
                 }
-                bi += 1
+                bi = wrapping { bi + 1 }
             }
         }
     }
@@ -251,14 +192,12 @@ pure fn match_const_or_single_store_const(f IrFunc, id Int, at_bb Int) (Bool, In
 }
 
 pure fn match_load_of_slot(f IrFunc, id Int, slot_id Int) Bool {
-    let cid = strip_sext32(f, id)
-    cid >= 0 && cid < f.insts.len() && f.insts[cid].op == IrOp.Load && f.insts[cid].mem.may_opt_elide()
-        && f.insts[cid].a0 == slot_id
+    let ins = f.inst_at(strip_sext32(f, id))
+    ins.op == IrOp.Load && ins.mem.may_opt_elide() && ins.a0 == slot_id
 }
 
 pure fn match_scaled8_idx(f IrFunc, id Int, j_slot Int) Bool {
-    if id < 0 || id >= f.insts.len() { return false }
-    let ins = f.insts[id]
+    let ins = f.inst_at(id)
     if ins.op == IrOp.Mul {
         let (ok1, c1) = f.is_const_int(ins.a1)
         let (ok0, c0) = f.is_const_int(ins.a0)
@@ -272,29 +211,20 @@ pure fn match_scaled8_idx(f IrFunc, id Int, j_slot Int) Bool {
 }
 
 pure fn match_slot_plus_const(f IrFunc, id Int) (Bool, Int, Int) {
-    // Matches `Add(Load(slot), const_c)` (with optional `sext32` wrapper). Returns `(ok, slot_id, c)`.
-    let cid = strip_sext32(f, id)
-    if cid < 0 || cid >= f.insts.len() { return (false, -1, 0) }
-    let ins = f.insts[cid]
+    let ins = f.inst_at(strip_sext32(f, id))
     if ins.op != IrOp.Add { return (false, -1, 0) }
     let (ok1, c1) = f.is_const_int(ins.a1)
     if ok1 {
-        let a0 = strip_sext32(f, ins.a0)
-        if a0 >= 0 && a0 < f.insts.len() && f.insts[a0].op == IrOp.Load && f.insts[a0].mem.may_opt_elide()
-            && f.insts[a0].a0 >= 0
-            && f.insts[f.insts[a0].a0].op == IrOp.Alloca
-        {
-            return (true, f.insts[a0].a0, c1)
+        let a0i = f.inst_at(strip_sext32(f, ins.a0))
+        if a0i.op == IrOp.Load && a0i.mem.may_opt_elide() && f.inst_at(a0i.a0).op == IrOp.Alloca {
+            return (true, a0i.a0, c1)
         }
     }
     let (ok0, c0) = f.is_const_int(ins.a0)
     if ok0 {
-        let a1 = strip_sext32(f, ins.a1)
-        if a1 >= 0 && a1 < f.insts.len() && f.insts[a1].op == IrOp.Load && f.insts[a1].mem.may_opt_elide()
-            && f.insts[a1].a0 >= 0
-            && f.insts[f.insts[a1].a0].op == IrOp.Alloca
-        {
-            return (true, f.insts[a1].a0, c0)
+        let a1i = f.inst_at(strip_sext32(f, ins.a1))
+        if a1i.op == IrOp.Load && a1i.mem.may_opt_elide() && f.inst_at(a1i.a0).op == IrOp.Alloca {
+            return (true, a1i.a0, c0)
         }
     }
     (false, -1, 0)
@@ -303,24 +233,19 @@ pure fn match_slot_plus_const(f IrFunc, id Int) (Bool, Int, Int) {
 pure fn block_term_inst(f IrFunc, bb Int) Int {
     if bb < 0 || bb >= f.blocks.len() { return -1 }
     let ids = f.blocks[bb].insts
-    var k = ids.len() - 1
-    while k >= 0 {
+    var k Int = wrapping { ids.len() - 1 }
+    while k >= 0 && k < ids.len() {
         let iid = ids[k]
-        if iid >= 0 && iid < f.insts.len() && f.insts[iid].op != IrOp.Nop {
-            return iid
-        }
-        k -= 1
+        if iid >= 0 && iid < f.insts.len() && f.insts[iid].op != IrOp.Nop { return iid }
+        if k == 0 { break }
+        k = k - 1
     }
     -1
 }
 
+@deny(wildcard_match)
 pure fn check_slot_counted_step1(f IrFunc, iv_slot Int, max_lim Int) Bool {
-    // Verifies `iv_slot` is an unescaped 8B `Alloca` with ONLY 2 stores:
-    //   - 1 init store of constant `0 <= init <= max_lim`
-    //   - 1 step store of `Add(Load(iv_slot), 1)`
-    if iv_slot < 0 || iv_slot >= f.insts.len() || f.insts[iv_slot].op != IrOp.Alloca
-        || f.insts[iv_slot].int_val != 8
-    {
+    if iv_slot < 0 || f.inst_at(iv_slot).op != IrOp.Alloca || f.inst_at(iv_slot).int_val != 8 {
         return false
     }
     var init_cnt = 0
@@ -329,23 +254,21 @@ pure fn check_slot_counted_step1(f IrFunc, iv_slot Int, max_lim Int) Bool {
     while i < f.insts.len() {
         let ins = f.insts[i]
         if ins.op == IrOp.Nop {
-            i += 1
+            i = wrapping { i + 1 }
             continue
         }
         match ins.op {
             IrOp.Store => {
                 if ins.a1 == iv_slot { return false }
                 if ins.a0 == iv_slot {
-                    if !ins.mem.may_opt_elide() || ins.aux != 8 {
-                        return false
-                    }
+                    if !ins.mem.may_opt_elide() || ins.aux != 8 { return false }
                     let (ok_c, cv) = f.is_const_int(ins.a1)
                     if ok_c && cv >= 0 && cv <= max_lim {
-                        init_cnt += 1
+                        init_cnt = wrapping { init_cnt + 1 }
                     } else {
                         let (ok_p, sl, c) = match_slot_plus_const(f, ins.a1)
                         if ok_p && sl == iv_slot && c == 1 {
-                            step_cnt += 1
+                            step_cnt = wrapping { step_cnt + 1 }
                         } else {
                             return false
                         }
@@ -353,9 +276,7 @@ pure fn check_slot_counted_step1(f IrFunc, iv_slot Int, max_lim Int) Bool {
                 }
             }
             IrOp.Load => {
-                if ins.a0 == iv_slot && !ins.mem.may_opt_elide() {
-                    return false
-                }
+                if ins.a0 == iv_slot && !ins.mem.may_opt_elide() { return false }
             }
             IrOp.Jump | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr
                 | IrOp.BlockParam => {}
@@ -376,7 +297,10 @@ pure fn check_slot_counted_step1(f IrFunc, iv_slot Int, max_lim Int) Bool {
                 | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn | IrOp.Invoke | IrOp.LandingPad
                 | IrOp.LandingPadSel | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
                 | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
-                | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
+                | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 | IrOp.IntrinRotl
+                | IrOp.IntrinRotr | IrOp.IntrinFsqrt | IrOp.IntrinFabs | IrOp.IntrinFfloor
+                | IrOp.IntrinFceil | IrOp.IntrinFtrunc | IrOp.IntrinFma | IrOp.IntrinFmin
+                | IrOp.IntrinFmax => {
                 if ins.a0 == iv_slot && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect { return false }
                 if ins.a1 == iv_slot && ins.op != IrOp.Branch && ins.op != IrOp.Switch
                     && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect
@@ -384,81 +308,94 @@ pure fn check_slot_counted_step1(f IrFunc, iv_slot Int, max_lim Int) Bool {
                     return false
                 }
                 if ins.op == IrOp.InvokeIndirect && ins.int_val == iv_slot { return false }
-                var ak = 0
-                while ak < ins.args.len() {
-                    if ins.args[ak] == iv_slot { return false }
-                    ak += 1
+                for _, av in ins.args {
+                    if av == iv_slot { return false }
                 }
             }
         }
-        i += 1
+        i = wrapping { i + 1 }
     }
     init_cnt == 1 && step_cnt == 1
 }
 
+record BlockAccumCand {
+    k_hdr   Int
+    kh_term Int
+    k_body  Int
+    k_latch Int
+    k_exit  Int
+    j_slot  Int
+    j0_slot Int
+    c_slot  Int
+    s_slot  Int
+    b_slot  Int
+    tile_b  Int
+    j0_w    Int
+    j0_sgn  Int
+}
+
+impl BlockAccumCand {
+    pure fn is_valid(self) Bool {
+        self.k_hdr >= 0 && self.tile_b > 0
+    }
+}
+
 impl IrFunc {
-    /// Canonicalizes bounded non-wrapping unsigned `size_t` counted loops (`iv + 1 <u const_L` ->
-    /// `iv <s const_L - 1` and `iv <u const_L` -> `iv <s const_L`) so Kova's `ICMP_SLT` loop
-    /// auto-vectorizer fires cleanly on `size_t` loops.
+    pure fn prepend_bb0_const_i64(inout self, v Int) Int {
+        var c_lim = IrInst.new(self.insts.len(), IrOp.ConstInt, IrTy.I64)
+        c_lim.int_val = v
+        let clim_id = c_lim.id
+        self.insts.push(c_lim)
+        if self.blocks.len() > 0 {
+            var b0 = self.blocks[0]
+            var n0 List[Int] = [clim_id]
+            for _, x in b0.insts { n0.push(x) }
+            b0.insts = n0
+            self.blocks[0] = b0
+        }
+        clim_id
+    }
+
+    /// Canonicalizes bounded non-wrapping unsigned `size_t` counted loops to `CmpSlt`.
     pub pure fn canonicalize_counted_ult_loops(inout self) {
         let max_safe = 1073741824
         var bi = 0
         while bi < self.blocks.len() {
             let tid = block_term_inst(self, bi)
-            if tid >= 0 && self.insts[tid].op == IrOp.Branch {
-                let cid = self.insts[tid].a0
-                if cid >= 0 && cid < self.insts.len() && self.insts[cid].op == IrOp.CmpUlt {
-                    let cmp = self.insts[cid]
+            let tins = self.inst_at(tid)
+            if tid >= 0 && tins.op == IrOp.Branch {
+                let cid = tins.a0
+                let cmp = self.inst_at(cid)
+                if cid >= 0 && cid < self.insts.len() && cmp.op == IrOp.CmpUlt {
                     let (ok_l, lim_v) = match_const_or_single_store_const(self, cmp.a1, bi)
                     if ok_l && lim_v >= 2 && lim_v <= max_safe {
-                        // Case A: `iv + 1 <u const_L` -> `iv <s const_L - 1`
                         let (ok_p, iv_slot, delta) = match_slot_plus_const(self, cmp.a0)
-                        if ok_p && delta == 1 && check_slot_counted_step1(self, iv_slot, lim_v - 1) {
-                            let add_ins = self.insts[strip_sext32(self, cmp.a0)]
+                        if ok_p && delta == 1 && check_slot_counted_step1(self, iv_slot, wrapping { lim_v - 1 }) {
+                            let add_ins = self.inst_at(strip_sext32(self, cmp.a0))
                             let ld_id = if match_load_of_slot(self, add_ins.a0, iv_slot) {
                                 strip_sext32(self, add_ins.a0)
                             } else {
                                 strip_sext32(self, add_ins.a1)
                             }
-                            var c_lim = IrInst.new(self.insts.len(), IrOp.ConstInt, IrTy.I64)
-                            c_lim.int_val = lim_v - 1
-                            let clim_id = c_lim.id
-                            self.insts.push(c_lim)
-                            var b0 = self.blocks[0]
-                            var n0 List[Int] = [clim_id]
-                            for _, x in b0.insts { n0.push(x) }
-                            b0.insts = n0
-                            self.blocks[0] = b0
+                            let clim_id = self.prepend_bb0_const_i64(wrapping { lim_v - 1 })
                             var ncmp = cmp
-                            ncmp.op = IrOp.CmpSlt
-                            ncmp.a0 = ld_id
-                            ncmp.a1 = clim_id
-                            self.insts[cid] = ncmp
-                        } else if cmp.a0 >= 0 && cmp.a0 < self.insts.len()
-                            && self.insts[cmp.a0].op == IrOp.Load && self.insts[cmp.a0].mem.may_opt_elide()
-                        {
-                            // Case B: `iv <u const_L` -> `iv <s const_L`
-                            let iv_s2 = self.insts[cmp.a0].a0
-                            if check_slot_counted_step1(self, iv_s2, lim_v) {
-                                var c_lim = IrInst.new(self.insts.len(), IrOp.ConstInt, IrTy.I64)
-                                c_lim.int_val = lim_v
-                                let clim_id = c_lim.id
-                                self.insts.push(c_lim)
-                                var b0 = self.blocks[0]
-                                var n0 List[Int] = [clim_id]
-                                for _, x in b0.insts { n0.push(x) }
-                                b0.insts = n0
-                                self.blocks[0] = b0
+                            ncmp.op = IrOp.CmpSlt; ncmp.a0 = ld_id; ncmp.a1 = clim_id
+                            if cid < self.insts.len() { self.insts[cid] = ncmp }
+                        } else {
+                            let a0i = self.inst_at(cmp.a0)
+                            if a0i.op == IrOp.Load && a0i.mem.may_opt_elide()
+                                && check_slot_counted_step1(self, a0i.a0, lim_v)
+                            {
+                                let clim_id = self.prepend_bb0_const_i64(lim_v)
                                 var ncmp = cmp
-                                ncmp.op = IrOp.CmpSlt
-                                ncmp.a1 = clim_id
-                                self.insts[cid] = ncmp
+                                ncmp.op = IrOp.CmpSlt; ncmp.a1 = clim_id
+                                if cid < self.insts.len() { self.insts[cid] = ncmp }
                             }
                         }
                     }
                 }
             }
-            bi += 1
+            bi = wrapping { bi + 1 }
         }
     }
 
@@ -470,491 +407,400 @@ impl IrFunc {
         skip_store_slot Int,
         inout id_map collections.Map[Int, Int]
     ) Int {
-        // Clones non-Nop instructions from `src_bb` into `dst_bb`, returning the cloned terminator's `a0` (if Branch) or `-1`.
-        let src_ids = self.blocks[src_bb].insts
+        let src_ids = self.block_insts_at(src_bb)
         var last_cond = -1
         var k = 0
         while k < src_ids.len() {
             let old_id = src_ids[k]
-            let ins = self.insts[old_id]
+            let ins = self.inst_at(old_id)
             if ins.op.match(IrOp.Nop | IrOp.Alloca | IrOp.BlockParam) {
-                k += 1
+                k = wrapping { k + 1 }
                 continue
             }
             if ins.op.is_terminator() {
-                if ins.op == IrOp.Branch {
-                    last_cond = id_map.get(ins.a0) ?? ins.a0
-                }
+                if ins.op == IrOp.Branch { last_cond = id_map.get(ins.a0) ?? ins.a0 }
                 if skip_last_term { break }
             }
             if skip_store_slot >= 0 && ins.op == IrOp.Store && ins.a0 == skip_store_slot {
-                k += 1
+                k = wrapping { k + 1 }
                 continue
             }
             var ni = ins
-            if ni.a0 >= 0 && ni.op != IrOp.Jump && ni.op != IrOp.Invoke && ni.op != IrOp.InvokeIndirect {
+            if ni.a0 >= 0 && !ni.op.match(IrOp.Jump | IrOp.Invoke | IrOp.InvokeIndirect) {
                 ni.a0 = id_map.get(ni.a0) ?? ni.a0
             }
-            if ni.a1 >= 0 && ni.op != IrOp.Branch && ni.op != IrOp.Switch
-                && ni.op != IrOp.Invoke && ni.op != IrOp.InvokeIndirect && ni.op != IrOp.Load
+            if ni.a1 >= 0
+                && !ni.op.match(IrOp.Branch | IrOp.Switch | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Load)
             {
                 ni.a1 = id_map.get(ni.a1) ?? ni.a1
             }
             var ak = 0
             while ak < ni.args.len() {
                 ni.args[ak] = id_map.get(ni.args[ak]) ?? ni.args[ak]
-                ak += 1
+                ak = wrapping { ak + 1 }
             }
             let nid = self.emit_in(dst_bb, ni)
             id_map.set(old_id, nid)
-            k += 1
+            k = wrapping { k + 1 }
         }
         last_cond
     }
+}
 
-    /// General fail-closed outer-loop `v128` register blocking for counted nested `f64` accumulation loops:
-    ///   `for (k = ...) { ... for (j = j0; j < j0 + B; ++j) c[j] += s * b[j]; }`
-    /// with constant even `B in {4, 8, 16}` and provably disjoint global root provenance (`root(c) != root(other)`).
-    /// Strict IEEE-754 (`allow_fma == false`): emits exact 2-rounding `V128MulF64 + V128AddF64`.
-    /// Opt-in FMA (`allow_fma == true`, `-ffast-math` / `-ffp-contract=fast`): emits `V128FmaF64`.
+impl IrFunc {
+    pure fn block_match_outer_f64_cand(self, j_hdr Int) Option[BlockAccumCand] {
+        let jh_ins = self.inst_at(block_term_inst(self, j_hdr))
+        if jh_ins.op != IrOp.Branch { return None }
+        let j_body = jh_ins.a1
+        let j_exit = jh_ins.aux
+        let j_cmp = self.inst_at(jh_ins.a0)
+        if j_cmp.op != IrOp.CmpSlt { return None }
+        let j_lhs_ins = self.inst_at(strip_sext32(self, j_cmp.a0))
+        if j_lhs_ins.op != IrOp.Load || !j_lhs_ins.mem.may_opt_elide() || self.inst_at(j_lhs_ins.a0).op != IrOp.Alloca {
+            return None
+        }
+        let j_slot = j_lhs_ins.a0
+        let (ok_b, j0_slot, tile_b) = match_slot_plus_const(self, j_cmp.a1)
+        if !ok_b || !tile_b.match(4 | 8 | 16) || j0_slot == j_slot { return None }
+
+        let jb_ins = self.inst_at(block_term_inst(self, j_body))
+        if jb_ins.op != IrOp.Jump { return None }
+        let j_latch = jb_ins.a0
+        let jl_ins = self.inst_at(block_term_inst(self, j_latch))
+        if jl_ins.op != IrOp.Jump || jl_ins.a0 != j_hdr { return None }
+
+        var j_step_ok = false
+        for _, iid in self.block_insts_at(j_latch) {
+            let ins = self.inst_at(iid)
+            if !ins.mem.may_opt_elide() || ins.op.is_atomic_op() { return None }
+            if ins.op == IrOp.Store && ins.a0 == j_slot {
+                let (okp, sl, dv) = match_slot_plus_const(self, ins.a1)
+                if okp && sl == j_slot && dv == 1 { j_step_ok = true }
+            }
+        }
+        if !j_step_ok { return None }
+
+        let je_ins = self.inst_at(block_term_inst(self, j_exit))
+        if je_ins.op != IrOp.Jump { return None }
+        var je_live = 0
+        for _, jid in self.block_insts_at(j_exit) {
+            if self.inst_at(jid).op != IrOp.Nop { je_live = wrapping { je_live + 1 } }
+        }
+        let k_latch = if je_live == 1 { je_ins.a0 } else { j_exit }
+        let kl_ins = self.inst_at(block_term_inst(self, k_latch))
+        if kl_ins.op != IrOp.Jump { return None }
+        let k_hdr = kl_ins.a0
+        let kh_term = block_term_inst(self, k_hdr)
+        let kh_ins = self.inst_at(kh_term)
+        if kh_term < 0 || kh_ins.op != IrOp.Branch { return None }
+        let k_body = kh_ins.a1
+        let k_exit = kh_ins.aux
+        let kb_ins = self.inst_at(block_term_inst(self, k_body))
+        if kb_ins.op != IrOp.Jump || kb_ins.a0 != j_hdr { return None }
+
+        var st_cnt = 0
+        var st_id = -1
+        for _, iid in self.block_insts_at(j_body) {
+            let ins = self.inst_at(iid)
+            if !ins.mem.may_opt_elide() || ins.op.is_atomic_op()
+                || ins.op.match(IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Memcpy
+                | IrOp.Memset)
+            {
+                return None
+            }
+            if ins.op == IrOp.Store {
+                st_cnt = wrapping { st_cnt + 1 }
+                st_id = iid
+            }
+        }
+        if st_cnt != 1 || st_id < 0 { return None }
+        let st_ins = self.inst_at(st_id)
+        let c_ptr_id = st_ins.a0
+        let c_ptr = self.inst_at(c_ptr_id)
+        let fa = self.inst_at(st_ins.a1)
+        if fa.op != IrOp.FAdd || c_ptr.op != IrOp.PtrAdd || !match_scaled8_idx(self, c_ptr.a1, j_slot) {
+            return None
+        }
+        let c_ld_base = self.inst_at(c_ptr.a0)
+        if c_ld_base.op != IrOp.Load { return None }
+        let c_slot = c_ld_base.a0
+
+        var fmul_id = -1
+        let fa0 = self.inst_at(fa.a0)
+        let fa1 = self.inst_at(fa.a1)
+        if fa0.op == IrOp.Load && fa0.res_ty == IrTy.F64 && fa0.a0 == c_ptr_id && fa1.op == IrOp.FMul {
+            fmul_id = fa.a1
+        } else if fa1.op == IrOp.Load && fa1.res_ty == IrTy.F64 && fa1.a0 == c_ptr_id && fa0.op == IrOp.FMul {
+            fmul_id = fa.a0
+        }
+        if fmul_id < 0 { return None }
+        let fm = self.inst_at(fmul_id)
+        var s_slot = -1
+        var b_slot = -1
+        var pair_idx = 0
+        while pair_idx < 2 && b_slot < 0 {
+            let cs = self.inst_at(if pair_idx == 0 { fm.a0 } else { fm.a1 })
+            let cb = self.inst_at(if pair_idx == 0 { fm.a1 } else { fm.a0 })
+            let bp = self.inst_at(cb.a0)
+            let bbase = self.inst_at(bp.a0)
+            if cs.op == IrOp.Load && cs.res_ty == IrTy.F64 && self.inst_at(cs.a0).op == IrOp.Alloca
+                && cb.op == IrOp.Load && cb.res_ty == IrTy.F64 && bp.op == IrOp.PtrAdd
+                && match_scaled8_idx(self, bp.a1, j_slot) && bbase.op == IrOp.Load
+                && self.inst_at(bbase.a0).op == IrOp.Alloca
+            {
+                s_slot = cs.a0; b_slot = bbase.a0
+            }
+            pair_idx = wrapping { pair_idx + 1 }
+        }
+        if s_slot < 0 || b_slot < 0 || b_slot == c_slot { return None }
+
+        var j_init_ok = false
+        for _, iid in self.block_insts_at(k_body) {
+            let ins = self.inst_at(iid)
+            if ins.op == IrOp.Store && ins.a0 == j_slot && match_load_of_slot(self, ins.a1, j0_slot) {
+                j_init_ok = true
+            }
+        }
+        if !j_init_ok { return None }
+
+        let (c_st_ok, c_st_id, c_st_bb) = single_store_for_slot(self, c_slot)
+        if !c_st_ok || c_st_bb == k_hdr || c_st_bb == k_body || c_st_bb == k_latch { return None }
+        let c_sym = root_sym_of(self, self.inst_at(c_st_id).a1, 0)
+        if c_sym.is_empty() { return None }
+
+        let k_bbs List[Int] = [k_hdr, k_body, k_latch]
+        for _, kbb in k_bbs {
+            for _, iid in self.block_insts_at(kbb) {
+                let ins = self.inst_at(iid)
+                if !ins.mem.may_opt_elide() || ins.op.is_atomic_op()
+                    || ins.op.match(IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Memcpy
+                    | IrOp.Memset)
+                {
+                    return None
+                }
+                if ins.op == IrOp.Store {
+                    if self.inst_at(ins.a0).op != IrOp.Alloca || ins.a0 == c_slot || ins.a0 == j0_slot { return None }
+                    if ins.a0 == b_slot {
+                        let b_sym = root_sym_of(self, ins.a1, 0)
+                        if b_sym.is_empty() || b_sym == c_sym { return None }
+                    }
+                } else if ins.op == IrOp.Load {
+                    if ins.a0 < 0 { return None }
+                    if self.inst_at(ins.a0).op != IrOp.Alloca {
+                        let rsym = root_sym_of(self, ins.a0, 0)
+                        if rsym.is_empty() || rsym == c_sym { return None }
+                    }
+                }
+            }
+        }
+
+        let j0_w = j_lhs_ins.aux
+        let j0_sgn = j_lhs_ins.int_val
+        if (j0_w != 4 && j0_w != 8) || self.inst_at(j0_slot).int_val != j0_w { return None }
+
+        Some(BlockAccumCand {
+                k_hdr,
+                kh_term,
+                k_body,
+                k_latch,
+                k_exit,
+                j_slot,
+                j0_slot,
+                c_slot,
+                s_slot,
+                b_slot,
+                tile_b,
+                j0_w,
+                j0_sgn,
+        })
+    }
+
+    pure fn block_emit_v128_accum(inout self, c BlockAccumCand, allow_fma Bool) {
+        let n_vecs = c.tile_b / 2
+        let k_enter = self.add_block()
+        let k_loop = self.add_block()
+        let k_done = self.add_block()
+
+        var ld_c = IrInst.new(0, IrOp.Load, IrTy.I64)
+        ld_c.a0 = c.c_slot; ld_c.aux = 8; ld_c.int_val = 0
+        let c_base_id = self.emit_in(k_enter, ld_c)
+
+        var ld_j0 = IrInst.new(0, IrOp.Load, IrTy.I64)
+        ld_j0.a0 = c.j0_slot; ld_j0.aux = c.j0_w; ld_j0.int_val = c.j0_sgn
+        let j0_val_id = self.emit_in(k_enter, ld_j0)
+
+        let c8_e_id = self.dot_emit_const(k_enter, 8)
+        let j0_bytes_id = self.dot_emit_bin(k_enter, IrOp.Mul, j0_val_id, c8_e_id)
+        let c_tile_id = self.dot_emit_bin(k_enter, IrOp.PtrAdd, c_base_id, j0_bytes_id)
+
+        var c_ptrs List[IrAddrId] = []
+        var acc_inits List[Int] = []
+        var v = 0
+        while v < n_vecs {
+            let cp_id = if v == 0 {
+                c_tile_id
+            } else {
+                var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                pa.a0 = c_tile_id; pa.int_val = wrapping { v * 16 }
+                self.emit_in(k_enter, pa)
+            }
+            c_ptrs.push(IrAddrId.from(cp_id))
+            var vl = IrInst.new(0, IrOp.V128Load, IrTy.V128)
+            vl.a0 = cp_id
+            acc_inits.push(self.emit_in(k_enter, vl))
+            v = wrapping { v + 1 }
+        }
+        var jmp_kl = IrInst.new(0, IrOp.Jump, IrTy.Void)
+        jmp_kl.a0 = k_loop; jmp_kl.args = acc_inits
+        discard self.emit_in(k_enter, jmp_kl)
+
+        var acc_cur List[Int] = []
+        v = 0
+        while v < n_vecs {
+            var bp = IrInst.new(self.insts.len(), IrOp.BlockParam, IrTy.V128)
+            let pid = bp.id; self.insts.push(bp); acc_cur.push(pid)
+            v = wrapping { v + 1 }
+        }
+        if k_loop >= 0 && k_loop < self.blocks.len() {
+            var kl_blk = self.blocks[k_loop]
+            kl_blk.param_ids = acc_cur
+            self.blocks[k_loop] = kl_blk
+        }
+        var kb_map = collections.Map[Int, Int].new()
+        discard self.clone_block_body_into(c.k_body, k_loop, true, c.j_slot, kb_map)
+
+        var ld_s = IrInst.new(0, IrOp.Load, IrTy.F64)
+        ld_s.a0 = c.s_slot; ld_s.aux = 8
+        let s_val_id = self.emit_in(k_loop, ld_s)
+        var spl = IrInst.new(0, IrOp.V128SplatF64, IrTy.V128)
+        spl.a0 = s_val_id
+        let spl_id = self.emit_in(k_loop, spl)
+
+        var ld_b = IrInst.new(0, IrOp.Load, IrTy.I64)
+        ld_b.a0 = c.b_slot; ld_b.aux = 8; ld_b.int_val = 0
+        let b_base_id = self.emit_in(k_loop, ld_b)
+        let b_tile_id = self.dot_emit_bin(k_loop, IrOp.PtrAdd, b_base_id, j0_bytes_id)
+
+        var acc_next List[Int] = []
+        v = 0
+        while v < n_vecs && v < acc_cur.len() {
+            let bp_id = if v == 0 {
+                b_tile_id
+            } else {
+                var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                pa.a0 = b_tile_id; pa.int_val = wrapping { v * 16 }
+                self.emit_in(k_loop, pa)
+            }
+            var bld = IrInst.new(0, IrOp.V128Load, IrTy.V128)
+            bld.a0 = bp_id
+            let bvec_id = self.emit_in(k_loop, bld)
+            if allow_fma {
+                var fma = IrInst.new(0, IrOp.V128FmaF64, IrTy.V128)
+                fma.a0 = spl_id; fma.a1 = bvec_id; fma.args = [acc_cur[v]]
+                acc_next.push(self.emit_in(k_loop, fma))
+            } else {
+                var vmul = IrInst.new(0, IrOp.V128MulF64, IrTy.V128)
+                vmul.a0 = spl_id; vmul.a1 = bvec_id
+                let prod_id = self.emit_in(k_loop, vmul)
+                var vadd = IrInst.new(0, IrOp.V128AddF64, IrTy.V128)
+                vadd.a0 = acc_cur[v]; vadd.a1 = prod_id
+                acc_next.push(self.emit_in(k_loop, vadd))
+            }
+            v = wrapping { v + 1 }
+        }
+
+        var kl_map = collections.Map[Int, Int].new()
+        discard self.clone_block_body_into(c.k_latch, k_loop, true, -1, kl_map)
+        var kh_map = collections.Map[Int, Int].new()
+        let k_next_cond = self.clone_block_body_into(c.k_hdr, k_loop, true, -1, kh_map)
+        var br_kl = IrInst.new(0, IrOp.Branch, IrTy.Void)
+        br_kl.a0 = k_next_cond; br_kl.a1 = k_loop; br_kl.aux = k_done
+        br_kl.args = acc_next; br_kl.sw_vals = acc_next
+        discard self.emit_in(k_loop, br_kl)
+
+        var acc_out List[Int] = []
+        v = 0
+        while v < n_vecs {
+            var bp = IrInst.new(self.insts.len(), IrOp.BlockParam, IrTy.V128)
+            let pid = bp.id; self.insts.push(bp); acc_out.push(pid)
+            v = wrapping { v + 1 }
+        }
+        if k_done >= 0 && k_done < self.blocks.len() {
+            var kd_blk = self.blocks[k_done]
+            kd_blk.param_ids = acc_out
+            self.blocks[k_done] = kd_blk
+        }
+        v = 0
+        while v < n_vecs && v < c_ptrs.len() && v < acc_out.len() {
+            var vst = IrInst.new(0, IrOp.V128Store, IrTy.Void)
+            vst.a0 = c_ptrs[v].raw(); vst.a1 = acc_out[v]
+            discard self.emit_in(k_done, vst)
+            v = wrapping { v + 1 }
+        }
+        var jmp_ke = IrInst.new(0, IrOp.Jump, IrTy.Void)
+        jmp_ke.a0 = c.k_exit
+        discard self.emit_in(k_done, jmp_ke)
+
+        if c.kh_term >= 0 && c.kh_term < self.insts.len() {
+            var kh_br = self.insts[c.kh_term]
+            kh_br.a1 = k_enter
+            self.insts[c.kh_term] = kh_br
+        }
+    }
+
+    /// General fail-closed outer-loop `v128` register blocking for counted nested `f64` accumulation loops.
     pub pure fn block_outer_f64_accum_loops(inout self, allow_fma Bool) {
         if !self.personality_sym.is_empty() || self.blocks.len() < 6 { return }
         let nb = self.blocks.len()
         var j_hdr = 0
         while j_hdr < nb {
-            let jh_term = block_term_inst(self, j_hdr)
-            if jh_term < 0 || self.insts[jh_term].op != IrOp.Branch {
-                j_hdr += 1
-                continue
-            }
-            let j_cond_id = self.insts[jh_term].a0
-            let j_body = self.insts[jh_term].a1
-            let j_exit = self.insts[jh_term].aux
-            if j_cond_id < 0 || j_cond_id >= self.insts.len() || self.insts[j_cond_id].op != IrOp.CmpSlt {
-                j_hdr += 1
-                continue
-            }
-            let j_cmp = self.insts[j_cond_id]
-            let j_lhs = strip_sext32(self, j_cmp.a0)
-            if j_lhs < 0 || self.insts[j_lhs].op != IrOp.Load || !self.insts[j_lhs].mem.may_opt_elide()
-                || self.insts[j_lhs].a0 < 0 || self.insts[self.insts[j_lhs].a0].op != IrOp.Alloca
-            {
-                j_hdr += 1
-                continue
-            }
-            let j_slot = self.insts[j_lhs].a0
-            let (ok_b, j0_slot, tile_b) = match_slot_plus_const(self, j_cmp.a1)
-            if !ok_b || !tile_b.match(4 | 8 | 16) || j0_slot == j_slot {
-                j_hdr += 1
-                continue
-            }
-            // Verify j_body -> j_latch -> j_hdr and j_exit -> k_latch -> k_hdr
-            let jb_term = block_term_inst(self, j_body)
-            if jb_term < 0 || self.insts[jb_term].op != IrOp.Jump {
-                j_hdr += 1
-                continue
-            }
-            let j_latch = self.insts[jb_term].a0
-            let jl_term = block_term_inst(self, j_latch)
-            if jl_term < 0 || self.insts[jl_term].op != IrOp.Jump || self.insts[jl_term].a0 != j_hdr {
-                j_hdr += 1
-                continue
-            }
-            // Verify j_latch increments j_slot by +1 (and contains no volatile/atomic memory ops!)
-            var j_step_ok = false
-            var j_latch_clean = true
-            for _, iid in self.blocks[j_latch].insts {
-                let ins = self.insts[iid]
-                if !ins.mem.may_opt_elide() || ins.op.is_atomic_op() {
-                    j_latch_clean = false
+            match self.block_match_outer_f64_cand(j_hdr) {
+                Some(cand) if cand.is_valid() => {
+                    self.block_emit_v128_accum(cand, allow_fma)
+                    return
                 }
-                if ins.op == IrOp.Store && ins.a0 == j_slot {
-                    let (okp, sl, dv) = match_slot_plus_const(self, ins.a1)
-                    if okp && sl == j_slot && dv == 1 { j_step_ok = true }
-                }
+                _ => {}
             }
-            if !j_step_ok || !j_latch_clean {
-                j_hdr += 1
-                continue
-            }
-            let je_term = block_term_inst(self, j_exit)
-            if je_term < 0 || self.insts[je_term].op != IrOp.Jump {
-                j_hdr += 1
-                continue
-            }
-            // Handle BOTH un-threaded (`j_exit: jmp k_latch -> k_latch: k++; jmp k_hdr`)
-            // and jump-threaded (`j_exit == k_latch: k++; jmp k_hdr`) outer loop latches!
-            var je_live = 0
-            for _, jid in self.blocks[j_exit].insts {
-                if jid >= 0 && jid < self.insts.len() && self.insts[jid].op != IrOp.Nop {
-                    je_live += 1
-                }
-            }
-            let k_latch = if je_live == 1 { self.insts[je_term].a0 } else { j_exit }
-            let kl_term = block_term_inst(self, k_latch)
-            if kl_term < 0 || self.insts[kl_term].op != IrOp.Jump {
-                j_hdr += 1
-                continue
-            }
-            let k_hdr = self.insts[kl_term].a0
-            let kh_term = block_term_inst(self, k_hdr)
-            if kh_term < 0 || self.insts[kh_term].op != IrOp.Branch {
-                j_hdr += 1
-                continue
-            }
-            let k_body = self.insts[kh_term].a1
-            let k_exit = self.insts[kh_term].aux
-            let kb_term = block_term_inst(self, k_body)
-            if kb_term < 0 || self.insts[kb_term].op != IrOp.Jump || self.insts[kb_term].a0 != j_hdr {
-                j_hdr += 1
-                continue
-            }
-            // Verify `j_body` matches `c[j] = c[j] + s_inv * b[j]` (single f64 store, zero calls/volatile/atomics!)
-            var st_cnt = 0
-            var st_id = -1
-            var jb_clean = true
-            for _, iid in self.blocks[j_body].insts {
-                let ins = self.insts[iid]
-                if !ins.mem.may_opt_elide() || ins.op.is_atomic_op() {
-                    jb_clean = false
-                } else if ins.op == IrOp.Store {
-                    st_cnt += 1
-                    st_id = iid
-                } else if ins.op.match(IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Memcpy |
-                    IrOp.Memset) {
-                    jb_clean = false
-                }
-            }
-            if !jb_clean || st_cnt != 1 || st_id < 0 {
-                j_hdr += 1
-                continue
-            }
-            let st_ins = self.insts[st_id]
-            let c_ptr_id = st_ins.a0
-            let fadd_id = st_ins.a1
-            if c_ptr_id < 0 || fadd_id < 0 || self.insts[fadd_id].op != IrOp.FAdd
-                || self.insts[c_ptr_id].op != IrOp.PtrAdd
-            {
-                j_hdr += 1
-                continue
-            }
-            let c_ptr = self.insts[c_ptr_id]
-            if !match_scaled8_idx(self, c_ptr.a1, j_slot) || c_ptr.a0 < 0
-                || self.insts[c_ptr.a0].op != IrOp.Load
-            {
-                j_hdr += 1
-                continue
-            }
-            let c_slot = self.insts[c_ptr.a0].a0
-            // Match `FAdd(Load.f64(c_ptr), FMul(Load.f64(s_slot), Load.f64(PtrAdd(Load(b_slot), j*8))))`
-            let fa = self.insts[fadd_id]
-            var fmul_id = -1
-            var c_ld_ok = false
-            if fa.a0 >= 0 && self.insts[fa.a0].op == IrOp.Load && self.insts[fa.a0].res_ty == IrTy.F64
-                && self.insts[fa.a0].a0 == c_ptr_id && fa.a1 >= 0 && self.insts[fa.a1].op == IrOp.FMul
-            {
-                c_ld_ok = true
-                fmul_id = fa.a1
-            } else if fa.a1 >= 0 && self.insts[fa.a1].op == IrOp.Load && self.insts[fa.a1].res_ty == IrTy.F64
-                && self.insts[fa.a1].a0 == c_ptr_id && fa.a0 >= 0 && self.insts[fa.a0].op == IrOp.FMul
-            {
-                c_ld_ok = true
-                fmul_id = fa.a0
-            }
-            if !c_ld_ok || fmul_id < 0 {
-                j_hdr += 1
-                continue
-            }
-            let fm = self.insts[fmul_id]
-            var s_slot = -1
-            var b_slot = -1
-            var pair_idx = 0
-            while pair_idx < 2 && b_slot < 0 {
-                let cand_s = if pair_idx == 0 { fm.a0 } else { fm.a1 }
-                let cand_b = if pair_idx == 0 { fm.a1 } else { fm.a0 }
-                if cand_s >= 0 && cand_b >= 0
-                    && self.insts[cand_s].op == IrOp.Load && self.insts[cand_s].res_ty == IrTy.F64
-                    && self.insts[cand_s].a0 >= 0 && self.insts[self.insts[cand_s].a0].op == IrOp.Alloca
-                    && self.insts[cand_b].op == IrOp.Load && self.insts[cand_b].res_ty == IrTy.F64
-                    && self.insts[cand_b].a0 >= 0 && self.insts[self.insts[cand_b].a0].op == IrOp.PtrAdd
-                {
-                    let bp = self.insts[self.insts[cand_b].a0]
-                    if match_scaled8_idx(self, bp.a1, j_slot) && bp.a0 >= 0
-                        && self.insts[bp.a0].op == IrOp.Load && self.insts[bp.a0].a0 >= 0
-                        && self.insts[self.insts[bp.a0].a0].op == IrOp.Alloca
-                    {
-                        s_slot = self.insts[cand_s].a0
-                        b_slot = self.insts[bp.a0].a0
-                    }
-                }
-                pair_idx += 1
-            }
-            if s_slot < 0 || b_slot < 0 || b_slot == c_slot {
-                j_hdr += 1
-                continue
-            }
-            // Verify `j_slot` is initialized from `j0_slot` in `k_body`
-            var j_init_ok = false
-            for _, iid in self.blocks[k_body].insts {
-                let ins = self.insts[iid]
-                if ins.op == IrOp.Store && ins.a0 == j_slot && match_load_of_slot(self, ins.a1, j0_slot) {
-                    j_init_ok = true
-                }
-            }
-            if !j_init_ok {
-                j_hdr += 1
-                continue
-            }
-            // Strict fail-closed disjoint provenance proof:
-            // `c_slot` has 1 store strictly outside `{k_hdr, k_body, k_latch}` rooted at `SymAddr(c_sym)`,
-            // and EVERY load/store in `{k_hdr, k_body, k_latch}` accesses either a local `Alloca` != `c_slot`
-            // (and != `j0_slot` for stores) or a `SymAddr(other_sym)` with `other_sym != c_sym`!
-            let (c_st_ok, c_st_id, c_st_bb) = single_store_for_slot(self, c_slot)
-            if !c_st_ok || c_st_bb == k_hdr || c_st_bb == k_body || c_st_bb == k_latch {
-                j_hdr += 1
-                continue
-            }
-            let c_sym = root_sym_of(self, self.insts[c_st_id].a1, 0)
-            if c_sym.is_empty() {
-                j_hdr += 1
-                continue
-            }
-            var k_safe = true
-            let k_bbs List[Int] = [k_hdr, k_body, k_latch]
-            for _, kbb in k_bbs {
-                for _, iid in self.blocks[kbb].insts {
-                    let ins = self.insts[iid]
-                    if !ins.mem.may_opt_elide() || ins.op.is_atomic_op() {
-                        k_safe = false
-                    } else if ins.op.match(IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect |
-                        IrOp.Memcpy |
-                        IrOp.Memset) {
-                        k_safe = false
-                    } else if ins.op == IrOp.Store {
-                        if ins.a0 < 0 || self.insts[ins.a0].op != IrOp.Alloca || ins.a0 == c_slot || ins.a0 == j0_slot {
-                            k_safe = false
-                        }
-                        if ins.a0 == b_slot {
-                            let b_sym = root_sym_of(self, ins.a1, 0)
-                            if b_sym.is_empty() || b_sym == c_sym { k_safe = false }
-                        }
-                    } else if ins.op == IrOp.Load {
-                        if ins.a0 < 0 {
-                            k_safe = false
-                        } else if self.insts[ins.a0].op != IrOp.Alloca {
-                            let rsym = root_sym_of(self, ins.a0, 0)
-                            if rsym.is_empty() || rsym == c_sym { k_safe = false }
-                        }
-                    }
-                }
-            }
-            if !k_safe {
-                j_hdr += 1
-                continue
-            }
-
-            // Transform! Emit 0-trip-safe `k_enter` -> `k_loop(v128 acc_0..acc_{V-1})` -> `k_done` -> `k_exit`!
-            let n_vecs = tile_b / 2
-            let j0_ref_ld = self.insts[j_lhs]
-            let j0_w = j0_ref_ld.aux
-            let j0_sgn = j0_ref_ld.int_val
-            if j0_w != 4 && j0_w != 8 {
-                j_hdr += 1
-                continue
-            }
-            if self.insts[j0_slot].int_val != j0_w {
-                j_hdr += 1
-                continue
-            }
-
-            let k_enter = self.add_block()
-            let k_loop = self.add_block()
-            let k_done = self.add_block()
-
-            // 1. `k_enter`: compute `c_tile_base = c_row + j0 * 8` and load `n_vecs` `v128` accumulators!
-            var ld_c = IrInst.new(0, IrOp.Load, IrTy.I64)
-            ld_c.a0 = c_slot; ld_c.aux = 8; ld_c.int_val = 0
-            let c_base_id = self.emit_in(k_enter, ld_c)
-
-            var ld_j0 = IrInst.new(0, IrOp.Load, IrTy.I64)
-            ld_j0.a0 = j0_slot; ld_j0.aux = j0_w; ld_j0.int_val = j0_sgn
-            let j0_val_id = self.emit_in(k_enter, ld_j0)
-
-            var c8_e = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
-            c8_e.int_val = 8
-            let c8_e_id = self.emit_in(k_enter, c8_e)
-
-            var j0_bytes = IrInst.new(0, IrOp.Mul, IrTy.I64)
-            j0_bytes.a0 = j0_val_id; j0_bytes.a1 = c8_e_id
-            let j0_bytes_id = self.emit_in(k_enter, j0_bytes)
-
-            var c_tile = IrInst.new(0, IrOp.PtrAdd, IrTy.I64)
-            c_tile.a0 = c_base_id; c_tile.a1 = j0_bytes_id
-            let c_tile_id = self.emit_in(k_enter, c_tile)
-
-            var c_ptrs List[IrAddrId] = []
-            var acc_inits List[Int] = []
-            var v = 0
-            while v < n_vecs {
-                let cp_id = if v == 0 {
-                    c_tile_id
-                } else {
-                    var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
-                    pa.a0 = c_tile_id; pa.int_val = v * 16
-                    self.emit_in(k_enter, pa)
-                }
-                c_ptrs.push(IrAddrId.from(cp_id))
-                var vl = IrInst.new(0, IrOp.V128Load, IrTy.V128)
-                vl.a0 = cp_id
-                acc_inits.push(self.emit_in(k_enter, vl))
-                v += 1
-            }
-            var jmp_kl = IrInst.new(0, IrOp.Jump, IrTy.Void)
-            jmp_kl.a0 = k_loop
-            jmp_kl.args = acc_inits
-            discard self.emit_in(k_enter, jmp_kl)
-
-            // 2. `k_loop(v128 acc_0..acc_{V-1})`: clone `k_body` prefix + `V` vector FMAs + `k_latch` + `k_hdr` test!
-            var acc_cur List[Int] = []
-            v = 0
-            while v < n_vecs {
-                var bp = IrInst.new(self.insts.len(), IrOp.BlockParam, IrTy.V128)
-                let pid = bp.id
-                self.insts.push(bp)
-                acc_cur.push(pid)
-                v += 1
-            }
-            var kl_blk = self.blocks[k_loop]
-            kl_blk.param_ids = acc_cur
-            self.blocks[k_loop] = kl_blk
-
-            var kb_map = collections.Map[Int, Int].new()
-            discard self.clone_block_body_into(k_body, k_loop, true, j_slot, kb_map)
-
-            var ld_s = IrInst.new(0, IrOp.Load, IrTy.F64)
-            ld_s.a0 = s_slot; ld_s.aux = 8
-            let s_val_id = self.emit_in(k_loop, ld_s)
-            var spl = IrInst.new(0, IrOp.V128SplatF64, IrTy.V128)
-            spl.a0 = s_val_id
-            let spl_id = self.emit_in(k_loop, spl)
-
-            var ld_b = IrInst.new(0, IrOp.Load, IrTy.I64)
-            ld_b.a0 = b_slot; ld_b.aux = 8; ld_b.int_val = 0
-            let b_base_id = self.emit_in(k_loop, ld_b)
-            var b_tile = IrInst.new(0, IrOp.PtrAdd, IrTy.I64)
-            b_tile.a0 = b_base_id; b_tile.a1 = j0_bytes_id
-            let b_tile_id = self.emit_in(k_loop, b_tile)
-
-            var acc_next List[Int] = []
-            v = 0
-            while v < n_vecs {
-                let bp_id = if v == 0 {
-                    b_tile_id
-                } else {
-                    var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
-                    pa.a0 = b_tile_id; pa.int_val = v * 16
-                    self.emit_in(k_loop, pa)
-                }
-                var bld = IrInst.new(0, IrOp.V128Load, IrTy.V128)
-                bld.a0 = bp_id
-                let bvec_id = self.emit_in(k_loop, bld)
-                if allow_fma {
-                    var fma = IrInst.new(0, IrOp.V128FmaF64, IrTy.V128)
-                    fma.a0 = spl_id; fma.a1 = bvec_id; fma.args = [acc_cur[v]]
-                    acc_next.push(self.emit_in(k_loop, fma))
-                } else {
-                    var vmul = IrInst.new(0, IrOp.V128MulF64, IrTy.V128)
-                    vmul.a0 = spl_id; vmul.a1 = bvec_id
-                    let prod_id = self.emit_in(k_loop, vmul)
-                    var vadd = IrInst.new(0, IrOp.V128AddF64, IrTy.V128)
-                    vadd.a0 = acc_cur[v]; vadd.a1 = prod_id
-                    acc_next.push(self.emit_in(k_loop, vadd))
-                }
-                v += 1
-            }
-
-            var kl_map = collections.Map[Int, Int].new()
-            discard self.clone_block_body_into(k_latch, k_loop, true, -1, kl_map)
-            var kh_map = collections.Map[Int, Int].new()
-            let k_next_cond = self.clone_block_body_into(k_hdr, k_loop, true, -1, kh_map)
-            var br_kl = IrInst.new(0, IrOp.Branch, IrTy.Void)
-            br_kl.a0 = k_next_cond
-            br_kl.a1 = k_loop
-            br_kl.aux = k_done
-            br_kl.args = acc_next
-            br_kl.sw_vals = acc_next
-            discard self.emit_in(k_loop, br_kl)
-
-            // 3. `k_done(v128 out_0..out_{V-1})`: store final accumulated vectors back to `c_ptrs[0..V-1]`!
-            var acc_out List[Int] = []
-            v = 0
-            while v < n_vecs {
-                var bp = IrInst.new(self.insts.len(), IrOp.BlockParam, IrTy.V128)
-                let pid = bp.id
-                self.insts.push(bp)
-                acc_out.push(pid)
-                v += 1
-            }
-            var kd_blk = self.blocks[k_done]
-            kd_blk.param_ids = acc_out
-            self.blocks[k_done] = kd_blk
-
-            v = 0
-            while v < n_vecs {
-                var vst = IrInst.new(0, IrOp.V128Store, IrTy.Void)
-                vst.a0 = c_ptrs[v].raw(); vst.a1 = acc_out[v]
-                discard self.emit_in(k_done, vst)
-                v += 1
-            }
-            var jmp_ke = IrInst.new(0, IrOp.Jump, IrTy.Void)
-            jmp_ke.a0 = k_exit
-            discard self.emit_in(k_done, jmp_ke)
-
-            // 4. Redirect `k_hdr`'s true branch to `k_enter` (preserving 0-trip exit to `k_exit`!)
-            var kh_br = self.insts[kh_term]
-            kh_br.a1 = k_enter
-            self.insts[kh_term] = kh_br
-
-            // One transform per function pass (clean & guaranteed termination)
-            return
+            j_hdr = wrapping { j_hdr + 1 }
         }
     }
 }
 
 impl IrModule {
-    /// Runs target-safe loop canonicalization (`size_t` `ult -> slt`), stride distribution/LICM,
-    /// zero-fill `Memset` idiom, and general-purpose 2-row outer-product register blocking.
+    /// Runs target-safe loop canonicalization, stride distribution/LICM, zero-fill `Memset` idiom,
+    /// and general-purpose 2-row outer-product register blocking.
     pub pure fn optimize_loops(inout self) {
-        let is_arm64 = self.target.id.match(
-            layout.TargetId.DarwinArm64 | layout.TargetId.LinuxArm64 | layout.TargetId.WindowsArm64
-        )
-        let has_v128 = is_arm64 || self.target.id.match(
-            layout.TargetId.DarwinAmd64 | layout.TargetId.LinuxAmd64 | layout.TargetId.WindowsAmd64
-        )
+        let caps = self.target.caps()
+        let is_arm64 = caps.has_neon()
+        let has_v128 = caps.has_v128_f64 && caps.arch.match(layout.TargetCapArch.AArch64 | layout.TargetCapArch.X86_64)
         var fi = 0
         while fi < self.funcs.len() {
             var f = self.funcs[fi]
             self.funcs[fi] = IrFunc.new_def("", [], [])
+            f.fold_bit_rotate_idioms(caps)
             f.idiom_zero_fill_to_memset()
             f.canonicalize_counted_ult_loops()
             if !is_arm64 && has_v128 {
-                f.block_outer_f64_accum_loops(self.fp_contract_fast)
+                f.block_outer_f64_accum_loops(self.flags.raw().fp_contract_fast)
             }
             self.funcs[fi] = f
-            fi += 1
+            fi = wrapping { fi + 1 }
         }
+        self.hoist_readonly_global_and_cabi_loads()
         self.hoist_loop_invariant_alloca_loads()
         fi = 0
         while fi < self.funcs.len() {
             var f = self.funcs[fi]
             self.funcs[fi] = IrFunc.new_def("", [], [])
             f.distribute_and_hoist_loop_pure_exprs()
-            f.block_outer_2row_gemm_loops(is_arm64, has_v128, self.fp_contract_fast)
+            f.merge_linear_jump_blocks()
+            f.block_outer_2row_gemm_loops(is_arm64, has_v128, self.flags.raw().fp_contract_fast)
             f.unroll_and_jam_f64_dot_loops()
             f.accelerate_u8_threshold_scan_loops()
             f.eliminate_empty_step_loops()
+            f.hoist_guarded_ro_loop_loads()
             self.funcs[fi] = f
-            fi += 1
+            fi = wrapping { fi + 1 }
         }
     }
 }

@@ -59,20 +59,14 @@ impl CheckedUnit {
         let m0 = self.unit.exprs[e.a]
         if m0.kind != front.ExprKind.Member && m0.kind != front.ExprKind.Index { return None }
         var cur_e = e.a
-        var step_is_idx List[Bool] = []
-        var step_fields List[Text] = []
-        var step_idxs List[Int] = []
+        var steps List[(Bool, Text, Int)] = []
         while cur_e >= 0 && cur_e < self.unit.exprs.len() {
             let ce = self.unit.exprs[cur_e]
             if ce.kind == front.ExprKind.Member {
-                step_is_idx.push(false)
-                step_fields.push(ce.text_val)
-                step_idxs.push(-1)
+                steps.push((false, ce.text_val, -1))
                 cur_e = ce.a
             } else if ce.kind == front.ExprKind.Index {
-                step_is_idx.push(true)
-                step_fields.push("")
-                step_idxs.push(ce.b)
+                steps.push((true, "", ce.b))
                 cur_e = ce.a
             } else {
                 break
@@ -87,12 +81,13 @@ impl CheckedUnit {
         let pt = self.type_of(pty)
         if pt.kind != SemaTypeKind.Ptr { return None }
         var rec_ty_id = pt.inner
-        var ci = step_is_idx.len() - 1
-        while ci >= 0 {
-            if step_is_idx[ci] {
-                let idx_v = self.eval_const_int(step_idxs[ci], empty_c)?
-                if ci == step_is_idx.len() - 1 {
-                    // Direct pointer indexing `((T*)0)[idx]`
+        let last_step = steps.len() - 1
+        var ci = last_step
+        while ci >= 0 && ci < steps.len() {
+            let (is_idx, field_nm, idx_expr) = steps[ci]
+            if is_idx {
+                let idx_v = self.eval_const_int(idx_expr, empty_c)?
+                if ci == last_step {
                     let esz = self.type_of(rec_ty_id).size
                     let eff = if esz > 0 { esz } else { 1 }
                     cur_off = cur_off.wrapping_add(idx_v.wrapping_mul(eff))
@@ -108,7 +103,7 @@ impl CheckedUnit {
             } else {
                 let rt = self.type_of(rec_ty_id)
                 if rt.rec_id < 0 { return None }
-                match self.find_field(rt.rec_id, step_fields[ci]) {
+                match self.find_field(rt.rec_id, field_nm) {
                     Some(f) => {
                         cur_off = cur_off.wrapping_add(f.byte_offset)
                         rec_ty_id = f.type_id
@@ -130,181 +125,212 @@ impl CheckedUnit {
         Some(cv.int_val)
     }
 
-    /// Evaluates non-compound leaf integer constant expressions (idents, sizeof, constexpr calls, traits).
-    pure fn eval_const_int_leaf(inout self, expr_id Int, local_consts collections.Map[Text, Int]) Option[Int] {
-        if expr_id < 0 || expr_id >= self.unit.exprs.len() {
-            return None
+    pure fn eval_const_global_int(self, gid Int) Option[Int] {
+        if gid >= 0 && gid < self.syms.globals.len() {
+            let g = self.syms.globals[gid]
+            if g.has_const_val && (g.is_const || g.is_constexpr) {
+                return Some(g.const_val)
+            }
         }
-        let e = self.unit.exprs[expr_id]
-        match e.kind {
-            front.ExprKind.IntLit | front.ExprKind.BoolLit => Some(e.int_val)
-            front.ExprKind.NullPtr => Some(0)
-            front.ExprKind.Ident => {
-                if self.opts.cxx_concepts && e.template_args.len() > 0 && self.is_concept_ref_name(e.text_val, []) {
-                    return Some(self.eval_concept_or_var_tpl_int(e.text_val, [], e.template_args))
-                }
-                match local_consts.get(e.text_val) {
-                    Some(v) => { return Some(v) }
-                    None => {}
-                }
-                match self.state.cur_local_cvals.get(e.text_val) {
-                    Some(v) => {
-                        if spec.local_constexpr_visible_to_nttp(1) == 1 {
-                            return Some(v)
-                        }
-                    }
-                    None => {}
-                }
-                match self.meta.meta_const_env.get(e.text_val) {
-                    Some(v) => { return Some(v.raw()) }
-                    None => {}
-                }
-                var walk_rid = self.state.cur_owner_rec_id.raw()
-                var walk_d = 0
-                while walk_rid >= 0 && walk_rid < self.syms.records.len() && walk_d < 8 {
-                    let owr = self.syms.records[walk_rid]
-                    let own_qn = join_scopes(append_text(owr.scopes, owr.name), e.text_val)
-                    match self.syms.enumerator_vals.get(own_qn) {
+        None
+    }
+
+    pure fn eval_const_int_ident(inout self, e front.ExprNode, local_consts collections.Map[Text, Int]) Option[Int] {
+        if self.opts.flags.raw().cxx_concepts && e.template_args.len() > 0 && self.is_concept_ref_name(e.text_val, []) {
+            return Some(self.eval_concept_or_var_tpl_int(e.text_val, [], e.template_args))
+        }
+        match local_consts.get(e.text_val) {
+            Some(v) => { return Some(v) }
+            None => {}
+        }
+        match self.state.cur_local_cvals.get(e.text_val) {
+            Some(v) => {
+                if spec.local_constexpr_visible_to_nttp(1) == 1 { return Some(v) }
+            }
+            None => {}
+        }
+        match self.meta.meta_const_env.get(e.text_val) {
+            Some(v) => { return Some(v.raw()) }
+            None => {}
+        }
+        var walk_rid = self.state.cur_owner_rec_id.raw()
+        var walk_d = 0
+        while walk_rid >= 0 && walk_rid < self.syms.records.len() && walk_d < 8 {
+            let owr = self.syms.records[walk_rid]
+            let own_qn = join_scopes(append_text(owr.scopes, owr.name), e.text_val)
+            match self.syms.enumerator_vals.get(own_qn) {
+                Some(v) => { return Some(v) }
+                None => {}
+            }
+            match self.syms.global_by_name.get(own_qn) {
+                Some(gid) => {
+                    match self.eval_const_global_int(gid) {
                         Some(v) => { return Some(v) }
                         None => {}
                     }
-                    match self.syms.global_by_name.get(own_qn) {
-                        Some(gid) => {
-                            let g = self.syms.globals[gid]
-                            if g.has_const_val && (g.is_const || g.is_constexpr) {
-                                return Some(g.const_val)
-                            }
-                        }
-                        None => {}
-                    }
-                    walk_rid = owr.enclosing_rec_id
-                    walk_d += 1
                 }
-                match self.syms.enumerator_vals.get(e.text_val) {
+                None => {}
+            }
+            walk_rid = owr.enclosing_rec_id
+            walk_d += 1
+        }
+        match self.syms.enumerator_vals.get(e.text_val) {
+            Some(v) => { return Some(v) }
+            None => {}
+        }
+        var plen = self.state.cur_eval_scopes.len()
+        while plen > 0 {
+            var pref List[Text] = []
+            var pi = 0
+            while pi < plen && pi < self.state.cur_eval_scopes.len() {
+                pref.push(self.state.cur_eval_scopes[pi])
+                pi += 1
+            }
+            let cands = self.expand_inline_ns_candidates(pref)
+            var ci = 0
+            while ci < cands.len() {
+                let qn = join_scopes(cands[ci], e.text_val)
+                match self.syms.enumerator_vals.get(qn) {
                     Some(v) => { return Some(v) }
                     None => {}
                 }
-                var plen = self.state.cur_eval_scopes.len()
-                while plen > 0 {
-                    var pref List[Text] = []
-                    var pi = 0
-                    while pi < plen {
-                        pref.push(self.state.cur_eval_scopes[pi])
-                        pi += 1
-                    }
-                    let cands = self.expand_inline_ns_candidates(pref)
-                    var ci = 0
-                    while ci < cands.len() {
-                        let qn = join_scopes(cands[ci], e.text_val)
-                        match self.syms.enumerator_vals.get(qn) {
+                match self.syms.global_by_name.get(qn) {
+                    Some(gid) => {
+                        match self.eval_const_global_int(gid) {
                             Some(v) => { return Some(v) }
                             None => {}
                         }
-                        match self.syms.global_by_name.get(qn) {
-                            Some(gid) => {
-                                let g = self.syms.globals[gid]
-                                if g.has_const_val && (g.is_const || g.is_constexpr) {
-                                    return Some(g.const_val)
-                                }
-                            }
-                            None => {}
-                        }
-                        ci += 1
-                    }
-                    plen -= 1
-                }
-                match self.syms.global_by_name.get(e.text_val) {
-                    Some(gid) => {
-                        let g = self.syms.globals[gid]
-                        if g.has_const_val && (g.is_const || g.is_constexpr) {
-                            return Some(g.const_val)
-                        }
                     }
                     None => {}
                 }
-                match self.lookup_using_ns_enumerator(e.text_val) {
+                ci += 1
+            }
+            plen -= 1
+        }
+        match self.syms.global_by_name.get(e.text_val) {
+            Some(gid) => {
+                match self.eval_const_global_int(gid) {
                     Some(v) => { return Some(v) }
                     None => {}
                 }
-                let ugid = self.lookup_using_ns_global_id(e.text_val)
-                if ugid >= 0 {
-                    let g = self.syms.globals[ugid]
-                    if g.has_const_val && (g.is_const || g.is_constexpr) {
-                        return Some(g.const_val)
-                    }
-                }
-                None
             }
-            front.ExprKind.ScopedIdent => {
-                if self.opts.cxx_concepts && e.template_args.len() > 0
-                    && self.is_concept_ref_name(e.text_val, e.scopes) {
-                    return Some(self.eval_concept_or_var_tpl_int(e.text_val, e.scopes, e.template_args))
-                }
-                let eff_scopes = self.resolve_scoped_ident_eff_scopes(e)
-                let cands = self.expand_inline_ns_candidates(eff_scopes)
-                var ci = 0
-                while ci < cands.len() {
-                    let qname = join_scopes(cands[ci], e.text_val)
-                    match self.syms.enumerator_vals.get(qname) {
+            None => {}
+        }
+        match self.lookup_using_ns_enumerator(e.text_val) {
+            Some(v) => { return Some(v) }
+            None => {}
+        }
+        self.eval_const_global_int(self.lookup_using_ns_global_id(e.text_val))
+    }
+
+    pure fn eval_const_int_scoped_ident(inout self, e front.ExprNode) Option[Int] {
+        if self.opts.flags.raw().cxx_concepts && e.template_args.len() > 0
+            && self.is_concept_ref_name(e.text_val, e.scopes) {
+            return Some(self.eval_concept_or_var_tpl_int(e.text_val, e.scopes, e.template_args))
+        }
+        let eff_scopes = self.resolve_scoped_ident_eff_scopes(e)
+        let cands = self.expand_inline_ns_candidates(eff_scopes)
+        var ci = 0
+        while ci < cands.len() {
+            let qname = join_scopes(cands[ci], e.text_val)
+            match self.syms.enumerator_vals.get(qname) {
+                Some(v) => { return Some(v) }
+                None => {}
+            }
+            match self.syms.global_by_name.get(qname) {
+                Some(gid) => {
+                    match self.eval_const_global_int(gid) {
                         Some(v) => { return Some(v) }
                         None => {}
                     }
-                    match self.syms.global_by_name.get(qname) {
-                        Some(gid) => {
-                            let g = self.syms.globals[gid]
-                            if g.has_const_val && (g.is_const || g.is_constexpr) {
-                                return Some(g.const_val)
-                            }
-                        }
-                        None => {}
-                    }
-                    ci += 1
                 }
-                None
+                None => {}
             }
-            front.ExprKind.Offsetof => {
-                var cur_ty = self.resolve_ast_type(e.type_id)
-                var total_off = 0
-                var di = 0
-                while di < e.desigs.len() {
-                    let dg = e.desigs[di]
-                    if dg.is_field {
-                        let rt = self.type_of(cur_ty)
-                        if rt.rec_id < 0 { return None }
-                        match self.find_field(rt.rec_id, dg.field) {
-                            Some(f) => {
-                                total_off += f.byte_offset
-                                cur_ty = f.type_id
-                            }
-                            None => { return None }
-                        }
-                    } else {
-                        let idx_v = self.eval_const_int(dg.idx_expr, local_consts)?
-                        let at = self.type_of(cur_ty)
-                        if at.kind != SemaTypeKind.Array || at.inner < 0 { return None }
-                        let esz = self.type_of(at.inner).size
-                        total_off += idx_v * esz
-                        cur_ty = at.inner
-                    }
-                    di += 1
-                }
-                Some(total_off)
+            ci += 1
+        }
+        None
+    }
+}
+
+impl CheckedUnit {
+    pure fn eval_const_int_call_leaf(
+        inout self,
+        expr_id Int,
+        e front.ExprNode,
+        local_consts collections.Map[Text, Int]
+    ) Option[Int] {
+        if e.a >= 0 && e.a < self.unit.exprs.len() && self.unit.exprs[e.a].kind == front.ExprKind.Ident {
+            let bname = self.unit.exprs[e.a].text_val
+            if bname == "__builtin_is_constant_evaluated" { return Some(1) }
+            if (bname == "__atomic_always_lock_free" || bname == "__atomic_is_lock_free") && e.args.len() >= 1 {
+                let sz = self.eval_const_int(e.args[0], local_consts)?
+                if sz >= 0 && sz <= 65536 { return Some(spec.atomic_size_always_lock_free(sz)) }
+                return Some(0)
             }
-            front.ExprKind.SizeofType => {
-                match self.meta.expr_meta_int.get(expr_id) {
-                    Some(cv) if spec.sizeof_sema_cached_val(0, 1) == 1 => { return Some(cv) }
-                    _ => {}
-                }
-                let tid_raw = self.resolve_ast_type(e.type_id)
-                let tid = self.strip_ref(tid_raw)
-                if self.is_vla_type(tid) { return None }
-                let st = self.type_of(tid)
-                if st.kind.match(SemaTypeKind.Struct | SemaTypeKind.Union)
-                    && st.rec_id >= 0 && st.rec_id < self.syms.records.len()
-                {
-                    if self.tpl.deferred_class_rids.contains(st.rec_id) {
-                        self.complete_deferred_class_inst(st.rec_id)
+            if bname == "__builtin_source_location" { return Some(0) }
+            if bname == "__builtin_constant_p" && e.args.len() >= 1 {
+                return Some(if self.eval_const_int(e.args[0], local_consts).is_some() { 1 } else { 0 })
+            }
+            if is_const_bit_builtin_name(bname) && e.args.len() >= 1 {
+                return self.eval_const_bit_builtin(bname, e.args, local_consts)
+            }
+        }
+        match self.try_eval_meta_const_int_call(expr_id) {
+            Some(mv) => Some(mv)
+            None => {
+                let cur_sc = self.state.cur_eval_scopes
+                self.eval_constexpr_call(expr_id, local_consts, cur_sc, 0)
+            }
+        }
+    }
+
+    /// Evaluates non-compound leaf integer constant expressions (idents, sizeof, constexpr calls, traits).
+    pure fn eval_const_int_offsetof(inout self, e front.ExprNode, local_consts collections.Map[Text, Int]) Option[Int] {
+        var cur_ty = self.resolve_ast_type(e.type_id)
+        var total_off = 0
+        var di = 0
+        while di < e.desigs.len() {
+            let dg = e.desigs[di]
+            if dg.is_field {
+                let rt = self.type_of(cur_ty)
+                if rt.rec_id < 0 { return None }
+                match self.find_field(rt.rec_id, dg.field) {
+                    Some(f) => {
+                        total_off = total_off.wrapping_add(f.byte_offset)
+                        cur_ty = f.type_id
                     }
+                    None => { return None }
+                }
+            } else {
+                let idx_v = self.eval_const_int(dg.idx_expr, local_consts)?
+                let at = self.type_of(cur_ty)
+                if at.kind != SemaTypeKind.Array || at.inner < 0 { return None }
+                let esz = self.type_of(at.inner).size
+                total_off = total_off.wrapping_add(idx_v.wrapping_mul(esz))
+                cur_ty = at.inner
+            }
+            di = wrapping { di + 1 }
+        }
+        Some(total_off)
+    }
+
+    pure fn eval_const_int_sizeof_alignof(inout self, expr_id Int, e front.ExprNode) Option[Int] {
+        match self.meta.expr_meta_int.get(expr_id) {
+            Some(cv) if spec.sizeof_sema_cached_val(0, 1) == 1 => { return Some(cv) }
+            _ => {}
+        }
+        if e.kind == front.ExprKind.SizeofType {
+            let raw_tid = self.resolve_ast_type(e.type_id)
+            let tid = self.strip_ref(raw_tid)
+            if self.is_vla_type(tid) { return None }
+            let st = self.type_of(tid)
+            if st.kind.match(SemaTypeKind.Struct | SemaTypeKind.Union)
+                && st.rec_id >= 0 && st.rec_id < self.syms.records.len()
+            {
+                if self.tpl.deferred_class_rids.contains(st.rec_id) {
+                    self.complete_deferred_class_inst(st.rec_id)
+                }
+                if st.rec_id >= 0 && st.rec_id < self.syms.records.len() {
                     let rc = self.syms.records[st.rec_id]
                     if spec.sizeof_incomplete_record_sfinae_fails(1, if rc.is_complete { 1 } else { 0 }) == 1 {
                         if self.tpl.in_sfinae_probe { self.tpl.sfinae_failed = true }
@@ -312,213 +338,163 @@ impl CheckedUnit {
                     }
                     return Some(rc.size)
                 }
-                Some(st.size)
             }
-            front.ExprKind.SizeofExpr => {
-                match self.meta.expr_meta_int.get(expr_id) {
-                    Some(cv) if spec.sizeof_sema_cached_val(0, 1) == 1 => { return Some(cv) }
-                    _ => {}
-                }
-                let tid_raw = self.infer_expr_type_quick(e.a)
-                let tid = self.strip_ref(tid_raw)
-                if self.is_vla_type(tid) { return None }
-                Some(self.type_of(tid).size)
-            }
-            front.ExprKind.NoexceptExpr => {
-                Some(if self.expr_is_noexcept(e.a) { 1 } else { 0 })
-            }
-            front.ExprKind.Call => {
-                if e.a >= 0 && e.a < self.unit.exprs.len() && self.unit.exprs[e.a].kind == front.ExprKind.Ident {
-                    let bname = self.unit.exprs[e.a].text_val
-                    if bname == "__builtin_is_constant_evaluated" {
-                        return Some(1)
-                    }
-                    if (bname == "__atomic_always_lock_free" || bname == "__atomic_is_lock_free") && e.args.len() >= 1 {
-                        let sz = self.eval_const_int(e.args[0], local_consts)?
-                        if sz >= 0 && sz <= 65536 {
-                            return Some(spec.atomic_size_always_lock_free(sz))
-                        }
-                        return Some(0)
-                    }
-                    if bname == "__builtin_source_location" {
-                        return Some(0)
-                    }
-                    if bname == "__builtin_constant_p" && e.args.len() >= 1 {
-                        return Some(if self.eval_const_int(e.args[0], local_consts).is_some() { 1 } else { 0 })
-                    }
-                    if bname.match(
-                        "__builtin_popcount" | "__builtin_popcountl"
-                        | "__builtin_popcountll" | "__builtin_popcountg"
-                    ) && e.args.len() >= 1 {
-                        let av = self.eval_const_int(e.args[0], local_consts)?
-                        let aty_id = self.infer_expr_type_quick(e.args[0])
-                        let aty = self.type_of(aty_id)
-                        let bits = if bname == "__builtin_popcountg" && aty.size > 0 && aty.size <= 8 {
-                            aty.size * 8
-                        } else if bname == "__builtin_popcount" {
-                            32
-                        } else {
-                            64
-                        }
-                        var cnt = 0
-                        var bi = 0
-                        while bi < bits {
-                            if ((av >> bi) & 1) != 0 { cnt += 1 }
-                            bi += 1
-                        }
-                        return Some(cnt)
-                    }
-                }
-                match self.try_eval_meta_const_int_call(expr_id) {
-                    Some(mv) => Some(mv)
-                    None => {
-                        let cur_sc = self.state.cur_eval_scopes
-                        self.eval_constexpr_call(expr_id, local_consts, cur_sc, 0)
-                    }
-                }
-            }
-            front.ExprKind.CompoundLit if e.op == "ctor" => {
-                let dctx = CheckCtx.new(
-                    self.tys.ty_int,
-                    self.state.cur_owner_rec_id.raw(),
-                    self.state.cur_eval_scopes,
-                    self.syms.using_namespaces
-                )
-                if self.try_disambig_compound_lit_as_call(dctx, expr_id) {
-                    return self.eval_const_int(expr_id, local_consts)
-                }
-                let tid = self.resolve_ast_type(e.type_id)
-                let tt = self.type_of(tid)
-                if self.is_integer(tid) && e.a >= 0 && e.a < self.unit.exprs.len() {
-                    let il = self.unit.exprs[e.a]
-                    if il.init_elems.len() == 0 {
-                        return Some(0)
-                    }
-                    if il.init_elems.len() == 1 {
-                        let iv = self.eval_const_int(il.init_elems[0].value, local_consts)?
-                        return Some(cast_const_int(iv, tt))
-                    }
-                }
+            return Some(st.size)
+        }
+        if e.kind == front.ExprKind.SizeofExpr {
+            let raw_tid = self.infer_expr_type_quick(e.a)
+            let tid = self.strip_ref(raw_tid)
+            if self.is_vla_type(tid) { return None }
+            return Some(self.type_of(tid).size)
+        }
+        if e.kind == front.ExprKind.AlignofType {
+            let raw_tid = self.resolve_ast_type(e.type_id)
+            let tid = self.strip_ref(raw_tid)
+            return Some(self.type_of(tid).align)
+        }
+        let raw_t = self.infer_expr_type_quick(e.a)
+        var al = self.type_of(self.strip_ref(raw_t)).align
+        if e.a >= 0 && e.a < self.unit.exprs.len() {
+            let sub_e = self.unit.exprs[e.a]
+            let g_opt = if sub_e.kind == front.ExprKind.Ident {
+                self.syms.global_by_name.get(sub_e.text_val)
+            } else if sub_e.kind == front.ExprKind.ScopedIdent {
+                self.resolve_scoped_global_id(sub_e.scopes, sub_e.text_val)
+            } else {
                 None
             }
+            match g_opt {
+                Some(gid) if gid >= 0 && gid < self.syms.globals.len() => {
+                    if self.syms.globals[gid].align_override > al {
+                        al = self.syms.globals[gid].align_override
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(al)
+    }
+
+    pure fn eval_const_int_op(
+        inout self, expr_id Int, e front.ExprNode, local_consts collections.Map[Text, Int]
+    ) Option[Int] {
+        if e.kind == front.ExprKind.Cast {
+            match self.try_eval_offsetof(expr_id) {
+                Some(off) => { return Some(off) }
+                None => {}
+            }
+            let inner = self.eval_const_int(e.a, local_consts)?
+            let tid = self.resolve_ast_type(e.type_id)
+            return Some(cast_const_int(inner, self.type_of(tid)))
+        }
+        if e.kind == front.ExprKind.Unary {
+            if e.op == "&" { return self.try_eval_offsetof(expr_id) }
+            let v = self.eval_const_int(e.a, local_consts)?
+            return match e.op {
+                "+" => Some(v)
+                "-" => Some(0.wrapping_sub(v))
+                "~" => Some(v ^ -1)
+                "!" => Some(if v == 0 { 1 } else { 0 })
+                _ => None
+            }
+        }
+        if e.kind == front.ExprKind.Cond {
+            let cv = self.eval_const_int(e.a, local_consts)?
+            return if cv != 0 {
+                if e.b < 0 { Some(cv) } else { self.eval_const_int(e.b, local_consts) }
+            } else {
+                self.eval_const_int(e.c, local_consts)
+            }
+        }
+        let lv = self.eval_const_int(e.a, local_consts)?
+        if e.op == "&&" {
+            if lv == 0 { return Some(0) }
+            let rv = self.eval_const_int(e.b, local_consts)?
+            return Some(if rv != 0 { 1 } else { 0 })
+        }
+        if e.op == "||" {
+            if lv != 0 { return Some(1) }
+            let rv = self.eval_const_int(e.b, local_consts)?
+            return Some(if rv != 0 { 1 } else { 0 })
+        }
+        let rv = self.eval_const_int(e.b, local_consts)?
+        match e.op {
+            "+" => Some(lv.wrapping_add(rv))
+            "-" => Some(lv.wrapping_sub(rv))
+            "*" => Some(lv.wrapping_mul(rv))
+            "/" => if rv == 0 { None } else { Some(lv / rv) }
+            "%" => if rv == 0 { None } else { Some(lv % rv) }
+            "&" => Some(lv & rv)
+            "|" => Some(lv | rv)
+            "^" => Some(lv ^ rv)
+            "<<" => Some(lv << (rv & 63))
+            ">>" => Some(lv >> (rv & 63))
+            "==" => Some(if lv == rv { 1 } else { 0 })
+            "!=" => Some(if lv != rv { 1 } else { 0 })
+            "<" => Some(if lv < rv { 1 } else { 0 })
+            "<=" => Some(if lv <= rv { 1 } else { 0 })
+            ">" => Some(if lv > rv { 1 } else { 0 })
+            ">=" => Some(if lv >= rv { 1 } else { 0 })
+            "<=>" => Some(spec.spaceship_cmp3_int(lv, rv))
+            _ => None
+        }
+    }
+
+    pure fn eval_const_int_ctor_lit(
+        inout self, expr_id Int, e front.ExprNode, local_consts collections.Map[Text, Int]
+    ) Option[Int] {
+        let dctx = CheckCtx.new(
+            self.tys.ty_int,
+            self.state.cur_owner_rec_id.raw(),
+            self.state.cur_eval_scopes,
+            self.syms.using_namespaces
+        )
+        if self.try_disambig_compound_lit_as_call(dctx, expr_id) {
+            return self.eval_const_int(expr_id, local_consts)
+        }
+        let tid = self.resolve_ast_type(e.type_id)
+        let tt = self.type_of(tid)
+        if self.is_integer(tid) && e.a >= 0 && e.a < self.unit.exprs.len() {
+            let il = self.unit.exprs[e.a]
+            if il.init_elems.len() == 0 { return Some(0) }
+            if il.init_elems.len() == 1 {
+                let iv = self.eval_const_int(il.init_elems[0].value, local_consts)?
+                return Some(cast_const_int(iv, tt))
+            }
+        }
+        None
+    }
+
+    pure fn eval_const_int_leaf(inout self, expr_id Int, local_consts collections.Map[Text, Int]) Option[Int] {
+        if expr_id < 0 || expr_id >= self.unit.exprs.len() { return None }
+        let e = self.unit.exprs[expr_id]
+        match e.kind {
+            front.ExprKind.IntLit | front.ExprKind.BoolLit => Some(e.int_val)
+            front.ExprKind.NullPtr => Some(0)
+            front.ExprKind.Ident => self.eval_const_int_ident(e, local_consts)
+            front.ExprKind.ScopedIdent => self.eval_const_int_scoped_ident(e)
+            front.ExprKind.Offsetof => self.eval_const_int_offsetof(e, local_consts)
+            front.ExprKind.SizeofType | front.ExprKind.SizeofExpr
+                | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr => {
+                self.eval_const_int_sizeof_alignof(expr_id, e)
+            }
+            front.ExprKind.NoexceptExpr => Some(if self.expr_is_noexcept(e.a) { 1 } else { 0 })
+            front.ExprKind.Call => self.eval_const_int_call_leaf(expr_id, e, local_consts)
+            front.ExprKind.CompoundLit if e.op == "ctor" => self.eval_const_int_ctor_lit(expr_id, e, local_consts)
             front.ExprKind.AutoDecayCopy => self.eval_const_int(e.a, local_consts)
             front.ExprKind.Reflect => Some(self.eval_refl_handle(expr_id))
-            front.ExprKind.SizeofPack => {
-                match self.meta.struct_bind_packs.get(e.text_val) {
-                    Some(ps) => Some(ps.len())
-                    None => None
-                }
+            front.ExprKind.SizeofPack => match self.meta.struct_bind_packs.get(e.text_val) {
+                Some(ps) => Some(ps.len())
+                None => None
             }
-            front.ExprKind.AlignofType => {
-                match self.meta.expr_meta_int.get(expr_id) {
-                    Some(cv) if spec.sizeof_sema_cached_val(0, 1) == 1 => { return Some(cv) }
-                    _ => {}
-                }
-                let raw_t = self.resolve_ast_type(e.type_id)
-                let tid = self.strip_ref(raw_t)
-                Some(self.type_of(tid).align)
-            }
-            front.ExprKind.AlignofExpr => {
-                match self.meta.expr_meta_int.get(expr_id) {
-                    Some(cv) if spec.sizeof_sema_cached_val(0, 1) == 1 => { return Some(cv) }
-                    _ => {}
-                }
-                let raw_t = self.infer_expr_type_quick(e.a)
-                let tid = self.strip_ref(raw_t)
-                var al = self.type_of(tid).align
-                if e.a >= 0 && e.a < self.unit.exprs.len() {
-                    let sub_e = self.unit.exprs[e.a]
-                    let g_opt = if sub_e.kind == front.ExprKind.Ident {
-                        self.syms.global_by_name.get(sub_e.text_val)
-                    } else if sub_e.kind == front.ExprKind.ScopedIdent {
-                        self.resolve_scoped_global_id(sub_e.scopes, sub_e.text_val)
-                    } else {
-                        None
-                    }
-                    match g_opt {
-                        Some(gid) => {
-                            if self.syms.globals[gid].align_override > al {
-                                al = self.syms.globals[gid].align_override
-                            }
-                        }
-                        None => {}
-                    }
-                }
-                Some(al)
-            }
-            front.ExprKind.Cast => {
-                match self.try_eval_offsetof(expr_id) {
-                    Some(off) => { return Some(off) }
-                    None => {}
-                }
-                let inner = self.eval_const_int(e.a, local_consts)?
-                let tid = self.resolve_ast_type(e.type_id)
-                Some(cast_const_int(inner, self.type_of(tid)))
-            }
-            front.ExprKind.Unary => {
-                if e.op == "&" {
-                    return self.try_eval_offsetof(expr_id)
-                }
-                let v = self.eval_const_int(e.a, local_consts)?
-                match e.op {
-                    "+" => Some(v)
-                    "-" => Some(0.wrapping_sub(v))
-                    "~" => Some(v ^ -1)
-                    "!" => Some(if v == 0 { 1 } else { 0 })
-                    _ => None
-                }
-            }
-            front.ExprKind.Binary => {
-                let lv = self.eval_const_int(e.a, local_consts)?
-                if e.op == "&&" {
-                    if lv == 0 { return Some(0) }
-                    let rv = self.eval_const_int(e.b, local_consts)?
-                    return Some(if rv != 0 { 1 } else { 0 })
-                }
-                if e.op == "||" {
-                    if lv != 0 { return Some(1) }
-                    let rv = self.eval_const_int(e.b, local_consts)?
-                    return Some(if rv != 0 { 1 } else { 0 })
-                }
-                let rv = self.eval_const_int(e.b, local_consts)?
-                match e.op {
-                    "+" => Some(lv.wrapping_add(rv))
-                    "-" => Some(lv.wrapping_sub(rv))
-                    "*" => Some(lv.wrapping_mul(rv))
-                    "/" => if rv == 0 { None } else { Some(lv / rv) }
-                    "%" => if rv == 0 { None } else { Some(lv % rv) }
-                    "&" => Some(lv & rv)
-                    "|" => Some(lv | rv)
-                    "^" => Some(lv ^ rv)
-                    "<<" => Some(lv << (rv & 63))
-                    ">>" => Some(lv >> (rv & 63))
-                    "==" => Some(if lv == rv { 1 } else { 0 })
-                    "!=" => Some(if lv != rv { 1 } else { 0 })
-                    "<" => Some(if lv < rv { 1 } else { 0 })
-                    "<=" => Some(if lv <= rv { 1 } else { 0 })
-                    ">" => Some(if lv > rv { 1 } else { 0 })
-                    ">=" => Some(if lv >= rv { 1 } else { 0 })
-                    "<=>" => Some(spec.spaceship_cmp3_int(lv, rv))
-                    _ => None
-                }
-            }
-            front.ExprKind.Cond => {
-                let cv = self.eval_const_int(e.a, local_consts)?
-                if cv != 0 {
-                    if e.b < 0 { Some(cv) } else { self.eval_const_int(e.b, local_consts) }
-                } else {
-                    self.eval_const_int(e.c, local_consts)
-                }
+            front.ExprKind.Cast | front.ExprKind.Unary | front.ExprKind.Binary | front.ExprKind.Cond => {
+                self.eval_const_int_op(expr_id, e, local_consts)
             }
             front.ExprKind.RequiresExpr => Some(if self.eval_requires_expr(expr_id) { 1 } else { 0 })
             front.ExprKind.TypeTrait => Some(self.eval_cxx_type_trait(expr_id))
             front.ExprKind.GenericSel => {
                 let sel = self.resolve_generic_selection(expr_id)
-                if sel >= 0 {
-                    self.eval_const_int(sel, local_consts)
-                } else {
-                    None
-                }
+                if sel >= 0 { self.eval_const_int(sel, local_consts) } else { None }
             }
             front.ExprKind.FloatLit | front.ExprKind.StrLit | front.ExprKind.This
                 | front.ExprKind.Assign | front.ExprKind.Comma | front.ExprKind.Member
@@ -549,6 +525,21 @@ impl CheckedUnit {
                         fid = self.syms.fn_by_name.get(ce.text_val) ?? -1
                     } else if ce.kind == front.ExprKind.ScopedIdent {
                         fid = self.syms.fn_by_name.get(join_scopes(ce.scopes, ce.text_val)) ?? -1
+                    }
+                    if fid < 0 && (ce.kind == front.ExprKind.Ident || ce.kind == front.ExprKind.ScopedIdent) {
+                        match self.syms.lazy_free_fn_decls.get(ce.text_val) {
+                            Some(dids) => {
+                                var di = 0
+                                while di < dids.len() {
+                                    let did = dids[di]
+                                    if did >= 0 && did < self.unit.decls.len() && !self.unit.decls[did].is_noexcept {
+                                        return false
+                                    }
+                                    di += 1
+                                }
+                            }
+                            None => {}
+                        }
                     }
                 }
                 if fid >= 0 && fid < self.syms.funcs.len() {
@@ -585,7 +576,8 @@ impl CheckedUnit {
         }
     }
 
-    pure fn find_constexpr_fn(self, name Text, scopes List[Text], cur_scopes List[Text]) Int {
+    pure fn find_constexpr_fn(inout self, name Text, scopes List[Text], cur_scopes List[Text]) Int {
+        self.ensure_lazy_using_and_free_fns(name)
         if scopes.len() > 0 {
             let qn = join_scopes(scopes, name)
             let f0 = self.syms.fn_by_name.get(qn) ?? -1
@@ -595,7 +587,7 @@ impl CheckedUnit {
         while plen > 0 {
             var pref List[Text] = []
             var pi = 0
-            while pi < plen {
+            while pi < plen && pi < cur_scopes.len() {
                 pref.push(cur_scopes[pi])
                 pi += 1
             }
@@ -610,7 +602,6 @@ impl CheckedUnit {
         }
         let f2 = self.syms.fn_by_name.get(name) ?? -1
         if f2 >= 0 { return f2 }
-        // Fallback: match unique constexpr/consteval free fn inside active namespaces (never unrelated class methods!)
         if scopes.len() == 0 {
             var fi = 0
             while fi < self.syms.funcs.len() {

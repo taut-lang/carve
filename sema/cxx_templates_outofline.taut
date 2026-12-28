@@ -6,7 +6,469 @@ import std.collections
 import spec
 import front
 
+/// Returns true iff `orig_md` is eligible for ISO C++ `[temp.inst]/2` lazy class-template / header-record
+/// method registration via `spec.lazy_class_tpl_method_reg_ok` (never deferring virtuals or potential
+/// virtual overrides on polymorphic classes).
+pub pure fn decl_lazy_class_tpl_reg_ok(orig_md front.DeclNode, owner_may_be_poly Bool) Bool {
+    let is_virt = if orig_md.is_virtual || orig_md.is_pure_virtual || orig_md.is_override
+        || orig_md.is_final_fn || (owner_may_be_poly && !orig_md.is_static)
+    {
+        1
+    } else {
+        0
+    }
+    let is_ctor = if orig_md.is_ctor || orig_md.name == "<ctor>" { 1 } else { 0 }
+    let is_dtor = if orig_md.is_dtor || orig_md.name == "<dtor>" { 1 } else { 0 }
+    let is_spec_op = if orig_md.name.match("operator=" | "operator==" | "operator<=>")
+        || orig_md.name.starts_with("operator ")
+        || orig_md.is_deduction_guide
+        || orig_md.has_explicit_this
+    {
+        1
+    } else {
+        0
+    }
+    let is_fr = if orig_md.is_friend { 1 } else { 0 }
+    let is_sc = if orig_md.is_static && (orig_md.is_constexpr || orig_md.is_consteval) { 1 } else { 0 }
+    spec.lazy_class_tpl_method_reg_ok(is_virt, is_ctor, is_dtor, is_spec_op, is_fr, is_sc) == 1
+}
+
 impl CheckedUnit {
+    /// Checks whether an out-of-line method's `spec_targs` is the trivial identity pattern
+    /// `ClassName<P0, P1, ...>` matching `ool.template_params[0..n_cls_tp]` directly.
+    pure fn try_bind_trivial_ool_sm(
+        inout self,
+        ool front.DeclNode,
+        n_cls_tp Int,
+        arg_is_ty List[Bool],
+        arg_sema_tys List[Int],
+        arg_vals List[Int],
+        arg_ttp_asts List[Int]
+    ) (Bool, SubstMap) {
+        if ool.spec_targs.len() != n_cls_tp || n_cls_tp != arg_is_ty.len() || ool.template_params.len() < n_cls_tp {
+            return (false, SubstMap.empty())
+        }
+        var sm = SubstMap.empty()
+        var ci = 0
+        while ci < n_cls_tp {
+            let tp = ool.template_params[ci]
+            let st = ool.spec_targs[ci]
+            if tp.is_pack || tp.name.is_empty() { return (false, SubstMap.empty()) }
+            if tp.is_type {
+                if !st.is_type || !arg_is_ty[ci] || st.type_id < 0 || st.type_id >= self.unit.types.len() {
+                    return (false, SubstMap.empty())
+                }
+                let sat = self.unit.types[st.type_id]
+                if !sat.kind.match(front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef)
+                    || sat.is_const || sat.is_volatile || sat.scopes.len() != 0 || sat.tag_name != tp.name
+                {
+                    return (false, SubstMap.empty())
+                }
+                if tp.is_tpl_tpl && ci < arg_ttp_asts.len() && arg_ttp_asts[ci] >= 0 {
+                    sm.ttp_map.set(tp.name, arg_ttp_asts[ci])
+                } else {
+                    sm.type_map.set(tp.name, self.sema_type_to_ast_type(arg_sema_tys[ci]))
+                }
+            } else {
+                if st.is_type || arg_is_ty[ci] || st.expr_id < 0 || st.expr_id >= self.unit.exprs.len() {
+                    return (false, SubstMap.empty())
+                }
+                let sae = self.unit.exprs[st.expr_id]
+                if sae.kind != front.ExprKind.Ident || sae.text_val != tp.name {
+                    return (false, SubstMap.empty())
+                }
+                sm.val_map.set(tp.name, arg_vals[ci])
+            }
+            ci += 1
+        }
+        (true, sm)
+    }
+
+    /// Materializes a deferred class-template method's body AST & member initializers on first ODR-use.
+    pub pure fn materialize_deferred_method_body(inout self, fid Int) {
+        let dmb = match self.tpl.deferred_method_bodies.get(fid) {
+            Some(v) => v
+            None => { return }
+        }
+        discard self.tpl.deferred_method_bodies.remove(fid)
+        if fid < 0 || fid >= self.syms.funcs.len()
+            || dmb.orig_decl_id < 0 || dmb.orig_decl_id >= self.unit.decls.len()
+        {
+            return
+        }
+        let sf0 = self.syms.funcs[fid]
+        let orig = self.unit.decls[dmb.orig_decl_id]
+        let prev_orid = self.state.cur_owner_rec_id
+        let prev_sc = self.state.cur_eval_scopes
+        let (pm, pa, pp) = self.enter_immediate_eval_phase()
+        if sf0.owner_rec_id >= 0 { self.state.cur_owner_rec_id = RecordId.from(sf0.owner_rec_id) }
+        if sf0.scopes.len() > 0 { self.state.cur_eval_scopes = sf0.scopes }
+        let n_inits = self.subst_member_inits(orig.member_inits, dmb.sm)
+        let n_body = if orig.has_body && orig.body_stmt >= 0 {
+            self.subst_ast_stmt(orig.body_stmt, dmb.sm)
+        } else {
+            -1
+        }
+        self.leave_immediate_eval_phase(pm, pa, pp)
+        self.state.cur_owner_rec_id = prev_orid
+        self.state.cur_eval_scopes = prev_sc
+        var sf = self.syms.funcs[fid]
+        if n_inits.len() > 0 { sf.member_inits = n_inits }
+        if n_body >= 0 { sf.body_stmt = n_body }
+        self.syms.funcs[fid] = sf
+        if sf.decl_id >= 0 && sf.decl_id < self.unit.decls.len() {
+            var ud = self.unit.decls[sf.decl_id]
+            if n_inits.len() > 0 { ud.member_inits = n_inits }
+            if n_body >= 0 { ud.body_stmt = n_body }
+            self.unit.decls[sf.decl_id] = ud
+        }
+    }
+
+    /// Zero-allocation structural pre-filter for `probe_func_template_sfinae`: rejects arity/explicit-arg
+    /// mismatches and incompatible concrete `TemplateSpec` parameter shapes before allocating hash tables.
+    pub pure fn fn_tpl_probe_precheck_ok(
+        self,
+        prim front.DeclNode,
+        explicit_targs List[front.TemplateArg],
+        arg_tys List[Int]
+    ) (Bool, Bool, Int) {
+        if self.tpl.ext.raw().template_depth.raw() >= MAX_TEMPLATE_DEPTH { return (false, false, 0) }
+        var has_pack = false
+        var fixed_params = 0
+        var min_req_params = 0
+        var pi = 0
+        while pi < prim.params.len() {
+            if prim.params[pi].is_pack {
+                has_pack = true
+            } else {
+                fixed_params += 1
+                if prim.params[pi].default_expr < 0 { min_req_params = fixed_params }
+            }
+            pi += 1
+        }
+        let n_args = arg_tys.len()
+        let n_args_c = if n_args < 0 { 0 } else if n_args > 4096 { 4096 } else { n_args }
+        let min_req_c = if min_req_params < 0 { 0 } else if min_req_params > 4096 { 4096 } else { min_req_params }
+        let fixed_c = if fixed_params < 0 { 0 } else if fixed_params > 4096 { 4096 } else { fixed_params }
+        if spec.cxx_variadic_tpl_arity_ok(
+            if has_pack { 1 } else { 0 },
+            if prim.is_variadic { 1 } else { 0 },
+            n_args_c,
+            min_req_c,
+            fixed_c
+        ) == 0 {
+            return (false, false, 0)
+        }
+        if explicit_targs.len() > prim.template_params.len() {
+            var has_tp_pack = false
+            var ti = 0
+            while ti < prim.template_params.len() {
+                if prim.template_params[ti].is_pack {
+                    has_tp_pack = true
+                    break
+                }
+                ti += 1
+            }
+            if !has_tp_pack { return (false, false, 0) }
+        }
+        if explicit_targs.len() == 0 && !has_pack {
+            pi = 0
+            while pi < prim.params.len() && pi < n_args {
+                var tid = prim.params[pi].type_id
+                if tid >= 0 && tid < self.unit.types.len() {
+                    let pt_raw = self.unit.types[tid]
+                    let is_ref_p = pt_raw.kind == front.AstTypeKind.Ref || pt_raw.kind == front.AstTypeKind.RValueRef
+                    let pt = if is_ref_p && pt_raw.inner >= 0 && pt_raw.inner < self.unit.types.len() {
+                        self.unit.types[pt_raw.inner]
+                    } else {
+                        pt_raw
+                    }
+                    if is_ref_p && pt.kind == front.AstTypeKind.Array {
+                        if self.type_of(self.strip_ref(arg_tys[pi])).kind != SemaTypeKind.Array {
+                            return (false, false, 0)
+                        }
+                    } else if pt.kind == front.AstTypeKind.Ptr && pt.inner >= 0 && pt.inner < self.unit.types.len() {
+                        // ISO C++ `[temp.deduct.call]/4`: `T*` (where `T` is a deducible type parameter of `prim`)
+                        // can ONLY deduce `T` from a pointer or array argument (never scalar `int`, `0`, or structs).
+                        let pin = self.unit.types[pt.inner]
+                        if pin.scopes.len() == 0 && !pin.tag_name.is_empty()
+                            && pin.kind.match(front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef)
+                        {
+                            var is_tp_ptr = false
+                            var tpi = 0
+                            while tpi < prim.template_params.len() {
+                                if prim.template_params[tpi].is_type && prim.template_params[tpi].name == pin.tag_name {
+                                    is_tp_ptr = true
+                                    break
+                                }
+                                tpi += 1
+                            }
+                            if is_tp_ptr {
+                                let ak = self.type_of(self.strip_ref(arg_tys[pi])).kind
+                                if !ak.match(SemaTypeKind.Ptr | SemaTypeKind.Array) {
+                                    return (false, false, 0)
+                                }
+                            }
+                        }
+                    } else if pt.kind == front.AstTypeKind.TemplateSpec && !pt.tag_name.is_empty()
+                        && pt.template_args.len() > 0
+                        && !self.tpl.template_aliases.contains_key(pt.tag_name)
+                    {
+                        let pt_qn = if pt.scopes.len() > 0 { join_scopes(pt.scopes, pt.tag_name) } else { pt.tag_name }
+                        if !self.tpl.template_aliases.contains_key(pt_qn)
+                            && (self.tpl.template_records.contains_key(pt_qn)
+                            || self.tpl.template_records.contains_key(pt.tag_name))
+                        {
+                            // ISO C++ `[temp.deduct.call]/4`: reject non-matching class arguments ONLY when
+                            // the `TemplateSpec` parameter directly deduces a template parameter of `prim`
+                            // (never rejecting concrete `TemplateSpec` params that allow converting ctors!).
+                            var deduces_tparam = false
+                            var ai = 0
+                            while ai < pt.template_args.len() && !deduces_tparam {
+                                let ta = pt.template_args[ai]
+                                if ta.is_type && ta.type_id >= 0 && ta.type_id < self.unit.types.len() {
+                                    let tat = self.unit.types[ta.type_id]
+                                    if tat.scopes.len() == 0 && !tat.tag_name.is_empty() {
+                                        var ti = 0
+                                        while ti < prim.template_params.len() {
+                                            if prim.template_params[ti].name == tat.tag_name {
+                                                deduces_tparam = true
+                                                break
+                                            }
+                                            ti += 1
+                                        }
+                                    }
+                                }
+                                ai += 1
+                            }
+                            if deduces_tparam {
+                                let at = self.type_of(self.strip_ref(arg_tys[pi]))
+                                if at.rec_id < 0 {
+                                    return (false, false, 0)
+                                }
+                                if at.rec_id < self.syms.records.len() {
+                                    let rec = self.syms.records[at.rec_id]
+                                    if rec.bases.len() == 0 && rec.vbases.len() == 0
+                                        && !rec.orig_tpl_name.is_empty() && rec.orig_tpl_name != pt.tag_name
+                                    {
+                                        return (false, false, 0)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pi += 1
+            }
+        }
+        (true, has_pack, fixed_params)
+    }
+
+    /// Conservatively returns `true` iff any base in `bases` is (or may instantiate to) a polymorphic class
+    /// so virtual-override methods on derived class templates are never deferred out of vtable construction.
+    pub pure fn bases_may_be_polymorphic(self, bases List[front.BaseSpec]) Bool {
+        self.bases_may_be_polymorphic_d(bases, 0)
+    }
+
+    pure fn bases_may_be_polymorphic_d(self, bases List[front.BaseSpec], depth Int) Bool {
+        if depth > 4 { return true }
+        var bi = 0
+        while bi < bases.len() {
+            let b = bases[bi]
+            if b.template_args.len() == 0 {
+                match self.resolve_scoped_record(b.scopes, b.name) {
+                    Some(brid) => {
+                        if brid >= 0 && brid < self.syms.records.len() && self.syms.records[brid].is_polymorphic {
+                            return true
+                        }
+                    }
+                    None => {}
+                }
+            } else {
+                let bqn = if b.scopes.len() > 0 { join_scopes(b.scopes, b.name) } else { b.name }
+                let tids = self.tpl.template_records.get(bqn) ?? (self.tpl.template_records.get(b.name) ?? [])
+                var ti = 0
+                while ti < tids.len() {
+                    let td = self.unit.decls[tids[ti]]
+                    var mi = 0
+                    while mi < td.method_decls.len() {
+                        let md = self.unit.decls[td.method_decls[mi]]
+                        if md.is_virtual || md.is_pure_virtual || md.is_override { return true }
+                        mi += 1
+                    }
+                    if td.bases.len() > 0 && self.bases_may_be_polymorphic_d(td.bases, depth + 1) {
+                        return true
+                    }
+                    ti += 1
+                }
+            }
+            bi += 1
+        }
+        false
+    }
+
+    /// Materializes any deferred class-template or header-record methods/member-templates matching `mname`
+    /// on `rec_id` and its direct/virtual base classes (ISO C++ `[temp.inst]/2` on-demand registration).
+    pub pure fn ensure_lazy_class_methods(inout self, rec_id Int, mname Text) {
+        if (self.tpl.lazy_class_methods.is_empty() && self.tpl.lazy_hdr_rec_methods.is_empty())
+            || rec_id < 0 || rec_id >= self.syms.records.len()
+        {
+            return
+        }
+        self.ensure_lazy_class_methods_d(rec_id, mname, 0)
+    }
+
+    pure fn ensure_lazy_hdr_rec_methods(inout self, key Text) {
+        let hdids = match self.tpl.lazy_hdr_rec_methods.get(key) {
+            Some(v) => v
+            None => { return }
+        }
+        discard self.tpl.lazy_hdr_rec_methods.remove(key)
+        let pch_n = if self.syms.meta.raw().pch_decl_count_active > 0
+            && self.syms.meta.raw().pch_decl_count_active <= 1048576 {
+            self.syms.meta.raw().pch_decl_count_active
+        } else {
+            0
+        }
+        var hi = 0
+        while hi < hdids.len() {
+            let di = hdids[hi]
+            if di >= 0 && di < self.unit.decls.len() {
+                let hd = self.unit.decls[di]
+                let fid = self.register_func_decl_ret_fid(hd, di)
+                if pch_n > 0 && fid >= 0 && fid < self.syms.funcs.len() {
+                    let f = self.syms.funcs[fid]
+                    let is_im = if (f.is_inline || f.is_static || f.is_method || (self.opts.is_cxx && f.is_constexpr))
+                        && !f.is_virtual && !f.is_synthesized && !f.is_defaulted
+                        && !f.name.starts_with("operator ") && f.name != "operator==" && f.name != "operator<=>"
+                        && f.has_body && !f.is_deleted && !f.is_pure_virtual && f.name != "main"
+                    {
+                        1
+                    } else {
+                        0
+                    }
+                    let did = if f.decl_id >= -1 && f.decl_id <= 1048576 { f.decl_id } else { -1 }
+                    if spec.pch_decl_body_skippable(did, pch_n, is_im, 0) == 1 {
+                        self.tpl.lazy_class_tpl_methods.insert(fid)
+                    }
+                    if self.tpl.odr_used_tpl_methods.contains(fid) {
+                        self.tpl.odr_worklist.push(fid)
+                    }
+                }
+            }
+            hi = wrapping { hi + 1 }
+        }
+    }
+
+    pure fn materialize_lazy_class_recipe(inout self, rec_id Int, rc LazyClassMethodRecipe) {
+        if rc.orig_decl_id < 0 || rc.orig_decl_id >= self.unit.decls.len() { return }
+        self.state.cur_eval_scopes = rc.scopes
+        let orig = self.unit.decls[rc.orig_decl_id]
+        if rc.is_member_tpl {
+            var own_tps List[front.TemplateParam] = []
+            var k = if rc.n_cls_tp >= 0 { rc.n_cls_tp } else { 0 }
+            while k < orig.template_params.len() {
+                own_tps.push(self.subst_template_param(orig.template_params[k], rc.sm))
+                k = wrapping { k + 1 }
+            }
+            var msub = self.subst_func_decl(orig, rc.sm)
+            msub.owner_record = rc.conc_name
+            msub.scopes = append_text(rc.scopes, rc.conc_name)
+            msub.template_params = own_tps
+            msub.is_template_spec = false
+            msub.spec_targs = []
+            let mkey = f"{rec_id}:{msub.name}"
+            var mlst = self.tpl.template_methods.get(mkey) ?? []
+            if rc.is_ool { self.merge_ool_member_tpl_inclass_meta(mlst, msub) }
+            let mid = self.unit.add_decl(msub)
+            mlst.push(mid)
+            self.tpl.template_methods.set(mkey, mlst)
+            return
+        }
+        self.state.bump_cls_methods_cloned()
+        let defer_body = spec.lazy_tpl_method_body_ok(
+            if orig.has_body && (orig.body_stmt >= 0 || orig.member_inits.len() > 0) { 1 } else { 0 },
+            if orig.is_dtor { 1 } else { 0 }
+        ) == 1
+        var msub = orig
+        var bound_sm = rc.sm
+        if defer_body {
+            let (s_d, s_sm) = self.subst_func_decl_sig_only(orig, rc.sm)
+            msub = s_d
+            bound_sm = s_sm
+        } else {
+            msub = self.subst_func_decl(orig, rc.sm)
+        }
+        msub.owner_record = rc.conc_name
+        msub.scopes = append_text(rc.scopes, rc.conc_name)
+        msub.is_template_spec = false
+        msub.spec_targs = []
+        let mid = self.unit.add_decl(msub)
+        if mid < 0 || mid >= self.unit.decls.len() { return }
+        let md_copy = self.unit.decls[mid]
+        if !self.method_decl_already_registered(rec_id, md_copy, mid)
+            && self.is_instantiated_member_constraint_ok(rec_id, md_copy.requires_expr)
+        {
+            let fid = self.register_func_decl_ret_fid(md_copy, mid)
+            if fid >= 0 && fid < self.syms.funcs.len() {
+                if defer_body {
+                    self.tpl.deferred_method_bodies.set(
+                        fid,
+                        DeferredMethodBody { orig_decl_id = rc.orig_decl_id, sm = bound_sm }
+                    )
+                }
+                let nf = self.syms.funcs[fid]
+                if !nf.is_virtual {
+                    self.tpl.lazy_class_tpl_methods.insert(fid)
+                }
+            }
+        }
+    }
+
+    pure fn ensure_lazy_class_methods_d(inout self, rec_id Int, mname Text, depth Int) {
+        if depth > 12 || rec_id < 0 || rec_id >= self.syms.records.len() { return }
+        let key = f"{rec_id}:{mname}"
+        if self.tpl.lazy_hdr_rec_methods.contains_key(key) {
+            self.ensure_lazy_hdr_rec_methods(key)
+        }
+        match self.tpl.lazy_class_methods.get(key) {
+            Some(recipes) => {
+                discard self.tpl.lazy_class_methods.remove(key)
+                let prev_orid = self.state.cur_owner_rec_id
+                let prev_sc = self.state.cur_eval_scopes
+                let prev_sf_fail = self.tpl.sfinae_failed
+                let (pm, pa, pp) = self.enter_immediate_eval_phase()
+                self.state.cur_owner_rec_id = RecordId.from(rec_id)
+                var ri = 0
+                while ri < recipes.len() {
+                    self.materialize_lazy_class_recipe(rec_id, recipes[ri])
+                    ri = wrapping { ri + 1 }
+                }
+                let restored_sf = spec.class_tpl_body_isolates_sfinae(
+                    if prev_sf_fail { 1 } else { 0 },
+                    if self.tpl.sfinae_failed { 1 } else { 0 }
+                )
+                self.tpl.sfinae_failed = restored_sf == 1
+                self.leave_immediate_eval_phase(pm, pa, pp)
+                self.state.cur_owner_rec_id = prev_orid
+                self.state.cur_eval_scopes = prev_sc
+            }
+            None => {}
+        }
+        if rec_id < 0 || rec_id >= self.syms.records.len() { return }
+        let rec = self.syms.records[rec_id]
+        var bi = 0
+        while bi < rec.bases.len() {
+            self.ensure_lazy_class_methods_d(rec.bases[bi].base_rec_id, mname, wrapping { depth + 1 })
+            bi = wrapping { bi + 1 }
+        }
+        var vi = 0
+        while vi < rec.vbases.len() {
+            self.ensure_lazy_class_methods_d(rec.vbases[vi].base_rec_id, mname, wrapping { depth + 1 })
+            vi = wrapping { vi + 1 }
+        }
+    }
+
     /// Instantiates out-of-line class-template member functions and member function templates
     /// (`template<class T, class A> void vector<T, A>::reserve(...)`, `emplace_back(...)`, `basic_string::push_back(...)`)
     /// matching `(chosen, arg_is_ty, arg_sema_tys, arg_vals)` with positional/pattern parameter binding!
@@ -19,12 +481,16 @@ impl CheckedUnit {
         arg_sema_tys List[Int],
         arg_vals List[Int],
         arg_ttp_asts List[Int],
+        owner_may_be_poly Bool,
         inout conc_mdecl_ids List[Int]
     ) {
         let ool_qkey = join_scopes(chosen.scopes, chosen.name)
+        let has_q = self.tpl.out_of_line_tpl_methods.contains_key(ool_qkey)
+        let has_b = self.tpl.out_of_line_tpl_methods.contains_key(chosen.name)
+        if !has_q && !has_b { return }
         var raw_ids List[Int] = []
         var seen = collections.Set[Int].new()
-        let ql = self.tpl.out_of_line_tpl_methods.get(ool_qkey) ?? []
+        let ql = if has_q { self.tpl.out_of_line_tpl_methods.get(ool_qkey) ?? [] } else { [] }
         var i = 0
         while i < ql.len() {
             if !seen.contains(ql[i]) {
@@ -33,7 +499,7 @@ impl CheckedUnit {
             }
             i += 1
         }
-        let bl = self.tpl.out_of_line_tpl_methods.get(chosen.name) ?? []
+        let bl = if has_b { self.tpl.out_of_line_tpl_methods.get(chosen.name) ?? [] } else { [] }
         i = 0
         while i < bl.len() {
             if !seen.contains(bl[i]) {
@@ -55,23 +521,34 @@ impl CheckedUnit {
             var matched = false
             var ool_sm = SubstMap.empty()
             if ool.spec_targs.len() > 0 && ool.spec_targs.len() == arg_is_ty.len() {
-                var hdr_cand = ool
-                var cls_tps List[front.TemplateParam] = []
-                var ci = 0
-                while ci < n_cls_tp {
-                    cls_tps.push(ool.template_params[ci])
-                    ci += 1
+                if !chosen.is_template_spec {
+                    let (tok, tsm) = self.try_bind_trivial_ool_sm(
+                        ool, n_cls_tp, arg_is_ty, arg_sema_tys, arg_vals, arg_ttp_asts
+                    )
+                    if tok {
+                        matched = true
+                        ool_sm = tsm
+                    }
                 }
-                hdr_cand.template_params = cls_tps
-                hdr_cand.requires_expr = -1
-                let (
-                    ok,
-                    _,
-                    _,
-                    psm
-                ) = self.match_class_partial_spec(hdr_cand, arg_is_ty, arg_sema_tys, arg_vals, arg_ttp_asts)
-                matched = ok
-                ool_sm = psm
+                if !matched {
+                    var hdr_cand = ool
+                    var cls_tps List[front.TemplateParam] = []
+                    var ci = 0
+                    while ci < n_cls_tp {
+                        cls_tps.push(ool.template_params[ci])
+                        ci += 1
+                    }
+                    hdr_cand.template_params = cls_tps
+                    hdr_cand.requires_expr = -1
+                    let (
+                        ok,
+                        _,
+                        _,
+                        psm
+                    ) = self.match_class_partial_spec(hdr_cand, arg_is_ty, arg_sema_tys, arg_vals, arg_ttp_asts)
+                    matched = ok
+                    ool_sm = psm
+                }
             } else if !chosen.is_template_spec && n_cls_tp <= arg_is_ty.len()
                 && (ool.spec_targs.len() == 0 || ool.owner_record.contains("::"))
             {
@@ -100,7 +577,21 @@ impl CheckedUnit {
                 }
             }
             if matched {
-                if ool.template_params.len() > n_cls_tp {
+                let is_mtpl = ool.template_params.len() > n_cls_tp
+                if decl_lazy_class_tpl_reg_ok(ool, if is_mtpl { false } else { owner_may_be_poly }) {
+                    let lkey = f"{rid}:{ool.name}"
+                    var llst = self.tpl.lazy_class_methods.get(lkey) ?? []
+                    llst.push(LazyClassMethodRecipe {
+                            orig_decl_id = raw_ids[i],
+                            sm = ool_sm,
+                            is_member_tpl = is_mtpl,
+                            n_cls_tp,
+                            conc_name,
+                            scopes = chosen.scopes,
+                            is_ool = true,
+                    })
+                    self.tpl.lazy_class_methods.set(lkey, llst)
+                } else if is_mtpl {
                     var own_tps List[front.TemplateParam] = []
                     var k = n_cls_tp
                     while k < ool.template_params.len() {
@@ -120,12 +611,31 @@ impl CheckedUnit {
                     mlst.push(mid)
                     self.tpl.template_methods.set(mkey, mlst)
                 } else {
-                    var msub = self.subst_func_decl(ool, ool_sm)
+                    self.state.bump_cls_methods_cloned()
+                    let defer_b = spec.lazy_tpl_method_body_ok(
+                        if ool.has_body && (ool.body_stmt >= 0 || ool.member_inits.len() > 0) { 1 } else { 0 },
+                        if ool.is_dtor { 1 } else { 0 }
+                    ) == 1
+                    var msub = ool
+                    var b_sm = ool_sm
+                    if defer_b {
+                        let (sd, ssm) = self.subst_func_decl_sig_only(ool, ool_sm)
+                        msub = sd
+                        b_sm = ssm
+                    } else {
+                        msub = self.subst_func_decl(ool, ool_sm)
+                    }
                     msub.owner_record = conc_name
                     msub.scopes = append_text(chosen.scopes, conc_name)
                     msub.is_template_spec = false
                     msub.spec_targs = []
                     let mid = self.unit.add_decl(msub)
+                    if defer_b {
+                        self.tpl.deferred_decl_bodies.set(
+                            mid,
+                            DeferredMethodBody { orig_decl_id = raw_ids[i], sm = b_sm }
+                        )
+                    }
                     conc_mdecl_ids.push(mid)
                 }
             }
@@ -379,6 +889,180 @@ impl CheckedUnit {
         }
     }
 
+    pure fn prealloc_nested_ool_class_slots(
+        inout self,
+        ool_cls List[Int],
+        n_outer_tp Int,
+        outer_rid Int,
+        conc_name Text,
+        chosen_scopes List[Text],
+        inout ext_sm SubstMap
+    ) {
+        var ci = 0
+        while ci < ool_cls.len() {
+            let nd_id = ool_cls[ci]
+            if nd_id >= 0 && nd_id < self.unit.decls.len() {
+                let nd = self.unit.decls[nd_id]
+                let n_nd_c = if nd.template_params.len() > 64 { 64 } else { nd.template_params.len() }
+                let n_out_c = if n_outer_tp < 0 { 0 } else if n_outer_tp > 64 { 64 } else { n_outer_tp }
+                if spec.nested_ool_tpl_class_mode(n_nd_c, n_out_c) == 1 {
+                    let n_conc = f"{conc_name}__{nd.name}"
+                    let n_rid = self.ensure_scoped_record_slot(chosen_scopes, n_conc, nd.is_union)
+                    if n_rid >= 0 && n_rid < self.syms.records.len() {
+                        var nrec = self.syms.records[n_rid]
+                        nrec.enclosing_rec_id = outer_rid
+                        self.syms.records[n_rid] = nrec
+                    }
+                    self.syms.rec_by_name.set(n_conc, n_rid)
+                    let nty = self.make_record_sema_type(n_rid)
+                    self.syms.member_typedefs.set(f"{outer_rid}:{nd.name}", nty)
+                    ext_sm.type_map.set(nd.name, self.sema_type_to_ast_type(nty))
+                }
+            }
+            ci = wrapping { ci + 1 }
+        }
+    }
+
+    pure fn subst_nested_ool_method_decl(
+        inout self,
+        nd front.DeclNode,
+        orig_md front.DeclNode,
+        n_rid Int,
+        n_conc Text,
+        chosen_scopes List[Text],
+        ext_sm SubstMap,
+        inout conc_mdecl_ids List[Int]
+    ) {
+        if orig_md.template_params.len() > nd.template_params.len() {
+            var m_own_tps List[front.TemplateParam] = []
+            var mk Int = nd.template_params.len()
+            while mk >= 0 && mk < orig_md.template_params.len() {
+                m_own_tps.push(self.subst_template_param(orig_md.template_params[mk], ext_sm))
+                mk = wrapping { mk + 1 }
+            }
+            var msub = self.subst_func_decl(orig_md, ext_sm)
+            msub.template_params = m_own_tps
+            if spec.friend_tpl_in_ns_scope(if orig_md.is_friend { 1 } else { 0 }) == 1 {
+                msub.owner_record = if spec.friend_tpl_preserves_owner_scope(1, if !n_conc.is_empty() { 1 } else { 0 }) == 1 {
+                    n_conc
+                } else {
+                    ""
+                }
+                msub.scopes = chosen_scopes
+                let mid = self.unit.add_decl(msub)
+                let fqn = join_scopes(chosen_scopes, msub.name)
+                var flst = self.tpl.template_funcs.get(fqn) ?? []
+                flst.push(mid)
+                self.tpl.template_funcs.set(fqn, flst)
+                if fqn != msub.name {
+                    var blst = self.tpl.template_funcs.get(msub.name) ?? []
+                    blst.push(mid)
+                    self.tpl.template_funcs.set(msub.name, blst)
+                }
+            } else {
+                msub.owner_record = n_conc
+                msub.scopes = append_text(chosen_scopes, n_conc)
+                let mid = self.unit.add_decl(msub)
+                let mkey = f"{n_rid}:{msub.name}"
+                var mlst = self.tpl.template_methods.get(mkey) ?? []
+                mlst.push(mid)
+                self.tpl.template_methods.set(mkey, mlst)
+            }
+        } else {
+            var msub = self.subst_func_decl(orig_md, ext_sm)
+            msub.owner_record = n_conc
+            msub.scopes = if orig_md.is_friend { chosen_scopes } else { append_text(chosen_scopes, n_conc) }
+            let mid = self.unit.add_decl(msub)
+            conc_mdecl_ids.push(mid)
+        }
+    }
+
+    pure fn materialize_single_nested_ool_class(
+        inout self,
+        nd front.DeclNode,
+        conc_name Text,
+        chosen_scopes List[Text],
+        ext_sm SubstMap
+    ) {
+        let n_conc = f"{conc_name}__{nd.name}"
+        var nr = nd
+        nr.name = n_conc
+        nr.scopes = chosen_scopes
+        nr.is_template_spec = false
+        nr.spec_targs = []
+        nr.template_params = []
+        nr.requires_expr = -1
+        var nfields List[front.FieldItem] = []
+        var fi = 0
+        while fi < nd.fields.len() {
+            let f = nd.fields[fi]
+            nfields.push(front.FieldItem {
+                    name = f.name,
+                    type_id = self.subst_ast_type(f.type_id, ext_sm),
+                    is_bitfield = f.is_bitfield,
+                    bit_width_expr = self.subst_ast_expr(f.bit_width_expr, ext_sm),
+                    align_expr = self.subst_ast_expr(f.align_expr, ext_sm),
+                    access = f.access,
+                    is_static = f.is_static,
+                    is_mutable = f.is_mutable,
+                    is_no_unique_address = f.is_no_unique_address,
+                    init_expr = self.subst_ast_expr(f.init_expr, ext_sm),
+            })
+            fi = wrapping { fi + 1 }
+        }
+        nr.fields = nfields
+        nr.bases = self.subst_base_specs(nd.bases, ext_sm)
+        var n_mtds List[front.MemberTypedefItem] = []
+        var mti = 0
+        while mti < nd.member_typedefs.len() {
+            let mtd = nd.member_typedefs[mti]
+            n_mtds.push(front.MemberTypedefItem { name = mtd.name, type_id = self.subst_ast_type(mtd.type_id, ext_sm) })
+            mti = wrapping { mti + 1 }
+        }
+        nr.member_typedefs = n_mtds
+        nr.member_enum_decls = self.subst_member_enum_decls(nd.member_enum_decls, ext_sm, chosen_scopes, n_conc)
+        nr.member_tpl_aliases = self.subst_member_tpl_aliases(nd.member_tpl_aliases, ext_sm, chosen_scopes, n_conc)
+
+        let n_rid = self.ensure_scoped_record_slot(chosen_scopes, n_conc, nd.is_union)
+        var conc_mdecl_ids List[Int] = []
+        var mi = 0
+        while mi < nd.method_decls.len() {
+            let omd_id = nd.method_decls[mi]
+            if omd_id >= 0 && omd_id < self.unit.decls.len() {
+                let orig_md = self.unit.decls[omd_id]
+                self.subst_nested_ool_method_decl(nd, orig_md, n_rid, n_conc, chosen_scopes, ext_sm, conc_mdecl_ids)
+            }
+            mi = wrapping { mi + 1 }
+        }
+        nr.method_decls = conc_mdecl_ids
+        let nr_id = self.unit.add_decl(nr)
+        if nr_id < 0 || nr_id >= self.unit.decls.len() { return }
+        let nr_copy = self.unit.decls[nr_id]
+        let prev_sc = self.state.cur_eval_scopes
+        self.state.cur_eval_scopes = chosen_scopes
+        self.finalize_record_decl(nr_copy, nr_id)
+        mi = 0
+        while mi < conc_mdecl_ids.len() {
+            let md_id = conc_mdecl_ids[mi]
+            if md_id >= 0 && md_id < self.unit.decls.len() {
+                let md_copy = self.unit.decls[md_id]
+                if self.is_instantiated_member_constraint_ok(n_rid, md_copy.requires_expr) {
+                    let new_fid = self.register_func_decl_ret_fid(md_copy, md_id)
+                    if new_fid >= 0 && new_fid < self.syms.funcs.len() {
+                        let nf = self.syms.funcs[new_fid]
+                        let keep_eager_cmp = (nf.is_defaulted && (nf.name == "operator==" || nf.name == "operator<=>"))
+                            || nf.name.starts_with("operator ")
+                        if !nf.is_virtual && !keep_eager_cmp {
+                            self.tpl.lazy_class_tpl_methods.insert(new_fid)
+                        }
+                    }
+                }
+            }
+            mi = wrapping { mi + 1 }
+        }
+        self.state.cur_eval_scopes = prev_sc
+    }
+
     /// Instantiates or binds out-of-line nested classes (`filter_view<V,P>::__iterator`, `transform_view<V,F>::__iterator<_Const>`)
     /// for a newly materialized enclosing class template specialization (`[temp.mem.class]`).
     pub pure fn attach_out_of_line_nested_tpl_classes(
@@ -396,159 +1080,21 @@ impl CheckedUnit {
         var ext_sm = use_sm
         let outer_sty = self.make_record_sema_type(outer_rid)
         ext_sm.type_map.set(chosen.name, self.sema_type_to_ast_type(outer_sty))
+        self.prealloc_nested_ool_class_slots(ool_cls, n_outer_tp, outer_rid, conc_name, chosen.scopes, ext_sm)
 
-        // Pass 1: pre-allocate concrete nested record slots so `__iterator` and `__sentinel` can mutually reference each other!
         var ci = 0
         while ci < ool_cls.len() {
-            let nd = self.unit.decls[ool_cls[ci]]
-            let n_nd_c = if nd.template_params.len() > 64 { 64 } else { nd.template_params.len() }
-            let n_out_c = if n_outer_tp > 64 { 64 } else { n_outer_tp }
-            if spec.nested_ool_tpl_class_mode(n_nd_c, n_out_c) == 1 {
-                let n_conc = f"{conc_name}__{nd.name}"
-                let n_rid = self.ensure_scoped_record_slot(chosen.scopes, n_conc, nd.is_union)
-                var nrec = self.syms.records[n_rid]
-                nrec.enclosing_rec_id = outer_rid
-                self.syms.records[n_rid] = nrec
-                self.syms.rec_by_name.set(n_conc, n_rid)
-                let nty = self.make_record_sema_type(n_rid)
-                self.syms.member_typedefs.set(f"{outer_rid}:{nd.name}", nty)
-                ext_sm.type_map.set(nd.name, self.sema_type_to_ast_type(nty))
-            }
-            ci += 1
-        }
-
-        // Pass 2: materialize concrete nested classes (Case 1); nested class templates (Case 2) were
-        // already attached before `finalize_record_decl` by `attach_nested_tpl_classes_pre`.
-        ci = 0
-        while ci < ool_cls.len() {
-            let nd = self.unit.decls[ool_cls[ci]]
-            let n_nd_c = if nd.template_params.len() > 64 { 64 } else { nd.template_params.len() }
-            let n_out_c = if n_outer_tp > 64 { 64 } else { n_outer_tp }
-            let mode = spec.nested_ool_tpl_class_mode(n_nd_c, n_out_c)
-            if mode != 1 || nd.is_template_spec {
-                ci += 1
-                continue
-            }
-            let n_conc = f"{conc_name}__{nd.name}"
-            var nr = nd
-            nr.name = n_conc
-            nr.scopes = chosen.scopes
-            nr.is_template_spec = false
-            nr.spec_targs = []
-            nr.template_params = []
-            nr.requires_expr = -1
-            var nfields List[front.FieldItem] = []
-            var fi = 0
-            while fi < nd.fields.len() {
-                let f = nd.fields[fi]
-                nfields.push(front.FieldItem {
-                        name = f.name,
-                        type_id = self.subst_ast_type(f.type_id, ext_sm),
-                        is_bitfield = f.is_bitfield,
-                        bit_width_expr = self.subst_ast_expr(f.bit_width_expr, ext_sm),
-                        align_expr = self.subst_ast_expr(f.align_expr, ext_sm),
-                        access = f.access,
-                        is_static = f.is_static,
-                        is_mutable = f.is_mutable,
-                        is_no_unique_address = f.is_no_unique_address,
-                        init_expr = self.subst_ast_expr(f.init_expr, ext_sm),
-                })
-                fi += 1
-            }
-            nr.fields = nfields
-            nr.bases = self.subst_base_specs(nd.bases, ext_sm)
-            var n_mtds List[front.MemberTypedefItem] = []
-            var mti = 0
-            while mti < nd.member_typedefs.len() {
-                let mtd = nd.member_typedefs[mti]
-                n_mtds.push(front.MemberTypedefItem { name = mtd.name, type_id = self.subst_ast_type(mtd.type_id, ext_sm) })
-                mti += 1
-            }
-            nr.member_typedefs = n_mtds
-            nr.member_enum_decls = self.subst_member_enum_decls(nd.member_enum_decls, ext_sm, chosen.scopes, n_conc)
-            nr.member_tpl_aliases = self.subst_member_tpl_aliases(nd.member_tpl_aliases, ext_sm, chosen.scopes, n_conc)
-
-            if mode == 1 {
-                let n_rid = self.ensure_scoped_record_slot(chosen.scopes, n_conc, nd.is_union)
-                var conc_mdecl_ids List[Int] = []
-                var mi = 0
-                while mi < nd.method_decls.len() {
-                    let orig_md = self.unit.decls[nd.method_decls[mi]]
-                    if orig_md.template_params.len() > nd.template_params.len() {
-                        var m_own_tps List[front.TemplateParam] = []
-                        var mk = nd.template_params.len()
-                        while mk < orig_md.template_params.len() {
-                            m_own_tps.push(self.subst_template_param(orig_md.template_params[mk], ext_sm))
-                            mk += 1
-                        }
-                        var msub = self.subst_func_decl(orig_md, ext_sm)
-                        msub.template_params = m_own_tps
-                        if spec.friend_tpl_in_ns_scope(if orig_md.is_friend { 1 } else { 0 }) == 1 {
-                            msub.owner_record = if spec.friend_tpl_preserves_owner_scope(1, if !n_conc.is_empty() { 1 } else { 0 }) == 1 {
-                                n_conc
-                            } else {
-                                ""
-                            }
-                            msub.scopes = chosen.scopes
-                            let mid = self.unit.add_decl(msub)
-                            let fqn = join_scopes(chosen.scopes, msub.name)
-                            var flst = self.tpl.template_funcs.get(fqn) ?? []
-                            flst.push(mid)
-                            self.tpl.template_funcs.set(fqn, flst)
-                            if fqn != msub.name {
-                                var blst = self.tpl.template_funcs.get(msub.name) ?? []
-                                blst.push(mid)
-                                self.tpl.template_funcs.set(msub.name, blst)
-                            }
-                        } else {
-                            msub.owner_record = n_conc
-                            msub.scopes = append_text(chosen.scopes, n_conc)
-                            let mid = self.unit.add_decl(msub)
-                            let mkey = f"{n_rid}:{msub.name}"
-                            var mlst = self.tpl.template_methods.get(mkey) ?? []
-                            mlst.push(mid)
-                            self.tpl.template_methods.set(mkey, mlst)
-                        }
-                    } else {
-                        var msub = self.subst_func_decl(orig_md, ext_sm)
-                        msub.owner_record = n_conc
-                        msub.scopes = if orig_md.is_friend { chosen.scopes } else { append_text(chosen.scopes, n_conc) }
-                        let mid = self.unit.add_decl(msub)
-                        conc_mdecl_ids.push(mid)
-                    }
-                    mi += 1
+            let nd_id = ool_cls[ci]
+            if nd_id >= 0 && nd_id < self.unit.decls.len() {
+                let nd = self.unit.decls[nd_id]
+                let n_nd_c = if nd.template_params.len() > 64 { 64 } else { nd.template_params.len() }
+                let n_out_c = if n_outer_tp < 0 { 0 } else if n_outer_tp > 64 { 64 } else { n_outer_tp }
+                let mode = spec.nested_ool_tpl_class_mode(n_nd_c, n_out_c)
+                if mode == 1 && !nd.is_template_spec {
+                    self.materialize_single_nested_ool_class(nd, conc_name, chosen.scopes, ext_sm)
                 }
-                nr.method_decls = conc_mdecl_ids
-                let nr_id = self.unit.add_decl(nr)
-                let nr_copy = self.unit.decls[nr_id]
-                let prev_sc = self.state.cur_eval_scopes
-                self.state.cur_eval_scopes = chosen.scopes
-                self.finalize_record_decl(nr_copy, nr_id)
-                mi = 0
-                while mi < conc_mdecl_ids.len() {
-                    let md_id = conc_mdecl_ids[mi]
-                    let md_copy = self.unit.decls[md_id]
-                    if !self.is_instantiated_member_constraint_ok(n_rid, md_copy.requires_expr) {
-                        mi += 1
-                        continue
-                    }
-                    let prev_fn_n = self.syms.funcs.len()
-                    self.register_func_decl(md_copy, md_id)
-                    if self.syms.funcs.len() > prev_fn_n {
-                        let new_fid = self.syms.funcs.len() - 1
-                        let nf = self.syms.funcs[new_fid]
-                        if !nf.is_virtual && !nf.is_ctor && !nf.is_dtor
-                            && !nf.name.starts_with("operator ")
-                            && nf.name != "operator==" && nf.name != "operator<=>"
-                        {
-                            self.tpl.lazy_class_tpl_methods.insert(new_fid)
-                        }
-                    }
-                    mi += 1
-                }
-                self.state.cur_eval_scopes = prev_sc
             }
-            ci += 1
+            ci = wrapping { ci + 1 }
         }
     }
 

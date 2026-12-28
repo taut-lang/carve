@@ -97,27 +97,25 @@ impl LowerCtx {
     pure fn apply_fn_linkage_and_hints(inout self, sf sema.SemaFunc, abi FnSigAbi) {
         let single_tu_exe = len(self.cu.opts.input_files) <= 1
             && self.cu.opts.stop_stage == options.PipelineStop.LinkExe
-            && !self.cu.opts.shared_lib
+            && !self.cu.opts.flags.raw().shared_lib
         let is_lambda_fn = sf.mangled_name.contains("__carve_lambda_")
         let is_tpl_mem_fn = self.cu.opts.is_cxx && sf.owner_rec_id >= 0
             && sf.owner_rec_id < len(self.cu.syms.records)
             && !self.cu.syms.records[sf.owner_rec_id].orig_tpl_name.is_empty()
         let hdr_inline = (sf.is_inline || is_tpl_mem_fn) && !sf.is_static && sf.mangled_name != "main"
         let c_extern_inline = !self.cu.opts.is_cxx && sf.is_inline && sf.is_extern && sf.mangled_name != "main"
-        self.cur_f.is_local = !abi.internal_va_sym.is_empty() || sf.is_static || c_extern_inline
+        let is_loc = !abi.internal_va_sym.is_empty() || sf.is_static || c_extern_inline
             || is_lambda_fn || (hdr_inline && (self.cu.opts.target.is_windows || single_tu_exe))
-        self.cur_f.is_weak = abi.internal_va_sym.is_empty() && !is_lambda_fn && (sf.is_weak
+        let is_wk = abi.internal_va_sym.is_empty() && !is_lambda_fn && (sf.is_weak
             || (hdr_inline && !c_extern_inline && !self.cu.opts.target.is_windows && !single_tu_exe))
-        self.cur_f.is_hidden = !sf.is_static && sf.mangled_name != "main"
+        let is_hid = !sf.is_static && sf.mangled_name != "main"
             && (sf.is_hidden || self.cu.opts.visibility == options.Visibility.Hidden)
-        self.cur_f.is_stdcall = sf.is_stdcall
-        self.cur_f.is_noinline = sf.is_noinline
-        self.cur_f.is_always_inline = sf.is_always_inline
-        self.cur_f.is_cxx_inline = self.cu.opts.is_cxx && sf.is_inline && !sf.is_weak && !sf.is_virtual
-            && !sf.is_extern_c && sf.mangled_name != "main"
+        let is_cxx_inl = self.cu.opts.is_cxx && (sf.is_inline || is_tpl_mem_fn)
+            && !sf.is_weak && !sf.is_virtual && !sf.is_extern_c && sf.mangled_name != "main"
+        self.cur_f.set_attrs(is_loc, is_wk, is_hid, sf.is_stdcall, is_cxx_inl, sf.is_noinline, sf.is_always_inline)
         self.cur_f.section_name = sf.section_name
-        if self.cur_f.is_weak { self.mod.has_weak = true }
-        if !sf.section_name.is_empty() { self.mod.has_custom_section = true }
+        if is_wk { self.mod.set_has_weak(true) }
+        if !sf.section_name.is_empty() { self.mod.set_has_custom_section(true) }
     }
 
     pure fn lower_cond_branch_rec(inout self, expr_id Int, true_bb Int, false_bb Int) {
@@ -156,7 +154,7 @@ impl LowerCtx {
     /// Lowers a control-flow condition directly into branches to `true_bb` / `false_bb`, eliminating
     /// temporary stack-slot materialization for `&&`/`||`/`!` chains whenever temporary-free.
     pure fn lower_cond_branch(inout self, expr_id Int, true_bb Int, false_bb Int) {
-        if !self.coro.active && cond_expr_is_shortcircuit_root(self.cu.unit, expr_id)
+        if !self.coro.is_active() && cond_expr_is_shortcircuit_root(self.cu.unit, expr_id)
             && (!self.cu.opts.is_cxx || cond_expr_is_temp_free(self.cu, expr_id, 0))
         {
             self.lower_cond_branch_rec(expr_id, true_bb, false_bb)
@@ -300,18 +298,25 @@ impl IrFunc {
         }
         if cabi_param_sz.is_empty() { return }
 
-        // Map derived `PtrAddImm(param, off)` -> `(param_id, off)`
+        // Map derived `PtrAddImm`/`PtrAdd` chains back to their owning `cabi(@S)` param (`DEF-270`).
         var derived_param = List.filled(n, -1)
+        var derived_has_coff = List.filled(n, false)
         var derived_off = List.filled(n, 0)
         i = 0
         while i < n {
             let ins = self.insts[i]
             if cabi_param_sz.contains_key(i) {
                 derived_param[i] = i
+                derived_has_coff[i] = true
                 derived_off[i] = 0
             } else if ins.op == IrOp.PtrAddImm && ins.a0 >= 0 && ins.a0 < n && derived_param[ins.a0] >= 0 {
                 derived_param[i] = derived_param[ins.a0]
-                derived_off[i] = derived_off[ins.a0] + ins.int_val
+                if derived_has_coff[ins.a0] {
+                    derived_has_coff[i] = true
+                    derived_off[i] = derived_off[ins.a0] + ins.int_val
+                }
+            } else if ins.op == IrOp.PtrAdd && ins.a0 >= 0 && ins.a0 < n && derived_param[ins.a0] >= 0 {
+                derived_param[i] = derived_param[ins.a0]
             }
             i += 1
         }
@@ -328,10 +333,15 @@ impl IrFunc {
                     }
                 }
                 IrOp.PtrAddImm => {}
+                IrOp.PtrAdd => {
+                    if ins.a1 >= 0 && ins.a1 < n && derived_param[ins.a1] >= 0 {
+                        tainted.insert(derived_param[ins.a1])
+                    }
+                }
                 IrOp.Jump | IrOp.Nop | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat
                     | IrOp.SymAddr | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Trap
                     | IrOp.Unreachable | IrOp.AtomicFence | IrOp.BlockParam => {}
-                IrOp.Store | IrOp.PtrAdd | IrOp.Memcpy | IrOp.Memset | IrOp.Add | IrOp.Sub
+                IrOp.Store | IrOp.Memcpy | IrOp.Memset | IrOp.Add | IrOp.Sub
                     | IrOp.Mul | IrOp.SDiv | IrOp.UDiv | IrOp.SRem | IrOp.URem | IrOp.Neg
                     | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor | IrOp.Shl | IrOp.AShr | IrOp.LShr
                     | IrOp.BitNot | IrOp.LogicNot | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt
@@ -347,7 +357,10 @@ impl IrFunc {
                     | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
                     | IrOp.Invoke | IrOp.Resume | IrOp.LoadExternSym | IrOp.Assume
                     | IrOp.InvokeIndirect | IrOp.V128Load | IrOp.V128Store | IrOp.V128SplatF64
-                    | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 => {
+                    | IrOp.V128FmaF64 | IrOp.V128MulF64 | IrOp.V128AddF64 | IrOp.IntrinRotl
+                    | IrOp.IntrinRotr | IrOp.IntrinFsqrt | IrOp.IntrinFabs | IrOp.IntrinFfloor
+                    | IrOp.IntrinFceil | IrOp.IntrinFtrunc | IrOp.IntrinFma | IrOp.IntrinFmin
+                    | IrOp.IntrinFmax => {
                     if ins.a0 >= 0 && ins.a0 < n && derived_param[ins.a0] >= 0
                         && ins.op != IrOp.Invoke && ins.op != IrOp.InvokeIndirect
                     {
@@ -398,7 +411,19 @@ impl IrFunc {
                         8
                     }
                     let ssz = cabi_param_sz.get(pid).unwrap_or(0)
-                    if off >= 0 && w > 0 && off + w <= ssz {
+                    let off_cl = if off < -1 { -1 } else if off > 1048576 { 1048576 } else { off }
+                    let w_cl = if w < 0 { 0 } else if w > 64 { 64 } else { w }
+                    let sz_cl = if ssz < 0 { 0 } else if ssz > 1048576 { 1048576 } else { ssz }
+                    if off >= 0 && off <= 1048576 && w > 0 && w <= 64 && ssz <= 1048576
+                        && spec.ro_cabi_load_hoist_ok(
+                        0,
+                        if derived_has_coff[ins.a0] { 1 } else { 0 },
+                        off_cl,
+                        w_cl,
+                        sz_cl,
+                        1
+                    ) == 1
+                    {
                         let key = f"{pid}:{off}:{w}:{ins.res_ty.tag()}:{ins.int_val}"
                         let hid = match hoisted_map.get(key) {
                             Some(existing) => existing
@@ -773,7 +798,7 @@ impl IrModule {
         if whole_prog {
             mark_sym_reachable("main", reach, work)
             for _, f in self.funcs {
-                if f.is_ctor || !f.section_name.is_empty() {
+                if f.flags.raw().is_ctor || !f.section_name.is_empty() {
                     mark_sym_reachable(f.name, reach, work)
                 }
             }
@@ -784,7 +809,21 @@ impl IrModule {
             }
         } else {
             for _, f in self.funcs {
-                if !f.is_local || f.is_ctor || !f.section_name.is_empty() {
+                let ff = f.flags.raw()
+                let keep_root = spec.linkonce_odr_root_must_keep(
+                    if ff.is_local { 1 } else { 0 },
+                    if ff.is_cxx_inline { 1 } else { 0 },
+                    if ff.is_ctor { 1 } else { 0 },
+                    if !f.section_name.is_empty() { 1 } else { 0 },
+                    0
+                )
+                let prune_ok = spec.linkonce_odr_prune_eligible(
+                    if ff.is_local { 1 } else { 0 },
+                    if ff.is_cxx_inline { 1 } else { 0 },
+                    if ff.is_ctor { 1 } else { 0 },
+                    if !f.section_name.is_empty() { 1 } else { 0 }
+                )
+                if keep_root == 1 || prune_ok == 0 {
                     mark_sym_reachable(f.name, reach, work)
                 }
             }
@@ -829,7 +868,7 @@ impl IrModule {
         var any_weak = false
         for _, f in self.funcs {
             if reach.contains(f.name) {
-                if f.is_weak && !f.is_local { any_weak = true }
+                if f.flags.raw().is_weak && !f.flags.raw().is_local { any_weak = true }
                 kept_fns.push(f)
             }
         }
@@ -843,7 +882,7 @@ impl IrModule {
             }
         }
         self.globals = kept_globs
-        self.has_weak = any_weak
+        self.set_has_weak(any_weak)
 
         var kept_ext List[IrFunc] = []
         for _, ex in self.externs {
@@ -875,9 +914,8 @@ impl IrModule {
             self.funcs[fi] = IrFunc.new_def("", [], [])
             // Preserve `sret` parameter #0 ABI invariant across Kova Stage3 param compaction:
             // keep `sret`-bearing whole-program functions `hidden` (internal linkage, never reordered).
-            if f.is_local && len(f.param_attrs) > 0 && f.param_attrs[0].kind == IrParamAttrKind.SRet {
-                f.is_local = false
-                f.is_hidden = true
+            if f.flags.raw().is_local && f.param_attrs.len() > 0 && f.param_attrs[0].kind == IrParamAttrKind.SRet {
+                f.set_linkage(false, f.flags.raw().is_weak, true)
             }
             f.propagate_dominating_assumes()
             f.hoist_readonly_cabi_param_loads(self.cabi_structs, self.target.ptr_size)
@@ -890,9 +928,9 @@ impl IrModule {
     /// Interprocedural greatest-fixed-point `nounwind` / `PruneEH` pass (100% target-agnostic):
     /// proves defined functions that cannot throw or unwind, converts `Invoke`s targeting them
     /// into direct `Call` + `Jump`, compacts unreachable landing-pad blocks, clears dead
-    /// `personality_sym`, and resets `self.uses_cxx_eh` when no EH operations remain in the module.
+    /// `personality_sym`, and resets `self.flags.raw().uses_cxx_eh` when no EH operations remain in the module.
     pub pure fn prune_eh_nounwind(inout self) {
-        if !self.uses_cxx_eh || self.target.is_windows || len(self.funcs) == 0 { return }
+        if !self.flags.raw().uses_cxx_eh || self.target.is_windows || self.funcs.len() == 0 { return }
 
         var def_set = collections.Set[Text].new()
         for _, f in self.funcs {
@@ -1025,7 +1063,7 @@ impl IrModule {
             if any_eh { break }
         }
         if !any_eh {
-            self.uses_cxx_eh = false
+            self.set_uses_cxx_eh(false)
         }
     }
 }
@@ -1099,9 +1137,14 @@ impl IrFunc {
                 new_blks.push(nb)
             } else {
                 for _, iid in self.blocks[bi].insts {
-                    if iid >= 0 && iid < len(self.insts) {
+                    if iid >= 0 && iid < self.insts.len() {
                         // Rescue fixed-size `Alloca`s skipped by `goto label;` into entry block `bb0` (DEF-298).
-                        if self.insts[iid].op == IrOp.Alloca {
+                        let rescue = spec.unreachable_alloca_rescue_ok(
+                            if self.insts[iid].op == IrOp.Alloca { 1 } else { 0 },
+                            0,
+                            if new_blks.len() > 0 { 1 } else { 0 }
+                        )
+                        if rescue == 1 {
                             rescued_allocas.push(iid)
                         } else {
                             var nop = self.insts[iid]

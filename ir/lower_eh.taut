@@ -67,14 +67,14 @@ impl LowerCtx {
         self.ensure_ext_data_sym(sym)
         var ins = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
         ins.sym_name = sym
-        self.emit(ins)
+        self.cur_f.emit_in(self.cur_bb, ins)
     }
 
     pure fn total_raii_count(self) Int {
         var total = 0
         var i = 0
         while i < self.raii_scopes.len() {
-            total += self.raii_scopes[i].len()
+            wrapping { total += self.raii_scopes[i].len() }
             i += 1
         }
         total
@@ -129,13 +129,13 @@ impl LowerCtx {
         let top = self.raii_scopes.len() - 1
         let entries = self.raii_scopes[top]
         var ei = entries.len() - 1
-        while ei >= 0 {
+        while ei >= 0 && ei < entries.len() {
             let ent = entries[ei]
             if ent.addr_val.raw() == av {
                 if ent.guard_slot >= 0 {
                     var z = IrInst.new(0, IrOp.Store, IrTy.Void)
-                    z.a0 = ent.guard_slot; z.a1 = self.const_i64(0); z.aux = 1
-                    discard self.emit(z)
+                    z.a0 = ent.guard_slot; z.a1 = self.cur_f.const_i64_in(self.cur_bb, 0); z.aux = 1
+                    discard self.cur_f.emit_in(self.cur_bb, z)
                 } else {
                     var kept List[RaiiEntry] = []
                     var k = 0
@@ -143,7 +143,9 @@ impl LowerCtx {
                         if k != ei { kept.push(entries[k]) }
                         k += 1
                     }
-                    self.raii_scopes[top] = kept
+                    if top < self.raii_scopes.len() {
+                        self.raii_scopes[top] = kept
+                    }
                 }
                 return
             }
@@ -151,7 +153,6 @@ impl LowerCtx {
         }
     }
 
-    /// Emits the destructor for a single `RaiiEntry`, honoring conditional `guard_slot` and array loops.
     /// Emits a single RAII entry's destructor call (or reverse array dtor loop), looking up array
     /// cleanup metadata by `meta_key` so Win64 SJLJ unwind blocks (which reload `ent.addr_val`
     /// into a fresh SSA value from an entry-block spill slot) still resolve `raii_array_meta`!
@@ -162,14 +163,14 @@ impl LowerCtx {
         if ent.guard_slot >= 0 {
             var lg = IrInst.new(0, IrOp.Load, IrTy.I64)
             lg.a0 = ent.guard_slot; lg.aux = 1; lg.int_val = 0
-            let flag_v = self.emit(lg)
+            let flag_v = self.cur_f.emit_in(self.cur_bb, lg)
             let run_bb = self.cur_f.add_block()
             skip_bb = self.cur_f.add_block()
-            self.br(flag_v, run_bb, skip_bb)
+            self.cur_f.br_in(self.cur_bb, flag_v, run_bb, skip_bb)
             self.cur_bb = run_bb
             var clr_g = IrInst.new(0, IrOp.Store, IrTy.Void)
-            clr_g.a0 = ent.guard_slot; clr_g.a1 = self.const_i64(0); clr_g.aux = 1
-            discard self.emit(clr_g)
+            clr_g.a0 = ent.guard_slot; clr_g.a1 = self.cur_f.const_i64_in(self.cur_bb, 0); clr_g.aux = 1
+            discard self.cur_f.emit_in(self.cur_bb, clr_g)
         }
         var handled_arr = false
         match self.raii_array_meta.get(meta_key) {
@@ -179,9 +180,9 @@ impl LowerCtx {
                     let cnt_v = if am.count_slot >= 0 {
                         var ldc = IrInst.new(0, IrOp.Load, IrTy.I64)
                         ldc.a0 = am.count_slot; ldc.aux = 8
-                        self.emit(ldc)
+                        self.cur_f.emit_in(self.cur_bb, ldc)
                     } else {
-                        self.const_i64(am.total_count)
+                        self.cur_f.const_i64_in(self.cur_bb, am.total_count)
                     }
                     self.emit_cxx_array_dtor_loop(
                         IrAddrId.from(ent.addr_val.raw()),
@@ -201,10 +202,10 @@ impl LowerCtx {
             dc.args = [ent.addr_val.raw()]
             dc.arg_tys = [IrTy.Ptr]
             dc.ret_tys = []
-            discard self.emit(dc)
+            discard self.cur_f.emit_in(self.cur_bb, dc)
         }
         if skip_bb >= 0 {
-            self.jmp(skip_bb)
+            self.cur_f.jmp_in(self.cur_bb, skip_bb)
             self.cur_bb = skip_bb
         }
     }
@@ -218,7 +219,7 @@ impl LowerCtx {
         if scope_idx < 0 || scope_idx >= self.raii_scopes.len() { return }
         let entries = self.raii_scopes[scope_idx]
         var ei = entries.len() - 1
-        while ei >= min_idx && ei >= 0 {
+        while ei >= min_idx && ei >= 0 && ei < entries.len() {
             self.emit_single_raii_entry_dtor(entries[ei])
             ei -= 1
         }
@@ -227,7 +228,7 @@ impl LowerCtx {
     /// Evaluates a C++ full-expression inside a dedicated temporary cleanup scope (P1-08).
     /// All temporaries created anywhere in `expr_id` survive until the full expression completes!
     pub pure fn lower_full_expr(inout self, expr_id Int) (Int, Int) {
-        if !self.cu.opts.is_cxx || self.coro.active || self.in_call_temp_scope {
+        if !self.cu.opts.is_cxx || self.coro.is_active() || self.in_call_temp_scope {
             return self.lower_expr(expr_id)
         }
         let prev_depth = self.raii_scopes.len()
@@ -250,7 +251,7 @@ impl LowerCtx {
         let entries = self.raii_scopes[self.raii_scopes.len() - 1]
         discard self.raii_scopes.pop()
         var ei = entries.len() - 1
-        while ei >= 0 {
+        while ei >= 0 && ei < entries.len() {
             let ent = entries[ei]
             if ka >= 0 && ent.addr_val.raw() == ka {
                 if promote_to_enclosing && self.raii_scopes.len() > 0 {
@@ -265,7 +266,9 @@ impl LowerCtx {
             ei -= 1
         }
     }
+}
 
+impl LowerCtx {
     /// Interns a C/C++ string literal in `.rodata` respecting target code-unit encoding (`L""`, `u""`, `U""`, `u8""`; P1-12).
     @deny(wildcard_match)
     pub pure fn intern_str_encoded(inout self, text_val Text, suf front.IntSuffix) Text {
@@ -277,21 +280,26 @@ impl LowerCtx {
                 | front.IntSuffix.Size | front.IntSuffix.CharU8 | front.IntSuffix.CharPlain
                 | front.IntSuffix.ImagF64 | front.IntSuffix.ImagF32 | front.IntSuffix.Udl => 1
         }
-        // Unconditional width prefix prevents any key collision between narrow `"\x01u2:A"` and wide `u"A"` (P1-12 / F3)!
         let key = f"u{unit_bytes}:{text_val}"
         match self.str_map.get(key) {
             Some(sym) => sym
             None => {
-                let sid = self.str_counter.raw()
+                var ax = self.aux.raw()
+                let sid = ax.str_counter.raw()
                 let sym = f".str.{sid}"
-                self.str_counter = StrSymId.from(sid + 1)
+                let next_sid = wrapping { sid + 1 }
+                if next_sid >= 0 {
+                    ax.str_counter = StrSymId.from(next_sid)
+                    self.aux = LowerAuxHandle.from(ax)
+                }
                 var raw = Bytes.new(0)
                 if unit_bytes == 1 {
                     raw = text_val.to_bytes()
                     raw.push(0u8)
                 } else if unit_bytes == 2 {
                     let cps = decode_utf8_codepoints(text_val)
-                    raw = Bytes.with_capacity((cps.len() + 1) * 2)
+                    let cap2 = wrapping { (cps.len() + 1) * 2 }
+                    raw = Bytes.with_capacity(if cap2 >= 0 { cap2 } else { 0 })
                     var ci = 0
                     while ci < cps.len() {
                         let cp = cps[ci]
@@ -313,7 +321,8 @@ impl LowerCtx {
                     raw.push(0u8)
                 } else {
                     let cps = decode_utf8_codepoints(text_val)
-                    raw = Bytes.with_capacity((cps.len() + 1) * 4)
+                    let cap4 = wrapping { (cps.len() + 1) * 4 }
+                    raw = Bytes.with_capacity(if cap4 >= 0 { cap4 } else { 0 })
                     var ci = 0
                     while ci < cps.len() {
                         let cp = cps[ci]
@@ -362,10 +371,10 @@ impl LowerCtx {
         let av = addr_val.raw()
         if av < 0 { return false }
         var si = self.raii_scopes.len() - 1
-        while si >= 0 {
+        while si >= 0 && si < self.raii_scopes.len() {
             let entries = self.raii_scopes[si]
             var ei = entries.len() - 1
-            while ei >= 0 {
+            while ei >= 0 && ei < entries.len() {
                 if entries[ei].addr_val.raw() == av { return true }
                 ei -= 1
             }
@@ -376,43 +385,43 @@ impl LowerCtx {
 
     /// Emits reverse LIFO destructor loop for a C++ array of objects (`X a[2]`, `X m[2][3]`, P0-12).
     pub pure fn emit_cxx_array_dtor_loop(inout self, base_addr IrAddrId, dtor_sym Text, elem_size Int, count_val Int) {
-        let idx_slot = self.alloca(8, 8)
+        let idx_slot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
         var st0 = IrInst.new(0, IrOp.Store, IrTy.Void)
         st0.a0 = idx_slot; st0.a1 = count_val; st0.aux = 8
-        discard self.emit(st0)
+        discard self.cur_f.emit_in(self.cur_bb, st0)
 
         let cond_bb = self.cur_f.add_block()
         let body_bb = self.cur_f.add_block()
         let done_bb = self.cur_f.add_block()
-        self.jmp(cond_bb)
+        self.cur_f.jmp_in(self.cur_bb, cond_bb)
 
         self.cur_bb = cond_bb
         var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld.a0 = idx_slot; ld.aux = 8
-        let cur_n = self.emit(ld)
+        let cur_n = self.cur_f.emit_in(self.cur_bb, ld)
         var gt0 = IrInst.new(0, IrOp.CmpSgt, IrTy.I64)
-        gt0.a0 = cur_n; gt0.a1 = self.const_i64(0)
-        let gt0_v = self.emit(gt0)
-        self.br(gt0_v, body_bb, done_bb)
+        gt0.a0 = cur_n; gt0.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
+        let gt0_v = self.cur_f.emit_in(self.cur_bb, gt0)
+        self.cur_f.br_in(self.cur_bb, gt0_v, body_bb, done_bb)
 
         self.cur_bb = body_bb
         var sub1 = IrInst.new(0, IrOp.Sub, IrTy.I64)
-        sub1.a0 = cur_n; sub1.a1 = self.const_i64(1)
-        let next_n = self.emit(sub1)
+        sub1.a0 = cur_n; sub1.a1 = self.cur_f.const_i64_in(self.cur_bb, 1)
+        let next_n = self.cur_f.emit_in(self.cur_bb, sub1)
         var st1 = IrInst.new(0, IrOp.Store, IrTy.Void)
         st1.a0 = idx_slot; st1.a1 = next_n; st1.aux = 8
-        discard self.emit(st1)
+        discard self.cur_f.emit_in(self.cur_bb, st1)
         var mul = IrInst.new(0, IrOp.Mul, IrTy.I64)
-        mul.a0 = next_n; mul.a1 = self.const_i64(elem_size)
+        mul.a0 = next_n; mul.a1 = self.cur_f.const_i64_in(self.cur_bb, elem_size)
         var eaddr = IrInst.new(0, IrOp.PtrAdd, IrTy.I64)
-        eaddr.a0 = base_addr.raw(); eaddr.a1 = self.emit(mul)
+        eaddr.a0 = base_addr.raw(); eaddr.a1 = self.cur_f.emit_in(self.cur_bb, mul)
         var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
         dc.sym_name = dtor_sym
-        dc.args = [self.emit(eaddr)]
+        dc.args = [self.cur_f.emit_in(self.cur_bb, eaddr)]
         dc.arg_tys = [IrTy.Ptr]
         dc.ret_tys = []
-        discard self.emit(dc)
-        self.jmp(cond_bb)
+        discard self.cur_f.emit_in(self.cur_bb, dc)
+        self.cur_f.jmp_in(self.cur_bb, cond_bb)
 
         self.cur_bb = done_bb
     }
@@ -421,21 +430,21 @@ impl LowerCtx {
     pub pure fn emit_raii_dtors_down_to_except(inout self, target_depth Int, skip_addr IrAddrId) {
         let sa = skip_addr.raw()
         var si = self.raii_scopes.len() - 1
-        while si >= target_depth && si >= 0 {
+        while si >= target_depth && si >= 0 && si < self.raii_scopes.len() {
             let entries = self.raii_scopes[si]
             var ei = entries.len() - 1
-            while ei >= 0 {
+            while ei >= 0 && ei < entries.len() {
                 let ent = entries[ei]
                 if sa >= 0 && ent.addr_val.raw() == sa {
                     ei -= 1
                     continue
                 }
-                if ent.coro_flag_off.raw() >= 0 && self.coro.active {
+                if ent.coro_flag_off.raw() >= 0 && self.coro.is_active() {
                     var clr = IrInst.new(0, IrOp.Store, IrTy.Void)
-                    clr.a0 = self.ptr_add_imm(self.coro.frame_ptr.raw(), ent.coro_flag_off.raw())
-                    clr.a1 = self.const_i64(0)
+                    clr.a0 = self.ptr_add_imm(self.coro.meta.raw().frame_ptr.raw(), ent.coro_flag_off.raw())
+                    clr.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
                     clr.aux = 1
-                    discard self.emit(clr)
+                    discard self.cur_f.emit_in(self.cur_bb, clr)
                 }
                 self.emit_single_raii_entry_dtor(ent)
                 ei -= 1
@@ -450,10 +459,10 @@ impl LowerCtx {
     pub pure fn emit_raii_dtors_for_normal_return(inout self, skip_ctor_subobjs Bool, skip_addr IrAddrId) {
         let sa = skip_addr.raw()
         var si = self.raii_scopes.len() - 1
-        while si >= 0 {
+        while si >= 0 && si < self.raii_scopes.len() {
             let entries = self.raii_scopes[si]
             var ei = entries.len() - 1
-            while ei >= 0 {
+            while ei >= 0 && ei < entries.len() {
                 let ent = entries[ei]
                 if (skip_ctor_subobjs && ent.is_ctor_subobj)
                     || (sa >= 0 && ent.addr_val.raw() == sa)
@@ -461,12 +470,12 @@ impl LowerCtx {
                     ei -= 1
                     continue
                 }
-                if ent.coro_flag_off.raw() >= 0 && self.coro.active {
+                if ent.coro_flag_off.raw() >= 0 && self.coro.is_active() {
                     var clr = IrInst.new(0, IrOp.Store, IrTy.Void)
-                    clr.a0 = self.ptr_add_imm(self.coro.frame_ptr.raw(), ent.coro_flag_off.raw())
-                    clr.a1 = self.const_i64(0)
+                    clr.a0 = self.ptr_add_imm(self.coro.meta.raw().frame_ptr.raw(), ent.coro_flag_off.raw())
+                    clr.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
                     clr.aux = 1
-                    discard self.emit(clr)
+                    discard self.cur_f.emit_in(self.cur_bb, clr)
                 }
                 self.emit_single_raii_entry_dtor(ent)
                 ei -= 1
@@ -474,9 +483,9 @@ impl LowerCtx {
             si -= 1
         }
     }
+}
 
-    /// Emits either a direct `Call` or a Kova Wave 10 `Invoke` + cleanup/catch `LandingPad` when inside
-    /// an active `try` block, `catch` block, or scope with live RAII destructors.
+impl LowerCtx {
     /// Emits a direct call or EH `invoke` and extracts ALL `len(ret_tys)` return values
     /// (emitting `RetVal` immediately at entry of `Invoke`'s normal block for Kova `verify.taut` parity!).
     pub pure fn emit_call_or_invoke_vals(
@@ -506,11 +515,10 @@ impl LowerCtx {
             ci.arg_tys = arg_tys
             ci.ret_tys = ret_tys
             ci.aux = if is_signed_narrow { 1 } else { 0 }
-            call_id = self.emit(ci)
+            call_id = self.cur_f.emit_in(self.cur_bb, ci)
         } else {
-            // Mark function & module as using Itanium C++ EH personality!
             self.cur_f.personality_sym = "__gxx_personality_v0"
-            self.mod.uses_cxx_eh = true
+            self.mod.set_uses_cxx_eh(true)
             self.ensure_eh_extern("__gxx_personality_v0", [], [])
 
             let norm_bb = self.cur_f.add_block()
@@ -529,7 +537,7 @@ impl LowerCtx {
             inv.a0 = norm_bb
             inv.a1 = lpad_bb
             inv.aux = if is_signed_narrow { 1 } else { 0 }
-            call_id = self.emit(inv)
+            call_id = self.cur_f.emit_in(self.cur_bb, inv)
             self.emit_invoke_landingpad(norm_bb, lpad_bb)
         }
 
@@ -544,7 +552,7 @@ impl LowerCtx {
             var rv = IrInst.new(0, IrOp.RetVal, rv_ty)
             rv.a0 = call_id
             rv.int_val = rk
-            out.push(self.emit(rv))
+            out.push(self.cur_f.emit_in(self.cur_bb, rv))
             rk += 1
         }
         out
@@ -560,14 +568,14 @@ impl LowerCtx {
         is_noexcept Bool
     ) Int {
         let vals = self.emit_call_or_invoke_vals(sym_name, args, arg_tys, ret_tys, is_signed_narrow, is_noexcept)
-        if vals.len() > 0 { vals[0] } else { self.const_i64(0) }
+        if vals.len() > 0 { vals[0] } else { self.cur_f.const_i64_in(self.cur_bb, 0) }
     }
 
     /// Emits the Itanium LSDA landingpad, inner RAII unwind, catch-frame dispatch or resume, and resumes at `norm_bb`.
     pure fn emit_invoke_landingpad(inout self, norm_bb Int, lpad_bb Int) {
         var all_catches List[Text] = []
         var fi = self.eh_frames.len() - 1
-        while fi >= 0 {
+        while fi >= 0 && fi < self.eh_frames.len() {
             let fr = self.eh_frames[fi]
             var ci = 0
             while ci < fr.catch_syms.len() {
@@ -584,7 +592,7 @@ impl LowerCtx {
         let stop_depth = if has_try { self.eh_frames[self.eh_frames.len() - 1].raii_depth } else { 0 }
         var has_inner_raii = false
         var si = self.raii_scopes.len() - 1
-        while si >= stop_depth && si >= 0 {
+        while si >= stop_depth && si >= 0 && si < self.raii_scopes.len() {
             if self.raii_scopes[si].len() > 0 {
                 has_inner_raii = true
                 break
@@ -596,36 +604,36 @@ impl LowerCtx {
         var lp = IrInst.new(0, IrOp.LandingPad, IrTy.I64)
         lp.aux = if need_cleanup { 1 } else { 0 }
         lp.catch_syms = all_catches
-        let exc_v = self.emit(lp)
+        let exc_v = self.cur_f.emit_in(self.cur_bb, lp)
         var sel_v = -1
         if all_catches.len() > 0 {
             let lps = IrInst.new(0, IrOp.LandingPadSel, IrTy.I64)
-            sel_v = self.emit(lps)
+            sel_v = self.cur_f.emit_in(self.cur_bb, lps)
         }
         if has_inner_raii {
             self.emit_raii_dtors_down_to(stop_depth)
         }
-        if has_try {
+        if self.eh_frames.len() > 0 {
             let top = self.eh_frames[self.eh_frames.len() - 1]
             var st_e = IrInst.new(0, IrOp.Store, IrTy.Void)
             st_e.a0 = top.exc_slot.raw(); st_e.a1 = exc_v; st_e.aux = 8
-            discard self.emit(st_e)
+            discard self.cur_f.emit_in(self.cur_bb, st_e)
             var st_s = IrInst.new(0, IrOp.Store, IrTy.Void)
             st_s.a0 = top.sel_slot.raw()
-            st_s.a1 = if sel_v >= 0 { sel_v } else { self.const_i64(0) }
+            st_s.a1 = if sel_v >= 0 { sel_v } else { self.cur_f.const_i64_in(self.cur_bb, 0) }
             st_s.aux = 8
-            discard self.emit(st_s)
-            self.jmp(top.dispatch_bb.raw())
+            discard self.cur_f.emit_in(self.cur_bb, st_s)
+            self.cur_f.jmp_in(self.cur_bb, top.dispatch_bb.raw())
         } else {
             if self.in_catch_depth > 0 {
                 self.ensure_eh_extern("__cxa_end_catch", [], [])
                 var ec = IrInst.new(0, IrOp.Call, IrTy.Void)
                 ec.sym_name = "__cxa_end_catch"
-                discard self.emit(ec)
+                discard self.cur_f.emit_in(self.cur_bb, ec)
             }
             var res = IrInst.new(0, IrOp.Resume, IrTy.Void)
             res.a0 = exc_v
-            discard self.emit(res)
+            discard self.cur_f.emit_in(self.cur_bb, res)
         }
         self.cur_bb = norm_bb
     }
@@ -652,6 +660,7 @@ impl LowerCtx {
         )
     }
 }
+
 impl LowerCtx {
     /// Lowers C++ `throw expr;` and `throw;` (rethrow).
     pub pure fn lower_cxx_throw(inout self, expr_id Int) {
@@ -663,16 +672,15 @@ impl LowerCtx {
         if strat != 1 {
             var tr = IrInst.new(0, IrOp.Trap, IrTy.Void)
             tr.int_val = 7
-            discard self.emit(tr)
+            discard self.cur_f.emit_in(self.cur_bb, tr)
             return
         }
-        self.mod.uses_cxx_eh = true
+        self.mod.set_uses_cxx_eh(true)
 
         if expr_id < 0 {
-            // `throw;` rethrow active exception
             self.ensure_eh_extern("__cxa_rethrow", [], [])
             discard self.emit_call_or_invoke("__cxa_rethrow", [], [], [], false, false)
-            discard self.emit(IrInst.new(0, IrOp.Unreachable, IrTy.Void))
+            discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Unreachable, IrTy.Void))
             return
         }
 
@@ -684,13 +692,13 @@ impl LowerCtx {
         self.ensure_eh_extern("__cxa_allocate_exception", [IrTy.I64], [IrTy.Ptr])
         self.ensure_eh_extern("__cxa_throw", [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr], [])
 
-        let sz_v = self.const_i64(sz)
+        let sz_v = self.cur_f.const_i64_in(self.cur_bb, sz)
         var ac = IrInst.new(0, IrOp.Call, IrTy.I64)
         ac.sym_name = "__cxa_allocate_exception"
         ac.args = [sz_v]
         ac.arg_tys = [IrTy.I64]
         ac.ret_tys = [IrTy.Ptr]
-        let exc_mem = self.emit(ac)
+        let exc_mem = self.cur_f.emit_in(self.cur_bb, ac)
 
         if self.cu.is_aggregate(thrown_ty) {
             self.emit_cxx_memberwise_copy(exc_mem, val, thrown_ty, 0)
@@ -708,11 +716,11 @@ impl LowerCtx {
             self.load_extern_sym(ti_sym)
         }
         let dt = self.cu.resolve_cxx_dtor_target(thrown_ty)
-        let dtor_ptr = if dt.dtor_fid >= 0 {
+        let dtor_ptr = if dt.dtor_fid >= 0 && dt.dtor_fid < self.cu.syms.funcs.len() {
             let dsym = self.cu.syms.funcs[dt.dtor_fid].mangled_name
             self.global_addr(dsym)
         } else {
-            self.const_i64(0)
+            self.cur_f.const_i64_in(self.cur_bb, 0)
         }
 
         discard self.emit_call_or_invoke(
@@ -723,11 +731,110 @@ impl LowerCtx {
             false,
             false
         )
-        discard self.emit(IrInst.new(0, IrOp.Unreachable, IrTy.Void))
+        discard self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Unreachable, IrTy.Void))
+    }
+
+    pure fn lower_cxx_catch_clause_body(
+        inout self,
+        catch_bb Int,
+        end_bb Int,
+        exc_v Int,
+        c_var Text,
+        cty Int,
+        is_ref Bool,
+        c_stmt Int
+    ) {
+        self.cur_bb = catch_bb
+        var bc = IrInst.new(0, IrOp.Call, IrTy.I64)
+        bc.sym_name = "__cxa_begin_catch"
+        bc.args = [exc_v]
+        bc.arg_tys = [IrTy.Ptr]
+        bc.ret_tys = [IrTy.Ptr]
+        let caught_ptr = self.cur_f.emit_in(self.cur_bb, bc)
+
+        self.push_scope()
+        wrapping { self.in_catch_depth += 1 }
+
+        if !c_var.is_empty() && cty >= 0 {
+            let inner_ty = self.cu.strip_ref(cty)
+            if is_ref {
+                let rslot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
+                var rs = IrInst.new(0, IrOp.Store, IrTy.Void)
+                rs.a0 = rslot; rs.a1 = caught_ptr; rs.aux = 8
+                discard self.cur_f.emit_in(self.cur_bb, rs)
+                self.define_local(c_var, LocalSlot {
+                        addr_val = IrAddrId.from(rslot),
+                        type_id = cty,
+                        is_static = false,
+                        is_vla = false,
+                        vla_size_val = -1,
+                        sym_name = "",
+                })
+            } else {
+                let it = self.cu.type_of(inner_ty)
+                let sz = if it.size > 0 { it.size } else { 8 }
+                let al = if it.align > 0 { it.align } else { 8 }
+                let vslot = self.cur_f.alloca_in(self.cur_bb, sz, al)
+                if self.cu.is_aggregate(inner_ty) {
+                    self.emit_cxx_memberwise_copy(vslot, caught_ptr, inner_ty, 0)
+                    self.register_local_raii(vslot, inner_ty)
+                } else {
+                    let loaded = self.load_ty(IrAddrId.from(caught_ptr), inner_ty)
+                    self.store_ty(IrAddrId.from(vslot), loaded, inner_ty, inner_ty)
+                }
+                self.define_local(c_var, LocalSlot {
+                        addr_val = IrAddrId.from(vslot),
+                        type_id = inner_ty,
+                        is_static = false,
+                        is_vla = false,
+                        vla_size_val = -1,
+                        sym_name = "",
+                })
+            }
+        }
+
+        if c_stmt >= 0 {
+            self.lower_stmt(c_stmt)
+        }
+        self.pop_scope()
+        wrapping { self.in_catch_depth -= 1 }
+
+        if !self.cur_f.block_terminated(self.cur_bb) {
+            var ec = IrInst.new(0, IrOp.Call, IrTy.Void)
+            ec.sym_name = "__cxa_end_catch"
+            discard self.cur_f.emit_in(self.cur_bb, ec)
+            self.cur_f.jmp_in(self.cur_bb, end_bb)
+        }
+    }
+
+    pure fn lower_cxx_try_catch_unmatched(inout self, unmatched_bb Int, exc_v Int, sel_v Int) {
+        self.cur_bb = unmatched_bb
+        if self.eh_frames.len() > 0 {
+            let outer = self.eh_frames[self.eh_frames.len() - 1]
+            self.emit_raii_dtors_down_to(outer.raii_depth)
+            var st_oe = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_oe.a0 = outer.exc_slot.raw(); st_oe.a1 = exc_v; st_oe.aux = 8
+            discard self.cur_f.emit_in(self.cur_bb, st_oe)
+            var st_os = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st_os.a0 = outer.sel_slot.raw(); st_os.a1 = sel_v; st_os.aux = 8
+            discard self.cur_f.emit_in(self.cur_bb, st_os)
+            self.cur_f.jmp_in(self.cur_bb, outer.dispatch_bb.raw())
+        } else {
+            self.emit_raii_dtors_down_to(0)
+            if self.in_catch_depth > 0 {
+                var ec = IrInst.new(0, IrOp.Call, IrTy.Void)
+                ec.sym_name = "__cxa_end_catch"
+                discard self.cur_f.emit_in(self.cur_bb, ec)
+            }
+            var res = IrInst.new(0, IrOp.Resume, IrTy.Void)
+            res.a0 = exc_v
+            discard self.cur_f.emit_in(self.cur_bb, res)
+        }
     }
 
     /// Lowers C++ multi-clause `try { ... } catch (T1 e1) { ... } catch (...) { ... }`.
     pub pure fn lower_cxx_try_catch(inout self, stmt_id Int) {
+        if stmt_id < 0 || stmt_id >= self.cu.unit.stmts.len() { return }
         let s = self.cu.unit.stmts[stmt_id]
         let strat = self.eh_strategy()
         if strat == 2 && s.catches.len() > 0 {
@@ -739,9 +846,9 @@ impl LowerCtx {
             return
         }
 
-        self.mod.uses_cxx_eh = true
-        let exc_slot = self.alloca(8, 8)
-        let sel_slot = self.alloca(8, 8)
+        self.mod.set_uses_cxx_eh(true)
+        let exc_slot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
+        let sel_slot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
         let dispatch_bb = self.cur_f.add_block()
         let end_bb = self.cur_f.add_block()
 
@@ -786,25 +893,24 @@ impl LowerCtx {
         }
         self.eh_frames.push(frame)
         self.lower_stmt(s.stmt_a)
-        self.jmp(end_bb)
+        self.cur_f.jmp_in(self.cur_bb, end_bb)
         discard self.eh_frames.pop()
 
-        // Dispatch block: switch on 1-based catch clause selector
         self.cur_bb = dispatch_bb
         var ld_e = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld_e.a0 = exc_slot; ld_e.aux = 8; ld_e.int_val = 0
-        let exc_v = self.emit(ld_e)
+        let exc_v = self.cur_f.emit_in(self.cur_bb, ld_e)
 
         var ld_s = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld_s.a0 = sel_slot; ld_s.aux = 8; ld_s.int_val = 1
-        let sel_v = self.emit(ld_s)
+        let sel_v = self.cur_f.emit_in(self.cur_bb, ld_s)
 
         var catch_bbs List[Int] = []
         var sw_vals List[Int] = []
         ci = 0
         while ci < c_syms.len() {
             catch_bbs.push(self.cur_f.add_block())
-            sw_vals.push(ci + 1)
+            sw_vals.push(wrapping { ci + 1 })
             ci += 1
         }
         let unmatched_bb = self.cur_f.add_block()
@@ -815,103 +921,20 @@ impl LowerCtx {
         sw.sw_vals = sw_vals
         sw.sw_bbs = catch_bbs
         sw.catch_syms = c_syms
-        discard self.emit(sw)
+        discard self.cur_f.emit_in(self.cur_bb, sw)
 
         self.ensure_eh_extern("__cxa_begin_catch", [IrTy.Ptr], [IrTy.Ptr])
         self.ensure_eh_extern("__cxa_end_catch", [], [])
 
-        // Lower each catch handler body
         ci = 0
-        while ci < c_syms.len() {
-            self.cur_bb = catch_bbs[ci]
-            var bc = IrInst.new(0, IrOp.Call, IrTy.I64)
-            bc.sym_name = "__cxa_begin_catch"
-            bc.args = [exc_v]
-            bc.arg_tys = [IrTy.Ptr]
-            bc.ret_tys = [IrTy.Ptr]
-            let caught_ptr = self.emit(bc)
-
-            self.push_scope()
-            self.in_catch_depth += 1
-
-            if !c_vars[ci].is_empty() && c_tys[ci] >= 0 {
-                let cty = c_tys[ci]
-                let inner_ty = self.cu.strip_ref(cty)
-                if c_refs[ci] {
-                    let rslot = self.alloca(8, 8)
-                    var rs = IrInst.new(0, IrOp.Store, IrTy.Void)
-                    rs.a0 = rslot; rs.a1 = caught_ptr; rs.aux = 8
-                    discard self.emit(rs)
-                    self.define_local(c_vars[ci], LocalSlot {
-                            addr_val = IrAddrId.from(rslot),
-                            type_id = cty,
-                            is_static = false,
-                            is_vla = false,
-                            vla_size_val = -1,
-                            sym_name = "",
-                    })
-                } else {
-                    let it = self.cu.type_of(inner_ty)
-                    let sz = if it.size > 0 { it.size } else { 8 }
-                    let al = if it.align > 0 { it.align } else { 8 }
-                    let vslot = self.alloca(sz, al)
-                    if self.cu.is_aggregate(inner_ty) {
-                        self.emit_cxx_memberwise_copy(vslot, caught_ptr, inner_ty, 0)
-                        self.register_local_raii(vslot, inner_ty)
-                    } else {
-                        let loaded = self.load_ty(IrAddrId.from(caught_ptr), inner_ty)
-                        self.store_ty(IrAddrId.from(vslot), loaded, inner_ty, inner_ty)
-                    }
-                    self.define_local(c_vars[ci], LocalSlot {
-                            addr_val = IrAddrId.from(vslot),
-                            type_id = inner_ty,
-                            is_static = false,
-                            is_vla = false,
-                            vla_size_val = -1,
-                            sym_name = "",
-                    })
-                }
-            }
-
-            if c_stmts[ci] >= 0 {
-                self.lower_stmt(c_stmts[ci])
-            }
-            self.pop_scope()
-            self.in_catch_depth -= 1
-
-            if !self.cur_f.block_terminated(self.cur_bb) {
-                var ec = IrInst.new(0, IrOp.Call, IrTy.Void)
-                ec.sym_name = "__cxa_end_catch"
-                discard self.emit(ec)
-                self.jmp(end_bb)
-            }
+        while ci < catch_bbs.len() && ci < c_vars.len() && ci < c_tys.len() && ci < c_refs.len() && ci < c_stmts.len() {
+            self.lower_cxx_catch_clause_body(
+                catch_bbs[ci], end_bb, exc_v, c_vars[ci], c_tys[ci], c_refs[ci], c_stmts[ci]
+            )
             ci += 1
         }
 
-        // Unmatched selector: chain to outer `try` in same function or unwind to caller via `resume`!
-        self.cur_bb = unmatched_bb
-        if self.eh_frames.len() > 0 {
-            let outer = self.eh_frames[self.eh_frames.len() - 1]
-            self.emit_raii_dtors_down_to(outer.raii_depth)
-            var st_oe = IrInst.new(0, IrOp.Store, IrTy.Void)
-            st_oe.a0 = outer.exc_slot.raw(); st_oe.a1 = exc_v; st_oe.aux = 8
-            discard self.emit(st_oe)
-            var st_os = IrInst.new(0, IrOp.Store, IrTy.Void)
-            st_os.a0 = outer.sel_slot.raw(); st_os.a1 = sel_v; st_os.aux = 8
-            discard self.emit(st_os)
-            self.jmp(outer.dispatch_bb.raw())
-        } else {
-            self.emit_raii_dtors_down_to(0)
-            if self.in_catch_depth > 0 {
-                var ec = IrInst.new(0, IrOp.Call, IrTy.Void)
-                ec.sym_name = "__cxa_end_catch"
-                discard self.emit(ec)
-            }
-            var res = IrInst.new(0, IrOp.Resume, IrTy.Void)
-            res.a0 = exc_v
-            discard self.emit(res)
-        }
-
+        self.lower_cxx_try_catch_unmatched(unmatched_bb, exc_v, sel_v)
         self.cur_bb = end_bb
     }
 }

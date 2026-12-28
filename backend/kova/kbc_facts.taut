@@ -1,0 +1,1229 @@
+// backend/kova/kbc_facts.taut — A-11 v2 `.kbc` v2 Proof-Carrying `FACT` Schema, Sealing & Extractor (`OPT-10`)
+//
+// Byte-for-byte wire-parity implementation matching `kova/ir/{binary,facts}.taut` (`ceebc90`) and
+// `taut-kit/kova_sdk/kbc_facts.taut` (`82981278`):
+//   - Opt-in `.kbc` v2 header (`ver = 2`, `KBC_V2_FLAG_HAS_FACTS = 128`) & `"FACT"` trailer (`0x54434146`)
+//   - Tamper-evident SHA-256 certificate sealing (`kbc-cert-sha256:<64-hex>:<origin>`)
+//   - Sound extraction from Carve IR (`NoSignedOverflow`, `NonZero` divisor ranges, `InBounds`
+//     guard/mask/loop ranges, `FiniteFloat` proven finite FP values, & `DisjointRegion` stack slots)
+//   - Strict `DEF-295` FP separation: `FiniteFloat` NEVER sets `K_FLAG_FAST_FP` or `K_FLAG_CONTRACT`!
+
+import std.collections
+import std.crypto
+import std.ffi
+import std.verify
+import taut_kit.kova_sdk as ksdk
+import spec
+import ir
+
+// lint_style:allow(S047)
+pub const KBC_V2_MAGIC_LE       Int = 0x0043424B // "KBC\0" little-endian
+pub const KBC_V2_VER_VAL        Int = 2
+pub const KBC_V2_FLAG_HAS_FACTS Int = 128
+pub const KBC_V2_FACTS_TAG_LE   Int = 0x54434146 // "FACT" little-endian
+pub const KBC_V2_FACT_MAX_ULP   Int = 1000000
+pub const KBC_V2_CERT_PREFIX    Text = "kbc-cert-sha256:"
+
+/// Closed `.kbc` v2 `FACT` target scope tag (`0 = SsaVal`, `1 = MemRegion`).
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KbcFactTargetKind {
+    SsaVal    = 0
+    MemRegion = 1
+}
+
+/// Closed `.kbc` v2 `FACT` predicate kind (`0..=5`) matching `kova/ir/facts.taut::KirFactKind`.
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KirFactKind {
+    IntRange         = 0
+    NoSignedOverflow = 1
+    FiniteFloat      = 2
+    DisjointRegion   = 3
+    ErrorBoundUlp    = 4
+    MemIntRange      = 5
+}
+
+/// Closed `.kbc` v2 `FACT` evidence provenance tag (`0..=3`) matching `kova/ir/facts.taut::FactEvidenceKind`.
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KbcFactEvidenceKind {
+    FrontendReceipt    = 0
+    DomDerived         = 1
+    CheckedGuard       = 2
+    MergedIntersection = 3
+}
+
+/// Scoped proof-carrying `.kbc` v2 `FACT` record matching `kova/ir/facts.taut::KirFact` byte-for-byte.
+pub record KirFact {
+    pub target_kind   KbcFactTargetKind
+    pub ssa_val       Int
+    pub mem_region    Int
+    pub mem_version   Int
+    pub valid_bb      Int
+    pub kind          KirFactKind
+    pub val0          Int
+    pub val1          Int
+    pub evidence_kind KbcFactEvidenceKind
+    pub evidence_tag  Text
+}
+
+pure fn kbc_v2_is_lower_hex(b Int) Bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+pure fn kbc_ty_int_bit_width(ty Int) Int {
+    if ty == ksdk.K_TY_I1 {
+        1
+    } else if ty == ksdk.K_TY_I8 {
+        8
+    } else if ty == ksdk.K_TY_I16 {
+        16
+    } else if ty == ksdk.K_TY_I32 {
+        32
+    } else if ty == ksdk.K_TY_I64 {
+        64
+    } else {
+        0
+    }
+}
+
+pure fn kbc_ty_is_float(ty Int) Bool {
+    ty == ksdk.K_TY_F32 || ty == ksdk.K_TY_F64
+}
+
+/// Validates `.kbc` v1/v2 versioned header flags via verified `spec.kbc_v2_header_flags_ok`.
+@verify.checkfree
+pub pure fn kbc_v2_header_flags_valid(ver Int, flags Int) Bool
+    ensures !(ver < 1 || ver > 2 || flags < 0 || flags > 1024) || !result
+{
+    if ver < 1 || ver > 2 || flags < 0 || flags > 1024 {
+        return false
+    }
+    spec.kbc_v2_header_flags_ok(ver, flags) == 1
+}
+
+/// Computes canonical SHA-256 hex witness digest matching `taut-kit/kova_sdk/kbc_facts.taut` verbatim.
+pure fn kir_fact_cert_digest_hex(fn_name Text, fact KirFact, origin Text) Text {
+    var s = ksdk.KbcStreamBuf.new(96)
+    s.push_text_lp("kbc-v2-fact-cert")
+    s.push_text_lp(fn_name)
+    s.push_u8(fact.target_kind.tag())
+    s.push_u8(fact.kind.tag())
+    s.push_u8(fact.evidence_kind.tag())
+    s.push_u8(0u8)
+    s.push_u32_le(fact.ssa_val)
+    s.push_u32_le(fact.mem_region)
+    s.push_u32_le(fact.mem_version)
+    s.push_u32_le(fact.valid_bb)
+    s.push_u64_le(fact.val0.wrapping_as(UInt64))
+    s.push_u64_le(fact.val1.wrapping_as(UInt64))
+    s.push_text_lp(origin)
+    crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(s.finish()))
+}
+
+impl KirFact {
+    pub pure fn int_range(
+        ssa_val Int,
+        valid_bb Int,
+        lo Int,
+        hi Int,
+        evidence_kind KbcFactEvidenceKind,
+        evidence_tag Text
+    ) KirFact {
+        KirFact {
+            target_kind = KbcFactTargetKind.SsaVal,
+            ssa_val,
+            mem_region = -1,
+            mem_version = 0,
+            valid_bb,
+            kind = KirFactKind.IntRange,
+            val0 = lo,
+            val1 = hi,
+            evidence_kind,
+            evidence_tag,
+        }
+    }
+
+    pub pure fn no_signed_overflow(
+        ssa_val Int,
+        valid_bb Int,
+        evidence_kind KbcFactEvidenceKind,
+        evidence_tag Text
+    ) KirFact {
+        KirFact {
+            target_kind = KbcFactTargetKind.SsaVal,
+            ssa_val,
+            mem_region = -1,
+            mem_version = 0,
+            valid_bb,
+            kind = KirFactKind.NoSignedOverflow,
+            val0 = 0,
+            val1 = 0,
+            evidence_kind,
+            evidence_tag,
+        }
+    }
+
+    pub pure fn finite_float(
+        ssa_val Int,
+        valid_bb Int,
+        evidence_kind KbcFactEvidenceKind,
+        evidence_tag Text
+    ) KirFact {
+        KirFact {
+            target_kind = KbcFactTargetKind.SsaVal,
+            ssa_val,
+            mem_region = -1,
+            mem_version = 0,
+            valid_bb,
+            kind = KirFactKind.FiniteFloat,
+            val0 = 0,
+            val1 = 0,
+            evidence_kind,
+            evidence_tag,
+        }
+    }
+
+    pub pure fn error_bound_ulp(
+        ssa_val Int,
+        valid_bb Int,
+        max_ulp Int,
+        evidence_kind KbcFactEvidenceKind,
+        evidence_tag Text
+    ) KirFact {
+        KirFact {
+            target_kind = KbcFactTargetKind.SsaVal,
+            ssa_val,
+            mem_region = -1,
+            mem_version = 0,
+            valid_bb,
+            kind = KirFactKind.ErrorBoundUlp,
+            val0 = max_ulp,
+            val1 = 0,
+            evidence_kind,
+            evidence_tag,
+        }
+    }
+
+    pub pure fn disjoint_region(
+        mem_region Int,
+        mem_version Int,
+        other_region Int,
+        valid_bb Int,
+        evidence_kind KbcFactEvidenceKind,
+        evidence_tag Text
+    ) KirFact {
+        KirFact {
+            target_kind = KbcFactTargetKind.MemRegion,
+            ssa_val = -1,
+            mem_region,
+            mem_version,
+            valid_bb,
+            kind = KirFactKind.DisjointRegion,
+            val0 = other_region,
+            val1 = 0,
+            evidence_kind,
+            evidence_tag,
+        }
+    }
+
+    pub pure fn mem_int_range(
+        base_ptr Int,
+        mem_region Int,
+        mem_version Int,
+        valid_bb Int,
+        lo Int,
+        hi Int,
+        evidence_kind KbcFactEvidenceKind,
+        evidence_tag Text
+    ) KirFact {
+        KirFact {
+            target_kind = KbcFactTargetKind.MemRegion,
+            ssa_val = base_ptr,
+            mem_region,
+            mem_version,
+            valid_bb,
+            kind = KirFactKind.MemIntRange,
+            val0 = lo,
+            val1 = hi,
+            evidence_kind,
+            evidence_tag,
+        }
+    }
+
+    /// Seals this fact with the canonical tamper-evident `kbc-cert-sha256:<64-hex>:<origin>` digest.
+    pub pure fn sealed(self, fn_name Text, origin Text) KirFact {
+        let hex = kir_fact_cert_digest_hex(fn_name, self, origin)
+        KirFact { ..self, evidence_tag = f"{KBC_V2_CERT_PREFIX}{hex}:{origin}" }
+    }
+
+    /// Strict `DEF-295`: NO proof fact (`FiniteFloat`, `ErrorBoundUlp`, etc.) EVER authorizes FMA contraction.
+    @verify.checkfree
+    pub pure fn authorizes_fma_contraction(self) Bool
+        ensures !result
+    {
+        let _flag = spec.kbc_v2_fact_authorizes_fp_relax(self.kind.tag().as(Int), 0)
+        false
+    }
+
+    /// Strict `DEF-295`: NO proof fact EVER authorizes `K_FLAG_FAST_FP` reassociation.
+    @verify.checkfree
+    pub pure fn authorizes_fast_fp(self) Bool
+        ensures !result
+    {
+        let _flag = spec.kbc_v2_fact_authorizes_fp_relax(self.kind.tag().as(Int), 1)
+        false
+    }
+
+    /// Formally verified `.kbc` v2 `IntRange` CFG hull (join) check backed by `spec.kbc_v2_int_range_join_ok`.
+    @verify.checkfree
+    pub pure fn join_int_range_ok(
+        lo1 Int where -1048576 <= self && self <= 1048576,
+        hi1 Int where -1048576 <= self && self <= 1048576,
+        lo2 Int where -1048576 <= self && self <= 1048576,
+        hi2 Int where -1048576 <= self && self <= 1048576,
+        jlo Int where -1048576 <= self && self <= 1048576,
+        jhi Int where -1048576 <= self && self <= 1048576
+    ) Bool
+        ensures !result || (lo1 <= hi1 && lo2 <= hi2 && jlo <= lo1 && jlo <= lo2 && jhi >= hi1 && jhi >= hi2)
+    {
+        if lo1 > hi1 || lo2 > hi2 || jlo > lo1 || jlo > lo2 || jhi < hi1 || jhi < hi2 {
+            return false
+        }
+        spec.kbc_v2_int_range_join_ok(lo1, hi1, lo2, hi2, jlo, jhi) == 1
+    }
+
+    /// Formally verified `.kbc` v2 `IntRange` refinement meet (intersection) check backed by `spec.kbc_v2_int_range_meet_ok`.
+    @verify.checkfree
+    pub pure fn meet_int_range_ok(
+        lo1 Int where -1048576 <= self && self <= 1048576,
+        hi1 Int where -1048576 <= self && self <= 1048576,
+        lo2 Int where -1048576 <= self && self <= 1048576,
+        hi2 Int where -1048576 <= self && self <= 1048576,
+        mlo Int where -1048576 <= self && self <= 1048576,
+        mhi Int where -1048576 <= self && self <= 1048576
+    ) Bool
+        ensures !result || (mlo <= mhi && mlo >= lo1 && mlo >= lo2 && mhi <= hi1 && mhi <= hi2)
+    {
+        if mlo > mhi || mlo < lo1 || mlo < lo2 || mhi > hi1 || mhi > hi2 {
+            return false
+        }
+        spec.kbc_v2_int_range_meet_ok(lo1, hi1, lo2, hi2, mlo, mhi) == 1
+    }
+
+    /// Formally verified `.kbc` v2 CFG dominance propagation check backed by `spec.kbc_v2_fact_dom_propagate_ok`.
+    @verify.checkfree
+    pub pure fn can_propagate_dom(
+        def_dom_src Bool,
+        src_dom_dst Bool,
+        dst_reachable Bool,
+        killed_on_path Bool
+    ) Bool
+        ensures !result || (def_dom_src && src_dom_dst && dst_reachable && !killed_on_path)
+    {
+        if !def_dom_src || !src_dom_dst || !dst_reachable || killed_on_path {
+            return false
+        }
+        spec.kbc_v2_fact_dom_propagate_ok(1, 1, 1, 0) == 1
+    }
+
+    /// Formally verified `.kbc` v2 `IntRange + IntRange -> NoSignedOverflow` check backed by `spec.kbc_v2_int_range_implies_nsw`.
+    @verify.checkfree
+    pub pure fn add_range_implies_nsw(
+        lo1 Int where -1048576 <= self && self <= 1048576,
+        hi1 Int where -1048576 <= self && self <= 1048576,
+        lo2 Int where -1048576 <= self && self <= 1048576,
+        hi2 Int where -1048576 <= self && self <= 1048576,
+        min_val Int where -2097152 <= self && self <= 0,
+        max_val Int where 0 <= self && self <= 2097152
+    ) Bool
+        ensures !result || (lo1 <= hi1 && lo2 <= hi2 && lo1 + lo2 >= min_val && hi1 + hi2 <= max_val)
+    {
+        if lo1 > hi1 || lo2 > hi2 || lo1 + lo2 < min_val || hi1 + hi2 > max_val {
+            return false
+        }
+        spec.kbc_v2_int_range_implies_nsw(lo1, hi1, lo2, hi2, min_val, max_val) == 1
+    }
+
+    /// Formally verified `.kbc` v2 `MemIntRange` version-monotonicity gate backed by `spec.kbc_v2_fact_version_monotonic`.
+    @verify.checkfree
+    pub pure fn mem_version_valid(
+        fact_ver Int where 0 <= self && self <= 65536,
+        cur_mem_ver Int where 0 <= self && self <= 65536,
+        regions_disjoint Bool
+    ) Bool
+        ensures !(fact_ver > cur_mem_ver) || !result
+        ensures !(fact_ver == cur_mem_ver) || result
+    {
+        if fact_ver > cur_mem_ver {
+            return false
+        }
+        let rd = if regions_disjoint { 1 } else { 0 }
+        if fact_ver == cur_mem_ver {
+            let _ok = spec.kbc_v2_fact_version_monotonic(fact_ver, cur_mem_ver, rd)
+            return true
+        }
+        spec.kbc_v2_fact_version_monotonic(fact_ver, cur_mem_ver, rd) == 1
+    }
+
+    /// Returns `true` iff this `IntRange` strictly excludes `0` (`lo >= 1 || hi <= -1`).
+    pub pure fn proves_nonzero(self) Bool {
+        self.kind == KirFactKind.IntRange && spec.kbc_v2_fact_nonzero_interval_ok(self.val0, self.val1) == 1
+    }
+
+    /// Returns `true` iff this fact proves non-negative bounded range `[lo, hi]` (`0 <= lo <= hi`).
+    pub pure fn proves_in_bounds(self) Bool {
+        (self.kind == KirFactKind.IntRange || self.kind == KirFactKind.MemIntRange)
+            && self.val0 >= 0 && self.val0 <= self.val1
+    }
+
+    /// Verifies cryptographic SHA-256 certificate digest fail-closed via `spec.kbc_v2_fact_sha256_tag_ok`.
+    pub pure fn verify_digest(self, fn_name Text) Result[Bool, Text] {
+        let tag = self.evidence_tag
+        let tlen = tag.len()
+        if tlen <= 0 || tlen > 4096 {
+            return Err(f"E_KBC_V2_FACT_EMPTY_TAG: invalid evidence_tag len {tlen} in `@{fn_name}`")
+        }
+        let has_pfx = tag.starts_with(KBC_V2_CERT_PREFIX)
+        if !has_pfx {
+            if spec.kbc_v2_fact_sha256_tag_ok(0, tlen, 0, 0, 0) != 1 {
+                return Err(f"E_KBC_V2_FACT_BAD_TAG: rejected evidence_tag in `@{fn_name}`")
+            }
+            return Ok(true)
+        }
+        let plen = KBC_V2_CERT_PREFIX.len()
+        let sep = plen + 64
+        let sep_ok = tlen >= sep + 2 && tag.byte_at(sep) == 58
+        var hex_ok = sep_ok
+        if hex_ok {
+            var i = 0
+            while i < 64 {
+                if !kbc_v2_is_lower_hex(tag.byte_at(plen + i)) {
+                    hex_ok = false
+                    break
+                }
+                i += 1
+            }
+        }
+        let dig_eq = if hex_ok {
+            let hex_part = tag[plen..sep]
+            let origin = tag[(sep + 1)..tlen]
+            hex_part == kir_fact_cert_digest_hex(fn_name, self, origin)
+        } else {
+            false
+        }
+        if spec.kbc_v2_fact_sha256_tag_ok(
+            1,
+            tlen,
+            if sep_ok { 1 } else { 0 },
+            if hex_ok { 1 } else { 0 },
+            if dig_eq { 1 } else { 0 }
+        ) != 1 {
+            return Err(f"E_KBC_V2_FACT_TAMPERED: sealed SHA-256 certificate verification failed in `@{fn_name}`")
+        }
+        Ok(true)
+    }
+
+    /// Fail-closed structural, target/kind, bounds, `DEF-295`, and SHA-256 validator.
+    @deny(wildcard_match)
+    pub pure fn validate(self, fn_name Text, nb Int, ni Int) Result[Bool, Text] {
+        if self.authorizes_fma_contraction() || self.authorizes_fast_fp() {
+            return Err(f"E_KBC_V2_DEF295: fact cannot authorize FP relaxation in `@{fn_name}`")
+        }
+        if self.valid_bb < 0 || self.valid_bb >= nb {
+            return Err(f"E_KBC_V2_FACT_BAD_BB: valid_bb bb{self.valid_bb} outside 0..{nb} in `@{fn_name}`")
+        }
+        discard self.verify_digest(fn_name)?
+        let tk_i = self.target_kind.tag().as(Int)
+        let fk_i = self.kind.tag().as(Int)
+        if spec.kbc_v2_fact_target_match_ok(tk_i, fk_i) != 1 {
+            return Err(f"E_KBC_V2_FACT_BAD_TARGET: target/kind mismatch ({tk_i}, {fk_i}) in `@{fn_name}`")
+        }
+        if self.mem_region < -1 || self.mem_region > 1048576 || self.mem_version < 0 {
+            return Err(f"E_KBC_V2_FACT_BAD_MEM: invalid mem coordinates in `@{fn_name}`")
+        }
+        match self.target_kind {
+            KbcFactTargetKind.SsaVal => {
+                if self.mem_region != -1 || self.ssa_val < 0 || self.ssa_val >= ni {
+                    return Err(f"E_KBC_V2_FACT_BAD_SSA: invalid ssa_val %v{self.ssa_val} in `@{fn_name}`")
+                }
+            }
+            KbcFactTargetKind.MemRegion => {
+                if self.mem_region < 0 {
+                    return Err(f"E_KBC_V2_FACT_BAD_MEM: negative mem_region in `@{fn_name}`")
+                }
+                if self.kind == KirFactKind.MemIntRange && (self.ssa_val < 0 || self.ssa_val >= ni) {
+                    return Err(f"E_KBC_V2_FACT_BAD_SSA: invalid MemIntRange base %v{self.ssa_val} in `@{fn_name}`")
+                }
+            }
+        }
+        if spec.kbc_v2_fact_bounds_ok(fk_i, 64, self.val0, self.val1, self.mem_region) != 1 {
+            return Err(
+                f"E_KBC_V2_FACT_BAD_BOUNDS: invalid payload ({self.val0}, {self.val1}) for kind {fk_i} in `@{fn_name}`"
+            )
+        }
+        Ok(true)
+    }
+
+    pub pure fn same_predicate(self, other KirFact) Bool {
+        self.target_kind == other.target_kind
+            && self.ssa_val == other.ssa_val
+            && self.mem_region == other.mem_region
+            && self.valid_bb == other.valid_bb
+            && self.kind == other.kind
+            && self.val0 == other.val0
+            && self.val1 == other.val1
+    }
+
+    /// Fail-closed memory-fact write invalidation backed by `spec.kbc_v2_mem_fact_invalidated`.
+    pub pure fn invalidate_on_write(
+        facts List[KirFact],
+        may_write Bool,
+        written_region Int
+    ) List[KirFact] {
+        if !may_write { return facts }
+        var out List[KirFact] = []
+        let wr_clamped = if written_region < -1 { -1 } else if written_region > 1048576 { 1048576 } else { written_region }
+        var i = 0
+        while i < facts.len() {
+            let cf = facts[i]
+            let is_mem = cf.target_kind == KbcFactTargetKind.MemRegion
+            let disj = if is_mem { kbc_regions_disjoint(facts, cf.mem_region, written_region) } else { false }
+            let fr_clamped = if cf.mem_region < -1 { -1 } else if cf.mem_region > 1048576 { 1048576 } else { cf.mem_region }
+            let drop_it = spec.kbc_v2_mem_fact_invalidated(
+                if is_mem { 1 } else { 0 },
+                fr_clamped,
+                1,
+                wr_clamped,
+                if disj { 1 } else { 0 }
+            ) == 1
+            if !drop_it { out.push(cf) }
+            i += 1
+        }
+        out
+    }
+}
+
+pure fn kbc_regions_disjoint(facts List[KirFact], reg_a Int, reg_b Int) Bool {
+    if reg_a < 0 || reg_b < 0 || reg_a == reg_b { return false }
+    var i = 0
+    while i < facts.len() {
+        let cf = facts[i]
+        if cf.target_kind == KbcFactTargetKind.MemRegion && cf.kind == KirFactKind.DisjointRegion {
+            if (cf.mem_region == reg_a && cf.val0 == reg_b) || (cf.mem_region == reg_b && cf.val0 == reg_a) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Encodes per-function `.kbc` v2 `FACT` lists into the exact canonical trailer wire format (`"FACT"` LE).
+pub pure fn encode_kbc_v2_facts_trailer(all_facts List[List[KirFact]]) Bytes {
+    var s = ksdk.KbcStreamBuf.new(64 + all_facts.len() * 64)
+    s.push_u32_le(KBC_V2_FACTS_TAG_LE)
+    s.push_u32_le(all_facts.len())
+    var fi = 0
+    while fi < all_facts.len() {
+        let fs = all_facts[fi]
+        s.push_u32_le(fs.len())
+        var i = 0
+        while i < fs.len() {
+            let cf = fs[i]
+            s.push_u8(cf.target_kind.tag())
+            s.push_u8(cf.kind.tag())
+            s.push_u8(cf.evidence_kind.tag())
+            s.push_u8(0u8)
+            s.push_u32_le(cf.ssa_val)
+            s.push_u32_le(cf.mem_region)
+            s.push_u32_le(cf.mem_version)
+            s.push_u32_le(cf.valid_bb)
+            s.push_u64_le(cf.val0.wrapping_as(UInt64))
+            s.push_u64_le(cf.val1.wrapping_as(UInt64))
+            s.push_text_lp(cf.evidence_tag)
+            i += 1
+        }
+        fi += 1
+    }
+    s.finish()
+}
+
+pure fn kbc_push_fact_dedup(
+    inout out List[KirFact],
+    inout seen collections.Set[Text],
+    fact KirFact
+) {
+    let key = f"{fact.target_kind.tag()}:{fact.ssa_val}:{fact.mem_region}:{fact.valid_bb}:{fact.kind.tag()}:{fact.val0}:{fact.val1}"
+    if !seen.contains(key) {
+        seen.insert(key)
+        out.push(fact)
+    }
+}
+
+pure fn ir_id_to_flat_kbc(
+    ir_id Int,
+    val_map collections.Map[Int, Int],
+    vid_to_flat List[Int],
+    kbc_ni Int
+) Int {
+    match val_map.get(ir_id) {
+        Some(bvid) => {
+            if bvid >= 0 && bvid < vid_to_flat.len() {
+                let sv = vid_to_flat[bvid]
+                if sv >= 0 && sv < kbc_ni { sv } else { -1 }
+            } else {
+                -1
+            }
+        }
+        None => -1
+    }
+}
+
+pure fn kbc_compute_in_degrees(
+    blocks List[KbcWireBlock],
+    insts List[KbcWireInst],
+    arg_pool List[Int32]
+) List[Int] {
+    let nb = blocks.len()
+    var in_deg = List.filled(nb, 0)
+    var bi = 0
+    while bi < nb {
+        let succs = kbc_wire_block_succs(blocks, insts, arg_pool, bi)
+        var si = 0
+        while si < succs.len() {
+            let v = succs[si]
+            if v >= 0 && v < nb { in_deg[v] += 1 }
+            si += 1
+        }
+        bi += 1
+    }
+    in_deg
+}
+
+pure fn try_emit_sealed_fact(
+    inout out List[KirFact],
+    inout seen collections.Set[Text],
+    fn_name Text,
+    origin Text,
+    raw KirFact,
+    nb Int,
+    ni Int,
+    insts List[KbcWireInst],
+    val_bb List[Int],
+    idoms List[Int]
+) Result[Bool, Text] {
+    if raw.valid_bb < 0 || raw.valid_bb >= nb || !kbc_wire_dominates(idoms, 0, raw.valid_bb) {
+        return Ok(false)
+    }
+    if raw.target_kind == KbcFactTargetKind.SsaVal {
+        if raw.ssa_val < 0 || raw.ssa_val >= ni { return Ok(false) }
+        let dbb = val_bb[raw.ssa_val]
+        if dbb < 0 || !kbc_wire_dominates(idoms, dbb, raw.valid_bb) { return Ok(false) }
+        let ty = insts[raw.ssa_val].ty_extra.as(Int) & 65535
+        if raw.kind.match(KirFactKind.IntRange | KirFactKind.NoSignedOverflow) {
+            let bw = kbc_ty_int_bit_width(ty)
+            if bw == 0 { return Ok(false) }
+            if spec.kbc_v2_fact_bounds_ok(raw.kind.tag().as(Int), bw, raw.val0, raw.val1, -1) != 1 {
+                return Ok(false)
+            }
+        } else if raw.kind.match(KirFactKind.FiniteFloat | KirFactKind.ErrorBoundUlp) {
+            if !kbc_ty_is_float(ty) { return Ok(false) }
+        }
+    }
+    let sealed = raw.sealed(fn_name, origin)
+    discard sealed.validate(fn_name, nb, ni)?
+    kbc_push_fact_dedup(out, seen, sealed)
+    Ok(true)
+}
+
+pure fn extract_nsw_vrp_and_const_div_facts(
+    f ir.IrFunc,
+    is_wrapv Bool,
+    val_map collections.Map[Int, Int],
+    enc KbcEncodedFn,
+    val_bb List[Int],
+    idoms List[Int],
+    inout nonneg_upper collections.Map[Int, Int],
+    inout out List[KirFact],
+    inout seen collections.Set[Text]
+) Result[Bool, Text] {
+    let nb = enc.nb
+    let ni = enc.insts.len()
+    let wrapv_i = if is_wrapv { 1 } else { 0 }
+    let max_i64 = 9223372036854775807
+    var mi = 0
+    while mi < f.insts.len() {
+        let ins = f.insts[mi]
+        let k_sv = ir_id_to_flat_kbc(mi, val_map, enc.vid_to_flat, ni)
+        if k_sv >= 0 && k_sv < ni {
+            let dbb = val_bb[k_sv]
+            // 1. `NoSignedOverflow` on `.nsw`-annotated non-wrapping signed Add/Sub/Mul
+            if ins.op.match(ir.IrOp.Add | ir.IrOp.Sub | ir.IrOp.Mul)
+                && spec.kbc_v2_fact_nsw_emission_ok(if ins.aux != 0 { 1 } else { 0 }, wrapv_i, 1) == 1
+            {
+                let ev = if f.flags.raw().verified_ub_free { KbcFactEvidenceKind.FrontendReceipt } else { KbcFactEvidenceKind.DomDerived }
+                let orig = if f.flags.raw().verified_ub_free { "carve-verify-c-nsw" } else { "carve-ir-nsw" }
+                let nf = KirFact.no_signed_overflow(k_sv, dbb, ev, "")
+                discard try_emit_sealed_fact(out, seen, f.name, orig, nf, nb, ni, enc.insts, val_bb, idoms)?
+            }
+            // 2. Local VRP `InBounds` facts (BitAnd mask>=0, LShr 1..63, zext Load, URem c>0, bitops)
+            if ins.op == ir.IrOp.ConstInt && ins.int_val >= 0 {
+                nonneg_upper.set(mi, ins.int_val)
+            } else if ins.op == ir.IrOp.BitAnd {
+                var mask = -1
+                if ins.a1 >= 0 && ins.a1 < f.insts.len() && f.insts[ins.a1].op == ir.IrOp.ConstInt {
+                    mask = f.insts[ins.a1].int_val
+                } else if ins.a0 >= 0 && ins.a0 < f.insts.len() && f.insts[ins.a0].op == ir.IrOp.ConstInt {
+                    mask = f.insts[ins.a0].int_val
+                }
+                if mask >= 0 {
+                    nonneg_upper.set(mi, mask)
+                    let rf = KirFact.int_range(k_sv, dbb, 0, mask, KbcFactEvidenceKind.CheckedGuard, "")
+                    discard try_emit_sealed_fact(
+                        out,
+                        seen,
+                        f.name,
+                        "carve-inbounds-mask",
+                        rf,
+                        nb,
+                        ni,
+                        enc.insts,
+                        val_bb,
+                        idoms
+                    )?
+                }
+            } else if ins.op == ir.IrOp.LShr && ins.a1 >= 0 && ins.a1 < f.insts.len()
+                && f.insts[ins.a1].op == ir.IrOp.ConstInt
+            {
+                let sh = f.insts[ins.a1].int_val
+                if sh >= 1 && sh <= 63 {
+                    let hi = ((~0u64) >> sh.as(UInt64)).as(Int)
+                    nonneg_upper.set(mi, hi)
+                    let rf = KirFact.int_range(k_sv, dbb, 0, hi, KbcFactEvidenceKind.CheckedGuard, "")
+                    discard try_emit_sealed_fact(
+                        out,
+                        seen,
+                        f.name,
+                        "carve-inbounds-lshr",
+                        rf,
+                        nb,
+                        ni,
+                        enc.insts,
+                        val_bb,
+                        idoms
+                    )?
+                }
+            } else if ins.op == ir.IrOp.Load && ins.res_ty == ir.IrTy.I64 && ins.int_val == 0
+                && ins.aux.match(1 | 2 | 4)
+            {
+                let hi = if ins.aux == 1 { 255 } else if ins.aux == 2 { 65535 } else { 4294967295 }
+                nonneg_upper.set(mi, hi)
+                let rf = KirFact.int_range(k_sv, dbb, 0, hi, KbcFactEvidenceKind.CheckedGuard, "")
+                discard try_emit_sealed_fact(
+                    out,
+                    seen,
+                    f.name,
+                    "carve-inbounds-zext",
+                    rf,
+                    nb,
+                    ni,
+                    enc.insts,
+                    val_bb,
+                    idoms
+                )?
+            } else if ins.op == ir.IrOp.URem && ins.a1 >= 0 && ins.a1 < f.insts.len()
+                && f.insts[ins.a1].op == ir.IrOp.ConstInt && f.insts[ins.a1].int_val > 0
+            {
+                let hi = f.insts[ins.a1].int_val - 1
+                nonneg_upper.set(mi, hi)
+                let rf = KirFact.int_range(k_sv, dbb, 0, hi, KbcFactEvidenceKind.CheckedGuard, "")
+                discard try_emit_sealed_fact(
+                    out,
+                    seen,
+                    f.name,
+                    "carve-inbounds-urem",
+                    rf,
+                    nb,
+                    ni,
+                    enc.insts,
+                    val_bb,
+                    idoms
+                )?
+            } else if ins.op.match(ir.IrOp.IntrinPopcnt | ir.IrOp.IntrinClz | ir.IrOp.IntrinCtz)
+                && ins.aux.match(8 | 16 | 32 | 64)
+            {
+                nonneg_upper.set(mi, ins.aux)
+                let rf = KirFact.int_range(k_sv, dbb, 0, ins.aux, KbcFactEvidenceKind.DomDerived, "")
+                discard try_emit_sealed_fact(
+                    out,
+                    seen,
+                    f.name,
+                    "carve-inbounds-bitop",
+                    rf,
+                    nb,
+                    ni,
+                    enc.insts,
+                    val_bb,
+                    idoms
+                )?
+            }
+        }
+        // 3. Constant non-zero divisors on SDiv/UDiv/SRem/URem -> exact `[c, c]` NonZero fact
+        if ins.op.match(ir.IrOp.SDiv | ir.IrOp.UDiv | ir.IrOp.SRem | ir.IrOp.URem)
+            && ins.a1 >= 0 && ins.a1 < f.insts.len() && f.insts[ins.a1].op == ir.IrOp.ConstInt
+        {
+            let cv = f.insts[ins.a1].int_val
+            let d_sv = ir_id_to_flat_kbc(ins.a1, val_map, enc.vid_to_flat, ni)
+            if cv != 0 && d_sv >= 0 && d_sv < ni && spec.kbc_v2_fact_nonzero_interval_ok(cv, cv) == 1 {
+                let dbb = val_bb[d_sv]
+                let nzf = KirFact.int_range(d_sv, dbb, cv, cv, KbcFactEvidenceKind.DomDerived, "")
+                discard try_emit_sealed_fact(
+                    out,
+                    seen,
+                    f.name,
+                    "carve-nonzero-const",
+                    nzf,
+                    nb,
+                    ni,
+                    enc.insts,
+                    val_bb,
+                    idoms
+                )?
+            }
+        }
+        if ins.op == ir.IrOp.Add && ins.aux != 0 && !is_wrapv && nonneg_upper.contains_key(ins.a0)
+            && nonneg_upper.contains_key(ins.a1)
+        {
+            let u0 = nonneg_upper.get(ins.a0) ?? max_i64
+            let u1 = nonneg_upper.get(ins.a1) ?? max_i64
+            if u0 >= 0 && u1 >= 0 && u0 <= max_i64 - u1 {
+                nonneg_upper.set(mi, u0 + u1)
+            }
+        }
+        mi += 1
+    }
+    Ok(true)
+}
+
+pure fn extract_branch_guard_facts(
+    f ir.IrFunc,
+    ir_bb_to_kbc List[Int],
+    val_map collections.Map[Int, Int],
+    enc KbcEncodedFn,
+    val_bb List[Int],
+    idoms List[Int],
+    in_deg List[Int],
+    nonneg_upper collections.Map[Int, Int],
+    inout out List[KirFact],
+    inout seen collections.Set[Text]
+) Result[Bool, Text] {
+    let nb = enc.nb
+    let ni = enc.insts.len()
+    let max_i64 = 9223372036854775807
+    let min_i64 = -9223372036854775807 - 1
+    // Track blocks where a variable `ir_id` is proved `>= 0` via a dominating single-pred guard
+    var dom_nonneg_bb = collections.Map[Int, Int].new()
+    var bi = 0
+    while bi < f.blocks.len() {
+        let blk = f.blocks[bi]
+        if blk.insts.len() > 0 {
+            let term = f.insts[blk.insts[blk.insts.len() - 1]]
+            if term.op == ir.IrOp.Branch && term.a0 >= 0 && term.a0 < f.insts.len() {
+                let cmp = f.insts[term.a0]
+                let t_kbb = if term.a1 >= 0 && term.a1 < ir_bb_to_kbc.len() { ir_bb_to_kbc[term.a1] } else { -1 }
+                let f_kbb = if term.aux >= 0 && term.aux < ir_bb_to_kbc.len() { ir_bb_to_kbc[term.aux] } else { -1 }
+                if cmp.a0 >= 0 && cmp.a1 >= 0 && cmp.a1 < f.insts.len() && f.insts[cmp.a1].op == ir.IrOp.ConstInt {
+                    let c = f.insts[cmp.a1].int_val
+                    if cmp.op == ir.IrOp.CmpSge && c >= 0 && t_kbb >= 0 && t_kbb < nb && in_deg[t_kbb] == 1 {
+                        dom_nonneg_bb.set(cmp.a0, t_kbb)
+                    } else if cmp.op == ir.IrOp.CmpSgt && c >= -1 && t_kbb >= 0 && t_kbb < nb && in_deg[t_kbb] == 1 {
+                        dom_nonneg_bb.set(cmp.a0, t_kbb)
+                    } else if cmp.op == ir.IrOp.CmpSlt && c >= 0 && f_kbb >= 0 && f_kbb < nb && in_deg[f_kbb] == 1 {
+                        dom_nonneg_bb.set(cmp.a0, f_kbb)
+                    } else if cmp.op == ir.IrOp.CmpSle && c >= -1 && f_kbb >= 0 && f_kbb < nb && in_deg[f_kbb] == 1 {
+                        dom_nonneg_bb.set(cmp.a0, f_kbb)
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+
+    bi = 0
+    while bi < f.blocks.len() {
+        let blk = f.blocks[bi]
+        if blk.insts.len() > 0 {
+            let term = f.insts[blk.insts[blk.insts.len() - 1]]
+            if term.op == ir.IrOp.Branch && term.a0 >= 0 && term.a0 < f.insts.len() {
+                let cmp = f.insts[term.a0]
+                let t_kbb = if term.a1 >= 0 && term.a1 < ir_bb_to_kbc.len() { ir_bb_to_kbc[term.a1] } else { -1 }
+                let f_kbb = if term.aux >= 0 && term.aux < ir_bb_to_kbc.len() { ir_bb_to_kbc[term.aux] } else { -1 }
+                let x_ir = cmp.a0
+                let x_sv = ir_id_to_flat_kbc(x_ir, val_map, enc.vid_to_flat, ni)
+                if x_sv >= 0 && cmp.a1 >= 0 && cmp.a1 < f.insts.len() && f.insts[cmp.a1].op == ir.IrOp.ConstInt {
+                    let c = f.insts[cmp.a1].int_val
+                    let t_ok = t_kbb >= 0 && t_kbb < nb && in_deg[t_kbb] == 1
+                    let f_ok = f_kbb >= 0 && f_kbb < nb && in_deg[f_kbb] == 1
+                    let nonneg_at_t = nonneg_upper.contains_key(x_ir) || match dom_nonneg_bb.get(x_ir) {
+                        Some(gbb) => t_ok && kbc_wire_dominates(idoms, gbb, t_kbb)
+                        None => false
+                    }
+                    let nonneg_at_f = nonneg_upper.contains_key(x_ir) || match dom_nonneg_bb.get(x_ir) {
+                        Some(gbb) => f_ok && kbc_wire_dominates(idoms, gbb, f_kbb)
+                        None => false
+                    }
+                    if cmp.op == ir.IrOp.CmpUlt && c > 0 && t_ok {
+                        let rf = KirFact.int_range(x_sv, t_kbb, 0, c - 1, KbcFactEvidenceKind.CheckedGuard, "")
+                        discard try_emit_sealed_fact(
+                            out,
+                            seen,
+                            f.name,
+                            "carve-inbounds-ult",
+                            rf,
+                            nb,
+                            ni,
+                            enc.insts,
+                            val_bb,
+                            idoms
+                        )?
+                    } else if cmp.op == ir.IrOp.CmpUle && c >= 0 && t_ok {
+                        let rf = KirFact.int_range(x_sv, t_kbb, 0, c, KbcFactEvidenceKind.CheckedGuard, "")
+                        discard try_emit_sealed_fact(
+                            out,
+                            seen,
+                            f.name,
+                            "carve-inbounds-ule",
+                            rf,
+                            nb,
+                            ni,
+                            enc.insts,
+                            val_bb,
+                            idoms
+                        )?
+                    } else if cmp.op == ir.IrOp.CmpSlt && c > 0 && t_ok && nonneg_at_t {
+                        let rf = KirFact.int_range(x_sv, t_kbb, 0, c - 1, KbcFactEvidenceKind.DomDerived, "")
+                        discard try_emit_sealed_fact(
+                            out,
+                            seen,
+                            f.name,
+                            "carve-inbounds-guard",
+                            rf,
+                            nb,
+                            ni,
+                            enc.insts,
+                            val_bb,
+                            idoms
+                        )?
+                    } else if cmp.op == ir.IrOp.CmpSle && c >= 0 && t_ok && nonneg_at_t {
+                        let rf = KirFact.int_range(x_sv, t_kbb, 0, c, KbcFactEvidenceKind.DomDerived, "")
+                        discard try_emit_sealed_fact(
+                            out,
+                            seen,
+                            f.name,
+                            "carve-inbounds-guard",
+                            rf,
+                            nb,
+                            ni,
+                            enc.insts,
+                            val_bb,
+                            idoms
+                        )?
+                    } else if cmp.op == ir.IrOp.CmpSge && c > 0 && f_ok && nonneg_at_f {
+                        let rf = KirFact.int_range(x_sv, f_kbb, 0, c - 1, KbcFactEvidenceKind.DomDerived, "")
+                        discard try_emit_sealed_fact(
+                            out,
+                            seen,
+                            f.name,
+                            "carve-inbounds-guard",
+                            rf,
+                            nb,
+                            ni,
+                            enc.insts,
+                            val_bb,
+                            idoms
+                        )?
+                    }
+                    // Guarded `NonZero` ranges (`d > 0`, `d >= 1`, `d < 0`, `!(d <= 0)`, unsigned `d != 0`)
+                    if cmp.op == ir.IrOp.CmpSgt && c >= 0 && c < max_i64 && t_ok {
+                        let rf = KirFact.int_range(x_sv, t_kbb, c + 1, max_i64, KbcFactEvidenceKind.CheckedGuard, "")
+                        discard try_emit_sealed_fact(
+                            out,
+                            seen,
+                            f.name,
+                            "carve-nonzero-sgt",
+                            rf,
+                            nb,
+                            ni,
+                            enc.insts,
+                            val_bb,
+                            idoms
+                        )?
+                    } else if cmp.op == ir.IrOp.CmpSge && c >= 1 && t_ok {
+                        let rf = KirFact.int_range(x_sv, t_kbb, c, max_i64, KbcFactEvidenceKind.CheckedGuard, "")
+                        discard try_emit_sealed_fact(
+                            out,
+                            seen,
+                            f.name,
+                            "carve-nonzero-sge",
+                            rf,
+                            nb,
+                            ni,
+                            enc.insts,
+                            val_bb,
+                            idoms
+                        )?
+                    } else if cmp.op == ir.IrOp.CmpSle && c >= 0 && c < max_i64 && f_ok {
+                        let rf = KirFact.int_range(x_sv, f_kbb, c + 1, max_i64, KbcFactEvidenceKind.CheckedGuard, "")
+                        discard try_emit_sealed_fact(
+                            out,
+                            seen,
+                            f.name,
+                            "carve-nonzero-guard",
+                            rf,
+                            nb,
+                            ni,
+                            enc.insts,
+                            val_bb,
+                            idoms
+                        )?
+                    } else if cmp.op == ir.IrOp.CmpSlt && c >= 1 && f_ok {
+                        let rf = KirFact.int_range(x_sv, f_kbb, c, max_i64, KbcFactEvidenceKind.CheckedGuard, "")
+                        discard try_emit_sealed_fact(
+                            out,
+                            seen,
+                            f.name,
+                            "carve-nonzero-guard",
+                            rf,
+                            nb,
+                            ni,
+                            enc.insts,
+                            val_bb,
+                            idoms
+                        )?
+                    } else if cmp.op == ir.IrOp.CmpSlt && c <= 0 && c > min_i64 && t_ok {
+                        let rf = KirFact.int_range(x_sv, t_kbb, min_i64, c - 1, KbcFactEvidenceKind.CheckedGuard, "")
+                        discard try_emit_sealed_fact(
+                            out,
+                            seen,
+                            f.name,
+                            "carve-nonzero-neg",
+                            rf,
+                            nb,
+                            ni,
+                            enc.insts,
+                            val_bb,
+                            idoms
+                        )?
+                    } else if cmp.op == ir.IrOp.CmpEq && c == 0 && f_ok && nonneg_at_f {
+                        let hi = nonneg_upper.get(x_ir) ?? max_i64
+                        if hi >= 1 {
+                            let rf = KirFact.int_range(x_sv, f_kbb, 1, hi, KbcFactEvidenceKind.CheckedGuard, "")
+                            discard try_emit_sealed_fact(
+                                out,
+                                seen,
+                                f.name,
+                                "carve-nonzero-unguard",
+                                rf,
+                                nb,
+                                ni,
+                                enc.insts,
+                                val_bb,
+                                idoms
+                            )?
+                        }
+                    } else if cmp.op == ir.IrOp.CmpNe && c == 0 && t_ok && nonneg_at_t {
+                        let hi = nonneg_upper.get(x_ir) ?? max_i64
+                        if hi >= 1 {
+                            let rf = KirFact.int_range(x_sv, t_kbb, 1, hi, KbcFactEvidenceKind.CheckedGuard, "")
+                            discard try_emit_sealed_fact(
+                                out,
+                                seen,
+                                f.name,
+                                "carve-nonzero-unguard",
+                                rf,
+                                nb,
+                                ni,
+                                enc.insts,
+                                val_bb,
+                                idoms
+                            )?
+                        }
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+    Ok(true)
+}
+
+pure fn extract_finite_float_and_disjoint_facts(
+    f ir.IrFunc,
+    globals List[ir.IrGlobal],
+    ir_bb_to_kbc List[Int],
+    val_map collections.Map[Int, Int],
+    non_escaping collections.Set[Int],
+    enc KbcEncodedFn,
+    val_bb List[Int],
+    idoms List[Int],
+    in_deg List[Int],
+    inout out List[KirFact],
+    inout seen collections.Set[Text]
+) Result[Bool, Text] {
+    let nb = enc.nb
+    let ni = enc.insts.len()
+    var finite_ir = collections.Set[Int].new()
+    var mi = 0
+    while mi < f.insts.len() {
+        let ins = f.insts[mi]
+        let k_sv = ir_id_to_flat_kbc(mi, val_map, enc.vid_to_flat, ni)
+        if k_sv >= 0 && k_sv < ni {
+            let dbb = val_bb[k_sv]
+            if ins.op == ir.IrOp.ConstFloat {
+                let bits = ins.int_val.wrapping_as(UInt64)
+                let (exp_b, max_e) = if ins.res_ty == ir.IrTy.F32 {
+                    (((bits >> 23u64) & 255u64).as(Int), 255)
+                } else {
+                    (((bits >> 52u64) & 2047u64).as(Int), 2047)
+                }
+                if exp_b >= 0
+                    && exp_b <= 2047
+                    && (max_e == 255 || max_e == 2047)
+                    && spec.kbc_v2_fact_finite_float_ok(0, exp_b, max_e) == 1
+                {
+                    finite_ir.insert(mi)
+                    let ff = KirFact.finite_float(k_sv, dbb, KbcFactEvidenceKind.DomDerived, "")
+                    discard try_emit_sealed_fact(
+                        out,
+                        seen,
+                        f.name,
+                        "carve-finite-const",
+                        ff,
+                        nb,
+                        ni,
+                        enc.insts,
+                        val_bb,
+                        idoms
+                    )?
+                }
+            } else if ins.op.match(ir.IrOp.Sitofp | ir.IrOp.Uitofp)
+                && spec.kbc_v2_fact_finite_float_ok(1, 0, 2047) == 1
+            {
+                finite_ir.insert(mi)
+                let ff = KirFact.finite_float(k_sv, dbb, KbcFactEvidenceKind.DomDerived, "")
+                discard try_emit_sealed_fact(
+                    out,
+                    seen,
+                    f.name,
+                    "carve-finite-itofp",
+                    ff,
+                    nb,
+                    ni,
+                    enc.insts,
+                    val_bb,
+                    idoms
+                )?
+            } else if ins.op.match(
+                ir.IrOp.FNeg | ir.IrOp.IntrinFabs | ir.IrOp.IntrinFfloor | ir.IrOp.IntrinFceil
+                | ir.IrOp.IntrinFtrunc | ir.IrOp.Fext
+            ) && finite_ir.contains(ins.a0) {
+                finite_ir.insert(mi)
+                let ff = KirFact.finite_float(k_sv, dbb, KbcFactEvidenceKind.DomDerived, "")
+                discard try_emit_sealed_fact(
+                    out,
+                    seen,
+                    f.name,
+                    "carve-finite-unary",
+                    ff,
+                    nb,
+                    ni,
+                    enc.insts,
+                    val_bb,
+                    idoms
+                )?
+            }
+        }
+        mi += 1
+    }
+
+    // Guarded `__builtin_isfinite(x)` (`Branch(FCmpEq(FSub(x, x), 0.0), t_bb, f_bb)`)
+    var bi = 0
+    while bi < f.blocks.len() {
+        let blk = f.blocks[bi]
+        if blk.insts.len() > 0 {
+            let term = f.insts[blk.insts[blk.insts.len() - 1]]
+            if term.op == ir.IrOp.Branch && term.a0 >= 0 && term.a0 < f.insts.len() {
+                let cmp = f.insts[term.a0]
+                let t_kbb = if term.a1 >= 0 && term.a1 < ir_bb_to_kbc.len() { ir_bb_to_kbc[term.a1] } else { -1 }
+                if cmp.op == ir.IrOp.FCmpEq && t_kbb >= 0 && t_kbb < nb && in_deg[t_kbb] == 1
+                    && cmp.a0 >= 0 && cmp.a0 < f.insts.len() && cmp.a1 >= 0 && cmp.a1 < f.insts.len()
+                {
+                    let sub_i = f.insts[cmp.a0]
+                    let zero_i = f.insts[cmp.a1]
+                    if sub_i.op == ir.IrOp.FSub && sub_i.a0 >= 0 && sub_i.a0 == sub_i.a1
+                        && zero_i.op == ir.IrOp.ConstFloat && zero_i.int_val == 0
+                    {
+                        let x_sv = ir_id_to_flat_kbc(sub_i.a0, val_map, enc.vid_to_flat, ni)
+                        if x_sv >= 0 {
+                            let ff = KirFact.finite_float(x_sv, t_kbb, KbcFactEvidenceKind.CheckedGuard, "")
+                            discard try_emit_sealed_fact(
+                                out,
+                                seen,
+                                f.name,
+                                "carve-finite-guard",
+                                ff,
+                                nb,
+                                ni,
+                                enc.insts,
+                                val_bb,
+                                idoms
+                            )?
+                        }
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+
+    // Distinct regions (`Alloca`, `CabiVal`, ISO C99 §6.7.3.1 `restrict` params) -> `DisjointRegion`
+    let n_regs = extract_disjoint_region_facts(f, non_escaping, enc, val_bb, idoms, out, seen)?
+    discard extract_rodata_mem_range_facts(f, globals, val_map, enc, val_bb, idoms, n_regs, out, seen)?
+    Ok(true)
+}
+
+/// Extracts, validates, and SHA-256-seals all `.kbc` v2 `KirFact` records for one lowered Carve function.
+pure fn extract_carve_kbc_v2_facts_for_func(
+    f ir.IrFunc,
+    globals List[ir.IrGlobal],
+    is_wrapv Bool,
+    ir_bb_to_kbc List[Int],
+    val_map collections.Map[Int, Int],
+    non_escaping collections.Set[Int],
+    enc KbcEncodedFn
+) Result[List[KirFact], Text] {
+    var out List[KirFact] = []
+    if enc.nb <= 0 || enc.insts.len() == 0 {
+        return Ok(out)
+    }
+    let val_bb = kbc_wire_build_val_block_map(enc.blocks, enc.insts.len())
+    let idoms = kbc_wire_compute_idoms(enc.blocks, enc.insts, enc.arg_pool)
+    let in_deg = kbc_compute_in_degrees(enc.blocks, enc.insts, enc.arg_pool)
+    var seen = collections.Set[Text].new()
+    var nonneg_upper = collections.Map[Int, Int].new()
+    discard extract_nsw_vrp_and_const_div_facts(
+        f, is_wrapv, val_map, enc, val_bb, idoms, nonneg_upper, out, seen
+    )?
+    discard extract_assume_and_derived_range_facts(
+        f, is_wrapv, ir_bb_to_kbc, val_map, enc, val_bb, idoms, nonneg_upper, out, seen
+    )?
+    discard extract_branch_guard_facts(
+        f, ir_bb_to_kbc, val_map, enc, val_bb, idoms, in_deg, nonneg_upper, out, seen
+    )?
+    discard extract_finite_float_and_disjoint_facts(
+        f, globals, ir_bb_to_kbc, val_map, non_escaping, enc, val_bb, idoms, in_deg, out, seen
+    )?
+    Ok(out)
+}

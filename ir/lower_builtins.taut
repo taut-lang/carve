@@ -1,13 +1,4 @@
 // ir/lower_builtins.taut — C11 `_Atomic` / `<stdatomic.h>` & GNU/Clang `__builtin_*` IR Lowering
-//
-// Lowers:
-//   - C11 atomics (`__carve_atomic_load/store/xchg/fetch_add/sub/and/or/xor/cas/fence`)
-//     directly to native Kova `atomic_load`/`atomic_store`/`atomic_add`/`atomic_xchg`/
-//     `atomic_and`/`atomic_or`/`atomic_cas` instructions across 1/2/4/8B!
-//   - Bitwise intrinsics (`__builtin_clz/ctz/popcount/bswap`) directly to Kova `intrin.*`
-//   - Memory intrinsics (`__builtin_memcpy/memmove/memset/memcmp`) directly to Kova `intrin.*`
-//   - Checked overflow builtins (`__builtin_add_overflow/sub_overflow/mul_overflow`, C23 `<stdckdint.h>`)
-//   - Control & dynamic stack builtins (`__builtin_expect`, `__builtin_unreachable`, `__builtin_trap`, `__builtin_alloca`)
 
 import std.collections
 import std.text
@@ -27,11 +18,13 @@ pub pure fn map_c11_mem_order(c_ord Int) Int {
     }
 }
 
+// =========================================================================
+// Block 1: Dynamic Allocation, VLA Cleanup & Atomic Builtin Helpers
+// =========================================================================
 impl LowerCtx {
     pure fn eval_mem_order_arg_opt(inout self, args List[Int], idx Int, fallback MemOrder) MemOrder {
-        if idx < 0 || idx >= len(args) { return fallback }
-        let empty_c = collections.Map[Text, Int].new()
-        match self.cu.eval_const_int(args[idx], empty_c) {
+        if idx < 0 || idx >= args.len() { return fallback }
+        match self.cu.eval_const_int(args[idx], collections.Map[Text, Int].new()) {
             Some(v) => MemOrder.from_kova_ord(map_c11_mem_order(v))
             None => MemOrder.SeqCst
         }
@@ -68,44 +61,40 @@ impl LowerCtx {
     }
 
     /// Allocates dynamic storage (`size_bytes` runtime i64, 16-byte aligned) for VLAs & `__builtin_alloca`.
-    /// On hosted targets uses `malloc` with automatic scope-exit `free`; on freestanding uses a static BSS bump pool.
     pure fn lower_dynamic_alloc(inout self, raw_bytes Int, scope_level Bool) Int {
-        // Round up to verified 16-byte alignment (`spec.vla_frame_align16(1) == 16`): `(raw_bytes + 15) & ~15`
         let align16 = spec.vla_frame_align16(1)
-        let c15 = self.const_i64(align16 - 1)
-        let cmask = self.const_i64(0 - align16)
+        let c15 = self.cur_f.const_i64_in(self.cur_bb, wrapping { align16 - 1 })
+        let cmask = self.cur_f.const_i64_in(self.cur_bb, wrapping { 0 - align16 })
         var add15 = IrInst.new(0, IrOp.Add, IrTy.I64)
         add15.a0 = raw_bytes; add15.a1 = c15
-        let plus15 = self.emit(add15)
+        let plus15 = self.cur_f.emit_in(self.cur_bb, add15)
         var aln = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
         aln.a0 = plus15; aln.a1 = cmask
-        let aligned_raw = self.emit(aln)
-        // Ensure >= 16 bytes
-        let c16 = self.const_i64(16)
+        let aligned_raw = self.cur_f.emit_in(self.cur_bb, aln)
+        let c16 = self.cur_f.const_i64_in(self.cur_bb, 16)
         var lt16 = IrInst.new(0, IrOp.CmpSlt, IrTy.I64)
         lt16.a0 = aligned_raw; lt16.a1 = c16
-        let sz_slot = self.alloca(8, 8)
+        let sz_slot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
         var st_sz = IrInst.new(0, IrOp.Store, IrTy.Void)
         st_sz.a0 = sz_slot; st_sz.a1 = aligned_raw; st_sz.aux = 8
-        discard self.emit(st_sz)
+        discard self.cur_f.emit_in(self.cur_bb, st_sz)
         let fix_bb = self.cur_f.add_block()
         let ok_bb = self.cur_f.add_block()
-        let lt16_v = self.emit(lt16)
-        self.br(lt16_v, fix_bb, ok_bb)
+        let lt16_v = self.cur_f.emit_in(self.cur_bb, lt16)
+        self.cur_f.br_in(self.cur_bb, lt16_v, fix_bb, ok_bb)
         self.cur_bb = fix_bb
         var st16 = IrInst.new(0, IrOp.Store, IrTy.Void)
         st16.a0 = sz_slot; st16.a1 = c16; st16.aux = 8
-        discard self.emit(st16)
-        self.jmp(ok_bb)
+        discard self.cur_f.emit_in(self.cur_bb, st16)
+        self.cur_f.jmp_in(self.cur_bb, ok_bb)
         self.cur_bb = ok_bb
         var ld_sz = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld_sz.a0 = sz_slot; ld_sz.aux = 8
-        let req_bytes = self.emit(ld_sz)
+        let req_bytes = self.cur_f.emit_in(self.cur_bb, ld_sz)
 
-        if self.cu.opts.freestanding {
-            // Freestanding zero-libc 64 KiB BSS bump allocator
-            if !self.has_fs_arena {
-                self.has_fs_arena = true
+        if self.cu.opts.flags.raw().freestanding {
+            if !self.aux.raw().has_fs_arena {
+                var ax = self.aux.raw(); ax.has_fs_arena = true; self.aux = LowerAuxHandle.from(ax)
                 self.mod.globals.push(IrGlobal {
                         name = "__carve_fs_vla_pool",
                         kind = IrGlobalKind.Bss,
@@ -136,33 +125,30 @@ impl LowerCtx {
             let off_addr = self.sym_addr("__carve_fs_vla_off")
             var ld_o = IrInst.new(0, IrOp.Load, IrTy.I64)
             ld_o.a0 = off_addr; ld_o.aux = 8
-            let cur_o = self.emit(ld_o)
+            let cur_o = self.cur_f.emit_in(self.cur_bb, ld_o)
             var nxt_o = IrInst.new(0, IrOp.Add, IrTy.I64)
             nxt_o.a0 = cur_o; nxt_o.a1 = req_bytes
-            let next_off = self.emit(nxt_o)
+            let next_off = self.cur_f.emit_in(self.cur_bb, nxt_o)
             var st_o = IrInst.new(0, IrOp.Store, IrTy.Void)
             st_o.a0 = off_addr; st_o.a1 = next_off; st_o.aux = 8
-            discard self.emit(st_o)
+            discard self.cur_f.emit_in(self.cur_bb, st_o)
             let pool_base = self.sym_addr("__carve_fs_vla_pool")
             var pa = IrInst.new(0, IrOp.PtrAdd, IrTy.I64)
             pa.a0 = pool_base; pa.a1 = cur_o
-            return self.emit(pa)
+            return self.cur_f.emit_in(self.cur_bb, pa)
         }
 
         self.ensure_malloc_free_externs()
         var call = IrInst.new(0, IrOp.Call, IrTy.I64)
         call.sym_name = "malloc"
-        call.args = [req_bytes]
-        call.arg_tys = [IrTy.I64]
-        call.ret_tys = [IrTy.Ptr]
-        let ptr_v = self.emit(call)
-        // Store in an alloca slot so cleanup across branches/returns always dominates!
-        let p_slot = self.alloca(8, 8)
+        call.args = [req_bytes]; call.arg_tys = [IrTy.I64]; call.ret_tys = [IrTy.Ptr]
+        let ptr_v = self.cur_f.emit_in(self.cur_bb, call)
+        let p_slot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
         var st_p = IrInst.new(0, IrOp.Store, IrTy.Void)
         st_p.a0 = p_slot; st_p.a1 = ptr_v; st_p.aux = 8
-        discard self.emit(st_p)
-        if scope_level && len(self.vla_scopes) > 0 {
-            let sidx = len(self.vla_scopes) - 1
+        discard self.cur_f.emit_in(self.cur_bb, st_p)
+        if scope_level && self.vla_scopes.len() > 0 {
+            let sidx = self.vla_scopes.len() - 1
             var sc = self.vla_scopes[sidx]
             sc.push(p_slot)
             self.vla_scopes[sidx] = sc
@@ -173,69 +159,55 @@ impl LowerCtx {
     }
 
     pure fn emit_free_slot_list(inout self, slots List[Int]) {
-        if self.cu.opts.freestanding || len(slots) == 0 { return }
+        if self.cu.opts.flags.raw().freestanding || slots.len() == 0 { return }
         self.ensure_malloc_free_externs()
-        var i = len(slots) - 1
-        while i >= 0 {
+        var i = slots.len() - 1
+        while i >= 0 && i < slots.len() {
             var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
             ld.a0 = slots[i]; ld.aux = 8
-            let pv = self.emit(ld)
+            let pv = self.cur_f.emit_in(self.cur_bb, ld)
             var fc = IrInst.new(0, IrOp.Call, IrTy.Void)
-            fc.sym_name = "free"
-            fc.args = [pv]
-            fc.arg_tys = [IrTy.Ptr]
-            discard self.emit(fc)
-            i -= 1
+            fc.sym_name = "free"; fc.args = [pv]; fc.arg_tys = [IrTy.Ptr]
+            discard self.cur_f.emit_in(self.cur_bb, fc)
+            i = wrapping { i - 1 }
         }
     }
 
     pure fn emit_free_all_fn_vlas(inout self) {
-        if self.cu.opts.freestanding { return }
-        var si = len(self.vla_scopes) - 1
-        while si >= 0 {
+        if self.cu.opts.flags.raw().freestanding { return }
+        var si = wrapping { self.vla_scopes.len() - 1 }
+        while si >= 0 && si < self.vla_scopes.len() {
             let sc_slots = self.vla_scopes[si]
             self.emit_free_slot_list(sc_slots)
-            si -= 1
+            si = wrapping { si - 1 }
         }
         let fn_slots = self.fn_alloca_slots
         self.emit_free_slot_list(fn_slots)
     }
+}
 
-    /// Attempts to lower a C11 `_Atomic` or GNU/Clang `__builtin_*` call.
-    pure fn try_lower_builtin_call(inout self, name Text, args List[Int], ret_ty Int) Option[(Int, Int)] {
-        // 0. C++20 `<coroutine>` handle intrinsics & C99/C11 `_Complex` builtins
-        match self.try_lower_coro_builtin(name, args) {
-            Some(res) => { return Some(res) }
-            None => {}
-        }
-        match self.try_lower_complex_builtin(name, args, ret_ty) {
-            Some(res) => { return Some(res) }
-            None => {}
-        }
-        match self.try_lower_gcc_ptr_atomic_builtin(name, args) {
-            Some(res) => { return Some(res) }
-            None => {}
-        }
-        // 1. C11 `<stdatomic.h>` & GNU/Clang `__atomic_*` native Kova atomics
-        if (name == "__carve_atomic_load" || name == "__atomic_load_n") && len(args) >= 1 {
+// =========================================================================
+// Block 2: Atomic & Builtin Call Lowering (`try_lower_builtin_call` Split)
+// =========================================================================
+impl LowerCtx {
+    pure fn try_lower_atomic_builtin_call(inout self, name Text, args List[Int]) Option[(Int, Int)] {
+        if (name == "__carve_atomic_load" || name == "__atomic_load_n") && args.len() >= 1 {
             let (ptr_v, ptr_t) = self.lower_expr(args[0])
             let ord = self.eval_mem_order_arg(args, 1)
             let (w, is_sgn, elem_ty) = self.pointee_width_signed(ptr_t)
             let et = self.cu.type_of(elem_ty)
             if !et.size.match(1 | 2 | 4 | 8) {
                 self.mod.lower_errors.push(f"error[E_ATOMIC_UNSUPPORTED_SIZE]: atomic load of unsupported size {et.size}")
-                return Some((self.const_i64(0), elem_ty))
+                return Some((self.cur_f.const_i64_in(self.cur_bb, 0), elem_ty))
             }
             var ins = IrInst.new(0, IrOp.AtomicLoad, IrTy.I64)
             ins.a0 = ptr_v; ins.aux = w; ins.mem = MemQual.atomic_vol(et.is_volatile, ord, w)
             ins.sw_vals = [if is_sgn && !self.cu.is_float(elem_ty) { 1 } else { 0 }]
-            let raw_v = self.emit(ins)
-            if self.cu.is_float(elem_ty) {
-                return Some((self.bits_to_f64(raw_v, w), elem_ty))
-            }
+            let raw_v = self.cur_f.emit_in(self.cur_bb, ins)
+            if self.cu.is_float(elem_ty) { return Some((self.bits_to_f64(raw_v, w), elem_ty)) }
             return Some((raw_v, elem_ty))
         }
-        if (name == "__carve_atomic_store" || name == "__atomic_store_n") && len(args) >= 2 {
+        if (name == "__carve_atomic_store" || name == "__atomic_store_n") && args.len() >= 2 {
             let (ptr_v, ptr_t) = self.lower_expr(args[0])
             let (val_v, val_t) = self.lower_expr(args[1])
             let ord = self.eval_mem_order_arg(args, 2)
@@ -243,13 +215,13 @@ impl LowerCtx {
             let et = self.cu.type_of(elem_ty)
             if !et.size.match(1 | 2 | 4 | 8) {
                 self.mod.lower_errors.push(f"error[E_ATOMIC_UNSUPPORTED_SIZE]: atomic store of unsupported size {et.size}")
-                return Some((self.const_i64(0), self.cu.tys.ty_void))
+                return Some((self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_void))
             }
             let cv0 = self.lower_coerce(val_v, val_t, elem_ty)
             let cv = if self.cu.is_float(elem_ty) { self.f64_to_bits(cv0, w) } else { cv0 }
             var ins = IrInst.new(0, IrOp.AtomicStore, IrTy.Void)
             ins.a0 = ptr_v; ins.a1 = cv; ins.aux = w; ins.mem = MemQual.atomic_vol(et.is_volatile, ord, w)
-            return Some((self.emit(ins), self.cu.tys.ty_void))
+            return Some((self.cur_f.emit_in(self.cur_bb, ins), self.cu.tys.ty_void))
         }
         if name.match(
             "__carve_atomic_xchg" | "__carve_atomic_fetch_add" | "__carve_atomic_fetch_sub"
@@ -258,7 +230,7 @@ impl LowerCtx {
             | "__atomic_fetch_and" | "__atomic_fetch_or"
             | "__atomic_add_fetch" | "__atomic_sub_fetch"
             | "__atomic_and_fetch" | "__atomic_or_fetch"
-        ) && len(args) >= 2 {
+        ) && args.len() >= 2 {
             let (ptr_v, ptr_t) = self.lower_expr(args[0])
             let (val_v, val_t) = self.lower_expr(args[1])
             let ord = self.eval_mem_order_arg(args, 2)
@@ -268,7 +240,7 @@ impl LowerCtx {
             if name.match("__carve_atomic_fetch_sub" | "__atomic_fetch_sub" | "__atomic_sub_fetch") {
                 var ng = IrInst.new(0, IrOp.Neg, IrTy.I64)
                 ng.a0 = raw_cv
-                cv = self.emit(ng)
+                cv = self.cur_f.emit_in(self.cur_bb, ng)
             }
             let op = match name {
                 "__carve_atomic_xchg" | "__atomic_exchange_n" => IrOp.AtomicXchg
@@ -280,7 +252,7 @@ impl LowerCtx {
             var ins = IrInst.new(0, op, IrTy.I64)
             ins.a0 = ptr_v; ins.a1 = cv; ins.aux = w; ins.mem = MemQual.atomic_vol(et_vol, ord, w)
             ins.sw_vals = [if is_sgn { 1 } else { 0 }]
-            let old_v = self.emit(ins)
+            let old_v = self.cur_f.emit_in(self.cur_bb, ins)
             if name.match("__atomic_add_fetch" | "__atomic_sub_fetch" | "__atomic_and_fetch" | "__atomic_or_fetch") {
                 let post_op = match name {
                     "__atomic_sub_fetch" => IrOp.Sub
@@ -290,59 +262,58 @@ impl LowerCtx {
                 }
                 var pv = IrInst.new(0, post_op, IrTy.I64)
                 pv.a0 = old_v; pv.a1 = raw_cv
-                let new_v = self.emit(pv)
-                return Some((self.trunc_extend_i64(new_v, w * 8, is_sgn), elem_ty))
+                let new_v = self.cur_f.emit_in(self.cur_bb, pv)
+                return Some((self.trunc_extend_i64(new_v, wrapping { w * 8 }, is_sgn), elem_ty))
             }
             return Some((old_v, elem_ty))
         }
         if name.match("__carve_atomic_fetch_xor" | "__atomic_fetch_xor" | "__atomic_xor_fetch")
-            && len(args) >= 2
+            && args.len() >= 2
         {
-            // Lower `atomic_fetch_xor` / `__atomic_xor_fetch` via lock-free CAS retry loop!
             let (ptr_v, ptr_t) = self.lower_expr(args[0])
             let (val_v, val_t) = self.lower_expr(args[1])
             let ord = self.eval_mem_order_arg(args, 2)
             let (w, is_sgn, elem_ty) = self.pointee_width_signed(ptr_t)
             let cv = self.lower_coerce(val_v, val_t, elem_ty)
-            let old_slot = self.alloca(8, 8)
+            let old_slot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
             let loop_bb = self.cur_f.add_block()
             let done_bb = self.cur_f.add_block()
-            self.jmp(loop_bb)
+            self.cur_f.jmp_in(self.cur_bb, loop_bb)
             self.cur_bb = loop_bb
             let et_vol = self.cu.type_of(elem_ty).is_volatile
             var ld = IrInst.new(0, IrOp.AtomicLoad, IrTy.I64)
             ld.a0 = ptr_v; ld.aux = w; ld.mem = MemQual.atomic_vol(et_vol, ord, w)
             ld.sw_vals = [if is_sgn { 1 } else { 0 }]
-            let cur = self.emit(ld)
+            let cur = self.cur_f.emit_in(self.cur_bb, ld)
             var xr = IrInst.new(0, IrOp.BitXor, IrTy.I64)
             xr.a0 = cur; xr.a1 = cv
-            let des = self.emit(xr)
+            let des = self.cur_f.emit_in(self.cur_bb, xr)
             var cas = IrInst.new(0, IrOp.AtomicCas, IrTy.I64)
             cas.a0 = ptr_v; cas.a1 = cur; cas.args = [des]; cas.aux = w
             cas.mem = MemQual.atomic_vol(et_vol, ord, w)
             cas.sw_vals = [if is_sgn { 1 } else { 0 }]
-            let got = self.emit(cas)
+            let got = self.cur_f.emit_in(self.cur_bb, cas)
             var st_o = IrInst.new(0, IrOp.Store, IrTy.Void)
             st_o.a0 = old_slot; st_o.a1 = if name == "__atomic_xor_fetch" { des } else { got }; st_o.aux = 8
-            discard self.emit(st_o)
-            let c_cur = self.trunc_extend_i64(cur, w * 8, is_sgn)
-            let c_got = self.trunc_extend_i64(got, w * 8, is_sgn)
+            discard self.cur_f.emit_in(self.cur_bb, st_o)
+            let c_cur = self.trunc_extend_i64(cur, wrapping { w * 8 }, is_sgn)
+            let c_got = self.trunc_extend_i64(got, wrapping { w * 8 }, is_sgn)
             var eq = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
             eq.a0 = c_got; eq.a1 = c_cur
-            let eq_v = self.emit(eq)
-            self.br(eq_v, done_bb, loop_bb)
+            let eq_v = self.cur_f.emit_in(self.cur_bb, eq)
+            self.cur_f.br_in(self.cur_bb, eq_v, done_bb, loop_bb)
             self.cur_bb = done_bb
             var fin = IrInst.new(0, IrOp.Load, IrTy.I64)
             fin.a0 = old_slot; fin.aux = 8
-            return Some((self.emit(fin), elem_ty))
+            return Some((self.cur_f.emit_in(self.cur_bb, fin), elem_ty))
         }
-        if (name == "__carve_atomic_cas" || name == "__atomic_compare_exchange_n") && len(args) >= 3 {
+        if (name == "__carve_atomic_cas" || name == "__atomic_compare_exchange_n") && args.len() >= 3 {
             let (obj_v, obj_t) = self.lower_expr(args[0])
             let (exp_ptr, exp_ptr_t) = self.lower_expr(args[1])
             let (des_v, des_t) = self.lower_expr(args[2])
             let succ_idx = if name == "__atomic_compare_exchange_n" { 4 } else { 3 }
             let succ_ord = self.eval_mem_order_arg(args, succ_idx)
-            let fail_ord = self.eval_mem_order_arg_opt(args, succ_idx + 1, MemOrder.Relaxed)
+            let fail_ord = self.eval_mem_order_arg_opt(args, wrapping { succ_idx + 1 }, MemOrder.Relaxed)
             let ord = succ_ord.join_cas(fail_ord)
             let (w, is_sgn, elem_ty) = self.pointee_width_signed(obj_t)
             let (_, _, exp_elem_ty) = self.pointee_width_signed(exp_ptr_t)
@@ -354,166 +325,38 @@ impl LowerCtx {
             cas.a0 = obj_v; cas.a1 = exp_val; cas.args = [des_c]; cas.aux = w
             cas.mem = MemQual.atomic_vol(et_vol, ord, w)
             cas.sw_vals = [if is_sgn { 1 } else { 0 }]
-            let got = self.emit(cas)
-            let c_exp = self.trunc_extend_i64(exp_val, w * 8, is_sgn)
-            let c_got = self.trunc_extend_i64(got, w * 8, is_sgn)
+            let got = self.cur_f.emit_in(self.cur_bb, cas)
+            let c_exp = self.trunc_extend_i64(exp_val, wrapping { w * 8 }, is_sgn)
+            let c_got = self.trunc_extend_i64(got, wrapping { w * 8 }, is_sgn)
             var eq = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
             eq.a0 = c_got; eq.a1 = c_exp
-            let eq_v = self.emit(eq)
-            let res_slot = self.alloca(8, 8)
+            let eq_v = self.cur_f.emit_in(self.cur_bb, eq)
+            let res_slot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
             var st_r = IrInst.new(0, IrOp.Store, IrTy.Void)
             st_r.a0 = res_slot; st_r.a1 = eq_v; st_r.aux = 8
-            discard self.emit(st_r)
+            discard self.cur_f.emit_in(self.cur_bb, st_r)
             let ok_bb = self.cur_f.add_block()
             let fail_bb = self.cur_f.add_block()
-            self.br(eq_v, ok_bb, fail_bb)
+            self.cur_f.br_in(self.cur_bb, eq_v, ok_bb, fail_bb)
             self.cur_bb = fail_bb
             self.store_ty(IrAddrId.from(exp_ptr), got, elem_ty, exp_elem_ty)
-            self.jmp(ok_bb)
+            self.cur_f.jmp_in(self.cur_bb, ok_bb)
             self.cur_bb = ok_bb
             var ld_r = IrInst.new(0, IrOp.Load, IrTy.I64)
             ld_r.a0 = res_slot; ld_r.aux = 8
-            return Some((self.emit(ld_r), self.cu.tys.ty_bool))
+            return Some((self.cur_f.emit_in(self.cur_bb, ld_r), self.cu.tys.ty_bool))
         }
         if name.match("__carve_atomic_fence" | "__atomic_thread_fence" | "__atomic_signal_fence") {
             let ord = self.eval_mem_order_arg(args, 0)
             var fn_i = IrInst.new(0, IrOp.AtomicFence, IrTy.Void)
             fn_i.mem = MemQual.atomic(ord, 0)
-            return Some((self.emit(fn_i), self.cu.tys.ty_void))
+            return Some((self.cur_f.emit_in(self.cur_bb, fn_i), self.cu.tys.ty_void))
         }
+        None
+    }
 
-        // 2. GNU/Clang control & bit-manipulation builtins
-        if name == "__builtin_expect" && len(args) >= 1 {
-            let (v, vt) = self.lower_expr(args[0])
-            if len(args) >= 2 { discard self.lower_expr(args[1]) }
-            return Some((v, vt))
-        }
-        if name == "__builtin_unreachable" {
-            return Some((self.emit(IrInst.new(0, IrOp.Unreachable, IrTy.Void)), self.cu.tys.ty_void))
-        }
-        if name == "__builtin_trap" {
-            var tr = IrInst.new(0, IrOp.Trap, IrTy.Void)
-            tr.int_val = 1
-            return Some((self.emit(tr), self.cu.tys.ty_void))
-        }
-        if name == "__builtin_alloca" && len(args) >= 1 {
-            let (sz_v, _) = self.lower_expr(args[0])
-            let p = self.lower_dynamic_alloc(sz_v, false)
-            return Some((p, self.cu.tys.ty_void_ptr))
-        }
-        if name.match(
-            "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" | "__builtin_clzg"
-            | "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" | "__builtin_ctzg"
-            | "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" | "__builtin_popcountg"
-        )
-            && len(args) >= 1
-        {
-            let (xv, xty) = self.lower_expr(args[0])
-            let bits = if name.ends_with("g") {
-                let sz = self.cu.type_of(xty).size
-                if sz == 8 { 64 } else if sz == 2 { 16 } else if sz == 1 { 8 } else { 32 }
-            } else if name.ends_with("ll") {
-                64
-            } else if name.ends_with("l") {
-                self.cu.opts.target.long_size * 8
-            } else {
-                32
-            }
-            let op = if name.starts_with("__builtin_clz") {
-                IrOp.IntrinClz
-            } else if name.starts_with("__builtin_ctz") {
-                IrOp.IntrinCtz
-            } else {
-                IrOp.IntrinPopcnt
-            }
-            var ins = IrInst.new(0, op, IrTy.I64)
-            ins.a0 = xv; ins.aux = bits
-            return Some((self.emit(ins), self.cu.tys.ty_int))
-        }
-        if name == "__builtin_is_constant_evaluated" {
-            return Some((self.const_i64(0), self.cu.tys.ty_bool))
-        }
-        if name == "__builtin_constant_p" {
-            return Some((self.const_i64(0), self.cu.tys.ty_int))
-        }
-        if name == "__builtin_addressof" && len(args) >= 1 {
-            let addr = self.lower_lval_addr(args[0])
-            return Some((addr, ret_ty))
-        }
-        if (name == "__builtin_launder" || name == "__builtin_assume_aligned") && len(args) >= 1 {
-            let (pv, pt) = self.lower_expr(args[0])
-            return Some((pv, pt))
-        }
-        if name.match("__builtin_fabs" | "__builtin_fabsf" | "__builtin_fabsl") && len(args) >= 1 {
-            let (xv, xty) = self.lower_expr(args[0])
-            let fv = self.lower_coerce(xv, xty, self.cu.tys.ty_double)
-            let zv = self.const_f64(0)
-            var neg = IrInst.new(0, IrOp.FNeg, IrTy.F64)
-            neg.a0 = fv
-            let nv = self.emit(neg)
-            var cmp = IrInst.new(0, IrOp.FCmpLt, IrTy.I64)
-            cmp.a0 = fv; cmp.a1 = zv
-            let cv = self.emit(cmp)
-            let slot = self.alloca(8, 8)
-            let b_neg = self.cur_f.add_block()
-            let b_pos = self.cur_f.add_block()
-            let b_end = self.cur_f.add_block()
-            self.br(cv, b_neg, b_pos)
-            self.cur_bb = b_neg
-            self.store_ty(IrAddrId.from(slot), nv, self.cu.tys.ty_double, self.cu.tys.ty_double)
-            self.jmp(b_end)
-            self.cur_bb = b_pos
-            self.store_ty(IrAddrId.from(slot), fv, self.cu.tys.ty_double, self.cu.tys.ty_double)
-            self.jmp(b_end)
-            self.cur_bb = b_end
-            let loaded = self.load_ty(IrAddrId.from(slot), self.cu.tys.ty_double)
-            return Some((self.lower_coerce(loaded, self.cu.tys.ty_double, ret_ty), ret_ty))
-        }
-        if name.match(
-            "__builtin_isnan" | "__builtin_isinf" | "__builtin_isfinite"
-            | "__builtin_isnormal" | "__builtin_signbit"
-        ) && len(args) >= 1 {
-            let (xv, xty) = self.lower_expr(args[0])
-            let fv = self.lower_coerce(xv, xty, self.cu.tys.ty_double)
-            if name == "__builtin_isnan" {
-                var c = IrInst.new(0, IrOp.FCmpNe, IrTy.I64)
-                c.a0 = fv; c.a1 = fv
-                return Some((self.emit(c), self.cu.tys.ty_int))
-            }
-            var d = IrInst.new(0, IrOp.FSub, IrTy.F64)
-            d.a0 = fv; d.a1 = fv
-            let dv = self.emit(d)
-            let zv = self.const_f64(0)
-            if name == "__builtin_isfinite" || name == "__builtin_isnormal" {
-                var c = IrInst.new(0, IrOp.FCmpEq, IrTy.I64)
-                c.a0 = dv; c.a1 = zv
-                return Some((self.emit(c), self.cu.tys.ty_int))
-            }
-            if name == "__builtin_signbit" {
-                var c = IrInst.new(0, IrOp.FCmpLt, IrTy.I64)
-                c.a0 = fv; c.a1 = zv
-                return Some((self.emit(c), self.cu.tys.ty_int))
-            }
-            var c_eq = IrInst.new(0, IrOp.FCmpEq, IrTy.I64)
-            c_eq.a0 = fv; c_eq.a1 = fv
-            let eqv = self.emit(c_eq)
-            var c_inf = IrInst.new(0, IrOp.FCmpNe, IrTy.I64)
-            c_inf.a0 = dv; c_inf.a1 = zv
-            let infv = self.emit(c_inf)
-            var both = IrInst.new(0, IrOp.BitAnd, IrTy.I64)
-            both.a0 = eqv; both.a1 = infv
-            return Some((self.emit(both), self.cu.tys.ty_int))
-        }
-        if name.match("__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64") && len(args) >= 1 {
-            let (xv, _) = self.lower_expr(args[0])
-            let bits = if name == "__builtin_bswap16" { 16 } else if name == "__builtin_bswap32" { 32 } else { 64 }
-            var ins = IrInst.new(0, IrOp.IntrinBswap, IrTy.I64)
-            ins.a0 = xv; ins.aux = bits
-            return Some((self.emit(ins), ret_ty))
-        }
-
-        // 3. Memory intrinsics (`__builtin_memcpy/memmove/memset/memcmp`)
-        if name.match("__builtin_memcpy" | "__builtin_memmove" | "__builtin_memset") && len(args) >= 3 {
+    pure fn try_lower_mem_builtin_call(inout self, name Text, args List[Int]) Option[(Int, Int)] {
+        if name.match("__builtin_memcpy" | "__builtin_memmove" | "__builtin_memset") && args.len() >= 3 {
             let (d_v, _) = self.lower_expr(args[0])
             let (s_v, _) = self.lower_expr(args[1])
             let (n_v, _) = self.lower_expr(args[2])
@@ -526,172 +369,169 @@ impl LowerCtx {
             }
             var ins = IrInst.new(0, op, IrTy.Void)
             ins.a0 = d_v; ins.a1 = s_v; ins.args = [n_v]
-            discard self.emit(ins)
-            return Some((d_v, self.cu.tys.ty_void_ptr))
+            discard self.cur_f.emit_in(self.cur_bb, ins)
+            return Some((d_v, self.cu.tys.ext.raw().ty_void_ptr))
         }
-        if name == "__builtin_memcmp" && len(args) >= 3 {
+        if name == "__builtin_memcmp" && args.len() >= 3 {
             let (a_v, _) = self.lower_expr(args[0])
             let (b_v, _) = self.lower_expr(args[1])
             let (n_v, _) = self.lower_expr(args[2])
             var ins = IrInst.new(0, IrOp.IntrinMemcmpDyn, IrTy.I64)
             ins.a0 = a_v; ins.a1 = b_v; ins.args = [n_v]
-            return Some((self.emit(ins), self.cu.tys.ty_int))
+            return Some((self.cur_f.emit_in(self.cur_bb, ins), self.cu.tys.ty_int))
         }
-        if name == "__builtin_strlen" && len(args) >= 1 {
+        if name == "__builtin_strlen" && args.len() >= 1 {
             self.ensure_eh_extern("strlen", [IrTy.Ptr], [IrTy.I64])
             let (s_v, _) = self.lower_expr(args[0])
             var ci = IrInst.new(0, IrOp.Call, IrTy.I64)
-            ci.sym_name = "strlen"
-            ci.args = [s_v]
-            ci.arg_tys = [IrTy.Ptr]
-            ci.ret_tys = [IrTy.I64]
-            return Some((self.emit(ci), self.cu.tys.ty_ulong))
+            ci.sym_name = "strlen"; ci.args = [s_v]; ci.arg_tys = [IrTy.Ptr]; ci.ret_tys = [IrTy.I64]
+            return Some((self.cur_f.emit_in(self.cur_bb, ci), self.cu.tys.ext.raw().ty_ulong))
         }
-        if name == "__builtin_strcmp" && len(args) >= 2 {
+        if name == "__builtin_strcmp" && args.len() >= 2 {
             self.ensure_eh_extern("strcmp", [IrTy.Ptr, IrTy.Ptr], [IrTy.I32])
             let (a_v, _) = self.lower_expr(args[0])
             let (b_v, _) = self.lower_expr(args[1])
             var ci = IrInst.new(0, IrOp.Call, IrTy.I64)
-            ci.sym_name = "strcmp"
-            ci.args = [a_v, b_v]
-            ci.arg_tys = [IrTy.Ptr, IrTy.Ptr]
-            ci.ret_tys = [IrTy.I32]
-            ci.aux = 1
-            return Some((self.emit(ci), self.cu.tys.ty_int))
+            ci.sym_name = "strcmp"; ci.args = [a_v, b_v]; ci.arg_tys = [IrTy.Ptr, IrTy.Ptr]; ci.ret_tys = [IrTy.I32]; ci.aux = 1
+            return Some((self.cur_f.emit_in(self.cur_bb, ci), self.cu.tys.ty_int))
         }
-        if name == "__builtin_memchr" && len(args) >= 3 {
+        if name == "__builtin_memchr" && args.len() >= 3 {
             self.ensure_eh_extern("memchr", [IrTy.Ptr, IrTy.I32, IrTy.I64], [IrTy.Ptr])
             let (s_v, _) = self.lower_expr(args[0])
             let (c_v, _) = self.lower_expr(args[1])
             let (n_v, _) = self.lower_expr(args[2])
             var ci = IrInst.new(0, IrOp.Call, IrTy.I64)
-            ci.sym_name = "memchr"
-            ci.args = [s_v, c_v, n_v]
-            ci.arg_tys = [IrTy.Ptr, IrTy.I32, IrTy.I64]
-            ci.ret_tys = [IrTy.Ptr]
-            return Some((self.emit(ci), self.cu.tys.ty_void_ptr))
+            ci.sym_name = "memchr"; ci.args = [s_v, c_v, n_v]
+            ci.arg_tys = [IrTy.Ptr, IrTy.I32, IrTy.I64]; ci.ret_tys = [IrTy.Ptr]
+            return Some((self.cur_f.emit_in(self.cur_bb, ci), self.cu.tys.ext.raw().ty_void_ptr))
         }
-        if name == "__builtin_operator_new" && len(args) >= 1 {
+        if name == "__builtin_operator_new" && args.len() >= 1 {
             self.ensure_eh_extern("malloc", [IrTy.I64], [IrTy.Ptr])
             let (sz_v, _) = self.lower_expr(args[0])
             var ci = IrInst.new(0, IrOp.Call, IrTy.I64)
-            ci.sym_name = "malloc"
-            ci.args = [sz_v]
-            ci.arg_tys = [IrTy.I64]
-            ci.ret_tys = [IrTy.Ptr]
-            return Some((self.emit(ci), self.cu.tys.ty_void_ptr))
+            ci.sym_name = "malloc"; ci.args = [sz_v]; ci.arg_tys = [IrTy.I64]; ci.ret_tys = [IrTy.Ptr]
+            return Some((self.cur_f.emit_in(self.cur_bb, ci), self.cu.tys.ext.raw().ty_void_ptr))
         }
-        if name == "__builtin_operator_delete" && len(args) >= 1 {
+        if name == "__builtin_operator_delete" && args.len() >= 1 {
             self.ensure_eh_extern("free", [IrTy.Ptr], [])
             let (p_v, _) = self.lower_expr(args[0])
             var ci = IrInst.new(0, IrOp.Call, IrTy.Void)
-            ci.sym_name = "free"
-            ci.args = [p_v]
-            ci.arg_tys = [IrTy.Ptr]
-            ci.ret_tys = []
-            return Some((self.emit(ci), self.cu.tys.ty_void))
+            ci.sym_name = "free"; ci.args = [p_v]; ci.arg_tys = [IrTy.Ptr]; ci.ret_tys = []
+            return Some((self.cur_f.emit_in(self.cur_bb, ci), self.cu.tys.ty_void))
         }
-
-        // 4. Checked integer overflow builtins (`__builtin_add/sub/mul_overflow`)
-        if name.match("__builtin_add_overflow" | "__builtin_sub_overflow" | "__builtin_mul_overflow")
-            && len(args) >= 3
-        {
-            return Some((self.lower_overflow_builtin(name, args[0], args[1], args[2]), self.cu.tys.ty_bool))
-        }
-
-        // 5. GCC/Clang C99/C++ `<cmath>` builtins (`__builtin_<fn>[f|l]`, `inf`/`nan`/`huge_val`)
-        let (msym, mrk, msig) = options.lookup_math_builtin(name)
-        if mrk > 0 {
-            return self.lower_math_builtin(msym, mrk, msig, args)
-        }
-
         None
     }
 
-    pure fn lower_math_builtin(inout self, c_sym Text, rk Int, sig Int, args List[Int]) Option[(Int, Int)] {
-        if rk == 6 || rk == 8 {
-            // Canonical F64 SSA representation of float +inf / qNaN (matches `lower_coerce` F64 invariant)
-            let bits = if rk == 6 { 9218868437227405312 } else { 9221120237041090560 }
-            var fc = IrInst.new(0, IrOp.ConstFloat, IrTy.F64)
-            fc.int_val = bits
-            return Some((self.emit(fc), self.cu.tys.ty_float))
+    /// Attempts to lower a C11 `_Atomic` or GNU/Clang `__builtin_*` call.
+    pure fn try_lower_builtin_call(inout self, name Text, args List[Int], ret_ty Int) Option[(Int, Int)] {
+        match self.try_lower_coro_builtin(name, args) {
+            Some(res) => { return Some(res) }
+            None => {}
         }
-        if rk == 7 || rk == 9 {
-            // double +inf (0x7ff0000000000000) / qNaN (0x7ff8000000000000)
-            let bits = if rk == 7 { 9218868437227405312 } else { 9221120237041090560 }
-            var fc = IrInst.new(0, IrOp.ConstFloat, IrTy.F64)
-            fc.int_val = bits
-            return Some((self.emit(fc), self.cu.tys.ty_double))
+        match self.try_lower_complex_builtin(name, args, ret_ty) {
+            Some(res) => { return Some(res) }
+            None => {}
         }
-        let is_f = rk == 1 || (rk >= 3 && c_sym.ends_with("f"))
-        let fp_sema = if is_f { self.cu.tys.ty_float } else { self.cu.tys.ty_double }
-        let fp_ir = if is_f { IrTy.F32 } else { IrTy.F64 }
-        let (ret_sema, ret_ir) = match rk {
-            1 => (self.cu.tys.ty_float, IrTy.F32)
-            2 => (self.cu.tys.ty_double, IrTy.F64)
-            3 => (self.cu.tys.ty_int, IrTy.I64)
-            4 => (self.cu.tys.ty_long, IrTy.I64)
-            _ => (self.cu.tys.ty_llong, IrTy.I64)
+        match self.try_lower_gcc_ptr_atomic_builtin(name, args) {
+            Some(res) => { return Some(res) }
+            None => {}
         }
-        var cargs List[Int] = []
-        var catys List[IrTy] = []
-        if sig == 1 && len(args) >= 1 {
-            let (v0, t0) = self.lower_expr(args[0])
-            cargs = [self.lower_coerce(v0, t0, fp_sema)]
-            catys = [fp_ir]
-        } else if sig == 2 && len(args) >= 2 {
-            let (v0, t0) = self.lower_expr(args[0])
-            let (v1, t1) = self.lower_expr(args[1])
-            cargs = [self.lower_coerce(v0, t0, fp_sema), self.lower_coerce(v1, t1, fp_sema)]
-            catys = [fp_ir, fp_ir]
-        } else if (sig == 3 || sig == 4) && len(args) >= 2 {
-            let (v0, t0) = self.lower_expr(args[0])
-            let (v1, t1) = self.lower_expr(args[1])
-            let it = if sig == 3 { self.cu.tys.ty_int } else { self.cu.tys.ty_long }
-            cargs = [self.lower_coerce(v0, t0, fp_sema), self.lower_coerce(v1, t1, it)]
-            catys = [fp_ir, IrTy.I64]
-        } else if sig == 5 && len(args) >= 2 {
-            let (v0, t0) = self.lower_expr(args[0])
-            let (v1, _) = self.lower_expr(args[1])
-            cargs = [self.lower_coerce(v0, t0, fp_sema), v1]
-            catys = [fp_ir, IrTy.Ptr]
-        } else if sig == 6 && len(args) >= 3 {
-            let (v0, t0) = self.lower_expr(args[0])
-            let (v1, t1) = self.lower_expr(args[1])
-            let (v2, t2) = self.lower_expr(args[2])
-            cargs = [self.lower_coerce(v0, t0, fp_sema), self.lower_coerce(v1, t1, fp_sema), self.lower_coerce(v2, t2, fp_sema)]
-            catys = [fp_ir, fp_ir, fp_ir]
-        } else if sig == 7 && len(args) >= 3 {
-            let (v0, t0) = self.lower_expr(args[0])
-            let (v1, t1) = self.lower_expr(args[1])
-            let (v2, _) = self.lower_expr(args[2])
-            cargs = [self.lower_coerce(v0, t0, fp_sema), self.lower_coerce(v1, t1, fp_sema), v2]
-            catys = [fp_ir, fp_ir, IrTy.Ptr]
-        } else {
-            return None
+        match self.try_lower_atomic_builtin_call(name, args) {
+            Some(res) => { return Some(res) }
+            None => {}
         }
-        var ai = 0
-        while ai < len(cargs) && ai < len(catys) {
-            if catys[ai] == IrTy.F32 {
-                var ftr = IrInst.new(0, IrOp.Ftrunc, IrTy.F32)
-                ftr.a0 = cargs[ai]
-                cargs[ai] = self.emit(ftr)
-            }
-            ai += 1
+        if name == "__builtin_expect" && args.len() >= 1 {
+            let (v, vt) = self.lower_expr(args[0])
+            if args.len() >= 2 { discard self.lower_expr(args[1]) }
+            return Some((v, vt))
         }
-        self.ensure_eh_extern(c_sym, catys, [ret_ir])
-        var ci = IrInst.new(0, IrOp.Call, ret_ir)
-        ci.sym_name = c_sym
-        ci.args = cargs
-        ci.arg_tys = catys
-        ci.ret_tys = [ret_ir]
-        var res_v = self.emit(ci)
-        if ret_ir == IrTy.F32 {
-            var fex = IrInst.new(0, IrOp.Fext, IrTy.F64)
-            fex.a0 = res_v
-            res_v = self.emit(fex)
+        if name == "__builtin_unreachable" {
+            return Some((self.cur_f.emit_in(self.cur_bb, IrInst.new(0, IrOp.Unreachable, IrTy.Void)), self.cu.tys.ty_void))
         }
-        Some((res_v, ret_sema))
+        if name == "__builtin_trap" {
+            var tr = IrInst.new(0, IrOp.Trap, IrTy.Void)
+            tr.int_val = 1
+            return Some((self.cur_f.emit_in(self.cur_bb, tr), self.cu.tys.ty_void))
+        }
+        if name == "__builtin_alloca" && args.len() >= 1 {
+            let (sz_v, _) = self.lower_expr(args[0])
+            return Some((self.lower_dynamic_alloc(sz_v, false), self.cu.tys.ext.raw().ty_void_ptr))
+        }
+        match self.try_lower_bit_builtin(name, args, ret_ty) {
+            Some(res) => { return Some(res) }
+            None => {}
+        }
+        if name == "__builtin_is_constant_evaluated" {
+            return Some((self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_bool))
+        }
+        if name == "__builtin_constant_p" { return Some((self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_int)) }
+        if name == "__builtin_addressof" && args.len() >= 1 { return Some((self.lower_lval_addr(args[0]), ret_ty)) }
+        if (name == "__builtin_launder" || name == "__builtin_assume_aligned") && args.len() >= 1 {
+            return Some(self.lower_expr(args[0]))
+        }
+        match self.try_lower_fp_or_math_builtin(name, args, ret_ty) {
+            Some(res) => { return Some(res) }
+            None => {}
+        }
+        match self.try_lower_mem_builtin_call(name, args) {
+            Some(res) => { return Some(res) }
+            None => {}
+        }
+        if name.match("__builtin_add_overflow" | "__builtin_sub_overflow" | "__builtin_mul_overflow")
+            && args.len() >= 3
+        {
+            return Some((self.lower_overflow_builtin(name, args[0], args[1], args[2]), self.cu.tys.ty_bool))
+        }
+        None
+    }
+
+    pure fn lower_overflow_builtin_s64(inout self, name Text, av Int, bv Int, raw_r Int) Int {
+        let zero = self.cur_f.const_i64_in(self.cur_bb, 0)
+        if name == "__builtin_add_overflow" {
+            var x1 = IrInst.new(0, IrOp.BitXor, IrTy.I64); x1.a0 = av; x1.a1 = raw_r
+            var x2 = IrInst.new(0, IrOp.BitXor, IrTy.I64); x2.a0 = bv; x2.a1 = raw_r
+            var an = IrInst.new(0, IrOp.BitAnd, IrTy.I64); an.a0 = self.cur_f.emit_in(self.cur_bb, x1); an.a1 = self.cur_f.emit_in(self.cur_bb, x2)
+            var lt = IrInst.new(0, IrOp.CmpSlt, IrTy.I64); lt.a0 = self.cur_f.emit_in(self.cur_bb, an); lt.a1 = zero
+            return self.cur_f.emit_in(self.cur_bb, lt)
+        }
+        if name == "__builtin_sub_overflow" {
+            var x1 = IrInst.new(0, IrOp.BitXor, IrTy.I64); x1.a0 = av; x1.a1 = bv
+            var x2 = IrInst.new(0, IrOp.BitXor, IrTy.I64); x2.a0 = av; x2.a1 = raw_r
+            var an = IrInst.new(0, IrOp.BitAnd, IrTy.I64); an.a0 = self.cur_f.emit_in(self.cur_bb, x1); an.a1 = self.cur_f.emit_in(self.cur_bb, x2)
+            var lt = IrInst.new(0, IrOp.CmpSlt, IrTy.I64); lt.a0 = self.cur_f.emit_in(self.cur_bb, an); lt.a1 = zero
+            return self.cur_f.emit_in(self.cur_bb, lt)
+        }
+        let ovf_slot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
+        var st0 = IrInst.new(0, IrOp.Store, IrTy.Void); st0.a0 = ovf_slot; st0.a1 = zero; st0.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st0)
+        var b_nz = IrInst.new(0, IrOp.CmpNe, IrTy.I64); b_nz.a0 = bv; b_nz.a1 = zero
+        let chk_bb = self.cur_f.add_block()
+        let end_bb = self.cur_f.add_block()
+        let b_nz_v = self.cur_f.emit_in(self.cur_bb, b_nz)
+        self.cur_f.br_in(self.cur_bb, b_nz_v, chk_bb, end_bb)
+        self.cur_bb = chk_bb
+        let m1 = self.cur_f.const_i64_in(self.cur_bb, -1)
+        let imin = self.cur_f.const_i64_in(self.cur_bb, wrapping { -9223372036854775807 - 1 })
+        var is_m1 = IrInst.new(0, IrOp.CmpEq, IrTy.I64); is_m1.a0 = bv; is_m1.a1 = m1
+        var is_min = IrInst.new(0, IrOp.CmpEq, IrTy.I64); is_min.a0 = av; is_min.a1 = imin
+        var special = IrInst.new(0, IrOp.BitAnd, IrTy.I64); special.a0 = self.cur_f.emit_in(self.cur_bb, is_m1); special.a1 = self.cur_f.emit_in(self.cur_bb, is_min)
+        let sp_bb = self.cur_f.add_block()
+        let div_bb = self.cur_f.add_block()
+        let sp_v = self.cur_f.emit_in(self.cur_bb, special)
+        self.cur_f.br_in(self.cur_bb, sp_v, sp_bb, div_bb)
+        self.cur_bb = sp_bb
+        var st1 = IrInst.new(0, IrOp.Store, IrTy.Void); st1.a0 = ovf_slot; st1.a1 = self.cur_f.const_i64_in(self.cur_bb, 1); st1.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st1)
+        self.cur_f.jmp_in(self.cur_bb, end_bb)
+        self.cur_bb = div_bb
+        var q = IrInst.new(0, IrOp.SDiv, IrTy.I64); q.a0 = raw_r; q.a1 = bv
+        var neq = IrInst.new(0, IrOp.CmpNe, IrTy.I64); neq.a0 = self.cur_f.emit_in(self.cur_bb, q); neq.a1 = av
+        var st2 = IrInst.new(0, IrOp.Store, IrTy.Void); st2.a0 = ovf_slot; st2.a1 = self.cur_f.emit_in(self.cur_bb, neq); st2.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, st2)
+        self.cur_f.jmp_in(self.cur_bb, end_bb)
+        self.cur_bb = end_bb
+        var ld = IrInst.new(0, IrOp.Load, IrTy.I64); ld.a0 = ovf_slot; ld.aux = 8
+        self.cur_f.emit_in(self.cur_bb, ld)
     }
 
     pure fn lower_overflow_builtin(inout self, name Text, a_expr Int, b_expr Int, res_expr Int) Int {
@@ -699,8 +539,16 @@ impl LowerCtx {
         let (bv_raw, bt) = self.lower_expr(b_expr)
         let (rptr, rptr_ty) = self.lower_expr(res_expr)
         let (w, is_sgn, dst_ty) = self.pointee_width_signed(rptr_ty)
-        let av = self.lower_coerce(av_raw, at, if is_sgn { self.cu.tys.ty_llong } else { self.cu.tys.ty_ullong })
-        let bv = self.lower_coerce(bv_raw, bt, if is_sgn { self.cu.tys.ty_llong } else { self.cu.tys.ty_ullong })
+        let av = self.lower_coerce(
+            av_raw,
+            at,
+            if is_sgn { self.cu.tys.ext.raw().ty_llong } else { self.cu.tys.ext.raw().ty_ullong }
+        )
+        let bv = self.lower_coerce(
+            bv_raw,
+            bt,
+            if is_sgn { self.cu.tys.ext.raw().ty_llong } else { self.cu.tys.ext.raw().ty_ullong }
+        )
 
         let bin_op = if name == "__builtin_add_overflow" {
             IrOp.Add
@@ -711,114 +559,66 @@ impl LowerCtx {
         }
         var bin = IrInst.new(0, bin_op, IrTy.I64)
         bin.a0 = av; bin.a1 = bv
-        let raw_r = self.emit(bin)
-        // Store wrapped result into `*res`
-        let trunc_r = self.trunc_extend_i64(raw_r, w * 8, is_sgn)
+        let raw_r = self.cur_f.emit_in(self.cur_bb, bin)
+        let bits = wrapping { w * 8 }
+        let trunc_r = self.trunc_extend_i64(raw_r, bits, is_sgn)
         self.store_ty(IrAddrId.from(rptr), trunc_r, dst_ty, dst_ty)
 
-        if w < 8 {
-            // Exact range check in 64-bit arithmetic for 8/16/32-bit destinations!
-            let bits = w * 8
+        if w < 8 && bits > 0 && bits < 64 {
             let (lo_lim, hi_lim) = if is_sgn {
-                let half = 1 << (bits - 1)
-                (0 - half, half - 1)
+                let half = 1 << wrapping { bits - 1 }
+                (wrapping { 0 - half }, wrapping { half - 1 })
             } else {
-                (0, (1 << bits) - 1)
+                (0, wrapping { (1 << bits) - 1 })
             }
-            let lo_c = self.const_i64(lo_lim)
-            let hi_c = self.const_i64(hi_lim)
+            let lo_c = self.cur_f.const_i64_in(self.cur_bb, lo_lim)
+            let hi_c = self.cur_f.const_i64_in(self.cur_bb, hi_lim)
             var c_lo = IrInst.new(0, if is_sgn { IrOp.CmpSlt } else { IrOp.CmpUlt }, IrTy.I64)
             c_lo.a0 = raw_r; c_lo.a1 = lo_c
-            let lo_v = self.emit(c_lo)
+            let lo_v = self.cur_f.emit_in(self.cur_bb, c_lo)
             var c_hi = IrInst.new(0, if is_sgn { IrOp.CmpSgt } else { IrOp.CmpUgt }, IrTy.I64)
             c_hi.a0 = raw_r; c_hi.a1 = hi_c
-            let hi_v = self.emit(c_hi)
+            let hi_v = self.cur_f.emit_in(self.cur_bb, c_hi)
             var bad = IrInst.new(0, IrOp.BitOr, IrTy.I64)
             bad.a0 = lo_v; bad.a1 = hi_v
-            return self.emit(bad)
+            return self.cur_f.emit_in(self.cur_bb, bad)
         }
 
-        // 64-bit signed & unsigned overflow checks
-        let zero = self.const_i64(0)
-        if is_sgn {
-            if name == "__builtin_add_overflow" {
-                var x1 = IrInst.new(0, IrOp.BitXor, IrTy.I64); x1.a0 = av; x1.a1 = raw_r
-                var x2 = IrInst.new(0, IrOp.BitXor, IrTy.I64); x2.a0 = bv; x2.a1 = raw_r
-                var an = IrInst.new(0, IrOp.BitAnd, IrTy.I64); an.a0 = self.emit(x1); an.a1 = self.emit(x2)
-                var lt = IrInst.new(0, IrOp.CmpSlt, IrTy.I64); lt.a0 = self.emit(an); lt.a1 = zero
-                return self.emit(lt)
-            }
-            if name == "__builtin_sub_overflow" {
-                var x1 = IrInst.new(0, IrOp.BitXor, IrTy.I64); x1.a0 = av; x1.a1 = bv
-                var x2 = IrInst.new(0, IrOp.BitXor, IrTy.I64); x2.a0 = av; x2.a1 = raw_r
-                var an = IrInst.new(0, IrOp.BitAnd, IrTy.I64); an.a0 = self.emit(x1); an.a1 = self.emit(x2)
-                var lt = IrInst.new(0, IrOp.CmpSlt, IrTy.I64); lt.a0 = self.emit(an); lt.a1 = zero
-                return self.emit(lt)
-            }
-            // Signed 64-bit multiply overflow: check `b != 0` then `(a == INT64_MIN && b == -1) || (r / b != a)`
-            let ovf_slot = self.alloca(8, 8)
-            var st0 = IrInst.new(0, IrOp.Store, IrTy.Void); st0.a0 = ovf_slot; st0.a1 = zero; st0.aux = 8
-            discard self.emit(st0)
-            var b_nz = IrInst.new(0, IrOp.CmpNe, IrTy.I64); b_nz.a0 = bv; b_nz.a1 = zero
-            let chk_bb = self.cur_f.add_block()
-            let end_bb = self.cur_f.add_block()
-            let b_nz_v = self.emit(b_nz)
-            self.br(b_nz_v, chk_bb, end_bb)
-            self.cur_bb = chk_bb
-            let m1 = self.const_i64(-1)
-            let imin = self.const_i64(-9223372036854775807 - 1)
-            var is_m1 = IrInst.new(0, IrOp.CmpEq, IrTy.I64); is_m1.a0 = bv; is_m1.a1 = m1
-            var is_min = IrInst.new(0, IrOp.CmpEq, IrTy.I64); is_min.a0 = av; is_min.a1 = imin
-            var special = IrInst.new(0, IrOp.BitAnd, IrTy.I64); special.a0 = self.emit(is_m1); special.a1 = self.emit(is_min)
-            let sp_bb = self.cur_f.add_block()
-            let div_bb = self.cur_f.add_block()
-            let sp_v = self.emit(special)
-            self.br(sp_v, sp_bb, div_bb)
-            self.cur_bb = sp_bb
-            var st1 = IrInst.new(0, IrOp.Store, IrTy.Void); st1.a0 = ovf_slot; st1.a1 = self.const_i64(1); st1.aux = 8
-            discard self.emit(st1)
-            self.jmp(end_bb)
-            self.cur_bb = div_bb
-            var q = IrInst.new(0, IrOp.SDiv, IrTy.I64); q.a0 = raw_r; q.a1 = bv
-            var neq = IrInst.new(0, IrOp.CmpNe, IrTy.I64); neq.a0 = self.emit(q); neq.a1 = av
-            var st2 = IrInst.new(0, IrOp.Store, IrTy.Void); st2.a0 = ovf_slot; st2.a1 = self.emit(neq); st2.aux = 8
-            discard self.emit(st2)
-            self.jmp(end_bb)
-            self.cur_bb = end_bb
-            var ld = IrInst.new(0, IrOp.Load, IrTy.I64); ld.a0 = ovf_slot; ld.aux = 8
-            return self.emit(ld)
-        }
+        if is_sgn { return self.lower_overflow_builtin_s64(name, av, bv, raw_r) }
 
-        // Unsigned 64-bit overflow
         if name == "__builtin_add_overflow" {
             var lt = IrInst.new(0, IrOp.CmpUlt, IrTy.I64); lt.a0 = raw_r; lt.a1 = av
-            return self.emit(lt)
+            return self.cur_f.emit_in(self.cur_bb, lt)
         }
         if name == "__builtin_sub_overflow" {
             var lt = IrInst.new(0, IrOp.CmpUlt, IrTy.I64); lt.a0 = av; lt.a1 = bv
-            return self.emit(lt)
+            return self.cur_f.emit_in(self.cur_bb, lt)
         }
-        let u_slot = self.alloca(8, 8)
+        let zero = self.cur_f.const_i64_in(self.cur_bb, 0)
+        let u_slot = self.cur_f.alloca_in(self.cur_bb, 8, 8)
         var ust0 = IrInst.new(0, IrOp.Store, IrTy.Void); ust0.a0 = u_slot; ust0.a1 = zero; ust0.aux = 8
-        discard self.emit(ust0)
+        discard self.cur_f.emit_in(self.cur_bb, ust0)
         var ub_nz = IrInst.new(0, IrOp.CmpNe, IrTy.I64); ub_nz.a0 = bv; ub_nz.a1 = zero
         let uchk = self.cur_f.add_block()
         let uend = self.cur_f.add_block()
-        let ub_nz_v = self.emit(ub_nz)
-        self.br(ub_nz_v, uchk, uend)
+        let ub_nz_v = self.cur_f.emit_in(self.cur_bb, ub_nz)
+        self.cur_f.br_in(self.cur_bb, ub_nz_v, uchk, uend)
         self.cur_bb = uchk
         var uq = IrInst.new(0, IrOp.UDiv, IrTy.I64); uq.a0 = raw_r; uq.a1 = bv
-        var uneq = IrInst.new(0, IrOp.CmpNe, IrTy.I64); uneq.a0 = self.emit(uq); uneq.a1 = av
-        var ust1 = IrInst.new(0, IrOp.Store, IrTy.Void); ust1.a0 = u_slot; ust1.a1 = self.emit(uneq); ust1.aux = 8
-        discard self.emit(ust1)
-        self.jmp(uend)
+        var uneq = IrInst.new(0, IrOp.CmpNe, IrTy.I64); uneq.a0 = self.cur_f.emit_in(self.cur_bb, uq); uneq.a1 = av
+        var ust1 = IrInst.new(0, IrOp.Store, IrTy.Void); ust1.a0 = u_slot; ust1.a1 = self.cur_f.emit_in(self.cur_bb, uneq); ust1.aux = 8
+        discard self.cur_f.emit_in(self.cur_bb, ust1)
+        self.cur_f.jmp_in(self.cur_bb, uend)
         self.cur_bb = uend
         var uld = IrInst.new(0, IrOp.Load, IrTy.I64); uld.a0 = u_slot; uld.aux = 8
-        self.emit(uld)
+        self.cur_f.emit_in(self.cur_bb, uld)
     }
 }
 
-/// Returns the 0-based format-string argument index for standard extern C `printf`-family calls, or `-1`.
+// =========================================================================
+// Block 3: Printf Long-Double Normalization & Interop Classifiers
+// =========================================================================
+
 pub pure fn printf_fmt_arg_index(name Text) Int {
     if name == "printf" { return 0 }
     if name.match("fprintf" | "dprintf" | "sprintf") { return 1 }
@@ -826,262 +626,119 @@ pub pure fn printf_fmt_arg_index(name Text) Int {
     -1
 }
 
-/// Normalizes ISO C `printf` `long double` specifiers (`%...L[fFeEgGaA]` -> `%...[fFeEgGaA]`)
-/// for targets whose host libc uses 128-bit `long double` (`aarch64-linux`, `x86_64-linux`,
-/// `riscv64-linux`, `x86_64-macos`) while Carve's `long double` representation is 64-bit IEEE-754 `f64`.
-/// Strictly preserves `%%` escapes, flags, width, precision, positional `$`, and non-float specifiers.
 pub pure fn normalize_printf_ldouble_fmt(fmt Text) Text {
     let n = fmt.len()
     if !fmt.contains("%") || !fmt.contains("L") { return fmt }
     let tb = text.TextBuilder.new()
     var i = 0
-    while i < n {
+    while i >= 0 && i < n {
         let b = fmt.byte_at(i)
-        if b != 37 { // '%'
+        if b != 37 {
             tb.push_byte(b)
-            i += 1
+            i = wrapping { i + 1 }
             continue
         }
-        if i + 1 < n && fmt.byte_at(i + 1) == 37 { // '%%'
+        let i1 = wrapping { i + 1 }
+        if i1 < n && fmt.byte_at(i1) == 37 {
             tb.push_byte(37)
             tb.push_byte(37)
-            i += 2
+            i = wrapping { i + 2 }
             continue
         }
-        var j = i + 1
-        // Optional POSIX positional parameter `digits$`
+        var j = i1
         var k = j
-        while k < n && fmt.byte_at(k) >= 48 && fmt.byte_at(k) <= 57 { k += 1 }
-        if k > j && k < n && fmt.byte_at(k) == 36 { j = k + 1 } // '$'
-        // Optional flags: '-', '+', ' ', '#', '0', '\''
+        while k < n && fmt.byte_at(k) >= 48 && fmt.byte_at(k) <= 57 { k = wrapping { k + 1 } }
+        if k > j && k < n && fmt.byte_at(k) == 36 { j = wrapping { k + 1 } }
         while j < n {
             let fb = fmt.byte_at(j)
-            if fb.match(45 | 43 | 32 | 35 | 48 | 39) {
-                j += 1
-            } else {
-                break
-            }
+            if fb.match(45 | 43 | 32 | 35 | 48 | 39) { j = wrapping { j + 1 } } else { break }
         }
-        // Optional width: `*` (with optional `digits$`) or `digits`
-        if j < n && fmt.byte_at(j) == 42 { // '*'
-            j += 1
+        if j < n && fmt.byte_at(j) == 42 {
+            j = wrapping { j + 1 }
             var wk = j
-            while wk < n && fmt.byte_at(wk) >= 48 && fmt.byte_at(wk) <= 57 { wk += 1 }
-            if wk > j && wk < n && fmt.byte_at(wk) == 36 { j = wk + 1 }
+            while wk < n && fmt.byte_at(wk) >= 48 && fmt.byte_at(wk) <= 57 { wk = wrapping { wk + 1 } }
+            if wk > j && wk < n && fmt.byte_at(wk) == 36 { j = wrapping { wk + 1 } }
         } else {
-            while j < n && fmt.byte_at(j) >= 48 && fmt.byte_at(j) <= 57 { j += 1 }
+            while j < n && fmt.byte_at(j) >= 48 && fmt.byte_at(j) <= 57 { j = wrapping { j + 1 } }
         }
-        // Optional precision: `.` followed by `*` (with optional `digits$`) or `digits`
-        if j < n && fmt.byte_at(j) == 46 { // '.'
-            j += 1
+        if j < n && fmt.byte_at(j) == 46 {
+            j = wrapping { j + 1 }
             if j < n && fmt.byte_at(j) == 42 {
-                j += 1
+                j = wrapping { j + 1 }
                 var pk = j
-                while pk < n && fmt.byte_at(pk) >= 48 && fmt.byte_at(pk) <= 57 { pk += 1 }
-                if pk > j && pk < n && fmt.byte_at(pk) == 36 { j = pk + 1 }
+                while pk < n && fmt.byte_at(pk) >= 48 && fmt.byte_at(pk) <= 57 { pk = wrapping { pk + 1 } }
+                if pk > j && pk < n && fmt.byte_at(pk) == 36 { j = wrapping { pk + 1 } }
             } else {
-                while j < n && fmt.byte_at(j) >= 48 && fmt.byte_at(j) <= 57 { j += 1 }
+                while j < n && fmt.byte_at(j) >= 48 && fmt.byte_at(j) <= 57 { j = wrapping { j + 1 } }
             }
         }
-        // Length modifier `'L'` (76) immediately followed by float conversion `f/F/e/E/g/G/a/A`
-        if j + 1 < n && fmt.byte_at(j) == 76 {
-            let conv = fmt.byte_at(j + 1)
-            let is_fp_conv = conv.match(102 | 70 | 101 | 69 | 103 | 71 | 97 | 65)
-            if is_fp_conv {
+        let j1 = wrapping { j + 1 }
+        if j < n && j1 < n && fmt.byte_at(j) == 76 {
+            let conv = fmt.byte_at(j1)
+            if conv.match(102 | 70 | 101 | 69 | 103 | 71 | 97 | 65) {
                 var p = i
-                while p < j {
+                while p < j && p < n {
                     tb.push_byte(fmt.byte_at(p))
-                    p += 1
+                    p = wrapping { p + 1 }
                 }
                 tb.push_byte(conv)
-                i = j + 2
+                i = wrapping { j + 2 }
                 continue
             }
         }
-        // Copy `%` and advance 1 so normal text / other conversions are preserved verbatim
         tb.push_byte(37)
-        i += 1
+        i = wrapping { i + 1 }
     }
     tb.finish()
 }
 
-impl LowerCtx {
-    /// Lowers the format-string argument of an extern C `printf`-family call, stripping `%L[fFeEgGaA]` -> `%[fFeEgGaA]`
-    /// when the target's host libc expects 128-bit `long double` (`target.long_double_size > 8`).
-    pub pure fn try_lower_extern_printf_fmt_arg(
-        inout self,
-        fn_name Text,
-        arg_idx Int,
-        aexpr Int,
-        inout kir_args List[Int],
-        inout kir_arg_tys List[IrTy]
-    ) Bool {
-        if self.cu.opts.target.long_double_size <= 8 { return false }
-        if printf_fmt_arg_index(fn_name) != arg_idx { return false }
-        if aexpr < 0 || aexpr >= len(self.cu.unit.exprs) { return false }
-        let e = self.cu.unit.exprs[aexpr]
-        if e.kind != front.ExprKind.StrLit { return false }
-        let norm = normalize_printf_ldouble_fmt(e.text_val)
-        if norm == e.text_val { return false }
-        let sym = self.intern_str(norm)
-        kir_args.push(self.sym_addr(sym))
-        kir_arg_tys.push(IrTy.Ptr)
-        true
-    }
-
-    /// Emits `switch` dispatch: uses native `IrOp.Switch` when all case constants fit in signed 32-bit,
-    /// and exact 64-bit `CmpEq`+`Branch` chain when any case value exceeds 32-bit range!
-    pure fn emit_switch_dispatch(inout self, sval Int, sw SwitchCtx) {
-        var needs_64 = false
-        var i = 0
-        while i < len(sw.case_vals) {
-            let v = sw.case_vals[i]
-            if v < -2147483648 || v > 2147483647 {
-                needs_64 = true
-                break
-            }
-            i += 1
-        }
-        if !needs_64 {
-            var sw_ins = IrInst.new(0, IrOp.Switch, IrTy.Void)
-            sw_ins.a0 = sval
-            sw_ins.a1 = sw.default_bb.raw()
-            sw_ins.sw_vals = sw.case_vals
-            sw_ins.sw_bbs = sw.case_targs
-            discard self.emit(sw_ins)
-            return
-        }
-        i = 0
-        while i < len(sw.case_vals) && i < len(sw.case_targs) {
-            let next_bb = if i + 1 < len(sw.case_vals) { self.cur_f.add_block() } else { sw.default_bb.raw() }
-            var cmp = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
-            cmp.a0 = sval
-            cmp.a1 = self.const_i64(sw.case_vals[i])
-            let cmp_v = self.emit(cmp)
-            self.br(cmp_v, sw.case_targs[i], next_bb)
-            self.cur_bb = next_bb
-            i += 1
-        }
-        if len(sw.case_vals) == 0 {
-            self.jmp(sw.default_bb.raw())
-        }
-    }
-}
-
-/// Detects whether an indirect variadic function-pointer call targets a Carve-defined variadic
-/// function (stack-packed `va_buf` ABI) rather than an extern host libc variadic function.
 pure fn indirect_vararg_uses_vabuf(cu sema.CheckedUnit, param_tys List[Int], ret_ty Int) Bool {
-    let n_fixed = len(param_tys)
+    let n_fixed = param_tys.len()
     var has_def = false
     var has_ext = false
     var i = 0
-    while i < len(cu.syms.funcs) {
+    while i < cu.syms.funcs.len() {
         let sf = cu.syms.funcs[i]
-        if sf.is_variadic && len(sf.param_types) == n_fixed && cu.types_equal_unqual(sf.ret_type, ret_ty) {
+        if sf.is_variadic && sf.param_types.len() == n_fixed && cu.types_equal_unqual(sf.ret_type, ret_ty) {
             var params_match = true
             var k = 0
-            while k < n_fixed {
+            while k < n_fixed && k < sf.param_types.len() && k < param_tys.len() {
                 if !cu.types_equal_unqual(sf.param_types[k], param_tys[k]) {
                     params_match = false
                     break
                 }
-                k += 1
+                k = wrapping { k + 1 }
             }
             if params_match {
                 if sf.has_body { has_def = true } else { has_ext = true }
             }
         }
-        i += 1
+        i = wrapping { i + 1 }
     }
     has_def && !has_ext
 }
 
-impl LowerCtx {
-    /// Checks whether indirect variadic callee expression `fp_expr_id` has a provably TU-internal origin
-    /// (`0` = native C variadic ABI, `1` = proven TU-local `va_buf` ABI, `-1` = ambiguous/unsafe -> fail-closed!).
-    pure fn classify_indirect_vararg_abi(inout self, fp_expr_id Int, param_tys List[Int], ret_ty Int) Int {
-        let n_fixed = len(param_tys)
-        var has_def = false
-        var has_nonstatic_def = false
-        var has_ext = false
-        var i = 0
-        while i < len(self.cu.syms.funcs) {
-            let sf = self.cu.syms.funcs[i]
-            if sf.is_variadic && len(sf.param_types) == n_fixed && self.cu.types_equal_unqual(sf.ret_type, ret_ty) {
-                var params_match = true
-                var k = 0
-                while k < n_fixed {
-                    if !self.cu.types_equal_unqual(sf.param_types[k], param_tys[k]) {
-                        params_match = false
-                        break
-                    }
-                    k += 1
-                }
-                if params_match {
-                    if sf.has_body {
-                        has_def = true
-                        if !sf.is_static { has_nonstatic_def = true }
-                    } else {
-                        has_ext = true
-                    }
-                }
-            }
-            i += 1
-        }
-        if !has_def { return 0 }
-        // Verify origin: must be a closed single-TU build, no matching extern/non-static variadics,
-        // and callee ptr must not originate directly from an extern global or extern function call.
-        var origin_ok = is_closed_single_tu_build(self.cu) && !has_ext && !has_nonstatic_def
-        if origin_ok && fp_expr_id >= 0 && fp_expr_id < len(self.cu.unit.exprs) {
-            let fe = self.cu.unit.exprs[fp_expr_id]
-            if fe.kind == front.ExprKind.Call {
-                let cfid = self.cu.cxx.call_target_fn.get(fp_expr_id).unwrap_or(-1)
-                if cfid < 0 || !self.cu.syms.funcs[cfid].has_body { origin_ok = false }
-            } else if fe.kind == front.ExprKind.Ident && self.lookup_local(fe.text_val).is_none() {
-                match self.cu.syms.global_by_name.get(fe.text_val) {
-                    Some(gid) if gid >= 0 && gid < len(self.cu.syms.globals) => {
-                        if self.cu.syms.globals[gid].is_extern && self.cu.syms.globals[gid].init_expr < 0 {
-                            origin_ok = false
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if origin_ok { return 1 }
-        self.mod.lower_errors.push(
-            f"error[E_ABI_VARIADIC_INDIRECT]: function @{self.cur_f.name}: indirect variadic call has ambiguous or cross-TU calling convention (Kova 1.3.4 lacks native `va_start`)"
-        )
-        -1
-    }
-}
-
-/// Returns true iff `ty_id` (recursing through pointers, refs, arrays, and function pointers)
-/// references a user-defined record/class type or nested function-pointer callback signature.
 pure fn is_user_record_interop_type(cu sema.CheckedUnit, ty_id Int, depth Int) Bool {
     if depth > 8 || ty_id < 0 { return true }
     let cur = cu.strip_ref(ty_id)
     let bt = cu.type_of(cur)
+    let next_d = wrapping { depth + 1 }
     if bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array {
-        return is_user_record_interop_type(cu, bt.inner, depth + 1)
+        return is_user_record_interop_type(cu, bt.inner, next_d)
     }
     if bt.kind == sema.SemaTypeKind.Func {
-        if is_user_record_interop_type(cu, bt.inner, depth + 1) || cu.is_aggregate(bt.inner) {
-            return true
-        }
+        if is_user_record_interop_type(cu, bt.inner, next_d) || cu.is_aggregate(bt.inner) { return true }
         var pi = 0
-        while pi < len(bt.param_tys) {
-            if is_user_record_interop_type(cu, bt.param_tys[pi], depth + 1)
-                || cu.is_aggregate(bt.param_tys[pi])
-            {
+        while pi < bt.param_tys.len() {
+            if is_user_record_interop_type(cu, bt.param_tys[pi], next_d) || cu.is_aggregate(bt.param_tys[pi]) {
                 return true
             }
-            pi += 1
+            pi = wrapping { pi + 1 }
         }
         return false
     }
     if (bt.kind == sema.SemaTypeKind.Struct || bt.kind == sema.SemaTypeKind.Union)
-        && bt.rec_id >= 0 && bt.rec_id < len(cu.syms.records)
+        && bt.rec_id >= 0 && bt.rec_id < cu.syms.records.len()
     {
         let r = cu.syms.records[bt.rec_id]
         if r.is_polymorphic { return true }
@@ -1099,16 +756,13 @@ pure fn type_contains_fn_ptr(cu sema.CheckedUnit, ty_id Int, depth Int) Bool {
     let bt = cu.type_of(cu.strip_ref(ty_id))
     if bt.kind == sema.SemaTypeKind.Func { return true }
     if bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array {
-        return type_contains_fn_ptr(cu, bt.inner, depth + 1)
+        return type_contains_fn_ptr(cu, bt.inner, wrapping { depth + 1 })
     }
     false
 }
 
-/// Returns true iff `sf` is an exact, verified standard C/libc/Itanium-runtime declaration
-/// whose link symbol AND signature cannot introduce an external user virtual object or callback.
 pure fn is_verified_stdlib_extern_fn(cu sema.CheckedUnit, sf sema.SemaFunc) Bool {
     let m = sf.mangled_name
-    // Exact C++ global allocator / Itanium EH runtime symbols (NEVER allow arbitrary user `__carve_*` / `__builtin_*`!)
     match m {
         "_Znwm" | "_Znam" | "_ZdlPv" | "_ZdaPv" | "_ZdlPvm" | "_ZdaPvm"
             | "__gxx_personality_v0" | "_Unwind_Resume"
@@ -1120,16 +774,14 @@ pure fn is_verified_stdlib_extern_fn(cu sema.CheckedUnit, sf sema.SemaFunc) Bool
         }
         _ => {}
     }
-    // For C libc/POSIX symbols: MUST have unmangled `extern "C"` linkage (`m == sf.name`),
-    // NEVER return a function pointer, and NEVER return/accept a user-defined record/class type!
     if m != sf.name { return false }
     if is_user_record_interop_type(cu, sf.ret_type, 0) || type_contains_fn_ptr(cu, sf.ret_type, 0) {
         return false
     }
     var pi = 0
-    while pi < len(sf.param_types) {
+    while pi < sf.param_types.len() {
         if is_user_record_interop_type(cu, sf.param_types[pi], 0) { return false }
-        pi += 1
+        pi = wrapping { pi + 1 }
     }
     match m {
         "printf" | "fprintf" | "sprintf" | "snprintf" | "vprintf" | "vfprintf" | "vsprintf" | "vsnprintf"
@@ -1155,16 +807,16 @@ pure fn is_verified_stdlib_extern_fn(cu sema.CheckedUnit, sf sema.SemaFunc) Bool
 }
 
 pure fn is_verified_stdlib_extern_global(cu sema.CheckedUnit, d front.DeclNode) Bool {
-    if len(d.scopes) > 0 && !d.is_extern_c { return false }
+    if d.scopes.len() > 0 && !d.is_extern_c { return false }
     var qn = ""
     var si = 0
-    while si < len(d.scopes) {
+    while si < d.scopes.len() {
         qn = f"{qn}{d.scopes[si]}::"
-        si += 1
+        si = wrapping { si + 1 }
     }
     qn = f"{qn}{d.name}"
-    let gid = cu.syms.global_by_name.get(qn) ?? cu.syms.global_by_name.get(d.name).unwrap_or(-1)
-    if gid < 0 || gid >= len(cu.syms.globals) { return false }
+    let gid = cu.syms.global_by_name.get(qn) ?? cu.syms.global_by_name.get(d.name) ?? -1
+    if gid < 0 || gid >= cu.syms.globals.len() { return false }
     let gv = cu.syms.globals[gid]
     let gty = gv.type_id
     if gty < 0 || is_user_record_interop_type(cu, gty, 0) || type_contains_fn_ptr(cu, gty, 0) {
@@ -1181,24 +833,21 @@ pure fn is_verified_stdlib_extern_global(cu sema.CheckedUnit, d front.DeclNode) 
     }
 }
 
-/// Checks whether the TU declares any external native interop surface (non-stdlib extern function
-/// returning/taking pointers, refs, or aggregates, or non-stdlib extern globals) that could supply
-/// an external virtual object or function pointer into a single-TU executable!
 pub pure fn tu_has_external_interop(cu sema.CheckedUnit) Bool {
     var di = 0
-    while di < len(cu.unit.decls) {
+    while di < cu.unit.decls.len() {
         let d = cu.unit.decls[di]
         if d.kind == front.DeclKind.GlobalVar && d.is_extern
             && !d.file.starts_with("<builtin>/") && !is_verified_stdlib_extern_global(cu, d)
         {
             return true
         }
-        di += 1
+        di = wrapping { di + 1 }
     }
     var fi = 0
-    while fi < len(cu.syms.funcs) {
+    while fi < cu.syms.funcs.len() {
         let sf = cu.syms.funcs[fi]
-        let is_builtin_hdr = sf.decl_id >= 0 && sf.decl_id < len(cu.unit.decls)
+        let is_builtin_hdr = sf.decl_id >= 0 && sf.decl_id < cu.unit.decls.len()
             && cu.unit.decls[sf.decl_id].file.starts_with("<builtin>/")
         if !sf.has_body && !sf.is_deleted && !sf.is_pure_virtual && !is_builtin_hdr
             && !is_verified_stdlib_extern_fn(cu, sf)
@@ -1210,24 +859,137 @@ pub pure fn tu_has_external_interop(cu sema.CheckedUnit) Bool {
                 return true
             }
             var pi = 0
-            while pi < len(sf.param_types) {
+            while pi < sf.param_types.len() {
                 let pt = cu.type_of(sf.param_types[pi])
                 if pt.kind.match(sema.SemaTypeKind.Ptr | sema.SemaTypeKind.Ref | sema.SemaTypeKind.RValueRef)
                     || cu.is_aggregate(sf.param_types[pi])
                 {
                     return true
                 }
-                pi += 1
+                pi = wrapping { pi + 1 }
             }
         }
-        fi += 1
+        fi = wrapping { fi + 1 }
     }
     false
 }
 
+// =========================================================================
+// Block 4: Printf Arg, Switch Dispatch, Indirect Call & VLA Size Lowering
+// =========================================================================
 impl LowerCtx {
-    /// Completes an indirect function-pointer call via Kova's declarative `call_indirect.cabi @Sig`
-    /// (for trivial aggregates/HFA/2-reg/`cabi_ret`) or native `call_indirect.sret` (C++ non-trivial).
+    pub pure fn try_lower_extern_printf_fmt_arg(
+        inout self,
+        fn_name Text,
+        arg_idx Int,
+        aexpr Int,
+        inout kir_args List[Int],
+        inout kir_arg_tys List[IrTy]
+    ) Bool {
+        if self.cu.opts.target.ext.raw().long_double_size <= 8 { return false }
+        if printf_fmt_arg_index(fn_name) != arg_idx { return false }
+        if aexpr < 0 || aexpr >= self.cu.unit.exprs.len() { return false }
+        let e = self.cu.unit.exprs[aexpr]
+        if e.kind != front.ExprKind.StrLit { return false }
+        let norm = normalize_printf_ldouble_fmt(e.text_val)
+        if norm == e.text_val { return false }
+        let sym = self.intern_str(norm)
+        kir_args.push(self.sym_addr(sym))
+        kir_arg_tys.push(IrTy.Ptr)
+        true
+    }
+
+    pure fn emit_switch_dispatch(inout self, sval Int, sw SwitchCtx) {
+        var needs_64 = false
+        var i = 0
+        while i < sw.case_vals.len() {
+            let v = sw.case_vals[i]
+            if v < -2147483648 || v > 2147483647 {
+                needs_64 = true
+                break
+            }
+            i = wrapping { i + 1 }
+        }
+        if !needs_64 {
+            var sw_ins = IrInst.new(0, IrOp.Switch, IrTy.Void)
+            sw_ins.a0 = sval; sw_ins.a1 = sw.default_bb.raw()
+            sw_ins.sw_vals = sw.case_vals; sw_ins.sw_bbs = sw.case_targs
+            discard self.cur_f.emit_in(self.cur_bb, sw_ins)
+            return
+        }
+        i = 0
+        while i < sw.case_vals.len() && i < sw.case_targs.len() {
+            let next_bb = if wrapping { i + 1 } < sw.case_vals.len() {
+                self.cur_f.add_block()
+            } else {
+                sw.default_bb.raw()
+            }
+            var cmp = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
+            cmp.a0 = sval; cmp.a1 = self.cur_f.const_i64_in(self.cur_bb, sw.case_vals[i])
+            let cmp_v = self.cur_f.emit_in(self.cur_bb, cmp)
+            self.cur_f.br_in(self.cur_bb, cmp_v, sw.case_targs[i], next_bb)
+            self.cur_bb = next_bb
+            i = wrapping { i + 1 }
+        }
+        if sw.case_vals.len() == 0 { self.cur_f.jmp_in(self.cur_bb, sw.default_bb.raw()) }
+    }
+
+    pure fn classify_indirect_vararg_abi(inout self, fp_expr_id Int, param_tys List[Int], ret_ty Int) Int {
+        let n_fixed = param_tys.len()
+        var has_def = false
+        var has_nonstatic_def = false
+        var has_ext = false
+        var i = 0
+        while i < self.cu.syms.funcs.len() {
+            let sf = self.cu.syms.funcs[i]
+            if sf.is_variadic && sf.param_types.len() == n_fixed && self.cu.types_equal_unqual(sf.ret_type, ret_ty) {
+                var params_match = true
+                var k = 0
+                while k < n_fixed && k < sf.param_types.len() && k < param_tys.len() {
+                    if !self.cu.types_equal_unqual(sf.param_types[k], param_tys[k]) {
+                        params_match = false
+                        break
+                    }
+                    k = wrapping { k + 1 }
+                }
+                if params_match {
+                    if sf.has_body {
+                        has_def = true
+                        if !sf.is_static { has_nonstatic_def = true }
+                    } else {
+                        has_ext = true
+                    }
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+        if !has_def { return 0 }
+        var origin_ok = is_closed_single_tu_build(self.cu) && !has_ext && !has_nonstatic_def
+        if origin_ok && fp_expr_id >= 0 && fp_expr_id < self.cu.unit.exprs.len() {
+            let fe = self.cu.unit.exprs[fp_expr_id]
+            if fe.kind == front.ExprKind.Call {
+                let cfid = self.cu.cxx.call_target_fn.get(fp_expr_id) ?? -1
+                if cfid < 0 || cfid >= self.cu.syms.funcs.len() || !self.cu.syms.funcs[cfid].has_body {
+                    origin_ok = false
+                }
+            } else if fe.kind == front.ExprKind.Ident && self.lookup_local(fe.text_val).is_none() {
+                match self.cu.syms.global_by_name.get(fe.text_val) {
+                    Some(gid) if gid >= 0 && gid < self.cu.syms.globals.len() => {
+                        if self.cu.syms.globals[gid].is_extern && self.cu.syms.globals[gid].init_expr < 0 {
+                            origin_ok = false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if origin_ok { return 1 }
+        self.mod.lower_errors.push(
+            f"error[E_ABI_VARIADIC_INDIRECT]: function @{self.cur_f.name}: indirect variadic call has ambiguous or cross-TU calling convention (Kova 1.3.4 lacks native `va_start`)"
+        )
+        -1
+    }
+
     pub pure fn lower_indirect_call_with_abi_to(
         inout self,
         fp_val Int,
@@ -1259,25 +1021,27 @@ impl LowerCtx {
             sret_slot = if elided_dst >= 0 {
                 elided_dst
             } else {
-                self.alloca(if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+                self.cur_f.alloca_in(
+                    self.cur_bb,
+                    if rt.size > 0 { rt.size } else { 8 },
+                    if rt.align > 0 { rt.align } else { 8 }
+                )
             }
             kir_args.push(sret_slot)
             kir_arg_tys.push(IrTy.Ptr)
             kir_arg_attrs.push(if has_cabi_ret { IrParamAttr.cabi_ret(r_tr.cabi_struct) } else { IrParamAttr.sret() })
-            if sret_returns_ptr {
-                ret_tys.push(IrTy.Ptr)
-            }
+            if sret_returns_ptr { ret_tys.push(IrTy.Ptr) }
         } else if r_tr.kind == AbiPassKind.Scalar {
             ret_tys.push(r_tr.scalar_ty)
         }
         var i = 0
-        while i < len(args_in) && i < len(arg_tys_in) {
+        while i < args_in.len() && i < arg_tys_in.len() {
             kir_args.push(args_in[i])
             kir_arg_tys.push(arg_tys_in[i])
-            let pa = if i < len(arg_attrs_in) { arg_attrs_in[i] } else { IrParamAttr.none() }
+            let pa = if i < arg_attrs_in.len() { arg_attrs_in[i] } else { IrParamAttr.none() }
             if pa.is_cabi() { uses_cabi = true }
             kir_arg_attrs.push(pa)
-            i += 1
+            i = wrapping { i + 1 }
         }
 
         if has_byval_arg && is_sysv_x64_target(tid) {
@@ -1291,18 +1055,18 @@ impl LowerCtx {
         var sig_name = ""
         if uses_cabi {
             let eff_fixed = if fixed_arg_slots >= 0 {
-                fixed_arg_slots + (if has_cabi_ret || has_sret { 1 } else { 0 })
+                wrapping { fixed_arg_slots + (if has_cabi_ret || has_sret { 1 } else { 0 }) }
             } else {
                 -1
             }
             var sig_ptys List[IrTy] = []
             var sig_pattrs List[IrParamAttr] = []
-            let sig_n = if eff_fixed >= 0 && eff_fixed < len(kir_arg_tys) { eff_fixed } else { len(kir_arg_tys) }
+            let sig_n = if eff_fixed >= 0 && eff_fixed < kir_arg_tys.len() { eff_fixed } else { kir_arg_tys.len() }
             var si = 0
-            while si < sig_n {
+            while si < sig_n && si < kir_arg_tys.len() && si < kir_arg_attrs.len() {
                 sig_ptys.push(kir_arg_tys[si])
                 sig_pattrs.push(kir_arg_attrs[si])
-                si += 1
+                si = wrapping { si + 1 }
             }
             sig_name = self.intern_cabi_sig(sig_ptys, sig_pattrs, ret_tys, eff_fixed, false)
             call_abi = IrCallAbi.Cabi
@@ -1321,7 +1085,7 @@ impl LowerCtx {
             is_signed_narrow,
             false
         )
-        let rvals = if len(ret_tys) == 0 { [] } else { [r0] }
+        let rvals = if ret_tys.len() == 0 { [] } else { [r0] }
         self.unpack_abi_return_vals_to(ty_id, r_tr, sret_slot, rvals, elided_dst)
     }
 
@@ -1339,8 +1103,6 @@ impl LowerCtx {
         )
     }
 
-    /// Computes the exact runtime byte size of `ty_id`, recursively supporting arbitrary fixed outer dims
-    /// wrapping inner VLAs (`int a[2][3][n]`, `P1-05`) and reusing cached decl-time bounds!
     pub pure fn lower_runtime_type_size_cache(inout self, ty_id Int, save_cache Bool) Int {
         let t = self.cu.type_of(ty_id)
         if t.kind == sema.SemaTypeKind.Array && t.vla_len_expr >= 0 {
@@ -1348,25 +1110,27 @@ impl LowerCtx {
                 Some(cached) if !save_cache => cached
                 _ => {
                     let (n_raw, n_ty) = self.lower_expr(t.vla_len_expr)
-                    let nv = self.lower_coerce(n_raw, n_ty, self.cu.tys.ty_llong)
-                    if save_cache {
-                        self.vla_dim_vals.set(t.vla_len_expr, nv)
-                    }
+                    let nv = self.lower_coerce(n_raw, n_ty, self.cu.tys.ext.raw().ty_llong)
+                    if save_cache { self.vla_dim_vals.set(t.vla_len_expr, nv) }
                     nv
                 }
             }
-            let inner_sz = if t.inner >= 0 { self.lower_runtime_type_size_cache(t.inner, save_cache) } else { self.const_i64(1) }
+            let inner_sz = if t.inner >= 0 {
+                self.lower_runtime_type_size_cache(t.inner, save_cache)
+            } else {
+                self.cur_f.const_i64_in(self.cur_bb, 1)
+            }
             var mul = IrInst.new(0, IrOp.Mul, IrTy.I64)
             mul.a0 = n_val; mul.a1 = inner_sz
-            return self.emit(mul)
+            return self.cur_f.emit_in(self.cur_bb, mul)
         }
         if t.kind == sema.SemaTypeKind.Array && t.array_len > 0 && t.inner >= 0 && self.cu.is_vla_type(t.inner) {
             let inner_sz = self.lower_runtime_type_size_cache(t.inner, save_cache)
             var mul = IrInst.new(0, IrOp.Mul, IrTy.I64)
-            mul.a0 = self.const_i64(t.array_len); mul.a1 = inner_sz
-            return self.emit(mul)
+            mul.a0 = self.cur_f.const_i64_in(self.cur_bb, t.array_len); mul.a1 = inner_sz
+            return self.cur_f.emit_in(self.cur_bb, mul)
         }
-        self.const_i64(if t.size > 0 { t.size } else { 1 })
+        self.cur_f.const_i64_in(self.cur_bb, if t.size > 0 { t.size } else { 1 })
     }
 
     pub pure fn lower_runtime_type_size(inout self, ty_id Int) Int {
