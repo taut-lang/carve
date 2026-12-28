@@ -1,0 +1,133 @@
+// ir/lower_init_local.taut — Local Variable Zero-Init, Aggregate & C++ Constructor Lowering
+
+import spec
+import front
+import sema
+
+impl LowerCtx {
+    /// Zero-initializes a local slot and applies scalar, string, C++ constructor, or designated `{...}` initializers!
+    pure fn lower_local_init(inout self, slot Int, ty_id Int, init_expr Int)
+        ensures self.cur_f.insts.len() >= 0
+    {
+        if init_expr < 0 || init_expr >= self.cu.unit.exprs.len() { return }
+        let t = self.cu.type_of(ty_id)
+        let e = self.cu.unit.exprs[init_expr]
+
+        let il_ctor_fid = self.cu.cxx.expr_ctor_target.get(init_expr) ?? -1
+        if spec.braced_init_uses_sema_ctor(
+            if e.kind == front.ExprKind.InitList { 1 } else { 0 },
+            if il_ctor_fid >= 0 { 1 } else { 0 }
+        ) == 1 {
+            var cargs List[Int] = []
+            var ci = 0
+            while ci < e.init_elems.len()
+                invariant ci >= 0
+            {
+                cargs.push(e.init_elems[ci].value)
+                ci += 1
+            }
+            self.maybe_zero_value_init_defaulted_ctor(IrAddrId.from(slot), ty_id, il_ctor_fid, cargs.len())
+            self.lower_call_ctor(IrAddrId.from(slot), il_ctor_fid, cargs)
+            return
+        }
+        if e.kind == front.ExprKind.InitList && self.try_lower_single_rec_init_list(slot, ty_id, e) { return }
+        if e.kind == front.ExprKind.InitList && e.op == "ctor" && t.rec_id >= 0
+            && t.rec_id < self.cu.syms.records.len()
+        {
+            let rec = self.cu.syms.records[t.rec_id]
+            if rec.ctor_fn_id >= 0 && self.ctor_fn_accepts_arity(rec.ctor_fn_id, e.init_elems.len()) {
+                var cargs List[Int] = []
+                var ci = 0
+                while ci < e.init_elems.len()
+                    invariant ci >= 0
+                {
+                    cargs.push(e.init_elems[ci].value)
+                    ci += 1
+                }
+                discard self.lower_direct_fn_call(rec.ctor_fn_id, IrAddrId.from(slot), cargs)
+                return
+            }
+        }
+
+        if e.kind == front.ExprKind.CompoundLit && self.cu.is_aggregate(ty_id)
+            && init_expr < self.cu.cxx.expr_types.len()
+            && self.cu.types_equal_unqual(self.cu.strip_ref(self.cu.cxx.expr_types[init_expr]), ty_id)
+        {
+            let cfid = self.cu.cxx.expr_ctor_target.get(init_expr) ?? -1
+            if e.op == "ctor" && cfid >= 0 && e.a >= 0 && e.a < self.cu.unit.exprs.len() {
+                let il = self.cu.unit.exprs[e.a]
+                var cargs List[Int] = []
+                var k = 0
+                while k < il.init_elems.len()
+                    invariant k >= 0
+                {
+                    cargs.push(il.init_elems[k].value)
+                    k += 1
+                }
+                self.maybe_zero_value_init_defaulted_ctor(IrAddrId.from(slot), ty_id, cfid, cargs.len())
+                self.lower_call_ctor(IrAddrId.from(slot), cfid, cargs)
+            } else {
+                self.lower_local_init(slot, ty_id, e.a)
+            }
+            return
+        }
+
+        if e.kind == front.ExprKind.StrLit && t.kind == sema.SemaTypeKind.Array {
+            self.lower_local_str_array_init(slot, t, e)
+            return
+        }
+
+        if e.kind == front.ExprKind.InitList {
+            let is_empty_rec = if t.rec_id >= 0 && self.cu.is_empty_cxx_record(t.rec_id) { 1 } else { 0 }
+            if t.size > 0 && spec.empty_cxx_record_init_skips_zero(is_empty_rec) == 0 {
+                let zero = self.cur_f.const_i64_in(self.cur_bb, 0)
+                var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
+                ms.a0 = slot; ms.a1 = zero; ms.int_val = t.size; ms.mem = MemQual.access(t.is_volatile, 0)
+                discard self.cur_f.emit_in(self.cur_bb, ms)
+            }
+            if t.kind == sema.SemaTypeKind.Array {
+                self.lower_local_init_list_array(slot, t, e)
+                return
+            }
+            if (t.kind == sema.SemaTypeKind.Struct || t.kind == sema.SemaTypeKind.Union) && t.rec_id >= 0 {
+                self.lower_local_init_list_record(slot, t, e)
+                return
+            }
+            if self.cu.is_complex(ty_id) {
+                self.lower_local_complex_init_list(slot, ty_id, e.init_elems)
+                return
+            }
+            if e.init_elems.len() > 0 {
+                let (vv, vt) = self.lower_expr(e.init_elems[0].value)
+                self.store_ty(IrAddrId.from(slot), vv, vt, ty_id)
+            }
+            return
+        }
+
+        let init_conv_ctor = find_cxx_converting_ctor(self.cu, ty_id, init_expr)
+        if init_conv_ctor >= 0 {
+            self.emit_cxx_converting_ctor(slot, ty_id, init_conv_ctor, init_expr)
+            return
+        }
+
+        if self.cu.is_ref(ty_id) {
+            self.lower_ref_slot_init(slot, ty_id, init_expr)
+            return
+        }
+        let (v0, vt0) = self.lower_expr(init_expr)
+        let (v_raw, raw_vt) = if self.cu.is_ref(vt0) { self.lower_deref_scalar_ref(v0, vt0) } else { (v0, vt0) }
+        let dt = self.cu.type_of(ty_id)
+        let st = self.cu.type_of(raw_vt)
+        var v = v_raw
+        if dt.kind == sema.SemaTypeKind.Ptr && self.cu.type_of(dt.inner).kind == sema.SemaTypeKind.Func
+            && st.rec_id >= 0 && st.rec_id < self.cu.syms.records.len()
+        {
+            let fp_fid = self.cu.syms.records[st.rec_id].lambda_fn_ptr_fid
+            if fp_fid >= 0 && fp_fid < self.cu.syms.funcs.len() {
+                let fsym = self.cu.syms.funcs[fp_fid].mangled_name
+                v = self.sym_addr(fsym)
+            }
+        }
+        self.store_or_memberwise_init(slot, v, vt0, raw_vt, ty_id, init_expr)
+    }
+}

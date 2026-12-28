@@ -1,0 +1,323 @@
+// ir/opt_cfg_compact.taut — Reachable Basic-Block Compaction & Jump-Chain Threading
+
+import spec
+
+impl IrFunc {
+    /// Removes basic blocks unreachable from `bb0`, remaps block targets in all terminators,
+    /// nops unreachable instructions, and clears `personality_sym` if no EH ops remain.
+    pure fn compact_reachable_blocks(inout self)
+        ensures self.blocks.len() >= 0
+    {
+        let n_blks = self.blocks.len()
+        if n_blks == 0 { return }
+        var seen = List.filled(n_blks, false)
+        if seen.len() != n_blks { return }
+        var queue List[Int] = [0]
+        seen[0] = true
+        var qi = 0
+        while qi < queue.len()
+            invariant qi >= 0
+        {
+            let bi Int = queue[qi]
+            qi += 1
+            if bi < 0 || bi >= self.blocks.len() { continue }
+            let blk = self.blocks[bi]
+            let n_bi = blk.insts.len()
+            if n_bi == 0 { continue }
+            let tid Int = blk.insts[n_bi - 1]
+            if tid < 0 || tid >= self.insts.len() { continue }
+            let term = self.insts[tid]
+            if term.op == IrOp.Jump {
+                if term.a0 >= 0 && term.a0 < seen.len() && !seen[term.a0] {
+                    seen[term.a0] = true
+                    queue.push(term.a0)
+                }
+            } else if term.op == IrOp.Branch {
+                if term.a1 >= 0 && term.a1 < seen.len() && !seen[term.a1] {
+                    seen[term.a1] = true
+                    queue.push(term.a1)
+                }
+                if term.aux >= 0 && term.aux < seen.len() && !seen[term.aux] {
+                    seen[term.aux] = true
+                    queue.push(term.aux)
+                }
+            } else if term.op == IrOp.Switch {
+                if term.a1 >= 0 && term.a1 < seen.len() && !seen[term.a1] {
+                    seen[term.a1] = true
+                    queue.push(term.a1)
+                }
+                for _, sb in term.sw_bbs {
+                    let sb_i Int = sb
+                    if sb_i >= 0 && sb_i < seen.len() && !seen[sb_i] {
+                        seen[sb_i] = true
+                        queue.push(sb_i)
+                    }
+                }
+            } else if term.op.match(IrOp.Invoke | IrOp.InvokeIndirect) {
+                if term.a0 >= 0 && term.a0 < seen.len() && !seen[term.a0] {
+                    seen[term.a0] = true
+                    queue.push(term.a0)
+                }
+                if term.a1 >= 0 && term.a1 < seen.len() && !seen[term.a1] {
+                    seen[term.a1] = true
+                    queue.push(term.a1)
+                }
+            }
+        }
+
+        var old_to_new = List.filled(n_blks, -1)
+        var new_blks List[IrBlock] = []
+        var rescued_allocas List[Int] = []
+        var bi = 0
+        while bi < self.blocks.len() && bi < seen.len() && bi < old_to_new.len()
+            invariant bi >= 0
+        {
+            if seen[bi] {
+                let nid = new_blks.len()
+                old_to_new[bi] = nid
+                var nb = self.blocks[bi]
+                nb.id = nid
+                new_blks.push(nb)
+            } else {
+                for _, iid in self.blocks[bi].insts {
+                    let iid_i Int = iid
+                    if iid_i >= 0 && iid_i < self.insts.len() {
+                        // Rescue fixed-size `Alloca`s skipped by `goto label;` into entry block `bb0` (DEF-298).
+                        let rescue = spec.unreachable_alloca_rescue_ok(
+                            if self.insts[iid_i].op == IrOp.Alloca { 1 } else { 0 },
+                            0,
+                            if new_blks.len() > 0 { 1 } else { 0 }
+                        )
+                        if rescue == 1 {
+                            rescued_allocas.push(iid_i)
+                        } else {
+                            var nop = self.insts[iid_i]
+                            nop.op = IrOp.Nop
+                            self.insts[iid_i] = nop
+                        }
+                    }
+                }
+            }
+            bi += 1
+        }
+        if rescued_allocas.len() > 0 && new_blks.len() > 0 {
+            var b0 = new_blks[0]
+            var patched List[Int] = []
+            var k = 0
+            while k < b0.insts.len()
+                invariant k >= 0
+            {
+                let id0 Int = b0.insts[k]
+                if id0 >= 0 && id0 < self.insts.len() && self.insts[id0].op == IrOp.Param {
+                    patched.push(id0)
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            for _, raid in rescued_allocas {
+                patched.push(raid)
+            }
+            while k < b0.insts.len()
+                invariant k >= 0
+            {
+                patched.push(b0.insts[k])
+                k += 1
+            }
+            b0.insts = patched
+            new_blks[0] = b0
+        }
+        self.blocks = new_blks
+
+        // Remap block targets in all reachable terminators and check for remaining EH ops.
+        var has_eh = false
+        for _, blk in self.blocks {
+            for _, iid in blk.insts {
+                let iid_i Int = iid
+                if iid_i < 0 || iid_i >= self.insts.len() { continue }
+                let ins = self.insts[iid_i]
+                if ins.op.match(
+                    IrOp.Invoke | IrOp.InvokeIndirect | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Resume
+                ) {
+                    has_eh = true
+                }
+                if ins.op == IrOp.Jump {
+                    let a0 Int = ins.a0
+                    if a0 >= 0 && a0 < old_to_new.len() {
+                        var ni = ins
+                        ni.a0 = old_to_new[a0]
+                        self.insts[iid_i] = ni
+                    }
+                } else if ins.op == IrOp.Branch {
+                    var ni = ins
+                    let a1 Int = ni.a1
+                    let ax Int = ni.aux
+                    if a1 >= 0 && a1 < old_to_new.len() { ni.a1 = old_to_new[a1] }
+                    if ax >= 0 && ax < old_to_new.len() { ni.aux = old_to_new[ax] }
+                    self.insts[iid_i] = ni
+                } else if ins.op == IrOp.Switch {
+                    var ni = ins
+                    let a1 Int = ni.a1
+                    if a1 >= 0 && a1 < old_to_new.len() { ni.a1 = old_to_new[a1] }
+                    var new_sw List[Int] = []
+                    for _, sb in ni.sw_bbs {
+                        let sb_i Int = sb
+                        if sb_i >= 0 && sb_i < old_to_new.len() {
+                            new_sw.push(old_to_new[sb_i])
+                        } else {
+                            new_sw.push(sb_i)
+                        }
+                    }
+                    ni.sw_bbs = new_sw
+                    self.insts[iid_i] = ni
+                } else if ins.op.match(IrOp.Invoke | IrOp.InvokeIndirect) {
+                    var ni = ins
+                    let a0 Int = ni.a0
+                    let a1 Int = ni.a1
+                    if a0 >= 0 && a0 < old_to_new.len() { ni.a0 = old_to_new[a0] }
+                    if a1 >= 0 && a1 < old_to_new.len() { ni.a1 = old_to_new[a1] }
+                    self.insts[iid_i] = ni
+                }
+            }
+        }
+        if !has_eh {
+            self.personality_sym = ""
+        }
+    }
+}
+
+impl IrFunc {
+    /// Threads empty parameter-free jump-only trampoline blocks (`jmp bb_mid -> jmp bb_dst` and
+    /// `jmp bb_ret` where `bb_ret` is a void `ret`) and compacts newly unreachable blocks.
+    pure fn simplify_jump_chains(inout self)
+        ensures self.blocks.len() >= 0
+    {
+        let nb = self.blocks.len()
+        if nb <= 2 { return }
+
+        // Classify trivial blocks: `fwd_jmp[b] >= 0` for jump-only blocks, `is_void_ret[b]` for void-ret-only blocks.
+        var fwd_jmp = List.filled(nb, -1)
+        var is_void_ret = List.filled(nb, false)
+        if fwd_jmp.len() != nb || is_void_ret.len() != nb { return }
+        var any_triv = false
+        var bi = 1
+        while bi < self.blocks.len() && bi < fwd_jmp.len() && bi < is_void_ret.len()
+            invariant bi >= 0
+        {
+            let blk = self.blocks[bi]
+            if blk.param_ids.len() == 0 {
+                var live_id = -1
+                var live_cnt = 0
+                for _, iid in blk.insts {
+                    if iid >= 0 && iid < self.insts.len() && self.insts[iid].op != IrOp.Nop {
+                        live_id = iid
+                        live_cnt = wrapping { live_cnt + 1 }
+                        if live_cnt > 1 { break }
+                    }
+                }
+                if live_cnt == 1 && live_id >= 0 && live_id < self.insts.len() {
+                    let tins = self.insts[live_id]
+                    if tins.op == IrOp.Jump && tins.args.len() == 0 && tins.a0 >= 0 && tins.a0 < nb && tins.a0 != bi {
+                        fwd_jmp[bi] = tins.a0
+                        any_triv = true
+                    } else if tins.op == IrOp.Ret && tins.args.len() == 0 && self.ret_tys.len() == 0 {
+                        is_void_ret[bi] = true
+                        any_triv = true
+                    }
+                }
+            }
+            bi += 1
+        }
+        if !any_triv { return }
+
+        // Resolve transitive jump chains (bounded to 16 hops to handle any degenerate cycle safely).
+        var resolved = List.filled(nb, -1)
+        if resolved.len() != nb { return }
+        bi = 0
+        while bi < resolved.len()
+            invariant bi >= 0
+        {
+            var cur Int = bi
+            var hops = 0
+            while cur >= 0 && cur < fwd_jmp.len() && fwd_jmp[cur] >= 0 && hops < 16
+                invariant hops >= 0
+            {
+                cur = fwd_jmp[cur]
+                hops += 1
+            }
+            resolved[bi] = cur
+            bi += 1
+        }
+
+        var changed = false
+        bi = 0
+        while bi < self.blocks.len()
+            invariant bi >= 0
+        {
+            let ids = self.blocks[bi].insts
+            if ids.len() > 0 {
+                let tid Int = ids[ids.len() - 1]
+                if tid >= 0 && tid < self.insts.len() {
+                    let tins = self.insts[tid]
+                    if tins.op == IrOp.Jump && tins.args.len() == 0 && tins.a0 >= 0 && tins.a0 < resolved.len() {
+                        let dst Int = resolved[tins.a0]
+                        if dst >= 0 && dst < is_void_ret.len() && is_void_ret[dst] && dst != bi {
+                            var rins = tins
+                            rins.op = IrOp.Ret
+                            rins.a0 = -1
+                            rins.args = []
+                            self.insts[tid] = rins
+                            changed = true
+                        } else if dst != tins.a0 && dst >= 0 && dst < nb {
+                            var jins = tins
+                            jins.a0 = dst
+                            self.insts[tid] = jins
+                            changed = true
+                        }
+                    } else if tins.op == IrOp.Branch && tins.args.len() == 0 && tins.sw_vals.len() == 0 {
+                        var bins = tins
+                        var bch = false
+                        if bins.a1 >= 0 && bins.a1 < resolved.len() && resolved[bins.a1] != bins.a1 {
+                            bins.a1 = resolved[bins.a1]
+                            bch = true
+                        }
+                        if bins.aux >= 0 && bins.aux < resolved.len() && resolved[bins.aux] != bins.aux {
+                            bins.aux = resolved[bins.aux]
+                            bch = true
+                        }
+                        if bch {
+                            self.insts[tid] = bins
+                            changed = true
+                        }
+                    } else if tins.op == IrOp.Switch {
+                        var sins = tins
+                        var sch = false
+                        if sins.a1 >= 0 && sins.a1 < resolved.len() && resolved[sins.a1] != sins.a1 {
+                            sins.a1 = resolved[sins.a1]
+                            sch = true
+                        }
+                        var si = 0
+                        while si < sins.sw_bbs.len()
+                            invariant si >= 0
+                        {
+                            let sb Int = sins.sw_bbs[si]
+                            if sb >= 0 && sb < resolved.len() && resolved[sb] != sb {
+                                sins.sw_bbs[si] = resolved[sb]
+                                sch = true
+                            }
+                            si += 1
+                        }
+                        if sch {
+                            self.insts[tid] = sins
+                            changed = true
+                        }
+                    }
+                }
+            }
+            bi += 1
+        }
+        if changed {
+            self.compact_reachable_blocks()
+        }
+    }
+}

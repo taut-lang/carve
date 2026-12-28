@@ -1,0 +1,184 @@
+// sema/checker_func_decls.taut — New Function Registration, Const Globals Refresh & Top-Level static_assert
+
+import std.collections
+import front
+
+impl CheckedUnit {
+    pure fn create_new_func_decl(
+        inout self,
+        d front.DeclNode,
+        di Int,
+        owner_rid Int,
+        eff_scopes List[Text],
+        qn Text,
+        mangled Text,
+        ret_ty Int,
+        ptys List[Int],
+        pnames List[Text],
+        pdefs List[Int]
+    ) Int {
+        var sf = SemaFunc.empty(di, d.name, mangled)
+        sf.scopes = eff_scopes
+        sf.owner_rec_id = owner_rid
+        sf.is_method = d.is_method
+        sf.is_ctor = d.is_ctor
+        sf.is_dtor = d.is_dtor
+        sf.is_friend = d.is_friend
+        sf.is_const_method = d.is_const_meth
+        sf.is_volatile_method = d.is_volatile_meth
+        sf.ref_qual = d.ref_qual
+        sf.is_virtual = d.is_virtual || d.is_pure_virtual
+        sf.is_override = d.is_override
+        sf.is_final = d.is_final_fn
+        sf.is_pure_virtual = d.is_pure_virtual
+        sf.is_defaulted = d.is_defaulted
+        sf.is_deleted = d.is_deleted
+        sf.has_explicit_this = d.has_explicit_this
+        sf.delete_reason = d.delete_reason
+        sf.contracts = d.contracts
+        sf.constraint_spec = if d.requires_expr >= 0 { self.count_constraint_atoms(d.requires_expr, 0) } else { 0 }
+        sf.is_noexcept = d.is_noexcept || d.is_dtor
+        sf.is_constexpr = d.is_constexpr
+        sf.access = d.access
+        sf.is_static = d.is_static
+        sf.is_extern = d.is_extern
+        sf.is_extern_c = d.is_extern_c
+        sf.is_inline = d.is_inline
+        sf.is_noreturn = d.is_noreturn
+        sf.is_noinline = d.is_noinline
+        sf.is_always_inline = d.is_always_inline
+        sf.is_weak = d.is_weak
+        sf.is_hidden = d.is_hidden
+        sf.is_stdcall = d.is_stdcall
+        sf.section_name = d.section_name
+        sf.is_variadic = d.is_variadic
+        sf.has_body = d.has_body || d.is_defaulted
+        sf.ret_type = ret_ty
+        sf.param_types = ptys
+        sf.param_names = pnames
+        sf.param_defaults = pdefs
+        sf.member_inits = d.member_inits
+        sf.body_stmt = d.body_stmt
+        self.mark_func_auto_ret(sf, d.type_id)
+
+        let fid = self.push_sema_func(sf)
+        if d.is_consteval {
+            self.tpl.consteval_fns.insert(FuncId.from(fid))
+        }
+
+        if d.is_method && owner_rid >= 0 {
+            self.register_method_overload(owner_rid, d.name, fid)
+            if owner_rid < self.syms.records.len() {
+                var rec = self.syms.records[owner_rid]
+                if d.is_ctor {
+                    if rec.ctor_fn_id < 0 { rec.ctor_fn_id = fid }
+                    rec.ctor_ids.push(fid)
+                    // Detect copy ctor `(const Self&)` and move ctor `(Self&&)`
+                    if d.params.len() == 1 && ptys.len() > 1 {
+                        let p0t = self.type_of(ptys[1])
+                        if p0t.kind == SemaTypeKind.Ref && self.type_of(p0t.inner).rec_id == owner_rid {
+                            rec.copy_ctor_id = fid
+                        } else if p0t.kind == SemaTypeKind.RValueRef && self.type_of(p0t.inner).rec_id == owner_rid {
+                            rec.move_ctor_id = fid
+                        }
+                    }
+                }
+                if d.is_dtor {
+                    rec.dtor_fn_id = fid
+                }
+                self.syms.records[owner_rid] = rec
+            }
+        } else {
+            self.register_fn_overload(qn, fid)
+            if d.scopes.len() == 0 {
+                self.register_fn_overload(d.name, fid)
+            }
+            if d.is_static && owner_rid >= 0 {
+                self.register_method_overload(owner_rid, d.name, fid)
+            }
+        }
+        fid
+    }
+
+    /// Pass 2.6: Refreshes global integer `const`/`constexpr` initializers after vtables & specials stabilize.
+    pub pure fn refresh_cxx_const_globals(inout self, empty_c collections.Map[Text, Int])
+        ensures self.syms.globals.len() >= 0
+    {
+        var rgi = 0
+        while rgi < self.syms.globals.len()
+            invariant rgi >= 0
+        {
+            var rg = self.syms.globals[rgi]
+            if rg.decl_id >= 0 && rg.decl_id < self.unit.decls.len() {
+                let rdt = self.unit.decls[rg.decl_id].type_id
+                if rdt >= 0 && rdt < self.unit.types.len() && self.unit.types[rdt].kind == front.AstTypeKind.Array
+                    && self.unit.types[rdt].expr_id >= 0
+                {
+                    rg.type_id = self.resolve_ast_type(rdt)
+                    if rgi < self.syms.globals.len() { self.syms.globals[rgi] = rg }
+                }
+            }
+            if rg.init_expr >= 0 && self.is_integer(rg.type_id) {
+                let prev_rg_sc = self.state.cur_eval_scopes
+                let prev_rg_owner = self.state.cur_owner_rec_id
+                self.state.cur_eval_scopes = rg.scopes
+                if rg.owner_rec_id >= 0 {
+                    self.state.cur_owner_rec_id = RecordId.from(rg.owner_rec_id)
+                }
+                match self.eval_const_val(rg.init_expr, empty_c) {
+                    Some(v_raw) => {
+                        let norm = v_raw.cast_to(self.type_of(rg.type_id))
+                        rg.has_const_val = true
+                        rg.const_val = norm.int_val
+                        if rgi < self.syms.globals.len() { self.syms.globals[rgi] = rg }
+                        if rg.is_constexpr {
+                            let rqn = join_scopes(rg.scopes, rg.name)
+                            self.syms.enumerator_vals.set(rqn, norm.int_val)
+                            if rg.scopes.len() == 0 { self.syms.enumerator_vals.set(rg.name, norm.int_val) }
+                        }
+                    }
+                    None => {}
+                }
+                self.state.cur_owner_rec_id = prev_rg_owner
+                self.state.cur_eval_scopes = prev_rg_sc
+            }
+            rgi += 1
+        }
+    }
+
+    /// Pass 2.75: Evaluates a top-level, namespace-scope, or class-body `static_assert` in its exact
+    /// enclosing lexical scope (`cur_eval_scopes` + enclosing `cur_owner_rec_id`).
+    pub pure fn check_top_level_static_assert(inout self, d front.DeclNode, empty_c collections.Map[Text, Int])
+        ensures self.unit.decls.len() >= 0
+    {
+        let prev_sc = self.state.cur_eval_scopes
+        let prev_own = self.state.cur_owner_rec_id
+        self.state.cur_eval_scopes = d.scopes
+        if d.scopes.len() > 0 {
+            match self.resolve_record_from_scope_path(d.scopes) {
+                Some(orid) => { self.state.cur_owner_rec_id = RecordId.from(orid) }
+                None => {}
+            }
+        }
+        match self.eval_const_int(d.init_expr, empty_c) {
+            Some(v) => {
+                if v == 0 {
+                    let emsg = self.eval_static_assert_msg_text(d.msg, d.msg_expr)
+                    let m = if emsg.is_empty() { "static assertion failed" } else { f"static assertion failed: {emsg}" }
+                    self.diags.error("E_STATIC_ASSERT", d.file, d.line, d.col, m)
+                }
+            }
+            None => {
+                self.diags.error(
+                    "E_STATIC_ASSERT",
+                    d.file,
+                    d.line,
+                    d.col,
+                    "`static_assert` condition is not an integer constant expression"
+                )
+            }
+        }
+        self.state.cur_owner_rec_id = prev_own
+        self.state.cur_eval_scopes = prev_sc
+    }
+}
