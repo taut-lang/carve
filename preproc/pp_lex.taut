@@ -42,15 +42,6 @@ pub record PpMacro {
     has_paste    Bool
 }
 
-pure fn str_list_contains(xs List[Text], k Text) Bool {
-    var i = 0
-    while i < xs.len() {
-        if xs[i] == k { return true }
-        i += 1
-    }
-    false
-}
-
 pure fn hide_set_add(hs List[Text], name Text) List[Text] {
     if str_list_contains(hs, name) { return hs }
     var out List[Text] = []
@@ -231,43 +222,13 @@ pure fn match_spliced_raw_str_at(src Text, i Int, prev_byte Int) (Bool, Text, In
     (false, "", -1, -1, 0)
 }
 
-pure fn sat_add_lim(v Int, d Int) Int
-    ensures result >= 0 && result <= 1073741824
-{
-    let base = if v < 0 { 0 } else if v > 1073741824 { 1073741824 } else { v }
-    if d <= 0 { return base }
-    if d >= 1073741824 - base { 1073741824 } else { base + d }
-}
-
-pure fn sat_add_pos(v Int, d Int) Int
-    ensures result >= 1 && result <= 1073741824
-{
-    let base = if v < 1 { 1 } else if v > 1073741824 { 1073741824 } else { v }
-    if d <= 0 { return base }
-    if d >= 1073741824 - base { 1073741824 } else { base + d }
-}
-
 /// Single-pass Phase 2 (P2-01 / F6): splices `\`+newline BEFORE comment stripping while respecting
 /// comment/string literal context (so `// R"(` or `"R\"("` never falsely enters raw-string mode),
 /// assembling spliced raw-string prefixes (`R\\\n"(...)"`), keeping raw-string bodies verbatim,
 /// and recording sparse `(out_byte_offset, new_phys_line)` transitions.
 pure fn splice_phase2(src Text, allow_raw_str Bool) (Text, List[(Int, Int)]) {
     let n = src.len()
-    var has_splice = false
-    var si = 0
-    while si + 1 < n
-        invariant 0 <= si && si <= n
-    {
-        if src.byte_at(si) == 92 {
-            let nx = src.byte_at(si + 1)
-            if nx == 10 || nx == 13 {
-                has_splice = true
-                break
-            }
-        }
-        si += 1
-    }
-    if !has_splice { return (src, []) }
+    if !swar_text_has_line_splice(src) { return (src, []) }
     let tb = text.TextBuilder.new()
     var splices List[(Int, Int)] = []
     var i = 0
@@ -553,6 +514,8 @@ pure fn split_logical_lines(
     var lines List[LogicalLine] = []
     let n = src.len()
     let ns = splices.len()
+    let use_swar = ns == 0 && n >= 32
+    let raw = if use_swar { Bytes.from_text(src) } else { Bytes.new(0) }
     var sp_i = 0
     var i = 0
     var phys_line = 1
@@ -567,6 +530,25 @@ pure fn split_logical_lines(
         invariant 1 <= phys_line && phys_line <= 1073741824
         invariant 1 <= line_start && line_start <= 1073741824
     {
+        if use_swar && !allow_raw_str {
+            let nl_pos = swar_find_newline(raw, i)
+            if nl_pos < n {
+                lines.push(LogicalLine {
+                        text = src[line_byte_st..nl_pos],
+                        start_line = line_start,
+                        end_line = phys_line,
+                        bumps = cur_bumps,
+                })
+                cur_bumps = []
+                phys_line = sat_add_pos(phys_line, 1)
+                line_start = phys_line
+                i = nl_pos + 1
+                line_byte_st = i
+                continue
+            }
+            i = n
+            break
+        }
         while sp_i < ns && splices[sp_i].0 <= i
             invariant 0 <= sp_i && sp_i <= ns
             invariant 1 <= phys_line && phys_line <= 1073741824
@@ -658,6 +640,8 @@ pure fn strip_comments(
 ) (Text, List[(Int, Int)]) {
     let n = src.len()
     let ns = in_splices.len()
+    let use_swar = n >= 32
+    let raw = if use_swar { Bytes.from_text(src) } else { Bytes.new(0) }
     var sp_i = 0
     let tb = text.TextBuilder.new()
     var out_splices List[(Int, Int)] = []
@@ -686,6 +670,18 @@ pure fn strip_comments(
                 out_splices.push((out_len, line))
             }
             sp_i += 1
+        }
+        // Borrow-free 64-bit SWAR fast chunk copy when no pending Phase-2 splices remain
+        if use_swar && sp_i == ns && raw.len() == n {
+            let end = swar_strip_comment_chunk_end(raw, i, allow_raw_str)
+            if end > i && end <= n {
+                tb.push(src[i..end])
+                let delta = end - i
+                out_len = sat_add_lim(out_len, delta)
+                col = sat_add_pos(col, delta)
+                i = end
+                if i >= n { break }
+            }
         }
         let b = src.byte_at(i)
 
@@ -858,6 +854,14 @@ pure fn strip_comments(
                     }
                     sp_i += 1
                 }
+                if use_swar && sp_i == ns && raw.len() == n {
+                    let nx_sn = swar_find_star_or_nl(raw, i)
+                    if nx_sn > i && nx_sn <= n {
+                        col = sat_add_pos(col, nx_sn - i)
+                        i = nx_sn
+                        if i >= n { break }
+                    }
+                }
                 if src.byte_at(i) == 42 && i + 1 < n && src.byte_at(i + 1) == 47 {
                     i += 2
                     col = sat_add_pos(col, 2)
@@ -923,6 +927,10 @@ pure fn strip_comments(
             tb.push_byte(32)
             out_len = sat_add_lim(out_len, 1)
             i += 2
+            if use_swar && sp_i == ns && raw.len() == n {
+                i = swar_find_newline(raw, i)
+                continue
+            }
             while i < n && src.byte_at(i) != 10
                 invariant 0 <= i && i <= n
                 invariant 0 <= sp_i && sp_i <= ns
@@ -989,6 +997,8 @@ pure fn lex_pp_tokens_with_bumps_impl(
     var out List[PpTok] = []
     let no_hs List[Text] = []
     let n = line_src.len()
+    let use_swar = n >= 32
+    let raw = if use_swar { Bytes.from_text(line_src) } else { Bytes.new(0) }
     let nb = bumps.len()
     var bi = 0
     var cur_phys = start_line
@@ -1007,13 +1017,8 @@ pure fn lex_pp_tokens_with_bumps_impl(
         }
         let b = line_src.byte_at(i)
         if b.match(32 | 9 | 11 | 12) {
-            while i < n
-                && (line_src.byte_at(i) == 32 || line_src.byte_at(i) == 9
-                || line_src.byte_at(i) == 11 || line_src.byte_at(i) == 12)
-            invariant 0 <= i && i <= n
-            {
-                i += 1
-            }
+            let ni = swar_advance_pp_hws(line_src, raw, use_swar, i)
+            i = if ni > i && ni <= n { ni } else { i + 1 }
             out.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = no_hs })
             continue
         }
@@ -1087,11 +1092,8 @@ pure fn lex_pp_tokens_with_bumps_impl(
         if pp_is_alpha(b) {
             let st = i
             i += 1
-            while i < n && pp_is_alnum(line_src.byte_at(i))
-                invariant st < i && i <= n
-            {
-                i += 1
-            }
+            let ni = swar_advance_pp_ident(line_src, raw, use_swar, i)
+            if ni > i && ni <= n { i = ni }
             out.push(PpTok { kind = PpTokKind.Ident, text = line_src[st..i], hide_set = no_hs })
             continue
         }

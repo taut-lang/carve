@@ -28,7 +28,7 @@ import front
 import sema
 
 const PCH_MAGIC Text = "CARVE-PCH-V1"
-const PCH_SCHEMA_VER Int = 2
+const PCH_SCHEMA_VER Int = 4
 const PCH_HEADER_LEN Int = 48 // 12B magic + 4B schema + 32B 128-bit payload digest
 
 record LoadedPch {
@@ -53,8 +53,9 @@ impl PchMemCache {
     }
 }
 
-/// Content digest of the running Carve compiler binary so any compiler rebuild automatically
-/// invalidates stale `.pch` files fail-closed (zero stale AST across compiler upgrades).
+/// Metadata/content fingerprint of the running Carve compiler binary so any compiler rebuild
+/// automatically invalidates stale `.pch` files fail-closed (O(1) POSIX `stat` on macOS/Linux,
+/// with content-hash fallback on platforms without `stat_posix` inode metadata).
 fn pch_compiler_fingerprint() Text
     ensures result.len() >= 0
 {
@@ -63,6 +64,12 @@ fn pch_compiler_fingerprint() Text
     if na > 0 {
         let a0 = argv[0]
         if !a0.is_empty() {
+            match fs.stat_posix(a0) {
+                Ok(st) if st.ino != 0 && st.size > 0 => {
+                    return f"{CARVE_VERSION}:{st.dev}:{st.ino}:{st.size}:{st.mtime_ns}"
+                }
+                _ => {}
+            }
             match fs.read_bytes(a0) {
                 Ok(b) => {
                     let h = preproc.pch_hash128_bytes(b)
@@ -122,16 +129,34 @@ fn write_pch_atomic(dst_path Text, data Bytes) Result[Unit, Text]
     }
 }
 
-/// Validates EVERY recorded header dependency's live disk byte length & SHA-256 content hash!
+/// Validates EVERY recorded header dependency fail-closed: uses a race-free POSIX stat fast path
+/// `(size, dev, ino, mtime_ns, ctime_ns)` for headers unmodified for >= 2s, falling back to full
+/// 4-lane SWAR content hashing on any recent/mismatched file.
 fn verify_pch_deps_live(deps List[preproc.PchDepEntry]) Bool
     ensures deps.len() > 0 || result
 {
     let nd = deps.len()
+    let now_s = time.now_unix_secs()
     var i = 0
     while i < nd
         invariant 0 <= i && i <= nd
     {
         let d = deps[i]
+        match fs.stat_posix(d.path) {
+            Ok(st) => {
+                if st.size != d.byte_len { return false }
+                let mtime_s = st.mtime_ns / 1000000000
+                if d.mtime_ns > 0 && now_s > 2 && st.dev == d.dev && st.ino == d.ino
+                    && st.mtime_ns == d.mtime_ns && st.ctime_ns == d.ctime_ns
+                    && mtime_s < now_s - 2
+                {
+                    i += 1
+                    continue
+                }
+            }
+            // @allow(silent_err_swallow: fail-closed PCH dependency rejection when disk header is missing or unreadable)
+            Err(_) => { return false }
+        }
         match fs.read_bytes(d.path) {
             Ok(live) => {
                 if live.len() != d.byte_len { return false }
@@ -170,9 +195,7 @@ fn load_and_validate_pch(
     let schema_ok = if schema == PCH_SCHEMA_VER { 1 } else { 0 }
 
     let pay_len = raw.len() - PCH_HEADER_LEN
-    var payload = Bytes.with_capacity(pay_len)
-    payload.append_range(raw, PCH_HEADER_LEN, pay_len)
-    let actual_dig = preproc.pch_hash128_bytes(payload)
+    let actual_dig = preproc.pch_hash128_bytes_range(raw, PCH_HEADER_LEN, pay_len)
     var stored_dig = Bytes.with_capacity(32)
     stored_dig.append_range(raw, 16, 32)
     let payload_hash_ok = if actual_dig == stored_dig.to_text() { 1 } else { 0 }
@@ -185,15 +208,15 @@ fn load_and_validate_pch(
     }
 
     let t_dec0 = if prof.enabled { time.monotonic_ns() } else { 0 }
-    var pos = 0
-    if pos + 4 > payload.len() { return Err(f"malformed PCH `{pch_path}`: missing flags hash") }
-    let flen = payload.read_u32_le(pos).as(Int)
+    var pos = PCH_HEADER_LEN
+    if pos + 4 > raw.len() { return Err(f"malformed PCH `{pch_path}`: missing flags hash") }
+    let flen = raw.read_u32_le(pos).as(Int)
     pos += 4
-    if flen < 0 || flen > payload.len() - pos {
+    if flen < 0 || flen > raw.len() - pos {
         return Err(f"malformed PCH `{pch_path}`: truncated flags hash")
     }
     var fh_b = Bytes.with_capacity(flen)
-    fh_b.append_range(payload, pos, flen)
+    fh_b.append_range(raw, pos, flen)
     pos += flen
     let stored_flags_hash = fh_b.to_text()
     let flags_hash_ok = if stored_flags_hash == expected_flags_hash { 1 } else { 0 }
@@ -201,7 +224,7 @@ fn load_and_validate_pch(
         return Err(f"PCH `{pch_path}` flags/target mismatch (compiled with incompatible options)")
     }
 
-    let pp_snap = match preproc.PpSnapshot.decode_from(payload, pos) {
+    let pp_snap = match preproc.PpSnapshot.decode_from(raw, pos) {
         Ok(s) => s
         Err(msg) => { return Err(f"PCH `{pch_path}` PpSnapshot decode failed: {msg}") }
     }
@@ -215,7 +238,7 @@ fn load_and_validate_pch(
     }
 
     let t_dec1 = if prof.enabled { time.monotonic_ns() } else { 0 }
-    let (parser_snap, ast_unit) = match front.decode_pch_ast_and_parser(payload, pos) {
+    let (parser_snap, ast_unit) = match front.decode_pch_ast_and_parser(raw, pos) {
         Ok(v) => v
         Err(msg) => { return Err(f"PCH `{pch_path}` AST decode failed: {msg}") }
     }

@@ -1,0 +1,245 @@
+// front/lex_swar.taut — Borrow-Free 64-Bit SWAR C/C++ Lexer Accelerators
+//
+// Strictly isolated from `preproc/` per `arch_dag.txt` (`forbid front -> preproc`), importing only `spec`.
+// Accelerates C/C++ horizontal whitespace runs, identifier continuation runs, and newline scanning
+// 8 bytes per iteration with ZERO cross-lane carry/borrow across all 2^64 words.
+
+import spec
+
+const LX_SWAR_ONE Int = 72340172838076673    // 0x0101010101010101
+const LX_SWAR_LO7 Int = 9187201950435737471  // 0x7F7F7F7F7F7F7F7F
+const LX_SWAR_HI8 Int = -9187201950435737472 // 0x8080808080808080 (~LX_SWAR_LO7)
+
+pure fn lx_swar_splat(b Int) Int {
+    let cl = if b < 0 { 0 } else if b > 255 { 255 } else { b }
+    wrapping { cl * LX_SWAR_ONE }
+}
+
+pure fn lx_swar_eq_mask(w Int, rep Int) Int {
+    let x = w ^ rep
+    let sum = wrapping { (x & LX_SWAR_LO7) + LX_SWAR_LO7 }
+    let t = sum | x
+    (~t) & LX_SWAR_HI8
+}
+
+pure fn lx_swar_ascii_range_mask(w Int, lo Int, hi Int) Int {
+    if lo < 1 || hi > 127 || lo > hi { return 0 }
+    let w7 = w & LX_SWAR_LO7
+    let ascii = (~w) & LX_SWAR_HI8
+    let ge_lo = wrapping { w7 + lx_swar_splat(128 - lo) } & ascii
+    let gt_hi = wrapping { w7 + lx_swar_splat(127 - hi) } & ascii
+    ge_lo & (~gt_hi)
+}
+
+pure fn lx_swar_first_lane(mask Int) Int
+    ensures result >= 0 && result <= 7
+{
+    var m = mask
+    var idx = 0
+    if (m & 4294967295) == 0 {
+        idx += 4
+        m = (m >> 32) & 4294967295
+    }
+    if (m & 65535) == 0 {
+        idx += 2
+        m = (m >> 16) & 65535
+    }
+    if (m & 255) == 0 {
+        idx += 1
+    }
+    idx
+}
+
+pure fn lx_probe_not_hws8(raw Bytes, pos Int, r_sp Int, r_tb Int, r_cr Int, r_vt Int, r_ff Int) Int
+    ensures result >= 0 && result <= 8
+{
+    if pos < 0 || raw.len() < 8 || pos > raw.len() - 8 { return 8 }
+    let w = raw.read_u64_le(pos).wrapping_as(Int)
+    let m = lx_swar_eq_mask(w, r_sp) | lx_swar_eq_mask(w, r_tb) |
+    lx_swar_eq_mask(w, r_cr) | lx_swar_eq_mask(w, r_vt) | lx_swar_eq_mask(w, r_ff)
+    let non_m = (~m) & LX_SWAR_HI8
+    var out = 8
+    if non_m != 0 {
+        let r = lx_swar_first_lane(non_m)
+        if r >= 0 && r <= 7 { out = r }
+    }
+    out
+}
+
+pure fn lx_probe_not_ident8(raw Bytes, pos Int, r_us Int, r_dl Int) Int
+    ensures result >= 0 && result <= 8
+{
+    if pos < 0 || raw.len() < 8 || pos > raw.len() - 8 { return 8 }
+    let w = raw.read_u64_le(pos).wrapping_as(Int)
+    let m = lx_swar_ascii_range_mask(w, 97, 122) |
+    lx_swar_ascii_range_mask(w, 65, 90) |
+    lx_swar_ascii_range_mask(w, 48, 57) |
+    lx_swar_eq_mask(w, r_us) |
+    lx_swar_eq_mask(w, r_dl)
+    let non_m = (~m) & LX_SWAR_HI8
+    var out = 8
+    if non_m != 0 {
+        let r = lx_swar_first_lane(non_m)
+        if r >= 0 && r <= 7 { out = r }
+    }
+    out
+}
+
+pure fn lx_probe_nl8(raw Bytes, pos Int, r_nl Int) Int
+    ensures result >= 0 && result <= 8
+{
+    if pos < 0 || raw.len() < 8 || pos > raw.len() - 8 { return 8 }
+    let m = lx_swar_eq_mask(raw.read_u64_le(pos).wrapping_as(Int), r_nl)
+    var out = 8
+    if m != 0 {
+        let r = lx_swar_first_lane(m)
+        if r >= 0 && r <= 7 { out = r }
+    }
+    out
+}
+
+pure fn lx_probe_str_special8(raw Bytes, pos Int, r_dq Int, r_bs Int, r_nl Int) Int
+    ensures result >= 0 && result <= 8
+{
+    if pos < 0 || raw.len() < 8 || pos > raw.len() - 8 { return 8 }
+    let w = raw.read_u64_le(pos).wrapping_as(Int)
+    let m = lx_swar_eq_mask(w, r_dq) | lx_swar_eq_mask(w, r_bs) | lx_swar_eq_mask(w, r_nl)
+    var out = 8
+    if m != 0 {
+        let r = lx_swar_first_lane(m)
+        if r >= 0 && r <= 7 { out = r }
+    }
+    out
+}
+
+/// Borrow-free 64-bit SWAR skip for C/C++ horizontal whitespace (` `, `\t`, `\r`, `\v`, `\f`).
+pub pure fn lx_swar_skip_hws(raw Bytes, start Int) Int
+    ensures result >= 0
+{
+    let n = raw.len()
+    if start < 0 { return 0 }
+    if start >= n { return n }
+    let r_sp = lx_swar_splat(32)
+    let r_tb = lx_swar_splat(9)
+    let r_cr = lx_swar_splat(13)
+    let r_vt = lx_swar_splat(11)
+    let r_ff = lx_swar_splat(12)
+    let cl_n = if n <= 1073741824 { n } else { 1073741824 }
+    var i = start
+    while i < n
+        invariant 0 <= i && start <= i && i <= n
+    {
+        if n >= 8 && i <= 1073741824 && i <= n - 8 && cl_n >= 0 && cl_n <= 1073741824
+            && spec.swar_chunk8_bounds_ok(i, cl_n) == 1
+        {
+            let lane = lx_probe_not_hws8(raw, i, r_sp, r_tb, r_cr, r_vt, r_ff)
+            if lane >= 0 && lane < 8 {
+                return i + lane
+            }
+            i += 8
+            continue
+        }
+        let b = raw.get(i).as(Int)
+        if b.match(32 | 9 | 13 | 11 | 12) {
+            i += 1
+        } else {
+            return i
+        }
+    }
+    n
+}
+
+/// Borrow-free 64-bit SWAR skip for C/C++ identifier continuation chars (`[A-Za-z0-9_$]`).
+pub pure fn lx_swar_skip_ident_cont(raw Bytes, start Int) Int
+    ensures result >= 0
+{
+    let n = raw.len()
+    if start < 0 { return 0 }
+    if start >= n { return n }
+    let r_us = lx_swar_splat(95)
+    let r_dl = lx_swar_splat(36)
+    let cl_n = if n <= 1073741824 { n } else { 1073741824 }
+    var i = start
+    while i < n
+        invariant 0 <= i && start <= i && i <= n
+    {
+        if n >= 8 && i <= 1073741824 && i <= n - 8 && cl_n >= 0 && cl_n <= 1073741824
+            && spec.swar_chunk8_bounds_ok(i, cl_n) == 1
+        {
+            let lane = lx_probe_not_ident8(raw, i, r_us, r_dl)
+            if lane >= 0 && lane < 8 {
+                return i + lane
+            }
+            i += 8
+            continue
+        }
+        let b = raw.get(i).as(Int)
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 36 {
+            i += 1
+        } else {
+            return i
+        }
+    }
+    n
+}
+
+/// Borrow-free 64-bit SWAR scan to the next `\n` (10) byte starting at `start` (for `#line` linemarkers).
+pub pure fn lx_swar_find_nl(raw Bytes, start Int) Int
+    ensures result >= 0
+{
+    let n = raw.len()
+    if start < 0 { return 0 }
+    if start >= n { return n }
+    let r_nl = lx_swar_splat(10)
+    let cl_n = if n <= 1073741824 { n } else { 1073741824 }
+    var i = start
+    while i < n
+        invariant 0 <= i && start <= i && i <= n
+    {
+        if n >= 8 && i <= 1073741824 && i <= n - 8 && cl_n >= 0 && cl_n <= 1073741824
+            && spec.swar_chunk8_bounds_ok(i, cl_n) == 1
+        {
+            let lane = lx_probe_nl8(raw, i, r_nl)
+            if lane >= 0 && lane < 8 {
+                return i + lane
+            }
+            i += 8
+            continue
+        }
+        if raw.get(i).as(Int) == 10 { return i }
+        i += 1
+    }
+    n
+}
+
+/// Borrow-free 64-bit SWAR scan inside a string literal for `"` (34), `\` (92), or `\n` (10).
+pub pure fn lx_swar_find_str_special(raw Bytes, start Int) Int
+    ensures result >= 0
+{
+    let n = raw.len()
+    if start < 0 { return 0 }
+    if start >= n { return n }
+    let r_dq = lx_swar_splat(34)
+    let r_bs = lx_swar_splat(92)
+    let r_nl = lx_swar_splat(10)
+    let cl_n = if n <= 1073741824 { n } else { 1073741824 }
+    var i = start
+    while i < n
+        invariant 0 <= i && start <= i && i <= n
+    {
+        if n >= 8 && i <= 1073741824 && i <= n - 8 && cl_n >= 0 && cl_n <= 1073741824
+            && spec.swar_chunk8_bounds_ok(i, cl_n) == 1
+        {
+            let lane = lx_probe_str_special8(raw, i, r_dq, r_bs, r_nl)
+            if lane >= 0 && lane < 8 {
+                return i + lane
+            }
+            i += 8
+            continue
+        }
+        let b = raw.get(i).as(Int)
+        if b.match(34 | 92 | 10) { return i }
+        i += 1
+    }
+    n
+}

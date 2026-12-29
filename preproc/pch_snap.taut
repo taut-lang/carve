@@ -9,6 +9,7 @@ import std.collections
 import std.os.fs
 import std.text
 import options
+import spec
 
 pure fn pch_mix64(x_in Int) Int {
     var x = x_in
@@ -20,33 +21,71 @@ pure fn pch_mix64(x_in Int) Int {
     x
 }
 
-/// Zero-allocation word-at-a-time 128-bit content hash over raw `Bytes` (32 lowercase hex chars).
-/// Processes 8 bytes per loop iteration in registers (zero heap allocations) for <2ms integrity checks
-/// on multi-MB PCH files while detecting any 1-byte modification fail-closed.
-pub pure fn pch_hash128_bytes(data Bytes) Text {
-    pch_hash128_bytes_impl(data)
+/// Zero-allocation 4-lane SWAR `FastHash64` 128-bit content hash over `data[start..start+count]`
+/// (32 lowercase hex chars). Processes 32 bytes per loop iteration across 4 independent 64-bit lanes
+/// (`spec.fasthash_4lane_chunk_ok`) with 8-byte & scalar tails, detecting any 1-byte flip fail-closed.
+pub pure fn pch_hash128_bytes_range(data Bytes, start Int, count Int) Text {
+    pch_hash128_bytes_range_impl(data, start, count)
 }
 
-pure fn pch_hash128_bytes_impl(data Bytes) Text {
-    let n = data.len()
-    var h1 = -3750763034362895579 // 0xcbf29ce484222325
-    var h2 = 7664345821815920749  // 0x6a5d39e7a1b3c76d
+/// Zero-allocation 4-lane SWAR `FastHash64` 128-bit content hash over raw `Bytes` (32 lowercase hex chars).
+pub pure fn pch_hash128_bytes(data Bytes) Text {
+    pch_hash128_bytes_range_impl(data, 0, data.len())
+}
+
+pure fn pch_hash128_bytes_range_impl(data Bytes, start_in Int, count_in Int) Text {
+    let total = data.len()
+    let st = if start_in < 0 { 0 } else if start_in > total { total } else { start_in }
+    let rem_avail = total - st
+    let n = if count_in < 0 { 0 } else if count_in > rem_avail { rem_avail } else { count_in }
+    let end = st + n
     let p1 = 1099511628211
     let p2 = -7046029254386353131 // 0x9e3779b97f4a7c15
-    var i = 0
-    let limit8 = if n >= 8 { n - 7 } else { 0 }
-    while i < limit8
-        invariant 0 <= i && i <= n
+    let p3 = -4658895280553007687 // 0xbf58476d1ce4e5b9
+    let p4 = -7723592293110705685 // 0x94d049bb133111eb
+    var v0 = -3750763034362895579 // 0xcbf29ce484222325
+    var v1 = 7664345821815920749  // 0x6a5d39e7a1b3c76d
+    var v2 = -6087003940258183491 // 0xab8653f1c7e416bd
+    var v3 = 5249182361047936173  // 0x48d9a2b3e5f612ad
+    var i = st
+    let cl_end = if end <= 1073741824 { end } else { 1073741824 }
+    while i <= end - 32
+        invariant st <= i && i <= end
     {
-        let w = data.read_u64_le(i).wrapping_as(Int)
-        wrapping {
-            h1 = (h1 ^ w) * p1
-            h2 = ((h2 + w) ^ ((h2 >> 17) & 140737488355327)) * p2
+        if i <= 1073741824 && spec.fasthash_4lane_chunk_ok(i, cl_end) == 1 && i + 32 <= end {
+            let w0 = data.read_u64_le(i).wrapping_as(Int)
+            let w1 = data.read_u64_le(i + 8).wrapping_as(Int)
+            let w2 = data.read_u64_le(i + 16).wrapping_as(Int)
+            let w3 = data.read_u64_le(i + 24).wrapping_as(Int)
+            wrapping {
+                v0 = (v0 ^ w0) * p1
+                v1 = ((v1 + w1) ^ ((v1 >> 17) & 140737488355327)) * p2
+                v2 = (v2 ^ w2) * p3
+                v3 = ((v3 + w3) ^ ((v3 >> 19) & 35184372088831)) * p4
+            }
+            i += 32
+        } else {
+            break
         }
-        i += 8
     }
-    while i < n
-        invariant 0 <= i && i <= n
+    var h1 = wrapping { pch_mix64(v0 ^ v2) }
+    var h2 = wrapping { pch_mix64(v1 ^ v3) }
+    while i <= end - 8
+        invariant st <= i && i <= end
+    {
+        if i <= 1073741824 && spec.swar_chunk8_bounds_ok(i, cl_end) == 1 && i + 8 <= end {
+            let w = data.read_u64_le(i).wrapping_as(Int)
+            wrapping {
+                h1 = (h1 ^ w) * p1
+                h2 = ((h2 + w) ^ ((h2 >> 17) & 140737488355327)) * p2
+            }
+            i += 8
+        } else {
+            break
+        }
+    }
+    while i < end
+        invariant st <= i && i <= end
     {
         let b = data.get(i).as(Int)
         wrapping {
@@ -56,8 +95,8 @@ pure fn pch_hash128_bytes_impl(data Bytes) Text {
         i += 1
     }
     wrapping {
-        h1 = pch_mix64(h1 ^ n)
-        h2 = pch_mix64(h2 ^ (n * p1) ^ h1)
+        h1 = pch_mix64(h1 ^ n ^ v0 ^ v3)
+        h2 = pch_mix64(h2 ^ (n * p1) ^ h1 ^ v1 ^ v2)
     }
     let hex = b"0123456789abcdef"
     let tb = text.TextBuilder.new()
@@ -86,14 +125,49 @@ pub pure fn pch_hash128_text(s Text) Text {
 }
 
 pure fn pch_hash128_text_impl(s Text) Text {
-    pch_hash128_bytes_impl(Bytes.from_text(s))
+    let b = Bytes.from_text(s)
+    pch_hash128_bytes_range_impl(b, 0, b.len())
 }
 
-/// Cryptographically pinned disk header dependency recorded inside a `.pch` file.
+/// Cryptographically pinned disk header dependency recorded inside a `.pch` file,
+/// paired with POSIX `(dev, ino, mtime_ns, ctime_ns)` metadata for race-free stat fast-path validation.
 pub record PchDepEntry {
     pub path     Text
     pub byte_len Int
     pub sha256   Text
+    pub dev      Int
+    pub ino      Int
+    pub mtime_ns Int
+    pub ctime_ns Int
+}
+
+impl PchDepEntry {
+    pub fn from_file(path Text, src Text) PchDepEntry
+        ensures result.byte_len >= 0
+    {
+        let dig = pch_hash128_text(src)
+        match fs.stat_posix(path) {
+            Ok(st) => PchDepEntry {
+                path,
+                byte_len = src.len(),
+                sha256 = dig,
+                dev = st.dev,
+                ino = st.ino,
+                mtime_ns = st.mtime_ns,
+                ctime_ns = st.ctime_ns,
+            }
+            // @allow(silent_err_swallow: virtual/in-memory header has no disk stat; falls back to full content hash)
+            Err(_) => PchDepEntry {
+                path,
+                byte_len = src.len(),
+                sha256 = dig,
+                dev = 0,
+                ino = 0,
+                mtime_ns = 0,
+                ctime_ns = 0,
+            }
+        }
+    }
 }
 
 /// Complete serializable preprocessor state at the end of a header or preamble.
@@ -104,6 +178,13 @@ pub record PpSnapshot {
     pub deps           List[Text]
     pub dep_entries    List[PchDepEntry]
     pub counter        MacroCounter
+}
+
+pure fn read_i64_checked(buf Bytes, inout pos Int) Result[Int, Text] {
+    if pos < 0 || buf.len() < 8 || pos > buf.len() - 8 { return Err("truncated PCH i64") }
+    let v = buf.read_u64_le(pos).wrapping_as(Int)
+    pos += 8
+    Ok(v)
 }
 
 pure fn push_len_text(inout buf Bytes, s Text) {
@@ -235,6 +316,10 @@ pure fn pp_snapshot_encode_impl(snap PpSnapshot, inout buf Bytes)
         push_len_text(buf, de.path)
         buf.push_u32_le(de.byte_len)
         push_len_text(buf, de.sha256)
+        buf.push_u64_le(de.dev)
+        buf.push_u64_le(de.ino)
+        buf.push_u64_le(de.mtime_ns)
+        buf.push_u64_le(de.ctime_ns)
         ide += 1
     }
 }
@@ -363,7 +448,19 @@ impl PpSnapshot {
             let dp = read_len_text(buf, pos)?
             let dl = read_u32_checked(buf, pos)?
             let dh = read_len_text(buf, pos)?
-            dep_entries.push(PchDepEntry { path = dp, byte_len = dl, sha256 = dh })
+            let dv = read_i64_checked(buf, pos)?
+            let ino = read_i64_checked(buf, pos)?
+            let mt = read_i64_checked(buf, pos)?
+            let ct = read_i64_checked(buf, pos)?
+            dep_entries.push(PchDepEntry {
+                    path = dp,
+                    byte_len = dl,
+                    sha256 = dh,
+                    dev = dv,
+                    ino,
+                    mtime_ns = mt,
+                    ctime_ns = ct,
+            })
             ide += 1
         }
         Ok(PpSnapshot {
@@ -393,11 +490,7 @@ pub fn preprocess_source_with_snapshot(
     if record_primary_dep && !filename.is_empty() && !filename.starts_with("<") {
         st.dep_hash_seen.insert(filename)
         st.pragma_once.insert(filename)
-        st.dep_entries.push(PchDepEntry {
-                path = filename,
-                byte_len = src.len(),
-                sha256 = pch_hash128_text(src),
-        })
+        st.dep_entries.push(PchDepEntry.from_file(filename, src))
     }
 
     let predefs = opts.synthesize_predefined_macros()
@@ -467,11 +560,7 @@ pub fn preprocess_source_with_snapshot(
             Ok(fsrc) => {
                 if !st.dep_hash_seen.contains(inc_f) {
                     st.dep_hash_seen.insert(inc_f)
-                    st.dep_entries.push(PchDepEntry {
-                            path = inc_f,
-                            byte_len = fsrc.len(),
-                            sha256 = pch_hash128_text(fsrc),
-                    })
+                    st.dep_entries.push(PchDepEntry.from_file(inc_f, fsrc))
                 }
                 st.preprocess_source_inner(fsrc, inc_f, NO_SEARCH_SLOT, out)
             }

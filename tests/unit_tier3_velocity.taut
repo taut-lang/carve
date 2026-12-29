@@ -1,0 +1,329 @@
+// tests/unit_tier3_velocity.taut — Unit & Adversarial Negative-Control Tests for Tier-3 Velocity Pillars
+//
+// Exercises (`live=0`, Perceus zero-leak):
+//   1. Pillar 1: Zero-cost `libc++` aggregate wrapper SROA & `CabiRet`/`SRet`/small-`CabiVal` inlining,
+//      plus adversarial negative controls (escaping alloca, volatile access, aliased write, self-recursion).
+//   2. Pillar 2: Borrow-free 64-bit SWAR lexer/preproc scanners & 4-lane SWAR `FastHash64`, with
+//      bit-exact SWAR vs scalar differential token parity across UTF-8, `\\\n`/`\\\r\n` line splices,
+//      `//` + `/* */` comments, raw strings `R"d(...)d"`, digit separators, and all `len % 8 == 0..7` tails.
+//   3. Pillar 3: Deterministic Multi-TU parallel `-j <N>` / `--jobs <N>` CLI parsing, clamping,
+//      serial-stage exclusion, and fail-closed error/missing-object aggregation negative controls.
+
+import std.text
+import spec
+import layout
+import options
+import preproc
+import front
+import sema
+import ir
+
+fn compile_cxx_to_ir_opt(src Text, opt_flag Text) ir.IrModule {
+    let opts = match options.parse_cli_args("carve++", ["-std=c++23", opt_flag, "tier3_test.cpp"]) {
+        Ok(o) => o
+        Err(_) => options.LangOptions.for_std(options.LangStd.Cxx23, layout.TargetSpec.host())
+    }
+    let pp = preproc.preprocess_source("tier3_test.cpp", src, opts)
+    var diags = pp.diags
+    let toks = front.lex_c_tokens(pp.output, "tier3_test.cpp", opts, diags)
+    let (ast_u, p_diags) = front.parse_translation_unit("tier3_test.cpp", toks, opts, diags)
+    let checked = sema.check_unit(ast_u, opts, p_diags)
+    var m = ir.lower_unit(checked, true)
+    if opt_flag == "-O2" || opt_flag == "-O3" {
+        m.optimize(true)
+        m.inline_tiny_leaf_funcs(true)
+        m.run_aggregate_sroa()
+        m.prune_dead_after_inline(true)
+    }
+    m
+}
+
+@test
+fn test_tier3_pillar1_sroa_inline_specs_and_adversarial_negatives() {
+    // 1. Formal production spec kernel positive & negative controls
+    assert spec.agg_sret_inline_ok(1, 0, 2, 24, 1, 0, 0, 1) == 1
+    assert spec.agg_sret_inline_ok(0, 0, 2, 24, 1, 0, 0, 1) == 0 // missing sret p0
+    assert spec.agg_sret_inline_ok(1, 1, 2, 24, 1, 0, 0, 1) == 0 // non-empty return
+    assert spec.agg_sret_inline_ok(1, 0, 2, 24, 1, 0, 1, 1) == 0 // self-recursive MUST reject
+    assert spec.agg_sret_inline_ok(1, 0, 2, 24, 1, 1, 0, 1) == 0 // forbidden op MUST reject
+    assert spec.agg_sret_inline_ok(1, 0, 2, 24, 1, 0, 0, 0) == 0 // non-ptr arg0 MUST reject
+    assert spec.agg_sret_inline_ok(1, 0, 7, 24, 1, 0, 0, 1) == 0 // over block budget
+
+    assert spec.agg_cabival_inline_ok(24, 1, 16, 0, 0, 0) == 1
+    assert spec.agg_cabival_inline_ok(0, 1, 16, 0, 0, 0) == 0   // zero size MUST reject
+    assert spec.agg_cabival_inline_ok(65, 1, 16, 0, 0, 0) == 0  // > 64B MUST reject
+    assert spec.agg_cabival_inline_ok(24, 1, 16, 0, 0, 1) == 0  // self-recursive MUST reject
+
+    assert spec.sroa_memcpy_scalarize_ok(24, 0, 1, 0) == 1
+    assert spec.sroa_memcpy_scalarize_ok(24, 1, 1, 0) == 0 // volatile MUST reject
+    assert spec.sroa_memcpy_scalarize_ok(24, 0, 0, 0) == 0 // non-local MUST reject
+    assert spec.sroa_memcpy_scalarize_ok(24, 0, 1, 1) == 0 // same base MUST reject
+    assert spec.sroa_memcpy_scalarize_ok(65, 0, 1, 0) == 0 // > 64B MUST reject
+
+    assert spec.sroa_field_slice_safe(8, 8, 24, 0, 0, 0) == 1
+    assert spec.sroa_field_slice_safe(8, 8, 24, 1, 0, 0) == 0 // escaped MUST reject
+    assert spec.sroa_field_slice_safe(8, 8, 24, 0, 1, 0) == 0 // volatile MUST reject
+    assert spec.sroa_field_slice_safe(8, 8, 24, 0, 0, 1) == 0 // overlapping write MUST reject
+    assert spec.sroa_field_slice_safe(20, 8, 24, 0, 0, 0) == 0 // out-of-bounds MUST reject
+
+    assert spec.sroa_slice_disjoint(0, 8, 8, 8) == 1
+    assert spec.sroa_slice_disjoint(8, 8, 0, 8) == 1
+    assert spec.sroa_slice_disjoint(0, 8, 4, 8) == 0
+    assert spec.sroa_slice_disjoint(4, 4, 4, 4) == 0
+
+    assert spec.inline_budget_step_ok(0, 64, 100, 20, 1000) == 1
+    assert spec.inline_budget_step_ok(64, 64, 100, 20, 1000) == 0 // hit inline count cap
+    assert spec.inline_budget_step_ok(1, 64, 990, 20, 1000) == 0  // exceeds inst budget
+
+    // 2. Positive IR test: nested zero-cost C++ wrapper struct (`CabiRet` + `CabiVal`) inlines completely
+    let wrap_src =
+    "struct Ext { long r; long c; };\n" ++
+    "struct View {\n" ++
+    "  double* p; Ext e;\n" ++
+    "  inline double& at(long i, long j) { return p[i * e.c + j]; }\n" ++
+    "};\n" ++
+    "static inline View make_view(double* p, long r, long c) {\n" ++
+    "  Ext ex{r, c}; View v{p, ex}; return v;\n" ++
+    "}\n" ++
+    "static inline double sum_pair(View v, long i) { return v.at(i, 0) + v.at(i, 1); }\n" ++
+    "int main() {\n" ++
+    "  double a[4] = {1.0, 2.0, 3.0, 4.0};\n" ++
+    "  View v = make_view(a, 2, 2);\n" ++
+    "  return (int)(sum_pair(v, 0) + sum_pair(v, 1));\n" ++
+    "}\n"
+    let wm = compile_cxx_to_ir_opt(wrap_src, "-O3")
+    assert wm.lower_errors.len() == 0
+    assert wm.funcs.len() == 1 // make_view, sum_pair, View::at all inlined & pruned!
+
+    // 3. Adversarial negative control: escaping alloca MUST preserve call & stores
+    let esc_src =
+    "extern \"C\" void sink_escape(void* p);\n" ++
+    "struct Box { long a; long b; };\n" ++
+    "int main() {\n" ++
+    "  Box bx{11, 22};\n" ++
+    "  sink_escape(&bx);\n" ++
+    "  return (int)(bx.a + bx.b);\n" ++
+    "}\n"
+    let em = compile_cxx_to_ir_opt(esc_src, "-O3")
+    assert em.lower_errors.len() == 0
+    var has_esc_call = false
+    var has_store_after_alloca = false
+    if em.funcs.len() > 0 {
+        for _, ins in em.funcs[0].insts {
+            if ins.op == ir.IrOp.Call && ins.sym_name == "sink_escape" { has_esc_call = true }
+            if ins.op == ir.IrOp.Store { has_store_after_alloca = true }
+        }
+    }
+    assert has_esc_call
+    assert has_store_after_alloca
+
+    // 4. Adversarial negative control: volatile field access MUST NOT be eliminated by SROA
+    let vol_src =
+    "struct Reg { volatile long x; long y; };\n" ++
+    "int main() {\n" ++
+    "  Reg r{5, 7};\n" ++
+    "  r.x = 9;\n" ++
+    "  return (int)(r.x + r.y);\n" ++
+    "}\n"
+    let vm = compile_cxx_to_ir_opt(vol_src, "-O3")
+    assert vm.lower_errors.len() == 0
+    var has_vol_store = false
+    var has_vol_load = false
+    if vm.funcs.len() > 0 {
+        for _, ins in vm.funcs[0].insts {
+            if ins.op == ir.IrOp.Store && ins.mem.is_volatile { has_vol_store = true }
+            if ins.op == ir.IrOp.Load && ins.mem.is_volatile { has_vol_load = true }
+        }
+    }
+    assert has_vol_store
+    assert has_vol_load
+
+    // 5. Adversarial negative control: self-recursive aggregate-returning function MUST NOT infinitely inline
+    let rec_src =
+    "struct Pair { long a; long b; };\n" ++
+    "static Pair rec_pair(long n) {\n" ++
+    "  if (n <= 0) { Pair p{1, 2}; return p; }\n" ++
+    "  Pair q = rec_pair(n - 1);\n" ++
+    "  Pair r{q.a + 1, q.b + 2}; return r;\n" ++
+    "}\n" ++
+    "int main() { Pair p = rec_pair(4); return (int)(p.a + p.b); }\n"
+    let rm = compile_cxx_to_ir_opt(rec_src, "-O3")
+    assert rm.lower_errors.len() == 0
+    assert rm.funcs.len() >= 2 // recursive callee remains non-inlined!
+}
+
+@test
+fn test_tier3_pillar2_swar_borrow_free_and_scalar_token_parity() {
+    // 1. Exhaustive borrow-free single-lane witnesses across edge bytes (0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF)
+    let edge_bytes List[Int] = [0, 1, 9, 10, 13, 32, 34, 36, 39, 42, 47, 48, 57, 65, 90, 92, 95, 97, 122, 127, 128, 129, 254, 255]
+    for _, bv in edge_bytes {
+        for _, tv in edge_bytes {
+            assert preproc.swar_lane_eq_verified(bv, tv) == (bv == tv)
+        }
+        assert preproc.swar_lane_range_verified(bv, 97, 122) == (bv >= 97 && bv <= 122)
+        assert preproc.swar_lane_range_verified(bv, 65, 90) == (bv >= 65 && bv <= 90)
+        assert preproc.swar_lane_range_verified(bv, 48, 57) == (bv >= 48 && bv <= 57)
+    }
+
+    // 2. Adversarial 64-bit cross-lane borrow words (lane k = 0x00 adjacent to 0x01 / 0x80 / 0xFF)
+    let adv_w UInt64 = 18374968506534919936u64 // 0xFF01_0080_7F00_FF00
+    let m0 = preproc.swar_eq_mask(adv_w, preproc.swar_splat_u8(0))
+    assert m0 != 0u64
+    assert preproc.swar_first_match_lane(m0) == 0
+    let m80 = preproc.swar_eq_mask(adv_w, preproc.swar_splat_u8(128))
+    assert m80 != 0u64
+    assert preproc.swar_first_match_lane(m80) == 4
+    // Non-ASCII bytes >= 0x80 MUST NEVER match ASCII ranges!
+    let utf8_w UInt64 = 14099051589917515648u64 // 0xC3A9_E4B8_96F0_9F80 (all bytes >= 0x80)
+    assert preproc.swar_ascii_range_mask(utf8_w, 1, 127) == 0u64
+
+    // 3. Phase-2 line splice SWAR detection at EVERY alignment 0..15 (both `\\\n` and `\\\r\n`, plus negative!)
+    assert !preproc.swar_has_line_splice(Bytes.from_text("int plain_ascii_no_backslash_anywhere_1234567890 = 42;"))
+    assert !preproc.swar_has_line_splice(Bytes.from_text("const char* s = \"escaped \\t \\n not a splice\";"))
+    var pad = ""
+    var p = 0
+    while p < 16
+        invariant 0 <= p && p <= 16
+    {
+        let s_lf = f"{pad}int a = \\\n1;"
+        let s_crlf = f"{pad}int b = \\\r\n2;"
+        assert preproc.swar_has_line_splice(Bytes.from_text(s_lf))
+        assert preproc.swar_has_line_splice(Bytes.from_text(s_crlf))
+        pad = f"{pad} "
+        p += 1
+    }
+
+    // 4. Bit-exact differential SWAR vs scalar lexer parity across tricky C++23 inputs & ALL `len % 8 == 0..7` tails
+    let opts = match options.parse_cli_args("carve++", ["-std=c++23", "parity.cpp"]) {
+        Ok(o) => o
+        Err(_) => options.LangOptions.for_std(options.LangStd.Cxx23, layout.TargetSpec.host())
+    }
+    let tricky_raw =
+    "// line comment with UTF-8 café 世界 🚀 and spaces         \n" ++
+    "/* block comment\n * spanning multiple lines with *** stars */\n" ++
+    "# 100 \"virtual_header.hpp\"\n" ++
+    "int   \t   very_long_identifier_name_spanning_multiple_64bit_words$01 = 1'000'000 + 0xDEAD'BEEF;\n" ++
+    "const char* raw_s = R\"delim(/* keep */ // keep \"quoted\")delim\";\n" ++
+    "const char* esc_s = \"hello \\\"world\\\" café 世界 with long unescaped chunk 0123456789abcdef\";\n" ++
+    "int spliced_var_\\\nname = 42;\n"
+    let pp = preproc.preprocess_source("parity.cpp", tricky_raw, opts)
+    assert !pp.diags.has_errors()
+    var tail_pad = ""
+    var t = 0
+    while t < 8
+        invariant 0 <= t && t <= 8
+    {
+        let src_t = f"{pp.output}\nint tail_check_{t} = {t};{tail_pad}"
+        var d_swar = options.DiagBag.new()
+        var d_scal = options.DiagBag.new()
+        let toks_swar = front.lex_c_tokens(src_t, "parity.cpp", opts, d_swar)
+        let toks_scal = front.lex_c_tokens_scalar(src_t, "parity.cpp", opts, d_scal)
+        assert !d_swar.has_errors() && !d_scal.has_errors()
+        assert front.tokens_bit_exact_equal(toks_swar, toks_scal)
+        tail_pad = f"{tail_pad} "
+        t += 1
+    }
+
+    // 5. 4-lane SWAR `FastHash64` range parity & 1-byte flip avalanche across all boundary lengths
+    let lens List[Int] = [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 97, 128]
+    for _, ln in lens {
+        if ln < 0 { continue }
+        var b = Bytes.with_capacity(ln)
+        var k = 0
+        while k < ln
+            invariant 0 <= k && k <= ln
+        {
+            b.push(((k * 37 + 13) & 255).as(UInt8))
+            k += 1
+        }
+        var padded = Bytes.with_capacity(ln + 12)
+        padded.push_text("PREFIX!")
+        padded.append(b)
+        padded.push_text("TAIL!")
+        let h_direct = preproc.pch_hash128_bytes(b)
+        let h_range = preproc.pch_hash128_bytes_range(padded, 7, ln)
+        assert h_direct.len() == 32
+        assert h_direct == h_range
+        if ln > 0 {
+            var flipped = Bytes.with_capacity(ln)
+            flipped.append(b)
+            let mid = ln / 2
+            let cur_b = flipped.get(mid).as(Int)
+            flipped.set(mid, ((cur_b ^ 1) & 255).as(UInt8))
+            assert preproc.pch_hash128_bytes(flipped) != h_direct
+        }
+    }
+}
+
+@test
+fn test_tier3_pillar3_parallel_jobs_cli_and_fail_closed_specs() {
+    // 1. Positive CLI parsing for `-j <N>`, `-j<N>`, `--jobs <N>`, `--jobs=<N>`, clamping, and default
+    let def_o = match options.parse_cli_args("carve++", ["-std=c++23", "a.cpp", "b.cpp"]) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            options.LangOptions.for_std(options.LangStd.Cxx23, layout.TargetSpec.host())
+        }
+    }
+    assert def_o.flags.raw().jobs.raw() == 1
+    assert def_o.effective_jobs(4) == 1
+
+    let j4_a = match options.parse_cli_args("carve++", ["-j", "4", "a.cpp", "b.cpp", "c.cpp", "d.cpp"]) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            def_o
+        }
+    }
+    assert j4_a.flags.raw().jobs.raw() == 4
+    assert j4_a.effective_jobs(4) == 4
+    assert j4_a.effective_jobs(2) == 2
+    assert j4_a.effective_jobs(1) == 1
+
+    let j8_b = match options.parse_cli_args("carve++", ["-j8", "a.cpp", "b.cpp"]) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            def_o
+        }
+    }
+    assert j8_b.flags.raw().jobs.raw() == 8
+
+    let j16_c = match options.parse_cli_args("carve++", ["--jobs", "16", "a.cpp", "b.cpp"]) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            def_o
+        }
+    }
+    assert j16_c.flags.raw().jobs.raw() == 16
+
+    let jcap = match options.parse_cli_args("carve++", ["--jobs=999", "a.cpp", "b.cpp"]) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            def_o
+        }
+    }
+    assert jcap.flags.raw().jobs.raw() == 64
+
+    // 2. Adversarial CLI negative controls: `-j 0`, `-j0`, `--jobs=0`, `-j abc`, missing arg MUST fail closed!
+    assert options.parse_cli_args("carve++", ["-j", "0", "a.cpp"]).is_err()
+    assert options.parse_cli_args("carve++", ["-j0", "a.cpp"]).is_err()
+    assert options.parse_cli_args("carve++", ["--jobs=0", "a.cpp"]).is_err()
+    assert options.parse_cli_args("carve++", ["-j", "abc", "a.cpp"]).is_err()
+    assert options.parse_cli_args("carve++", ["-j"]).is_err()
+
+    // 3. Formal parallel dispatch & fail-closed aggregation negative controls
+    assert spec.parallel_tu_dispatch_eligible(4, 4, 0, 0, 0) == 1
+    assert spec.parallel_tu_dispatch_eligible(1, 4, 0, 0, 0) == 0 // j=1 -> serial
+    assert spec.parallel_tu_dispatch_eligible(4, 1, 0, 0, 0) == 0 // 1 TU -> serial
+    assert spec.parallel_tu_dispatch_eligible(4, 4, 1, 0, 0) == 0 // Win64 weak -> serial
+    assert spec.parallel_tu_dispatch_eligible(4, 4, 0, 1, 0) == 0 // C++20 modules -> serial
+    assert spec.parallel_tu_dispatch_eligible(4, 4, 0, 0, 1) == 0 // serial stage -> serial
+
+    assert spec.parallel_tu_all_ok(4, 0, 0) == 1
+    assert spec.parallel_tu_all_ok(0, 0, 0) == 0 // zero TUs -> fail-closed
+    assert spec.parallel_tu_all_ok(4, 1, 0) == 0 // 1 failing TU -> fail-closed
+    assert spec.parallel_tu_all_ok(4, 0, 1) == 0 // 1 missing .o -> fail-closed
+}

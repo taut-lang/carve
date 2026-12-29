@@ -27,11 +27,10 @@ impl CheckedUnit {
             arg_xvals.push(self.is_xvalue_expr(aid))
             ai += 1
         }
-        let uex = self.unit.exprs
-        if e.a < 0 || e.a >= uex.len() {
-            return self.tys.ty_int
+        let ce = match self.ast_expr_opt(e.a) {
+            Some(x) => x
+            None => { return self.tys.ty_int }
         }
-        let ce = uex[e.a]
         if ce.kind == front.ExprKind.Member {
             match self.check_expr_call_member(ctx, expr_id, e, ce, arg_tys, arg_lvals, arg_xvals) {
                 Some(rty) => { return rty }
@@ -78,17 +77,18 @@ impl CheckedUnit {
         let bt_raw = self.check_expr(ctx, ce.a)
         var obj_is_ref_var = false
         var ce_a_is_deref = false
-        let uex_m = self.unit.exprs
-        if ce.a >= 0 && ce.a < uex_m.len() {
-            let obj_e = uex_m[ce.a]
-            if obj_e.kind == front.ExprKind.Ident {
-                match ctx.lookup_mark_used(obj_e.text_val) {
-                    Some(lv) if self.is_ref(lv.type_id) => { obj_is_ref_var = true }
-                    _ => {}
+        match self.ast_expr_opt(ce.a) {
+            Some(obj_e) => {
+                if obj_e.kind == front.ExprKind.Ident {
+                    match ctx.lookup_mark_used(obj_e.text_val) {
+                        Some(lv) if self.is_ref(lv.type_id) => { obj_is_ref_var = true }
+                        _ => {}
+                    }
+                } else if obj_e.kind == front.ExprKind.Unary && obj_e.op == "*" {
+                    ce_a_is_deref = true
                 }
-            } else if obj_e.kind == front.ExprKind.Unary && obj_e.op == "*" {
-                ce_a_is_deref = true
             }
+            None => {}
         }
         let bt_is_ref_or_ptr = obj_is_ref_var || self.is_ref(bt_raw) || ce.op == "->" || ce_a_is_deref
         let bt = self.strip_ref(bt_raw)
@@ -192,41 +192,42 @@ impl CheckedUnit {
                     e.col
                 )
             }
-            let sfs_m = self.syms.funcs
-            if resolved_fid >= 0 && resolved_fid < sfs_m.len() {
-                let rf = sfs_m[resolved_fid]
-                if rf.is_deleted {
-                    self.diags.error(
-                        "E_CXX_DELETED_FN",
+            match self.func_opt(resolved_fid) {
+                Some(rf) => {
+                    if rf.is_deleted {
+                        self.diags.error(
+                            "E_CXX_DELETED_FN",
+                            e.file,
+                            e.line,
+                            e.col,
+                            format_deleted_diag(f"call to deleted member function `{mname}`", rf.delete_reason),
+                        )
+                    }
+                    self.set_call_target(expr_id, resolved_fid)
+                    self.ensure_call_arg_converting_ctors(
+                        resolved_fid,
+                        arg_tys,
+                        arg_lvals,
+                        arg_xvals,
                         e.file,
                         e.line,
-                        e.col,
-                        format_deleted_diag(f"call to deleted member function `{mname}`", rf.delete_reason),
+                        e.col
                     )
+                    discard self.check_consteval_call(ctx, expr_id, resolved_fid, e.file, e.line, e.col)
+                    if resolved_adj != 0 {
+                        self.cxx.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
+                    }
+                    if rf.is_virtual && rf.vtable_slot >= 0 && rf.vtable_slot <= abi.MAX_VTABLE_SLOTS
+                        && ce.scopes.len() == 0 && bt_is_ref_or_ptr {
+                        self.cxx.expr_call_vslot.set(expr_id, abi.VtableSlotIdx.from(rf.vtable_slot))
+                    }
+                    let rty = self.func_ret_type(resolved_fid)
+                    if self.type_of(rty).kind == SemaTypeKind.RValueRef {
+                        self.cxx.expr_is_xvalue.set(expr_id, true)
+                    }
+                    return Some(rty)
                 }
-                self.set_call_target(expr_id, resolved_fid)
-                self.ensure_call_arg_converting_ctors(
-                    resolved_fid,
-                    arg_tys,
-                    arg_lvals,
-                    arg_xvals,
-                    e.file,
-                    e.line,
-                    e.col
-                )
-                discard self.check_consteval_call(ctx, expr_id, resolved_fid, e.file, e.line, e.col)
-                if resolved_adj != 0 {
-                    self.cxx.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
-                }
-                if rf.is_virtual && rf.vtable_slot >= 0 && rf.vtable_slot <= abi.MAX_VTABLE_SLOTS
-                    && ce.scopes.len() == 0 && bt_is_ref_or_ptr {
-                    self.cxx.expr_call_vslot.set(expr_id, abi.VtableSlotIdx.from(rf.vtable_slot))
-                }
-                let rty = self.func_ret_type(resolved_fid)
-                if self.type_of(rty).kind == SemaTypeKind.RValueRef {
-                    self.cxx.expr_is_xvalue.set(expr_id, true)
-                }
-                return Some(rty)
+                None => {}
             }
         }
         if self.opts.is_cxx && ce.text_val.starts_with("~") {
@@ -343,61 +344,63 @@ impl CheckedUnit {
                 resolved_adj = 0
             }
         }
-        let sfs_i = self.syms.funcs
-        if resolved_f >= 0 && resolved_f < sfs_i.len() {
-            let rf = sfs_i[resolved_f]
-            if rf.is_deleted {
-                self.diags.error(
-                    "E_CXX_DELETED_FN",
+        match self.func_opt(resolved_f) {
+            Some(rf) => {
+                if rf.is_deleted {
+                    self.diags.error(
+                        "E_CXX_DELETED_FN",
+                        e.file,
+                        e.line,
+                        e.col,
+                        format_deleted_diag(f"call to deleted function `{ce.text_val}`", rf.delete_reason),
+                    )
+                }
+                self.set_call_target(expr_id, resolved_f)
+                self.ensure_call_arg_converting_ctors(
+                    resolved_f,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
                     e.file,
                     e.line,
-                    e.col,
-                    format_deleted_diag(f"call to deleted function `{ce.text_val}`", rf.delete_reason),
+                    e.col
                 )
+                discard self.check_consteval_call(ctx, expr_id, resolved_f, e.file, e.line, e.col)
+                if resolved_adj != 0 {
+                    self.cxx.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
+                }
+                if rf.is_method && rf.is_virtual && rf.vtable_slot >= 0
+                    && rf.vtable_slot <= abi.MAX_VTABLE_SLOTS
+                {
+                    self.cxx.expr_call_vslot.set(expr_id, abi.VtableSlotIdx.from(rf.vtable_slot))
+                }
+                let rty = self.func_ret_type(resolved_f)
+                if self.type_of(rty).kind == SemaTypeKind.RValueRef {
+                    self.cxx.expr_is_xvalue.set(expr_id, true)
+                }
+                return Some(rty)
             }
-            self.set_call_target(expr_id, resolved_f)
-            self.ensure_call_arg_converting_ctors(
-                resolved_f,
-                arg_tys,
-                arg_lvals,
-                arg_xvals,
-                e.file,
-                e.line,
-                e.col
-            )
-            discard self.check_consteval_call(ctx, expr_id, resolved_f, e.file, e.line, e.col)
-            if resolved_adj != 0 {
-                self.cxx.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
-            }
-            if rf.is_method && rf.is_virtual && rf.vtable_slot >= 0
-                && rf.vtable_slot <= abi.MAX_VTABLE_SLOTS
-            {
-                self.cxx.expr_call_vslot.set(expr_id, abi.VtableSlotIdx.from(rf.vtable_slot))
-            }
-            let rty = self.func_ret_type(resolved_f)
-            if self.type_of(rty).kind == SemaTypeKind.RValueRef {
-                self.cxx.expr_is_xvalue.set(expr_id, true)
-            }
-            return Some(rty)
+            None => {}
         }
         if tpl_cands.len() > 0 && self.opts.flags.raw().cxx_concepts {
             var had_con = false
-            let udecls_i = self.unit.decls
             var tci = 0
             while tci >= 0 && tci < tpl_cands.len()
                 invariant tci >= 0
             {
                 let tdid Int = tpl_cands[tci]
-                if tdid >= 0 && tdid < udecls_i.len() {
-                    let td = udecls_i[tdid]
-                    if td.requires_expr >= 0 { had_con = true }
-                    var tpi = 0
-                    while tpi >= 0 && tpi < td.template_params.len()
-                        invariant tpi >= 0
-                    {
-                        if !td.template_params[tpi].concept_name.is_empty() { had_con = true }
-                        tpi += 1
+                match self.ast_decl_opt(tdid) {
+                    Some(td) => {
+                        if td.requires_expr >= 0 { had_con = true }
+                        var tpi = 0
+                        while tpi >= 0 && tpi < td.template_params.len()
+                            invariant tpi >= 0
+                        {
+                            if !td.template_params[tpi].concept_name.is_empty() { had_con = true }
+                            tpi += 1
+                        }
                     }
+                    None => {}
                 }
                 tci += 1
             }
@@ -557,9 +560,11 @@ impl CheckedUnit {
                     ce.col
                 )
                 let trid = self.type_of(ts_ty).rec_id
-                let srs_sc = self.syms.records
-                if trid >= 0 && trid < srs_sc.len() {
-                    sc_eff = append_text(srs_sc[trid].scopes, srs_sc[trid].name)
+                match self.record_opt(trid) {
+                    Some(trec) => {
+                        sc_eff = append_text(trec.scopes, trec.name)
+                    }
+                    None => {}
                 }
             } else {
                 sc_eff = self.expand_scoped_typedef_prefix(sc_eff)
@@ -590,34 +595,35 @@ impl CheckedUnit {
                 }
             }
         }
-        let sfs_s = self.syms.funcs
-        if resolved_f >= 0 && resolved_f < sfs_s.len() {
-            let rf = sfs_s[resolved_f]
-            if rf.is_deleted {
-                self.diags.error(
-                    "E_CXX_DELETED_FN",
+        match self.func_opt(resolved_f) {
+            Some(rf) => {
+                if rf.is_deleted {
+                    self.diags.error(
+                        "E_CXX_DELETED_FN",
+                        e.file,
+                        e.line,
+                        e.col,
+                        format_deleted_diag(f"call to deleted function `{qn}`", rf.delete_reason),
+                    )
+                }
+                self.set_call_target(expr_id, resolved_f)
+                self.ensure_call_arg_converting_ctors(
+                    resolved_f,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
                     e.file,
                     e.line,
-                    e.col,
-                    format_deleted_diag(f"call to deleted function `{qn}`", rf.delete_reason),
+                    e.col
                 )
+                discard self.check_consteval_call(ctx, expr_id, resolved_f, e.file, e.line, e.col)
+                let rty = self.func_ret_type(resolved_f)
+                if self.type_of(rty).kind == SemaTypeKind.RValueRef {
+                    self.cxx.expr_is_xvalue.set(expr_id, true)
+                }
+                return Some(rty)
             }
-            self.set_call_target(expr_id, resolved_f)
-            self.ensure_call_arg_converting_ctors(
-                resolved_f,
-                arg_tys,
-                arg_lvals,
-                arg_xvals,
-                e.file,
-                e.line,
-                e.col
-            )
-            discard self.check_consteval_call(ctx, expr_id, resolved_f, e.file, e.line, e.col)
-            let rty = self.func_ret_type(resolved_f)
-            if self.type_of(rty).kind == SemaTypeKind.RValueRef {
-                self.cxx.expr_is_xvalue.set(expr_id, true)
-            }
-            return Some(rty)
+            None => {}
         }
         let td_ctor_ty = self.try_check_scoped_typedef_ctor_call(
             ctx, expr_id, ce, arg_tys, arg_lvals, arg_xvals, e.file, e.line, e.col
@@ -686,12 +692,14 @@ impl CheckedUnit {
                     }
                 }
             }
-            let sfs_f = self.syms.funcs
-            if op_fid >= 0 && op_fid < sfs_f.len() {
-                let is_st = sfs_f[op_fid].is_static
-                self.set_call_target(expr_id, op_fid)
-                self.cxx.expr_is_member_op.set(expr_id, !is_st)
-                return self.func_ret_type(op_fid)
+            match self.func_opt(op_fid) {
+                Some(op_fn) => {
+                    let is_st = op_fn.is_static
+                    self.set_call_target(expr_id, op_fid)
+                    self.cxx.expr_is_member_op.set(expr_id, !is_st)
+                    return self.func_ret_type(op_fid)
+                }
+                None => {}
             }
             let in_sf_i = if self.tpl.in_sfinae_probe { 1 } else { 0 }
             if spec.functor_call_unresolved_fails_sfinae(1, 0, in_sf_i) == 1 {

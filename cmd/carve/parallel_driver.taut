@@ -1,0 +1,390 @@
+// cmd/carve/parallel_driver.taut — Deterministic Multi-TU Parallel Compilation (`-j <N>` / `--jobs <N>`)
+//
+// Dispatches multi-file `-c` and multi-TU link builds across bounded OS worker threads
+// (`std.sync.thread_start` + `AtomicInt` work stealing + bounded result channel), preserving:
+//   - Bounded worker count via `spec.parallel_jobs_clamped` (`[1, min(nsrc, 64)]`)
+//   - Strict eligibility gating via `spec.parallel_tu_dispatch_eligible`
+//   - Deterministic input-order `.o` link assembly & strict `0..nsrc-1` diagnostic ordering
+//   - Fail-closed error & missing-object aggregation via `spec.parallel_tu_all_ok`
+
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.sync
+import std.text
+import std.time
+import spec
+import options
+import backend.kova
+
+pure fn text_in_list(xs List[Text], needle Text) Bool {
+    let n = xs.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        if xs[i] == needle { return true }
+        i += 1
+    }
+    false
+}
+
+/// Filters parent CLI arguments into a single-TU child worker invocation (`-c <tu_src> -o <tu_obj> -j 1`),
+/// stripping all other input files, link-only flags, and parent `-o`/`-j`/`--jobs` flags so workers
+/// never fork recursively or overwrite sibling outputs.
+pub pure fn build_parallel_worker_args(
+    raw_args List[Text],
+    all_inputs List[Text],
+    tu_src Text,
+    tu_obj Text
+) List[Text]
+    ensures result.len() >= 6
+{
+    var out List[Text] = []
+    let n = raw_args.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let a = raw_args[i]
+        // Two-arg flags that belong exclusively to parent driver / linker
+        if a.match("-o" | "-j" | "--jobs" | "-L" | "-l" | "-MF" | "--emit-kir" | "--emit-kbc") {
+            i = if i + 2 <= n { i + 2 } else { n }
+            continue
+        }
+        // Two-arg flags whose argument must be forwarded intact (never stripped as an input file)
+        if a.match(
+            "-target" | "--target" | "-x" | "-I" | "-isystem" | "-iquote" | "-idirafter"
+            | "-D" | "-U" | "-include" | "-include-pch" | "--pch-cache-dir" | "--run-cache-dir"
+            | "-MT" | "--fn" | "--contract" | "--verify-timeout" | "--verify-slow-ms"
+            | "--verify-rlimit" | "--svcomp-property" | "--svcomp-witness"
+        ) {
+            out.push(a)
+            if i + 1 < n {
+                out.push(raw_args[i + 1])
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if a.match("-c" | "--time" | "-shared" | "-static")
+            || (a.starts_with("-o") && a.len() > 2)
+            || (a.starts_with("-j") && a.len() > 2)
+            || a.starts_with("--jobs=")
+            || (a.starts_with("-L") && a.len() > 2)
+            || (a.starts_with("-l") && a.len() > 2)
+            || a.starts_with("-Wl,")
+            || a.starts_with("--emit-kir=")
+            || a.starts_with("--emit-kbc=")
+        {
+            i += 1
+            continue
+        }
+        if text_in_list(all_inputs, a) {
+            i += 1
+            continue
+        }
+        out.push(a)
+        i += 1
+    }
+    out.push("-c")
+    out.push(tu_src)
+    out.push("-o")
+    out.push(tu_obj)
+    out.push("-j")
+    out.push("1")
+    out
+}
+
+pure fn inputs_have_cxx_module_files(xs List[Text]) Bool {
+    let n = xs.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let p = xs[i]
+        if p.ends_with(".cppm") || p.ends_with(".ixx") || p.ends_with(".ccm")
+            || p.ends_with(".mxx") || p.ends_with(".pcm")
+        {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Authorizes deterministic multi-TU parallel dispatch using `spec.parallel_jobs_clamped` and
+/// `spec.parallel_tu_dispatch_eligible` (fail-closed whenever serial cross-TU semantics apply).
+pub pure fn parallel_dispatch_eligible(
+    opts options.LangOptions,
+    nsrc Int,
+    need_win_weak Bool,
+    is_serial_stage Bool
+) Bool
+    ensures !result || nsrc >= 2
+{
+    if nsrc < 2 { return false }
+    let nsrc_cl = if nsrc > 4096 { 4096 } else { nsrc }
+    let workers = opts.effective_jobs(nsrc_cl)
+    let win_i = if need_win_weak { 1 } else { 0 }
+    let mod_i = if opts.flags.raw().precompile_pcm || opts.module_files.len() > 0
+        || inputs_have_cxx_module_files(opts.input_files)
+    {
+        1
+    } else {
+        0
+    }
+    let ser_i = if is_serial_stage || !opts.emit_kir_path.is_empty() || !opts.emit_kbc_path.is_empty() { 1 } else { 0 }
+    spec.parallel_tu_dispatch_eligible(workers, nsrc_cl, win_i, mod_i, ser_i) == 1
+}
+
+pure fn safe_text_at(xs List[Text], idx Int) Text {
+    if idx >= 0 && idx < xs.len() { xs[idx] } else { "" }
+}
+
+fn parallel_worker_loop(
+    argv0 Text,
+    raw_args List[Text],
+    all_inputs List[Text],
+    src_files List[Text],
+    tu_objs List[Text],
+    next_idx AtomicInt,
+    worker_fails AtomicInt
+) Int
+    ensures result == 0
+{
+    let lim = src_files.len()
+    var iter = 0
+    while iter < lim
+        invariant 0 <= iter && iter <= lim
+    {
+        let idx = next_idx.fetch_add(1, sync.ORDER_SEQ_CST)
+        if idx >= 0 && idx < src_files.len() && idx < tu_objs.len() {
+            let src_p = safe_text_at(src_files, idx)
+            let obj_p = safe_text_at(tu_objs, idx)
+            let err_p = f"{obj_p}.carve.err"
+            let w_args = build_parallel_worker_args(raw_args, all_inputs, src_p, obj_p)
+            let out = process.Process.spawn_capture(argv0, w_args)
+            if out.exit_code != 0 {
+                let msg = if !out.stderr.is_empty() {
+                    out.stderr
+                } else if !out.stdout.is_empty() {
+                    out.stdout
+                } else {
+                    f"carve: parallel compile failed for `{src_p}` (exit {out.exit_code})\n"
+                }
+                discard fs.remove_file(obj_p)
+                discard fs.write(err_p, msg)
+                discard worker_fails.fetch_add(1, sync.ORDER_SEQ_CST)
+            }
+        } else {
+            break
+        }
+        iter += 1
+    }
+    0
+}
+
+/// Compiles `src_files[0..nsrc)` into `tu_objs[0..nsrc)` across `workers` OS threads,
+/// aggregating exit codes and object-existence checks in strict `0..nsrc-1` order (fail-closed).
+fn parallel_compile_tus(
+    argv0 Text,
+    raw_args List[Text],
+    opts options.LangOptions,
+    src_files List[Text],
+    tu_objs List[Text]
+) Result[Unit, Text]
+    ensures match result { Ok(_) => src_files.len() > 0, Err(_) => true }
+{
+    if src_files.len() == 0 {
+        return Err("carve: internal error: empty parallel TU list\n")
+    }
+    let nsrc = src_files.len()
+    if tu_objs.len() != nsrc {
+        return Err("carve: internal error: mismatched parallel TU list\n")
+    }
+    if nsrc > 4096 {
+        return Err("carve: error: too many translation units for parallel dispatch (> 4096)\n")
+    }
+    let workers = opts.effective_jobs(nsrc)
+    let all_inputs = opts.input_files
+    // Clear any stale per-TU error sidecars before spawning bounded OS workers
+    var ci = 0
+    while ci < tu_objs.len()
+        invariant 0 <= ci && ci <= tu_objs.len()
+    {
+        let obj_c = safe_text_at(tu_objs, ci)
+        discard fs.remove_file(f"{obj_c}.carve.err")
+        ci += 1
+    }
+
+    let next_idx = AtomicInt.new(0)
+    let worker_fails = AtomicInt.new(0)
+    var threads List[sync.Thread] = []
+    var wi = 0
+    while wi < workers
+        invariant 0 <= wi && wi <= workers
+    {
+        let th = sync.thread_start(|| {
+                parallel_worker_loop(argv0, raw_args, all_inputs, src_files, tu_objs, next_idx, worker_fails)
+        })
+        threads.push(th)
+        wi += 1
+    }
+
+    var ji = 0
+    while ji < threads.len()
+        invariant 0 <= ji && ji <= threads.len()
+    {
+        discard threads[ji].join()
+        ji += 1
+    }
+
+    var failed_cnt = 0
+    var missing_cnt = 0
+    let err_tb = text.TextBuilder.new()
+    var i = 0
+    while i < src_files.len() && i < tu_objs.len()
+        invariant 0 <= i
+        invariant 0 <= failed_cnt && failed_cnt <= 4096
+        invariant 0 <= missing_cnt && missing_cnt <= 4096
+    {
+        let src_p = safe_text_at(src_files, i)
+        let obj_p = safe_text_at(tu_objs, i)
+        let err_p = f"{obj_p}.carve.err"
+        if fs.exists(err_p) {
+            if failed_cnt < 4096 { failed_cnt += 1 }
+            let em = match fs.read(err_p) {
+                Ok(s) => s
+                Err(_) => f"carve: parallel compile failed for `{src_p}`\n"
+            }
+            discard fs.remove_file(err_p)
+            err_tb.push(em)
+            if !em.ends_with("\n") { err_tb.push("\n") }
+        } else if !fs.exists(obj_p) {
+            if missing_cnt < 4096 { missing_cnt += 1 }
+            err_tb.push(f"carve: parallel worker produced no object `{obj_p}` for `{src_p}`\n")
+        }
+        i += 1
+    }
+    let wf = worker_fails.load(sync.ORDER_SEQ_CST)
+    if wf > failed_cnt {
+        if wf <= 4096 {
+            failed_cnt = wf
+        } else {
+            failed_cnt = 4096
+        }
+    }
+    let fc = if failed_cnt >= 0 && failed_cnt <= 4096 { failed_cnt } else { 4096 }
+    let mc = if missing_cnt >= 0 && missing_cnt <= 4096 { missing_cnt } else { 4096 }
+    let tc = if nsrc >= 0 && nsrc <= 4096 { nsrc } else { 4096 }
+
+    if spec.parallel_tu_all_ok(tc, fc, mc) != 1 {
+        return Err(err_tb.finish())
+    }
+    Ok(())
+}
+
+/// Runs multi-file `-c` compilation in parallel when `parallel_dispatch_eligible` holds,
+/// printing the phase report and returning the exit code `0` / `1`.
+fn parallel_run_multi_c(
+    argv0 Text,
+    rest List[Text],
+    opts options.LangOptions,
+    src_files List[Text],
+    primary Text,
+    t_total0 Int,
+    inout prof PhaseProfile
+) Int
+    ensures result == 0 || result == 1
+{
+    let nsrc = src_files.len()
+    var par_objs List[Text] = []
+    var pi = 0
+    while pi < nsrc
+        invariant 0 <= pi && pi <= nsrc
+    {
+        par_objs.push(default_output_name(src_files[pi], opts))
+        pi += 1
+    }
+    match parallel_compile_tus(argv0, rest, opts, src_files, par_objs) {
+        Ok(_) => {
+            discard prof.print_report(primary, opts, wrapping { time.monotonic_ns() - t_total0 })
+            0
+        }
+        Err(msg) => {
+            io.eprint(msg)
+            1
+        }
+    }
+}
+
+/// Runs multi-TU parallel compilation followed by deterministic input-order object linking,
+/// cleaning up temporary `.o` files on both success and failure paths.
+fn parallel_run_multi_link(
+    argv0 Text,
+    rest List[Text],
+    opts options.LangOptions,
+    drv kova.KovaDriver,
+    src_files List[Text],
+    obj_files List[Text],
+    out_path Text,
+    primary Text,
+    any_cxx_input Bool,
+    t_total0 Int,
+    inout prof PhaseProfile
+) Int
+    ensures result == 0 || result == 1
+{
+    let nsrc = src_files.len()
+    let pobj_ext = if opts.target.is_windows { "obj" } else { "o" }
+    var par_objs List[Text] = []
+    var pi = 0
+    while pi < nsrc
+        invariant 0 <= pi && pi <= nsrc
+    {
+        par_objs.push(f"{out_path}.tu{pi}.{pobj_ext}")
+        pi += 1
+    }
+    match parallel_compile_tus(argv0, rest, opts, src_files, par_objs) {
+        Ok(_) => {}
+        Err(msg) => {
+            discard cleanup_temp_objs(par_objs)
+            io.eprint(msg)
+            return 1
+        }
+    }
+    var all_objs List[Text] = []
+    var oi = 0
+    while oi < par_objs.len()
+        invariant 0 <= oi && oi <= par_objs.len()
+    {
+        all_objs.push(par_objs[oi])
+        oi += 1
+    }
+    var ui = 0
+    while ui < obj_files.len()
+        invariant 0 <= ui && ui <= obj_files.len()
+    {
+        all_objs.push(obj_files[ui])
+        ui += 1
+    }
+    let link_opts_p = if any_cxx_input && !opts.is_cxx {
+        opts.with_cxx_linking()
+    } else {
+        opts
+    }
+    let t_lnk0 = time.monotonic_ns()
+    let link_rc_p = match drv.link_objects(all_objs, out_path, link_opts_p) {
+        Ok(_) => 0
+        Err(msg) => {
+            io.eprintln(f"carve: link failed:\n{msg}")
+            1
+        }
+    }
+    prof.link_ns = wrapping { time.monotonic_ns() - t_lnk0 }
+    discard cleanup_temp_objs(par_objs)
+    discard prof.print_report(primary, opts, wrapping { time.monotonic_ns() - t_total0 })
+    link_rc_p
+}
