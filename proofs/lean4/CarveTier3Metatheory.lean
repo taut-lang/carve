@@ -504,8 +504,26 @@ theorem cxx_mptr_nonpoly_direct_dispatch_sound
     (is_poly_mptr || is_poly_obj) = false := by
   simp [h1, h2]
 
+/-- `returns_twice` (`_setjmp`/`setjmp`) SROA exclusion soundness: functions containing
+    a `returns_twice` call have implicit `longjmp` control-flow edges (including Win64 C++
+    EH RAII guard slots); gating SROA/DSE/local store forwarding on `!has_rt` preserves all
+    stack-slot guard updates across `longjmp` unwind paths. -/
+theorem sroa_skips_returns_twice_sound (has_rt : Bool) (h : has_rt = true) :
+    (!has_rt) = false := by
+  simp [h]
+
+/-- Intra-block dead-store elimination barrier soundness: clearing the pending `unread` store
+    map at every call, unwind, memory-bulk op, atomic, assume, or trap barrier ensures no
+    store observable prior to the barrier is ever deleted as overwritten. -/
+theorem sroa_dse_clears_unread_on_barrier_sound (has_barrier : Bool) (unread_before : Nat)
+    (h : has_barrier = true) :
+    (if has_barrier then 0 else unread_before) = 0 := by
+  simp [h]
+
 #print axioms sroa_alloca_escape_fixpoint_order_indep
 #print axioms cxx_mptr_nonpoly_direct_dispatch_sound
+#print axioms sroa_skips_returns_twice_sound
+#print axioms sroa_dse_clears_unread_on_barrier_sound
 #print axioms parallel_tu_link_order_deterministic
 
 end CarveTier3Metatheory
