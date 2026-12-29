@@ -557,13 +557,61 @@ pure fn push_tok(inout out List[Token], inout grp PendingStrGroup, tok Token)
     out.push(tok)
 }
 
+/// Bit-exact token-stream equality oracle (used to verify SWAR64 vs scalar lexer differential parity).
+pub pure fn tokens_bit_exact_equal(a List[Token], b List[Token]) Bool
+    ensures a.len() >= 0
+{
+    if a.len() != b.len() { return false }
+    var i = 0
+    while i < a.len()
+        invariant 0 <= i && i <= a.len()
+    {
+        let ta = a[i]
+        let tb = b[i]
+        if ta.kind != tb.kind || ta.text != tb.text || ta.int_val != tb.int_val
+            || ta.is_unsigned != tb.is_unsigned || ta.int_suf != tb.int_suf
+            || ta.float_bits != tb.float_bits || ta.is_f32 != tb.is_f32
+            || ta.line != tb.line || ta.col != tb.col || ta.file != tb.file
+        {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Reference scalar C/C++ lexer (100% bit-exact differential oracle for SWAR lexer verification).
+pub pure fn lex_c_tokens_scalar(
+    src Text,
+    initial_file Text,
+    opts options.LangOptions,
+    inout diags options.DiagBag
+) List[Token]
+    ensures result.len() > 0
+{
+    lex_c_tokens_impl(src, initial_file, opts, diags, false)
+}
+
 /// Lexes preprocessed C/C++ text into a token stream with Phase-6 adjacent string concatenation
-/// resolving combined wide/UTF encoding prefixes BEFORE decoding numeric escapes (`U"" "\x1234"`).
+/// resolving combined wide/UTF encoding prefixes BEFORE decoding numeric escapes (`U"" "\x1234"`),
+/// accelerated by borrow-free 64-bit SWAR scanners (`front/lex_swar.taut`).
 pub pure fn lex_c_tokens(
     src Text,
     initial_file Text,
     opts options.LangOptions,
     inout diags options.DiagBag
+) List[Token]
+    ensures result.len() > 0
+{
+    lex_c_tokens_impl(src, initial_file, opts, diags, true)
+}
+
+pure fn lex_c_tokens_impl(
+    src Text,
+    initial_file Text,
+    opts options.LangOptions,
+    inout diags options.DiagBag,
+    enable_swar Bool
 ) List[Token]
     ensures result.len() > 0
 {
@@ -577,6 +625,8 @@ pub pure fn lex_c_tokens(
         col = 1,
     }
     let n = src.len()
+    let use_swar = enable_swar && n >= 32
+    let raw = if use_swar { Bytes.from_text(src) } else { Bytes.new(0) }
     var i = 0
     var file = initial_file
     var line = 1
@@ -589,6 +639,14 @@ pub pure fn lex_c_tokens(
 
         // Whitespace (space, tab, CR, VT, FF)
         if b.match(32 | 9 | 13 | 11 | 12) {
+            if use_swar && raw.len() == n {
+                let ni = lx_swar_skip_hws(raw, i)
+                if ni > i && ni <= n {
+                    col = col.wrapping_add(ni - i)
+                    i = ni
+                    continue
+                }
+            }
             i += 1
             col = col.wrapping_add(1)
             continue
@@ -646,6 +704,13 @@ pub pure fn lex_c_tokens(
             while i < n && src.byte_at(i) != 10
                 invariant 0 <= i && i <= n
             {
+                if use_swar && raw.len() == n {
+                    let nl_end = lx_swar_find_nl(raw, i)
+                    if nl_end > i && nl_end <= n {
+                        i = nl_end
+                        break
+                    }
+                }
                 i += 1
             }
             if i < n && src.byte_at(i) == 10 { i += 1 }
@@ -737,6 +802,14 @@ pub pure fn lex_c_tokens(
             while i < n
                 invariant st <= i && i <= n
             {
+                if use_swar && raw.len() == n {
+                    let nx_s = lx_swar_find_str_special(raw, i)
+                    if nx_s > i && nx_s <= n {
+                        col = col.wrapping_add(nx_s - i)
+                        i = nx_s
+                        continue
+                    }
+                }
                 let c = src.byte_at(i)
                 if c == 92 && i + 1 < n {
                     i += 2; col = col.wrapping_add(2)
@@ -848,6 +921,14 @@ pub pure fn lex_c_tokens(
             while i < n && lx_is_alnum(src.byte_at(i))
                 invariant st <= i && i <= n
             {
+                if use_swar && raw.len() == n {
+                    let id_end = lx_swar_skip_ident_cont(raw, i)
+                    if id_end > i && id_end <= n {
+                        col = col.wrapping_add(id_end - i)
+                        i = id_end
+                        break
+                    }
+                }
                 i += 1; col = col.wrapping_add(1)
             }
             let word = src[st..i]

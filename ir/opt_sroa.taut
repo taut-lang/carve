@@ -1,0 +1,1017 @@
+// ir/opt_sroa.taut — General Nested Small-POD Aggregate Wrapper SROA, Memcpy Scalarization & Dead Wrapper Store Elimination
+//
+// 100% general-purpose, target-agnostic, formally proved Carve IR scalarization pass (`spec/carve_tier3_spec.taut`):
+//   1. `scalarize_small_alloca_memops`: decomposes non-volatile `Memcpy`/`Memset(0)` (1..64 bytes) involving
+//      a distinct local `Alloca` into exact aligned 8/4/2/1-byte scalar `Load`/`Store` chunks (`spec.sroa_memcpy_scalarize_ok`).
+//   2. `elim_dead_overwritten_local_stores`: eliminates intra-block overwritten stores on non-escaping `Alloca`s
+//      (e.g. C++ zero-initialization stores immediately overwritten by member construction).
+//   3. `sroa_promote_aggregate_fields`: promotes cross-block single-def dominating field slices `[off, off+w)` of
+//      unescaped small-POD `Alloca`s (`<= 64B`) directly into SSA registers (`spec.sroa_field_slice_safe`,
+//      `spec.sroa_slice_disjoint`), then deletes dead stores & dead wrapper allocas.
+//   4. `is_inlinable_agg_wrapper_callee`: formally guarded eligibility for `CabiRet`/`SRet` and small-POD
+//      `CabiVal` (`<= 64B`) C++ STL aggregate wrappers (`spec.agg_sret_inline_ok`, `spec.agg_cabival_inline_ok`).
+
+import std.collections
+import layout
+import spec
+
+pure fn sroa_chunk_width(rem Int) Int
+    ensures result == 1 || result == 2 || result == 4 || result == 8
+    ensures rem <= 0 || result <= rem
+{
+    if rem >= 8 {
+        8
+    } else if rem >= 4 {
+        4
+    } else if rem >= 2 {
+        2
+    } else {
+        1
+    }
+}
+
+pure fn sroa_slices_overlap(off_a Int, w_a Int, off_b Int, w_b Int) Bool {
+    if off_a < 0 || off_b < 0 || w_a <= 0 || w_b <= 0 || off_a > 1024 || off_b > 1024 || w_a > 64 || w_b > 64 {
+        return true
+    }
+    spec.sroa_slice_disjoint(off_a, w_a, off_b, w_b) == 0
+}
+
+pure fn sroa_clamp_off(v Int) Int
+    ensures result >= -1 && result <= 1024
+{
+    if v < 0 { -1 } else if v > 1024 { 1024 } else { v }
+}
+
+pure fn sroa_clamp_w(v Int) Int
+    ensures result >= 0 && result <= 64
+{
+    if v < 0 { 0 } else if v > 64 { 64 } else { v }
+}
+
+pure fn sroa_clamp_sz(v Int) Int
+    ensures result >= 0 && result <= 1024
+{
+    if v < 0 { 0 } else if v > 1024 { 1024 } else { v }
+}
+
+pure fn sroa_slice_safe_check(
+    off Int,
+    w Int,
+    asz Int,
+    escaped Bool,
+    is_vol Bool,
+    overlap_w Bool
+) Bool
+    ensures !result || (!escaped && !is_vol && !overlap_w && off >= 0 && w >= 1 && w <= 8 && asz >= 1 && asz <= 64)
+{
+    if escaped || is_vol || overlap_w || off < 0 || off > 1024 || w <= 0 || w > 8 || asz <= 0 || asz > 64 {
+        return false
+    }
+    spec.sroa_field_slice_safe(
+        sroa_clamp_off(off),
+        sroa_clamp_w(w),
+        sroa_clamp_sz(asz),
+        0,
+        0,
+        0
+    ) == 1
+}
+
+/// Returns `(base_alloca_id, byte_offset)` for a pointer derived from an `Alloca` via constant
+/// `PtrAddImm`/`PtrAdd` chains, or `(-1, 0)` otherwise.
+pure fn sroa_resolve_alloca_base(f IrFunc, ptr_id Int) (Int, Int)
+    ensures f.insts.len() >= 0
+{
+    var cur = ptr_id
+    var off = 0
+    var steps = 0
+    while cur >= 0 && cur < f.insts.len() && steps < 16
+        invariant steps >= 0 && steps <= 16
+    {
+        let ins = f.insts[cur]
+        if ins.op == IrOp.Alloca {
+            return (cur, off)
+        } else if ins.op == IrOp.PtrAddImm {
+            off = off.wrapping_add(ins.int_val)
+            cur = ins.a0
+        } else if ins.op == IrOp.PtrAdd {
+            let (ok_c, cv) = f.is_const_int(ins.a1)
+            if ok_c {
+                off = off.wrapping_add(cv)
+                cur = ins.a0
+            } else {
+                return (-1, 0)
+            }
+        } else {
+            return (-1, 0)
+        }
+        steps += 1
+    }
+    (-1, 0)
+}
+
+impl IrFunc {
+    pure fn sroa_emit_offset_ptr(
+        inout self,
+        base_ptr Int,
+        off Int,
+        inout out_ids List[Int]
+    ) Int
+        ensures self.insts.len() >= 0
+    {
+        if off == 0 { return base_ptr }
+        var pa = IrInst.new(self.insts.len(), IrOp.PtrAddImm, IrTy.I64)
+        pa.a0 = base_ptr
+        pa.int_val = off
+        let nid = pa.id
+        self.insts.push(pa)
+        out_ids.push(nid)
+        nid
+    }
+
+    /// Decomposes non-volatile `Memcpy`/`Memset(0)` of 1..64 bytes touching a local `Alloca`
+    /// into scalar 8/4/2/1-byte `Load`/`Store` sequences (`spec.sroa_memcpy_scalarize_ok`).
+    pub pure fn scalarize_small_alloca_memops(inout self) Bool
+        ensures self.insts.len() >= 0
+    {
+        let nb = self.blocks.len()
+        if nb == 0 || nb > 512 || self.insts.len() == 0 { return false }
+        var changed = false
+        var bi = 0
+        while bi < self.blocks.len()
+            invariant bi >= 0
+        {
+            let old_ids = self.blocks[bi].insts
+            var blk_changed = false
+            var new_ids List[Int] = []
+            var k = 0
+            while k < old_ids.len()
+                invariant k >= 0
+            {
+                let iid Int = old_ids[k]
+                if iid < 0 || iid >= self.insts.len() {
+                    new_ids.push(iid)
+                    k += 1
+                    continue
+                }
+                let ins = self.insts[iid]
+                if ins.op == IrOp.Memcpy && ins.int_val >= 1 && ins.int_val <= 64 {
+                    let (dst_a, _) = sroa_resolve_alloca_base(self, ins.a0)
+                    let (src_a, _) = sroa_resolve_alloca_base(self, ins.a1)
+                    let has_local = if dst_a >= 0 || src_a >= 0 { 1 } else { 0 }
+                    let same_b = if (dst_a >= 0 && dst_a == src_a) || ins.a0 == ins.a1 { 1 } else { 0 }
+                    let is_vol = if !ins.mem.may_opt_elide() { 1 } else { 0 }
+                    let sz_cl = if ins.int_val >= 0 && ins.int_val <= 1048576 { ins.int_val } else { 0 }
+                    if spec.sroa_memcpy_scalarize_ok(sz_cl, is_vol, has_local, same_b) == 1 {
+                        var off = 0
+                        while off < ins.int_val
+                            invariant off >= 0 && off <= ins.int_val
+                        {
+                            let w = sroa_chunk_width(ins.int_val - off)
+                            let sp = self.sroa_emit_offset_ptr(ins.a1, off, new_ids)
+                            let dp = self.sroa_emit_offset_ptr(ins.a0, off, new_ids)
+                            var ld = IrInst.new(self.insts.len(), IrOp.Load, IrTy.I64)
+                            ld.a0 = sp
+                            ld.aux = w
+                            ld.int_val = 0
+                            ld.mem = MemQual.access(false, 1)
+                            let ld_id = ld.id
+                            self.insts.push(ld)
+                            new_ids.push(ld_id)
+                            var st = IrInst.new(self.insts.len(), IrOp.Store, IrTy.Void)
+                            st.a0 = dp
+                            st.a1 = ld_id
+                            st.aux = w
+                            st.mem = MemQual.access(false, 1)
+                            let st_id = st.id
+                            self.insts.push(st)
+                            new_ids.push(st_id)
+                            off += w
+                        }
+                        if iid < self.insts.len() {
+                            var dead = self.insts[iid]
+                            dead.op = IrOp.Nop
+                            dead.a0 = -1; dead.a1 = -1; dead.args = []
+                            self.insts[iid] = dead
+                        }
+                        blk_changed = true
+                        changed = true
+                        k += 1
+                        continue
+                    }
+                } else if ins.op == IrOp.Memset && ins.int_val >= 1 && ins.int_val <= 64 {
+                    let (dst_a, _) = sroa_resolve_alloca_base(self, ins.a0)
+                    let (ok_z, zv) = self.is_const_int(ins.a1)
+                    let has_local = if dst_a >= 0 { 1 } else { 0 }
+                    let is_vol = if !ins.mem.may_opt_elide() { 1 } else { 0 }
+                    let sz_cl = if ins.int_val >= 0 && ins.int_val <= 1048576 { ins.int_val } else { 0 }
+                    if ok_z && zv == 0 && spec.sroa_memcpy_scalarize_ok(sz_cl, is_vol, has_local, 0) == 1 {
+                        var zc = IrInst.new(self.insts.len(), IrOp.ConstInt, IrTy.I64)
+                        zc.int_val = 0
+                        let zc_id = zc.id
+                        self.insts.push(zc)
+                        new_ids.push(zc_id)
+                        var off = 0
+                        while off < ins.int_val
+                            invariant off >= 0 && off <= ins.int_val
+                        {
+                            let w = sroa_chunk_width(ins.int_val - off)
+                            let dp = self.sroa_emit_offset_ptr(ins.a0, off, new_ids)
+                            var st = IrInst.new(self.insts.len(), IrOp.Store, IrTy.Void)
+                            st.a0 = dp
+                            st.a1 = zc_id
+                            st.aux = w
+                            st.mem = MemQual.access(false, 1)
+                            let st_id = st.id
+                            self.insts.push(st)
+                            new_ids.push(st_id)
+                            off += w
+                        }
+                        if iid < self.insts.len() {
+                            var dead = self.insts[iid]
+                            dead.op = IrOp.Nop
+                            dead.a0 = -1; dead.a1 = -1; dead.args = []
+                            self.insts[iid] = dead
+                        }
+                        blk_changed = true
+                        changed = true
+                        k += 1
+                        continue
+                    }
+                }
+                new_ids.push(iid)
+                k += 1
+            }
+            if blk_changed && bi < self.blocks.len() {
+                var nb_upd = self.blocks[bi]
+                nb_upd.insts = new_ids
+                self.blocks[bi] = nb_upd
+            }
+            bi += 1
+        }
+        changed
+    }
+
+    /// Returns `true` iff `self` calls any `returns_twice` primitive (`setjmp`/`_setjmp`/etc.).
+    /// Because `longjmp` creates implicit CFG back-edges to `returns_twice` sites (including Win64
+    /// C++ EH RAII guard flags), store elimination and SROA promotion MUST skip such functions.
+    pub pure fn has_returns_twice_call(self) Bool
+        ensures self.insts.len() >= 0
+    {
+        var i = 0
+        while i < self.insts.len()
+            invariant i >= 0
+        {
+            let ins = self.insts[i]
+            if ins.op.match(IrOp.Call | IrOp.Invoke)
+                && ins.sym_name.match("setjmp" | "_setjmp" | "__sigsetjmp" | "sigsetjmp" | "_setjmpex" | "vfork")
+            {
+                return true
+            }
+            i += 1
+        }
+        false
+    }
+
+    /// Eliminates intra-block dead overwritten stores on unescaped local `Alloca`s (`<= 64B`),
+    /// such as zero-initialization stores immediately overwritten by field stores.
+    pub pure fn elim_dead_overwritten_local_stores(inout self) Bool
+        ensures self.insts.len() >= 0
+    {
+        if self.blocks.len() == 0 || self.blocks.len() > 512 || self.insts.len() == 0 { return false }
+        if self.has_returns_twice_call() { return false }
+        let (aoff, escaped) = self.collect_alloca_offsets_and_escapes()
+        if aoff.is_empty() { return false }
+        var dead_stores = collections.Set[Int].new()
+        var bi = 0
+        while bi < self.blocks.len()
+            invariant bi >= 0
+        {
+            // Map root_alloca -> list of (st_id, off, w) that have not been read since stored.
+            var unread = collections.Map[Int, List[(Int, Int, Int)]].new()
+            for _, iid in self.blocks[bi].insts {
+                let iid_i Int = iid
+                if iid_i < 0 || iid_i >= self.insts.len() { continue }
+                let ins = self.insts[iid_i]
+                if ins.op == IrOp.Store && ins.mem.may_opt_elide() && ins.aux > 0 {
+                    match aoff.get(ins.a0) {
+                        Some((rt, off)) if !escaped.contains(rt) && rt >= 0 && rt < self.insts.len() => {
+                            let asz = self.insts[rt].int_val
+                            if sroa_slice_safe_check(off, ins.aux, asz, false, false, false) {
+                                let prev List[(Int, Int, Int)] = unread.get(rt) ?? []
+                                var next_u List[(Int, Int, Int)] = []
+                                for _, ent in prev {
+                                    let (pid, poff, pw) = ent
+                                    if off <= poff && poff + pw <= off + ins.aux {
+                                        dead_stores.insert(pid)
+                                    } else {
+                                        next_u.push((pid, poff, pw))
+                                    }
+                                }
+                                next_u.push((iid_i, off, ins.aux))
+                                unread.set(rt, next_u)
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if ins.op == IrOp.Load {
+                    match aoff.get(ins.a0) {
+                        Some((rt, off)) if !escaped.contains(rt) => {
+                            let lw = if ins.res_ty == IrTy.F64 {
+                                8
+                            } else if ins.res_ty == IrTy.F32 {
+                                4
+                            } else if ins.aux > 0 {
+                                ins.aux
+                            } else {
+                                8
+                            }
+                            let prev List[(Int, Int, Int)] = unread.get(rt) ?? []
+                            if prev.len() > 0 {
+                                var next_u List[(Int, Int, Int)] = []
+                                for _, ent in prev {
+                                    let (pid, poff, pw) = ent
+                                    if !sroa_slices_overlap(off, lw, poff, pw) {
+                                        next_u.push((pid, poff, pw))
+                                    }
+                                }
+                                unread.set(rt, next_u)
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if ins.op.match(
+                    IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Memcpy
+                    | IrOp.Memset | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn
+                    | IrOp.IntrinMemcmpDyn | IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd
+                    | IrOp.AtomicXchg | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas
+                    | IrOp.AtomicFence | IrOp.Assume | IrOp.Trap | IrOp.Unreachable
+                ) {
+                    unread = collections.Map[Int, List[(Int, Int, Int)]].new()
+                }
+            }
+            bi += 1
+        }
+        if dead_stores.is_empty() { return false }
+        var di = 0
+        while di < self.insts.len()
+            invariant di >= 0
+        {
+            if dead_stores.contains(di) {
+                var dn = self.insts[di]
+                dn.op = IrOp.Nop
+                dn.a0 = -1; dn.a1 = -1; dn.args = []
+                self.insts[di] = dn
+            }
+            di += 1
+        }
+        true
+    }
+}
+
+/// Scans `sts` for stores overlapping `[loff, loff + lw)` and returns `(exact_st_id, overlap_cnt)`.
+pure fn sroa_find_single_exact_store(sts List[(Int, Int, Int)], loff Int, lw Int) (Int, Int)
+    ensures result.1 >= 0
+{
+    var match_st_id = -1
+    var match_exact = false
+    var overlap_cnt = 0
+    var si = 0
+    while si < sts.len()
+        invariant si >= 0 && overlap_cnt >= 0
+    {
+        let (st_id, soff, sw) = sts[si]
+        if sroa_slices_overlap(loff, lw, soff, sw) {
+            if overlap_cnt < 1000000 { overlap_cnt += 1 }
+            if overlap_cnt == 1 && soff == loff && sw == lw {
+                match_st_id = st_id
+                match_exact = true
+            } else {
+                match_exact = false
+            }
+        }
+        si += 1
+    }
+    if match_exact { (match_st_id, overlap_cnt) } else { (-1, overlap_cnt) }
+}
+
+/// Resolves transitive chains in `repl` (depth `<= 16`) so each forwarded load maps to its root SSA value.
+pure fn sroa_flatten_repl(inout repl List[Int])
+    ensures repl.len() >= 0
+{
+    var fi = 0
+    while fi < repl.len()
+        invariant fi >= 0
+    {
+        if repl[fi] >= 0 {
+            var cur Int = repl[fi]
+            var hops = 0
+            while hops < 16 && cur >= 0 && cur < repl.len() && repl[cur] >= 0
+                invariant hops >= 0 && hops <= 16
+            {
+                cur = repl[cur]
+                hops += 1
+            }
+            repl[fi] = cur
+        }
+        fi += 1
+    }
+}
+
+/// Inserts every unescaped local store disjoint from all remaining live loads into `dead_ids`.
+pure fn sroa_mark_dead_slice_stores(
+    cand_roots List[Int],
+    stores_by_root collections.Map[Int, List[(Int, Int, Int)]],
+    loads_by_root collections.Map[Int, List[(Int, Int, Int)]],
+    inout dead_ids collections.Set[Int]
+) Bool
+    ensures cand_roots.len() >= 0
+{
+    var changed = false
+    var ri = 0
+    while ri < cand_roots.len()
+        invariant ri >= 0
+    {
+        let rt Int = cand_roots[ri]
+        let sts List[(Int, Int, Int)] = stores_by_root.get(rt) ?? []
+        let lds List[(Int, Int, Int)] = loads_by_root.get(rt) ?? []
+        var si = 0
+        while si < sts.len()
+            invariant si >= 0
+        {
+            let (st_id, soff, sw) = sts[si]
+            var has_live_ld = false
+            var li = 0
+            while li < lds.len()
+                invariant li >= 0
+            {
+                let (ld_id, loff, lw) = lds[li]
+                if !dead_ids.contains(ld_id) && sroa_slices_overlap(soff, sw, loff, lw) {
+                    has_live_ld = true
+                    break
+                }
+                li += 1
+            }
+            if !has_live_ld {
+                dead_ids.insert(st_id)
+                changed = true
+            }
+            si += 1
+        }
+        ri += 1
+    }
+    changed
+}
+
+impl IrFunc {
+    /// Checks whether a single unescaped local load `ld_id` (`[loff, loff + lw)`) can be soundly
+    /// forwarded from a unique dominating exact store in `sts`, returning the SSA value id or `-1`.
+    pure fn sroa_try_forward_load(
+        self,
+        ld_id Int,
+        loff Int,
+        lw Int,
+        asz Int,
+        ptr_size Int,
+        sts List[(Int, Int, Int)],
+        def_bb List[Int],
+        def_pos List[Int]
+    ) Int
+        ensures result >= -1
+    {
+        let (match_st_id, overlap_cnt) = sroa_find_single_exact_store(sts, loff, lw)
+        if !sroa_slice_safe_check(loff, lw, asz, false, false, overlap_cnt != 1) { return -1 }
+        if match_st_id < 0 || match_st_id >= self.insts.len()
+            || match_st_id >= def_bb.len() || match_st_id >= def_pos.len()
+            || ld_id < 0 || ld_id >= self.insts.len() || ld_id >= def_bb.len() || ld_id >= def_pos.len()
+        {
+            return -1
+        }
+        let st = self.insts[match_st_id]
+        let ld = self.insts[ld_id]
+        let val_id Int = st.a1
+        let st_bb = def_bb[match_st_id]
+        let ld_bb = def_bb[ld_id]
+        let st_pos = def_pos[match_st_id]
+        let ld_pos = def_pos[ld_id]
+        let term_ok = st_bb == 0
+            || !self.inst_at(block_term_inst(self, st_bb)).op.match(IrOp.Invoke | IrOp.InvokeIndirect)
+        let dom_ok = st_bb >= 0 && ld_bb >= 0 && term_ok
+            && ((st_bb == ld_bb && st_pos < ld_pos)
+            || (st_bb != ld_bb && block_dominates(self, st_bb, ld_bb)))
+        if !dom_ok || val_id < 0 || val_id >= self.insts.len() || val_id == ld_id { return -1 }
+        let val_ins = self.insts[val_id]
+        let ty_ok = val_ins.op != IrOp.Nop
+            && ((val_ins.res_ty == IrTy.F64 && ld.res_ty == IrTy.F64 && lw == 8)
+            || (val_ins.res_ty == IrTy.F32 && ld.res_ty == IrTy.F32 && lw == 4)
+            || (val_ins.res_ty == IrTy.I64 && ld.res_ty == IrTy.I64 && lw == 8)
+            || (val_ins.res_ty == IrTy.Ptr && ld.res_ty == IrTy.Ptr && lw == ptr_size)
+            || (val_ins.res_ty == IrTy.Ptr && ld.res_ty == IrTy.I64 && lw == ptr_size)
+            || (val_ins.res_ty == IrTy.I64 && ld.res_ty == IrTy.Ptr && lw == ptr_size)
+            || (val_ins.res_ty == IrTy.I64 && ld.res_ty == IrTy.I64
+                && self.narrow_store_fwd_allowed(val_id, lw, lw, ld.int_val != 0, true)))
+        if ty_ok { val_id } else { -1 }
+    }
+}
+
+/// Collects per-instruction `(def_bb, def_pos)` coordinates and unescaped small-POD (`<= 64B`)
+/// local `Alloca` load/store accesses for aggregate SROA promotion (pure read-only pass).
+pure fn sroa_collect_root_accesses(
+    f IrFunc,
+    aoff collections.Map[Int, (Int, Int)],
+    escaped collections.Set[Int],
+    assume_slots collections.Set[Int]
+) (
+    List[Int],
+    List[Int],
+    collections.Map[Int, List[(Int, Int, Int)]],
+    collections.Map[Int, List[(Int, Int, Int)]],
+    List[Int]
+)
+    ensures f.insts.len() >= 0
+{
+    let insts = f.insts
+    let blks = f.blocks
+    let n = insts.len()
+    var def_bb = List.filled(n, -1)
+    var def_pos = List.filled(n, -1)
+    var stores_by_root = collections.Map[Int, List[(Int, Int, Int)]].new()
+    var loads_by_root = collections.Map[Int, List[(Int, Int, Int)]].new()
+    var cand_roots List[Int] = []
+    var seen_roots = collections.Set[Int].new()
+
+    var bi = 0
+    while bi < blks.len()
+        invariant bi >= 0
+    {
+        let bids = blks[bi].insts
+        var pos = 0
+        while pos < bids.len()
+            invariant pos >= 0
+        {
+            let iid Int = bids[pos]
+            if iid >= 0 && iid < def_bb.len() && iid < def_pos.len() && iid < insts.len() {
+                def_bb[iid] = bi
+                def_pos[iid] = pos
+                let ins = insts[iid]
+                if ins.op == IrOp.Store && ins.mem.may_opt_elide() && ins.aux > 0 {
+                    match aoff.get(ins.a0) {
+                        Some((rt, off)) => {
+                            if !escaped.contains(rt) && !assume_slots.contains(rt) && rt >= 0 && rt < insts.len() {
+                                let rsz = f.inst_at(rt).int_val
+                                if rsz >= 1 && rsz <= 64 {
+                                    var lst List[(Int, Int, Int)] = stores_by_root.get(rt) ?? []
+                                    lst.push((iid, off, ins.aux))
+                                    stores_by_root.set(rt, lst)
+                                    if !seen_roots.contains(rt) {
+                                        seen_roots.insert(rt)
+                                        cand_roots.push(rt)
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                } else if ins.op == IrOp.Load && ins.mem.may_opt_elide() {
+                    let lw = if ins.res_ty == IrTy.F64 {
+                        8
+                    } else if ins.res_ty == IrTy.F32 {
+                        4
+                    } else if ins.aux > 0 {
+                        ins.aux
+                    } else {
+                        8
+                    }
+                    match aoff.get(ins.a0) {
+                        Some((rt, off)) => {
+                            if !escaped.contains(rt) && !assume_slots.contains(rt) && rt >= 0 && rt < insts.len() {
+                                let rsz = f.inst_at(rt).int_val
+                                if rsz >= 1 && rsz <= 64 {
+                                    var lst List[(Int, Int, Int)] = loads_by_root.get(rt) ?? []
+                                    lst.push((iid, off, lw))
+                                    loads_by_root.set(rt, lst)
+                                    if !seen_roots.contains(rt) {
+                                        seen_roots.insert(rt)
+                                        cand_roots.push(rt)
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            pos += 1
+        }
+        bi += 1
+    }
+    (def_bb, def_pos, stores_by_root, loads_by_root, cand_roots)
+}
+
+pure fn sroa_set_i64(inout xs List[Int], idx Int, val Int)
+    ensures xs.len() >= 0
+{
+    if idx >= 0 && idx < xs.len() {
+        xs[idx] = val
+    }
+}
+
+/// Computes the load->value replacement map and initially dead load IDs across candidate roots.
+pure fn sroa_compute_forwards(
+    f IrFunc,
+    cand_roots List[Int],
+    stores_by_root collections.Map[Int, List[(Int, Int, Int)]],
+    loads_by_root collections.Map[Int, List[(Int, Int, Int)]],
+    def_bb List[Int],
+    def_pos List[Int],
+    ptr_size Int
+) (List[Int], collections.Set[Int], Bool)
+    ensures f.insts.len() >= 0
+{
+    let insts = f.insts
+    var repl = List.filled(insts.len(), -1)
+    var dead_ids = collections.Set[Int].new()
+    var any_changed = false
+    var ri = 0
+    while ri < cand_roots.len()
+        invariant ri >= 0
+    {
+        let rt Int = cand_roots[ri]
+        if rt >= 0 && rt < insts.len() {
+            let asz = f.inst_at(rt).int_val
+            let sts List[(Int, Int, Int)] = stores_by_root.get(rt) ?? []
+            let lds List[(Int, Int, Int)] = loads_by_root.get(rt) ?? []
+            var li = 0
+            while li < lds.len()
+                invariant li >= 0
+            {
+                let (ld_id, loff, lw) = lds[li]
+                let fwd = f.sroa_try_forward_load(ld_id, loff, lw, asz, ptr_size, sts, def_bb, def_pos)
+                if fwd >= 0 && ld_id >= 0 && ld_id < repl.len() {
+                    sroa_set_i64(repl, ld_id, fwd)
+                    dead_ids.insert(ld_id)
+                    any_changed = true
+                }
+                li += 1
+            }
+        }
+        ri += 1
+    }
+    (repl, dead_ids, any_changed)
+}
+
+impl IrFunc {
+    /// Replaces every instruction ID in `dead_ids` with `IrOp.Nop` and runs pure DCE.
+    pure fn sroa_nop_dead_insts(inout self, dead_ids collections.Set[Int])
+        ensures self.insts.len() >= 0
+    {
+        var di = 0
+        while di < self.insts.len()
+            invariant di >= 0
+        {
+            if dead_ids.contains(di) {
+                var dn = self.insts[di]
+                dn.op = IrOp.Nop
+                dn.a0 = -1; dn.a1 = -1; dn.args = []
+                self.insts[di] = dn
+            }
+            di += 1
+        }
+        self.dce_pure_insts()
+    }
+
+    /// Promotes cross-block single-def dominating field slices `[off, off+w)` of unescaped small-POD
+    /// `Alloca`s (`<= 64B`) into direct SSA registers and removes dead wrapper stores & allocas.
+    pub pure fn sroa_promote_aggregate_fields(inout self, ptr_size Int) Bool
+        ensures self.insts.len() >= 0
+    {
+        let n = self.insts.len()
+        let nb = self.blocks.len()
+        if n == 0 || nb == 0 || nb > 256 || self.has_returns_twice_call() { return false }
+        let (aoff, escaped) = self.collect_alloca_offsets_and_escapes()
+        if aoff.is_empty() { return false }
+        let assume_slots = collect_assume_target_slots(self)
+        let (def_bb, def_pos, stores_by_root, loads_by_root, cand_roots) = sroa_collect_root_accesses(
+            self, aoff, escaped, assume_slots
+        )
+        if cand_roots.len() == 0 { return false }
+        let (repl0, dead0, fwd_changed) = sroa_compute_forwards(
+            self, cand_roots, stores_by_root, loads_by_root, def_bb, def_pos, ptr_size
+        )
+        var repl = repl0
+        var dead_ids = dead0
+        var any_changed = fwd_changed
+        if any_changed {
+            sroa_flatten_repl(repl)
+            self.rewrite_inst_uses_flat(repl)
+        }
+        if sroa_mark_dead_slice_stores(cand_roots, stores_by_root, loads_by_root, dead_ids) {
+            any_changed = true
+        }
+        if any_changed && !dead_ids.is_empty() {
+            self.sroa_nop_dead_insts(dead_ids)
+        }
+        any_changed
+    }
+
+    /// Returns `true` iff `CabiVal` parameter `pidx` is strictly read-only, non-escaping, and
+    /// `self` contains zero non-local stores/calls so inlining can bind `Param(pidx) -> arg` directly.
+    pub pure fn cabival_param_is_pure_readonly(self, pidx Int) Bool
+        ensures self.insts.len() >= 0
+    {
+        let n = self.insts.len()
+        var derived = collections.Set[Int].new()
+        var i = 0
+        while i < n
+            invariant i >= 0
+        {
+            let ins = self.insts[i]
+            if ins.op == IrOp.Param && ins.int_val == pidx {
+                derived.insert(i)
+            } else if ins.op == IrOp.PtrAddImm && derived.contains(ins.a0) {
+                derived.insert(i)
+            }
+            i += 1
+        }
+        if derived.is_empty() { return true }
+        i = 0
+        while i < n
+            invariant i >= 0
+        {
+            let ins = self.insts[i]
+            if ins.op == IrOp.Nop {
+                i += 1
+                continue
+            }
+            if ins.op.match(
+                IrOp.Call | IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.Memcpy
+                | IrOp.Memset | IrOp.IntrinMemcpyDyn | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn
+                | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg | IrOp.AtomicAnd
+                | IrOp.AtomicOr | IrOp.AtomicCas | IrOp.AtomicFence
+            ) {
+                return false
+            }
+            if ins.op == IrOp.Store {
+                let (dst_a, _) = sroa_resolve_alloca_base(self, ins.a0)
+                if dst_a < 0 { return false }
+                if derived.contains(ins.a0) || derived.contains(ins.a1) { return false }
+            }
+            if ins.a0 >= 0 && derived.contains(ins.a0) && !ins.op.match(IrOp.Load | IrOp.PtrAddImm) {
+                return false
+            }
+            if ins.a1 >= 0 && !ins.op.match(IrOp.Branch | IrOp.Switch | IrOp.Load) && derived.contains(ins.a1) {
+                return false
+            }
+            for _, av in ins.args {
+                if derived.contains(av) { return false }
+            }
+            i += 1
+        }
+        true
+    }
+    /// Formally verified eligibility gate (`spec.agg_sret_inline_ok`, `spec.agg_cabival_inline_ok`)
+    /// for inlining `CabiRet`/`SRet` and small-POD `CabiVal` (`<= 64B`) C++ STL aggregate wrappers.
+    pub pure fn is_inlinable_agg_wrapper_callee(
+        self,
+        cabi_structs List[layout.CabiStructDecl],
+        ptr_size Int,
+        whole_prog Bool
+    ) Bool
+        ensures self.blocks.len() >= 0
+    {
+        if !self.has_abi_param_attrs() { return false }
+        let ff = self.flags.raw()
+        if self.name == "main" || ff.is_noinline || ff.is_ctor || !self.section_name.is_empty() {
+            return false
+        }
+        if !whole_prog && !ff.is_local && !ff.is_weak && !ff.is_cxx_inline {
+            return false
+        }
+        let nb = self.blocks.len()
+        if self.fixed_param_count >= 0 || nb == 0 || nb > 6 || self.ret_tys.len() > 1 {
+            return false
+        }
+        var pi = 0
+        while pi < self.param_tys.len()
+            invariant pi >= 0
+        {
+            if !self.param_tys[pi].match(IrTy.Ptr | IrTy.I64 | IrTy.I32 | IrTy.F64 | IrTy.F32) {
+                return false
+            }
+            pi += 1
+        }
+        let ptr_b = if ptr_size == 4 { 4 } else { 8 }
+        var has_sret_p0 = false
+        var max_cabi_sz = 0
+        var has_cabi_val = false
+        pi = 0
+        while pi < self.param_attrs.len()
+            invariant pi >= 0
+        {
+            let pa = self.param_attrs[pi]
+            match pa.kind {
+                IrParamAttrKind.None => {}
+                IrParamAttrKind.ByVal => { return false }
+                IrParamAttrKind.SRet | IrParamAttrKind.CabiRet => {
+                    if pi != 0 || self.ret_tys.len() != 0 || self.param_tys.len() == 0
+                        || self.param_tys[0] != IrTy.Ptr {
+                        return false
+                    }
+                    has_sret_p0 = true
+                }
+                IrParamAttrKind.CabiVal => {
+                    if pi >= self.param_tys.len() || self.param_tys[pi] != IrTy.Ptr
+                        || pa.val < 0 || pa.val >= cabi_structs.len()
+                    {
+                        return false
+                    }
+                    match layout.compute_cabi_struct_size_align(cabi_structs, pa.val, ptr_b, 0) {
+                        Ok((sz, _, _)) => {
+                            if sz <= 0 || sz > 64 { return false }
+                            if sz > max_cabi_sz { max_cabi_sz = sz }
+                            has_cabi_val = true
+                        }
+                        // @allow(silent_err_swallow: fail-closed rejection of invalid/unsized C-ABI struct during inlining)
+                        Err(_) => { return false }
+                    }
+                }
+            }
+            pi += 1
+        }
+        if !has_sret_p0 && !has_cabi_val { return false }
+
+        var live_cnt = 0
+        var alloca_cnt = 0
+        var ret_cnt = 0
+        var call_cnt = 0
+        var has_self_rec = false
+        var has_forb = false
+        var bi = 0
+        while bi < nb
+            invariant bi >= 0
+        {
+            let blk = self.blocks[bi]
+            if blk.param_ids.len() > 0 || blk.insts.len() == 0 { return false }
+            var saw_term = false
+            var k = 0
+            while k < blk.insts.len()
+                invariant k >= 0
+            {
+                let iid Int = blk.insts[k]
+                if iid < 0 || iid >= self.insts.len() { return false }
+                let ins = self.insts[iid]
+                if ins.op == IrOp.Nop {
+                    k += 1
+                    continue
+                }
+                if saw_term { return false }
+                live_cnt = wrapping { live_cnt + 1 }
+                if live_cnt > 80 { return false }
+                match ins.op {
+                    IrOp.Ret => {
+                        ret_cnt = wrapping { ret_cnt + 1 }
+                        saw_term = true
+                    }
+                    IrOp.Jump | IrOp.Branch => {
+                        if nb <= 1 || ins.args.len() > 0 || ins.sw_vals.len() > 0 { return false }
+                        saw_term = true
+                    }
+                    IrOp.Alloca => {
+                        alloca_cnt = wrapping { alloca_cnt + 1 }
+                        if (nb > 1 && bi > 0) || alloca_cnt > 6 || ins.int_val <= 0 || ins.int_val > 64 {
+                            return false
+                        }
+                    }
+                    IrOp.Call => {
+                        call_cnt = wrapping { call_cnt + 1 }
+                        if ins.sym_name == self.name { has_self_rec = true }
+                        if ins.sym_name.match("setjmp" | "_setjmp" | "__sigsetjmp" | "sigsetjmp" | "_setjmpex") {
+                            has_forb = true
+                        }
+                        if call_cnt > 3 { return false }
+                    }
+                    IrOp.CallIndirect | IrOp.Invoke | IrOp.InvokeIndirect | IrOp.RetVal
+                        | IrOp.Switch | IrOp.Trap | IrOp.Unreachable | IrOp.LandingPad
+                        | IrOp.LandingPadSel | IrOp.Resume | IrOp.IntrinMemcpyDyn
+                        | IrOp.IntrinMemmoveDyn | IrOp.IntrinMemsetDyn | IrOp.IntrinMemcmpDyn
+                        | IrOp.BlockParam => {
+                        return false
+                    }
+                    IrOp.Nop | IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr | IrOp.Param
+                        | IrOp.PtrAdd | IrOp.PtrAddImm | IrOp.Load | IrOp.Store | IrOp.Memcpy
+                        | IrOp.Memset | IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.SDiv | IrOp.UDiv
+                        | IrOp.SRem | IrOp.URem | IrOp.Neg | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor
+                        | IrOp.Shl | IrOp.AShr | IrOp.LShr | IrOp.BitNot | IrOp.LogicNot
+                        | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle | IrOp.CmpSgt
+                        | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle | IrOp.CmpUgt | IrOp.CmpUge
+                        | IrOp.FAdd | IrOp.FSub | IrOp.FMul | IrOp.FDiv | IrOp.FNeg | IrOp.FCmpEq
+                        | IrOp.FCmpNe | IrOp.FCmpLt | IrOp.FCmpLe | IrOp.FCmpGt | IrOp.FCmpGe
+                        | IrOp.Sitofp | IrOp.Uitofp | IrOp.Fptosi | IrOp.Fptoui | IrOp.Fext
+                        | IrOp.Ftrunc | IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd
+                        | IrOp.AtomicXchg | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas
+                        | IrOp.AtomicFence | IrOp.IntrinClz | IrOp.IntrinCtz | IrOp.IntrinPopcnt
+                        | IrOp.IntrinBswap | IrOp.LoadExternSym | IrOp.Assume | IrOp.V128Load
+                        | IrOp.V128Store | IrOp.V128SplatF64 | IrOp.V128FmaF64
+                        | IrOp.V128MulF64 | IrOp.V128AddF64 | IrOp.IntrinRotl | IrOp.IntrinRotr
+                        | IrOp.IntrinFsqrt | IrOp.IntrinFabs | IrOp.IntrinFfloor | IrOp.IntrinFceil
+                        | IrOp.IntrinFtrunc | IrOp.IntrinFma | IrOp.IntrinFmin | IrOp.IntrinFmax => {}
+                }
+                k += 1
+            }
+            if !saw_term { return false }
+            bi += 1
+        }
+        if nb > 1 && self.ret_tys.len() > 0 && ret_cnt != 1 { return false }
+        if ret_cnt <= 0 { return false }
+
+        let cl_nb = if nb >= 0 && nb <= 1024 { nb } else { 1024 }
+        let cl_live = if live_cnt >= 0 && live_cnt <= 4096 { live_cnt } else { 4096 }
+        let cl_calls = if call_cnt >= 0 && call_cnt <= 1024 { call_cnt } else { 1024 }
+        let forb_i = if has_forb { 1 } else { 0 }
+        let rec_i = if has_self_rec { 1 } else { 0 }
+        if has_sret_p0 {
+            let rc = if self.ret_tys.len() >= 0 && self.ret_tys.len() <= 16 { self.ret_tys.len() } else { 16 }
+            if spec.agg_sret_inline_ok(1, rc, cl_nb, cl_live, cl_calls, forb_i, rec_i, 1) != 1 {
+                return false
+            }
+        }
+        if has_cabi_val {
+            let sz_cl = if max_cabi_sz >= 0 && max_cabi_sz <= 1048576 { max_cabi_sz } else { 1048576 }
+            if spec.agg_cabival_inline_ok(sz_cl, cl_nb, cl_live, cl_calls, forb_i, rec_i) != 1 {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl IrFunc {
+    /// Fast linear pre-scan returning `(has_small_alloca, has_small_memop)` so functions with zero
+    /// small-POD allocas/memops skip SROA Map/Set allocations completely in O(N).
+    pub pure fn has_small_alloca_or_memop(self) (Bool, Bool)
+        ensures self.insts.len() >= 0
+    {
+        var has_sa = false
+        var has_sm = false
+        var i = 0
+        while i < self.insts.len()
+            invariant i >= 0
+        {
+            let ins = self.insts[i]
+            if ins.op == IrOp.Alloca && ins.int_val >= 1 && ins.int_val <= 64 {
+                has_sa = true
+            } else if (ins.op == IrOp.Memcpy || ins.op == IrOp.Memset) && ins.int_val >= 1 && ins.int_val <= 64 {
+                has_sm = true
+            }
+            if has_sa && has_sm { return (true, true) }
+            i += 1
+        }
+        (has_sa, has_sm)
+    }
+}
+
+impl IrModule {
+    /// Runs bounded small-POD aggregate wrapper SROA (`Memcpy`/`Memset` scalarization,
+    /// intra-block overwritten-store elimination, cross-block single-def field promotion,
+    /// and local store forwarding) across all defined functions.
+    pub pure fn run_aggregate_sroa(inout self)
+        ensures self.funcs.len() >= 0
+    {
+        var fi = 0
+        while fi < self.funcs.len()
+            invariant fi >= 0
+        {
+            let (has_sa, has_sm) = self.funcs[fi].has_small_alloca_or_memop()
+            if (!has_sa && !has_sm) || self.funcs[fi].has_returns_twice_call() {
+                fi += 1
+                continue
+            }
+            var f = self.funcs[fi]
+            self.funcs[fi] = IrFunc.new_def("", [], [])
+            var changed = false
+            var r = 0
+            while r < 3
+                invariant r >= 0 && r <= 3
+            {
+                let c1 = if has_sm { f.scalarize_small_alloca_memops() } else { false }
+                let c2 = if has_sa { f.elim_dead_overwritten_local_stores() } else { false }
+                let c3 = if has_sa { f.forward_local_alloca_stores(self.target.ptr_size) } else { false }
+                let c4 = if has_sa { f.sroa_promote_aggregate_fields(self.target.ptr_size) } else { false }
+                if c1 || c2 || c3 || c4 {
+                    changed = true
+                    f.fold_const_arith_only()
+                    f.dce_pure_insts()
+                } else {
+                    break
+                }
+                r += 1
+            }
+            if changed {
+                f.peephole_func(self.target.ptr_size)
+            }
+            self.funcs[fi] = f
+            fi += 1
+        }
+    }
+}

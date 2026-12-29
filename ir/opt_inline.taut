@@ -4,6 +4,7 @@
 // Kova KIR emission so Kova Stage-0 `mem2reg` + SROA can promote address-taken locals into registers.
 
 import std.collections
+import layout
 import spec
 
 /// Returns `true` iff `f` has any ABI parameter attribute that blocks direct SSA inlining.
@@ -236,10 +237,45 @@ impl IrFunc {
         pidx Int,
         ins IrInst,
         callee IrFunc,
+        cabi_structs List[layout.CabiStructDecl],
+        ptr_size Int,
         inout out_ids List[Int],
+        inout bb0_allocas List[Int],
         inout added_insts Int
-    ) Int {
+    ) Int
+        ensures self.insts.len() >= 0
+    {
         let arg_id = licm_get_i(ins.args, pidx, -1)
+        if pidx >= 0 && pidx < callee.param_attrs.len()
+            && callee.param_attrs[pidx].kind == IrParamAttrKind.CabiVal
+        {
+            if callee.cabival_param_is_pure_readonly(pidx) {
+                return arg_id
+            }
+            let sid = callee.param_attrs[pidx].val
+            let ptr_b = if ptr_size == 4 { 4 } else { 8 }
+            if sid >= 0 && sid < cabi_structs.len() {
+                match layout.compute_cabi_struct_size_align(cabi_structs, sid, ptr_b, 0) {
+                    Ok((sz, al, _)) if sz > 0 && sz <= 64 => {
+                        var ai_ins = IrInst.new(self.insts.len(), IrOp.Alloca, IrTy.Ptr)
+                        ai_ins.int_val = sz
+                        ai_ins.aux = if al > 0 { al } else { 8 }
+                        let aid = ai_ins.id
+                        self.insts.push(ai_ins)
+                        bb0_allocas.push(aid)
+                        var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+                        mc.a0 = aid
+                        mc.a1 = arg_id
+                        mc.int_val = sz
+                        mc.mem = MemQual.access(false, 1)
+                        discard self.append_inlined_inst(mc, out_ids)
+                        added_insts = wrapping { added_insts + 2 }
+                        return aid
+                    }
+                    _ => {}
+                }
+            }
+        }
         if pidx >= 0 && pidx < callee.param_tys.len() && callee.param_tys[pidx] == IrTy.I32 {
             var c32 = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
             c32.int_val = 32
@@ -297,6 +333,8 @@ impl IrFunc {
         ins IrInst,
         old_ids List[Int],
         callee IrFunc,
+        cabi_structs List[layout.CabiStructDecl],
+        ptr_size Int,
         inout new_ids List[Int],
         inout bb0_allocas List[Int],
         inout added_insts Int
@@ -322,7 +360,9 @@ impl IrFunc {
                 let cins = callee.inst_at(old_iid)
                 if cins.op == IrOp.Nop || cins.op == IrOp.Ret { continue }
                 if cins.op == IrOp.Param {
-                    let mapped = self.inline_bind_param(cins.int_val, ins, callee, new_ids, added_insts)
+                    let mapped = self.inline_bind_param(
+                        cins.int_val, ins, callee, cabi_structs, ptr_size, new_ids, bb0_allocas, added_insts
+                    )
                     licm_set_i(id_map, old_iid, mapped)
                 } else if cins.op == IrOp.Alloca {
                     var ai_ins = cins
@@ -420,6 +460,8 @@ impl IrFunc {
         bi Int,
         ins IrInst,
         callee IrFunc,
+        cabi_structs List[layout.CabiStructDecl],
+        ptr_size Int,
         inout new_ids List[Int],
         inout bb0_allocas List[Int],
         inout added_insts Int
@@ -436,7 +478,9 @@ impl IrFunc {
                 continue
             }
             if cins.op == IrOp.Param {
-                let mapped = self.inline_bind_param(cins.int_val, ins, callee, new_ids, added_insts)
+                let mapped = self.inline_bind_param(
+                    cins.int_val, ins, callee, cabi_structs, ptr_size, new_ids, bb0_allocas, added_insts
+                )
                 licm_set_i(id_map, old_iid, mapped)
                 ck = wrapping { ck + 1 }
                 continue
@@ -477,11 +521,13 @@ impl IrFunc {
         ret_val_id
     }
 
-    /// Inlines eligible single-block and multi-block leaf calls in `self`.
+    /// Inlines eligible single-block and multi-block leaf & aggregate wrapper calls in `self`.
     pure fn inline_leaf_calls_from(
         inout self,
         callees List[IrFunc],
-        callee_idx collections.Map[Text, Int]
+        callee_idx collections.Map[Text, Int],
+        cabi_structs List[layout.CabiStructDecl],
+        ptr_size Int
     ) Bool
         ensures self.blocks.len() >= 0
     {
@@ -510,12 +556,18 @@ impl IrFunc {
                     match callee_idx.get(ins.sym_name) {
                         Some(ci) if ci >= 0 && ci < callees.len() => {
                             let callee = callees[ci]
-                            if inline_sig_matches(ins, callee) {
+                            let cur_i_cl = if inlined_calls >= 0
+                                && inlined_calls <= 1024 { inlined_calls } else { 1024 }
+                            let cur_n_cl = if self.insts.len() <= 65536 { self.insts.len() } else { 65536 }
+                            let add_n_cl = if callee.insts.len() <= 4096 { callee.insts.len() } else { 4096 }
+                            if inline_sig_matches(ins, callee)
+                                && spec.inline_budget_step_ok(cur_i_cl, 256, cur_n_cl, add_n_cl, 32768) == 1
+                            {
                                 if callee.blocks.len() > 1 && multi_inlined < 96
                                     && wrapping { self.blocks.len() + callee.blocks.len() + 1 } <= 240
                                 {
                                     let rv = self.inline_multi_block_callee(
-                                        k, ins, old_ids, callee, new_ids, bb0_allocas, added_insts
+                                        k, ins, old_ids, callee, cabi_structs, ptr_size, new_ids, bb0_allocas, added_insts
                                     )
                                     if cid >= 0 && cid < self.insts.len() {
                                         var dead = self.insts[cid]
@@ -529,7 +581,7 @@ impl IrFunc {
                                     break
                                 } else if callee.blocks.len() == 1 {
                                     let rv = self.inline_single_block_callee(
-                                        bi, ins, callee, new_ids, bb0_allocas, added_insts
+                                        bi, ins, callee, cabi_structs, ptr_size, new_ids, bb0_allocas, added_insts
                                     )
                                     if cid >= 0 && cid < self.insts.len() {
                                         var dead = self.insts[cid]
@@ -852,14 +904,14 @@ impl IrModule {
         }
     }
 
-    /// Runs up to 6 fixed-point rounds of immutable-global load folding and tiny leaf/wrapper/single-callsite inlining.
+    /// Runs up to 10 fixed-point rounds of immutable-global load folding and tiny leaf/wrapper/single-callsite inlining.
     pub pure fn inline_tiny_leaf_funcs(inout self, whole_prog Bool)
         ensures self.funcs.len() >= 0
     {
         var any_ever_changed = false
         var round = 0
-        while round < 6
-            invariant round >= 0 && round <= 6
+        while round < 10
+            invariant round >= 0 && round <= 10
         {
             if self.globals.len() > 0 {
                 self.fold_readonly_global_loads(whole_prog)
@@ -908,7 +960,9 @@ impl IrModule {
                     if !f.section_name.is_empty() { 1 } else { 0 }
                 ) == 1
                 let single_cs = prune_ok && !addr_taken.contains(f.name) && (call_counts.get(f.name) ?? 0) == 1
-                if is_inlinable_leaf_callee(f, whole_prog, single_cs) {
+                if is_inlinable_leaf_callee(f, whole_prog, single_cs)
+                    || f.is_inlinable_agg_wrapper_callee(self.cabi_structs, self.target.ptr_size, whole_prog)
+                {
                     callee_idx.set(f.name, callees.len())
                     callees.push(f)
                 }
@@ -922,7 +976,12 @@ impl IrModule {
             {
                 var f = self.funcs[fi3]
                 self.funcs[fi3] = IrFunc.new_def("", [], [])
-                if f.inline_leaf_calls_from(callees, callee_idx) {
+                if f.inline_leaf_calls_from(callees, callee_idx, self.cabi_structs, self.target.ptr_size) {
+                    if !f.has_returns_twice_call() {
+                        let (has_sa, has_sm) = f.has_small_alloca_or_memop()
+                        if has_sm { discard f.scalarize_small_alloca_memops() }
+                        if has_sa { discard f.elim_dead_overwritten_local_stores() }
+                    }
                     f.peephole_func(self.target.ptr_size)
                     any_changed = true
                     any_ever_changed = true
@@ -931,7 +990,7 @@ impl IrModule {
                 fi3 += 1
             }
             if !any_changed { break }
-            if round.match(0 | 2 | 4) { self.prune_dead_after_inline(whole_prog) }
+            if round.match(0 | 2 | 4 | 6 | 8) { self.prune_dead_after_inline(whole_prog) }
             round += 1
         }
         if any_ever_changed {
