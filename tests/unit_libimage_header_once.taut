@@ -1,0 +1,450 @@
+// tests/unit_libimage_header_once.taut — Unit & Adversarial Negative-Control Tests (`carve#36`)
+//
+// FTDD positive & negative controls (Perceus `live=0`, zero leaks):
+//   1. All 10 `spec/carve_libimage_spec.taut` kernels (positive + every fail-closed negative control)
+//   2. `LibImage` (`CARVE-LIMGV1`) 5-tuple key separation (`-DFOO=1` vs `-DFOO=2`, C11 vs C++23, target),
+//      lossless binary codec roundtrip, tamper/truncation/trailing-byte/magic/schema rejection,
+//      AND 100% bit-exact `.kbc` SHA-256 parity (`cold == libimage`) on BOTH C11 and C++23 TUs!
+//   3. `Header-Once` (`CARVE-HIMGV1`) guard eligibility (`#pragma once` & `#ifndef`), X-macro
+//      non-caching negative control (`fields.def` unguarded, trailing tokens, outer `#else`,
+//      `__BASE_FILE__`/`__COUNTER__`), macro-env isolation (`#define MODE 1` vs `MODE 2`),
+//      binary tamper rejection, AND bit-exact `.kbc` SHA-256 parity (`cold == header_once`)!
+//   4. CLI parsing for `--libimage`, `--emit-libimage`, `--strict-libimage`, `--no-libimage`,
+//      `--libimage-cache-dir`, `--header-once`, `--no-header-once`, `--header-cache-dir`, `--batch-obj`.
+
+import std.crypto
+import std.text
+import spec
+import layout
+import options
+import preproc
+import front
+import sema
+import ir
+import backend.kova
+
+fn must_cli(argv0 Text, argv List[Text]) options.LangOptions {
+    match options.parse_cli_args(argv0, argv) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            options.LangOptions.for_std(options.LangStd.Cxx23, layout.TargetSpec.host())
+        }
+    }
+}
+
+fn compile_kbc_cold(in_path Text, src Text, opts options.LangOptions) Bytes {
+    let pp = preproc.preprocess_source(in_path, src, opts)
+    assert !pp.diags.has_errors()
+    var diags = pp.diags
+    let toks = front.lex_c_tokens(pp.output, in_path, opts, diags)
+    assert !diags.has_errors()
+    let (ast_u, p_diags) = front.parse_translation_unit(in_path, toks, opts, diags)
+    assert !p_diags.has_errors()
+    let checked = sema.check_unit(ast_u, opts, p_diags)
+    assert !checked.diags.has_errors()
+    var m = ir.lower_unit(checked, true)
+    assert m.lower_errors.len() == 0
+    m.optimize(false)
+    m.prune_unused_cabi_tables()
+    if opts.opt_level != options.OptLevel.O0 {
+        m.inline_tiny_leaf_funcs(false)
+        m.run_aggregate_sroa()
+        m.prune_dead_after_inline(false)
+        m.run_alias_and_assume_passes()
+        m.optimize_loops()
+    }
+    m.reclamp_folded_mem_aligns()
+    match kova.try_emit_kbc_module(m) {
+        Ok(kb) => kb
+        Err(_) => {
+            assert false
+            Bytes.new(0)
+        }
+    }
+}
+
+fn compile_kbc_from_snap(
+    in_path Text,
+    rest_src Text,
+    rest_line Int,
+    opts options.LangOptions,
+    pp_snap preproc.PpSnapshot,
+    p_snap front.ParserSnapshot,
+    base_ast front.AstUnit
+) Bytes {
+    let pp = preproc.preprocess_from_snapshot(in_path, rest_src, rest_line, opts, pp_snap)
+    assert !pp.diags.has_errors()
+    var diags = pp.diags
+    let toks = front.lex_c_tokens(pp.output, in_path, opts, diags)
+    assert !diags.has_errors()
+    let (ast_u, p_diags) = front.parse_translation_unit_from_snapshot(
+        in_path, toks, opts, diags, base_ast, p_snap
+    )
+    assert !p_diags.has_errors()
+    let checked = sema.check_unit(ast_u, opts, p_diags)
+    assert !checked.diags.has_errors()
+    var m = ir.lower_unit(checked, true)
+    assert m.lower_errors.len() == 0
+    m.optimize(false)
+    m.prune_unused_cabi_tables()
+    if opts.opt_level != options.OptLevel.O0 {
+        m.inline_tiny_leaf_funcs(false)
+        m.run_aggregate_sroa()
+        m.prune_dead_after_inline(false)
+        m.run_alias_and_assume_passes()
+        m.optimize_loops()
+    }
+    m.reclamp_folded_mem_aligns()
+    match kova.try_emit_kbc_module(m) {
+        Ok(kb) => kb
+        Err(_) => {
+            assert false
+            Bytes.new(0)
+        }
+    }
+}
+
+@test
+fn test_libimage_and_header_once_spec_kernels_and_negatives() {
+    // 1. `libimage_header_valid`: exact framing (no truncation, no trailing bytes)
+    assert spec.libimage_header_valid(1, 1, 100, 188, 88) == 1
+    assert spec.libimage_header_valid(0, 1, 100, 188, 88) == 0 // bad magic
+    assert spec.libimage_header_valid(1, 0, 100, 188, 88) == 0 // bad schema
+    assert spec.libimage_header_valid(1, 1, 100, 187, 88) == 0 // truncated by 1 byte
+    assert spec.libimage_header_valid(1, 1, 100, 189, 88) == 0 // 1 trailing garbage byte
+    assert spec.libimage_header_valid(1, 1, -1, 87, 88) == 0   // short header
+
+    // 2. `libimage_key_match`: 6-way fail-closed key + SHA-256 gate
+    assert spec.libimage_key_match(1, 1, 1, 1, 1, 1) == 1
+    assert spec.libimage_key_match(0, 1, 1, 1, 1, 1) == 0 // version mismatch
+    assert spec.libimage_key_match(1, 0, 1, 1, 1, 1) == 0 // lang_std mismatch
+    assert spec.libimage_key_match(1, 1, 0, 1, 1, 1) == 0 // target mismatch
+    assert spec.libimage_key_match(1, 1, 1, 0, 1, 1) == 0 // define_hash mismatch
+    assert spec.libimage_key_match(1, 1, 1, 1, 0, 1) == 0 // header_set_hash mismatch
+    assert spec.libimage_key_match(1, 1, 1, 1, 1, 0) == 0 // SHA-256 tamper
+
+    // 3. `libimage_load_action`: strict reject vs non-strict fallback vs valid hit
+    assert spec.libimage_load_action(1, 0) == 2 // UseCached
+    assert spec.libimage_load_action(1, 1) == 2 // UseCached
+    assert spec.libimage_load_action(0, 0) == 1 // FallbackCold
+    assert spec.libimage_load_action(0, 1) == 0 // RejectError (--strict-libimage)
+
+    // 4. `libimage_builtin_prefix_eligible` & `libimage_sema_summary_valid`
+    assert spec.libimage_builtin_prefix_eligible(1, 1, 0, 0, 0, 0) == 1
+    assert spec.libimage_builtin_prefix_eligible(0, 1, 0, 0, 0, 0) == 0 // no builtin includes
+    assert spec.libimage_builtin_prefix_eligible(1, 0, 0, 0, 0, 0) == 0 // disk shadowed
+    assert spec.libimage_builtin_prefix_eligible(1, 1, 1, 0, 0, 0) == 0 // -include active
+    assert spec.libimage_builtin_prefix_eligible(1, 1, 0, 1, 0, 0) == 0 // C++20 modules
+    assert spec.libimage_builtin_prefix_eligible(1, 1, 0, 0, 1, 0) == 0 // -nostdinc
+    assert spec.libimage_builtin_prefix_eligible(1, 1, 0, 0, 0, 1) == 0 // external -stdlib=libc++
+
+    assert spec.libimage_sema_summary_valid(10, 2, 0, 1) == 1
+    assert spec.libimage_sema_summary_valid(10, 2, 1, 1) == 0 // semantic error
+    assert spec.libimage_sema_summary_valid(10, 2, 0, 0) == 0 // invalid seal
+
+    // 5. `header_once_guard_eligible`: X-macro firewall
+    assert spec.header_once_guard_eligible(1, 0, 0, 0) == 1 // #pragma once
+    assert spec.header_once_guard_eligible(0, 1, 0, 0) == 1 // complete #ifndef guard
+    assert spec.header_once_guard_eligible(0, 0, 0, 0) == 0 // unguarded X-macro MUST reject!
+    assert spec.header_once_guard_eligible(0, 1, 1, 0) == 0 // trailing tokens outside guard MUST reject!
+    assert spec.header_once_guard_eligible(1, 1, 0, 1) == 0 // __BASE_FILE__/__COUNTER__ MUST reject!
+
+    // 6. `header_once_reuse_valid`: 9-way fail-closed admission gate
+    assert spec.header_once_reuse_valid(1, 1, 1, 1, 1, 1, 1, 1, 1) == 1
+    assert spec.header_once_reuse_valid(0, 1, 1, 1, 1, 1, 1, 1, 1) == 0
+    assert spec.header_once_reuse_valid(1, 0, 1, 1, 1, 1, 1, 1, 1) == 0
+    assert spec.header_once_reuse_valid(1, 1, 0, 1, 1, 1, 1, 1, 1) == 0
+    assert spec.header_once_reuse_valid(1, 1, 1, 0, 1, 1, 1, 1, 1) == 0
+    assert spec.header_once_reuse_valid(1, 1, 1, 1, 0, 1, 1, 1, 1) == 0
+    assert spec.header_once_reuse_valid(1, 1, 1, 1, 1, 0, 1, 1, 1) == 0
+    assert spec.header_once_reuse_valid(1, 1, 1, 1, 1, 1, 0, 1, 1) == 0
+    assert spec.header_once_reuse_valid(1, 1, 1, 1, 1, 1, 1, 0, 1) == 0
+    assert spec.header_once_reuse_valid(1, 1, 1, 1, 1, 1, 1, 1, 0) == 0
+
+    // 7. `header_once_macro_env_eq_required`, `header_once_trans_deps_guarded`, `header_once_batch_worker_count`
+    assert spec.header_once_macro_env_eq_required(0, 0, 1) == 1
+    assert spec.header_once_macro_env_eq_required(1, 0, 1) == 0
+    assert spec.header_once_macro_env_eq_required(0, 1, 1) == 0
+    assert spec.header_once_macro_env_eq_required(0, 0, 0) == 0
+
+    assert spec.header_once_trans_deps_guarded(3, 3, 1) == 1
+    assert spec.header_once_trans_deps_guarded(3, 2, 1) == 0
+    assert spec.header_once_trans_deps_guarded(0, 0, 1) == 0
+
+    assert spec.header_once_batch_worker_count(4, 16, 64) == 4
+    assert spec.header_once_batch_worker_count(8, 3, 64) == 3
+    assert spec.header_once_batch_worker_count(1, 16, 64) == 1
+    assert spec.header_once_batch_worker_count(128, 100, 64) == 64
+}
+
+@test
+fn test_libimage_roundtrip_tamper_key_separation_and_bit_exact_kbc() {
+    // 1. Key separation across -DFOO=1 vs -DFOO=2, C11 vs C++23, and target triple
+    let o_cxx_foo1 = must_cli("carve++", ["-std=c++23", "-O2", "-DFOO=1", "t.cpp"])
+    let o_cxx_foo2 = must_cli("carve++", ["-std=c++23", "-O2", "-DFOO=2", "t.cpp"])
+    let o_c11 = must_cli("carve", ["-std=c11", "-O2", "t.c"])
+    let o_lin = must_cli("carve++", ["--target", "linux-amd64", "-std=c++23", "-O2", "-DFOO=1", "t.cpp"])
+    let o_dar = must_cli("carve++", ["--target", "darwin-arm64", "-std=c++23", "-O2", "-DFOO=1", "t.cpp"])
+
+    let h_cxx List[Text] = ["vector", "string", "algorithm"]
+    let h_c List[Text] = ["stdint.h", "stdio.h", "stdlib.h"]
+
+    let k_foo1 = preproc.LibImageKey.derive("0.1.0", o_cxx_foo1, h_cxx)
+    let k_foo2 = preproc.LibImageKey.derive("0.1.0", o_cxx_foo2, h_cxx)
+    let k_c11 = preproc.LibImageKey.derive("0.1.0", o_c11, h_c)
+    let k_lin = preproc.LibImageKey.derive("0.1.0", o_lin, h_cxx)
+    let k_dar = preproc.LibImageKey.derive("0.1.0", o_dar, h_cxx)
+    let k_sub = preproc.LibImageKey.derive("0.1.0", o_cxx_foo1, ["vector", "string"])
+
+    assert k_foo1.define_hash != k_foo2.define_hash
+    assert k_foo1.composite_hex != k_foo2.composite_hex
+    assert k_foo1.composite_hex != k_c11.composite_hex
+    assert k_lin.composite_hex != k_dar.composite_hex
+    assert k_foo1.header_set_hash != k_sub.header_set_hash
+
+    // 2. Build real C++23 LibImage container, roundtrip, tamper/truncation rejection, AND bit-exact .kbc!
+    let cxx_tu =
+    "#include <vector>\n" ++
+    "#include <string>\n" ++
+    "#include <algorithm>\n" ++
+    "int sum_sorted(int n) {\n" ++
+    "  std::vector<int> v;\n" ++
+    "  for (int i = n; i > 0; --i) v.push_back(i * FOO);\n" ++
+    "  std::sort(v.begin(), v.end());\n" ++
+    "  int s = 0;\n" ++
+    "  for (size_t i = 0; i < v.size(); ++i) s += v[i];\n" ++
+    "  return s;\n" ++
+    "}\n"
+    let bp = preproc.resolve_builtin_prefix_includes(cxx_tu, "tu_cxx.cpp", o_cxx_foo1)
+    assert bp.eligible && bp.header_names.len() == 3
+
+    let (pp_li, pp_snap) = preproc.preprocess_source_with_snapshot(
+        "<libimage>", preproc.format_builtin_header_includes(bp.header_names), o_cxx_foo1, false
+    )
+    assert !pp_li.diags.has_errors()
+    var d_li = pp_li.diags
+    let toks_li = front.lex_c_tokens(pp_li.output, "<libimage>", o_cxx_foo1, d_li)
+    assert !d_li.has_errors()
+    let (ast_li, ps_li, pd_li) = front.parse_translation_unit_with_snapshot("<libimage>", toks_li, o_cxx_foo1, d_li)
+    assert !pd_li.has_errors()
+    let chk_li = sema.check_unit(ast_li, o_cxx_foo1, pd_li)
+    assert !chk_li.diags.has_errors()
+
+    let summary = preproc.LibImageSemaSummary.new(
+        ast_li.decls.len(),
+        chk_li.syms.records.len(),
+        chk_li.syms.funcs.len(),
+        ps_li.typedef_set.len(),
+        false,
+        crypto.crypto_sha256_hex("ok-sema-seal")
+    )
+    assert summary.is_valid()
+    var ast_buf = Bytes.with_capacity(65536)
+    front.encode_pch_ast_and_parser(ps_li, ast_li, ast_buf)
+    let container = k_foo1.encode_container_bytes(summary, pp_snap, ast_buf)
+    assert container.len() > preproc.LIBIMAGE_HDR_LEN
+
+    // 2a. Valid roundtrip decode + bit-exact .kbc SHA-256 parity vs cold compile!
+    match preproc.decode_and_verify_libimage_prefix(container, k_foo1) {
+        Ok(dec) => {
+            var pos = dec.ast_offset
+            match front.decode_pch_ast_and_parser(container, pos) {
+                Ok((dec_ps, dec_ast)) => {
+                    assert pos == container.len()
+                    let kbc_cold = compile_kbc_cold("tu_cxx.cpp", cxx_tu, o_cxx_foo1)
+                    let kbc_limg = compile_kbc_from_snap(
+                        "tu_cxx.cpp", bp.rest_src, bp.rest_line, o_cxx_foo1, dec.pp_snap, dec_ps, dec_ast
+                    )
+                    assert kbc_cold.len() > 0 && kbc_cold.len() == kbc_limg.len()
+                    let h_cold = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(kbc_cold))
+                    let h_limg = crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(kbc_limg))
+                    assert h_cold == h_limg
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2b. Adversarial tamper / truncation / trailing / key-mismatch negative controls (ALL MUST reject!)
+    // Flip 1 byte in payload
+    var tamp = Bytes.with_capacity(container.len())
+    tamp.append(container)
+    let mid = container.len() - 17
+    let orig_b = tamp.get(mid).as(Int)
+    tamp.set(mid, ((orig_b ^ 1) & 255).as(UInt8))
+    assert preproc.decode_and_verify_libimage_prefix(tamp, k_foo1).is_err()
+
+    // Truncate by 1 byte
+    var trunc = Bytes.with_capacity(container.len() - 1)
+    trunc.append_range(container, 0, container.len() - 1)
+    assert preproc.decode_and_verify_libimage_prefix(trunc, k_foo1).is_err()
+
+    // Append 1 trailing garbage byte
+    var extra = Bytes.with_capacity(container.len() + 1)
+    extra.append(container)
+    extra.push(42u8)
+    assert preproc.decode_and_verify_libimage_prefix(extra, k_foo1).is_err()
+
+    // Corrupt magic byte
+    var bad_magic = Bytes.with_capacity(container.len())
+    bad_magic.append(container)
+    bad_magic.set(0, 88u8)
+    assert preproc.decode_and_verify_libimage_prefix(bad_magic, k_foo1).is_err()
+
+    // Corrupt schema version
+    var bad_schema = Bytes.with_capacity(container.len())
+    bad_schema.append(container)
+    bad_schema.set(12, 99u8)
+    assert preproc.decode_and_verify_libimage_prefix(bad_schema, k_foo1).is_err()
+
+    // Key mismatches (-DFOO=2, C11, different header subset) MUST reject!
+    assert preproc.decode_and_verify_libimage_prefix(container, k_foo2).is_err()
+    assert preproc.decode_and_verify_libimage_prefix(container, k_c11).is_err()
+    assert preproc.decode_and_verify_libimage_prefix(container, k_sub).is_err()
+
+    // 3. C11 bit-exact .kbc SHA-256 parity (`cold == libimage`)!
+    let c_tu =
+    "#include <stdint.h>\n" ++
+    "#include <stdio.h>\n" ++
+    "#include <stdlib.h>\n" ++
+    "int64_t calc_c11(int64_t a, int64_t b) {\n" ++
+    "  int64_t c = a * 3 + b;\n" ++
+    "  return c ^ 0x55;\n" ++
+    "}\n"
+    let bp_c = preproc.resolve_builtin_prefix_includes(c_tu, "tu_c11.c", o_c11)
+    assert bp_c.eligible && bp_c.header_names.len() == 3
+    let (pp_c, snap_c) = preproc.preprocess_source_with_snapshot(
+        "<libimage>", preproc.format_builtin_header_includes(bp_c.header_names), o_c11, false
+    )
+    assert !pp_c.diags.has_errors()
+    var dc = pp_c.diags
+    let tc = front.lex_c_tokens(pp_c.output, "<libimage>", o_c11, dc)
+    let (ast_c, ps_c, pd_c) = front.parse_translation_unit_with_snapshot("<libimage>", tc, o_c11, dc)
+    assert !pd_c.has_errors()
+    let kbc_c_cold = compile_kbc_cold("tu_c11.c", c_tu, o_c11)
+    let kbc_c_limg = compile_kbc_from_snap("tu_c11.c", bp_c.rest_src, bp_c.rest_line, o_c11, snap_c, ps_c, ast_c)
+    assert kbc_c_cold.len() > 0 && kbc_c_cold.len() == kbc_c_limg.len()
+    assert crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(kbc_c_cold))
+    == crypto.crypto_bytes_to_hex(crypto.crypto_sha256_bytes(kbc_c_limg))
+}
+
+@test
+fn test_header_once_guard_xmacro_firewall_macro_env_and_cli() {
+    let opts = must_cli("carve++", ["-std=c++23", "-O2", "a.cpp"])
+
+    // 1. Guard analyzer positive controls
+    let h_pragma = "// shared header\n#pragma once\nstruct Vec2 { double x; double y; };\n"
+    let g_pragma = preproc.analyze_header_guard_eligibility(h_pragma, opts)
+    assert g_pragma.eligible && g_pragma.has_pragma_once && !g_pragma.uses_dynamic_tu_macro
+
+    let h_ifndef = "/* guard */\n#ifndef MY_HDR_H\n#define MY_HDR_H\nstruct S { int a; };\n#endif // MY_HDR_H\n"
+    let g_ifndef = preproc.analyze_header_guard_eligibility(h_ifndef, opts)
+    assert g_ifndef.eligible && g_ifndef.has_include_guard && g_ifndef.guard_macro == "MY_HDR_H"
+    assert !g_ifndef.has_trailing_tokens
+
+    let h_if_not_def = "#if !defined(ALT_GUARD)\n#define ALT_GUARD 1\nint f(int x);\n#endif\n"
+    let g_if_not_def = preproc.analyze_header_guard_eligibility(h_if_not_def, opts)
+    assert g_if_not_def.eligible && g_if_not_def.has_include_guard && g_if_not_def.guard_macro == "ALT_GUARD"
+
+    // 2. X-macro & dynamic-macro negative controls (ALL MUST be disqualified!)
+    let h_xmacro = "// fields.def: non-idempotent X-macro table\nX(alpha, 1)\nX(beta, 2)\nX(gamma, 3)\n"
+    let g_xmacro = preproc.analyze_header_guard_eligibility(h_xmacro, opts)
+    assert !g_xmacro.eligible && !g_xmacro.has_pragma_once && !g_xmacro.has_include_guard
+
+    let h_trailing = "#ifndef PART_H\n#define PART_H\nint a;\n#endif\nX(outside_guard)\n"
+    let g_trailing = preproc.analyze_header_guard_eligibility(h_trailing, opts)
+    assert !g_trailing.eligible && g_trailing.has_trailing_tokens
+
+    let h_outer_else = "#ifndef E_H\n#define E_H\nint a;\n#else\nint b;\n#endif\n"
+    let g_outer_else = preproc.analyze_header_guard_eligibility(h_outer_else, opts)
+    assert !g_outer_else.eligible
+
+    let h_basefile = "#pragma once\nconst char* bf = __BASE_FILE__;\n"
+    assert !preproc.analyze_header_guard_eligibility(h_basefile, opts).eligible
+
+    let h_counter = "#pragma once\nint uid = __COUNTER__;\n"
+    assert !preproc.analyze_header_guard_eligibility(h_counter, opts).eligible
+
+    let h_inc_next = "#pragma once\n#include_next <stdint.h>\n"
+    assert !preproc.analyze_header_guard_eligibility(h_inc_next, opts).eligible
+
+    // 3. Macro-environment fingerprint separation (`#define MODE 1` vs `#define MODE 2`)
+    let base_pp = preproc.init_base_pp_snapshot("<header-once>", opts)
+    let (_, pp_m1) = preproc.preprocess_step_from_snapshot("<header-once>", "#define MODE 1\n", 1, opts, base_pp)
+    let (_, pp_m2) = preproc.preprocess_step_from_snapshot("<header-once>", "#define MODE 2\n", 1, opts, base_pp)
+    let fp1 = pp_m1.macro_env_fingerprint(opts)
+    let fp2 = pp_m2.macro_env_fingerprint(opts)
+    assert fp1.len() == 64 && fp2.len() == 64 && fp1 != fp2
+
+    // 4. `HeaderImage` (`CARVE-HIMGV1`) codec roundtrip + tamper + key mismatch + unguarded rejection
+    let content_sha = crypto.crypto_sha256_hex(h_pragma)
+    let hk1 = preproc.HeaderImageKey.derive(
+        "0.1.0",
+        "/proj/shared.hpp",
+        "/proj/shared.hpp",
+        content_sha,
+        fp1,
+        opts,
+        true
+    )
+    let hk2 = preproc.HeaderImageKey.derive(
+        "0.1.0",
+        "/proj/shared.hpp",
+        "/proj/shared.hpp",
+        content_sha,
+        fp2,
+        opts,
+        true
+    )
+    let hk_bad_guard = preproc.HeaderImageKey.derive(
+        "0.1.0",
+        "/proj/fields.def",
+        "/proj/fields.def",
+        content_sha,
+        fp1,
+        opts,
+        false
+    )
+    assert hk1.composite_hex != hk2.composite_hex
+    assert !hk_bad_guard.matches_expected(hk_bad_guard, true, true) // unguarded ALWAYS rejected!
+
+    let (hpp, hpp_snap) = preproc.preprocess_step_from_snapshot("<header-once>", h_pragma, 1, opts, pp_m1)
+    assert !hpp.diags.has_errors()
+    var hd = hpp.diags
+    let htoks = front.lex_c_tokens(hpp.output, "<header-once>", opts, hd)
+    let (hast, hps, hpd) = front.parse_translation_unit_with_snapshot("<header-once>", htoks, opts, hd)
+    assert !hpd.has_errors()
+    var habuf = Bytes.with_capacity(4096)
+    front.encode_pch_ast_and_parser(hps, hast, habuf)
+    let hbytes = hk1.encode_container_bytes(hpp_snap, habuf)
+
+    assert preproc.decode_and_verify_header_image_prefix(hbytes, hk1).is_ok()
+    assert preproc.decode_and_verify_header_image_prefix(hbytes, hk2).is_err() // macro env drift rejected!
+    var htamp = Bytes.with_capacity(hbytes.len())
+    htamp.append(hbytes)
+    let hmid = hbytes.len() - 9
+    htamp.set(hmid, ((htamp.get(hmid).as(Int) ^ 1) & 255).as(UInt8))
+    assert preproc.decode_and_verify_header_image_prefix(htamp, hk1).is_err() // 1-bit tamper rejected!
+
+    // 5. CLI flag parsing for all new `libimage` & `header-once` flags
+    let o_all = must_cli(
+        "carve++",
+        [
+            "-std=c++23", "--libimage", "std.limg", "--strict-libimage",
+            "--libimage-cache-dir", "/tmp/li_c", "--header-cache-dir=/tmp/hi_c",
+            "--no-header-once", "--batch-obj", "a.o", "a.cpp",
+        ]
+    )
+    assert o_all.libimage_path == "std.limg"
+    assert o_all.flags.raw().strict_libimage
+    assert o_all.libimage_cache_dir == "/tmp/li_c"
+    assert o_all.header_cache_dir == "/tmp/hi_c"
+    assert !o_all.flags.raw().header_once_enabled
+    assert o_all.batch_obj_paths.len() == 1 && o_all.batch_obj_paths[0] == "a.o"
+
+    let o_emit = must_cli("carve++", ["-std=c++23", "--emit-libimage=out.limg", "--no-libimage"])
+    assert o_emit.emit_libimage_path == "out.limg"
+    assert !o_emit.flags.raw().libimage_enabled
+}

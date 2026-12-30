@@ -1,0 +1,1113 @@
+// cmd/carve/libimage_driver.taut — SHA-256-Sealed `libimage` & Header-Once Multi-TU Cache Driver (`carve#36`)
+//
+// Coordinates Carve's two zero-drift compile-velocity snapshot layers:
+//   1. `LibImage` (`CARVE-LIMGV1`): deterministic SHA-256-sealed binary snapshot for Carve's
+//      verified built-in C & C++23 stdlib headers keyed by
+//      `(carve_version, lang_std, target_triple, define_hash, header_set_hash)`.
+//      Supports explicit `--emit-libimage <path>`, `--libimage <path>`, `--strict-libimage`,
+//      `--libimage-cache-dir <dir>`, and automatic content-addressed caching (`--no-libimage` to disable).
+//   2. `Header-Once` (`CARVE-HIMGV1`): content-addressed immutable `HeaderImage` sharing across
+//      multi-TU builds (`-j 1` in-memory + `-j <N>` parent pre-warm & batched workers) keyed by
+//      `(canon_path, content_sha256, macro_env_fingerprint, search_path_fp, lang_std, target)`.
+//      Strictly refuses unguarded / X-macro headers (`spec.header_once_guard_eligible`).
+//
+// Bit-Exact Parity Guarantee:
+//   Both `LibImage` and `HeaderImage` run Sema with `pch_decl_count = 0` (`from_hdr` derived purely
+//   from `d.file != self.unit.filename`, plus incomplete-record vtable refresh), producing 100%
+//   bit-for-bit identical IR & `.kbc` SHA-256 vs cold compilation across C11/C23 and C++23!
+
+import std.collections
+import std.crypto
+import std.os.env
+import std.os.fs
+import std.os.io
+import std.text
+import std.time
+import spec
+import options
+import preproc
+import front
+import sema
+
+/// Immutable in-memory snapshot shared read-only across translation units in a process.
+record LoadedImageSnap {
+    pp_snap          preproc.PpSnapshot
+    parser_snap      front.ParserSnapshot
+    ast_unit         front.AstUnit
+    sema_snap        Option[sema.CheckedUnit]
+    sema_base_decl_n Int
+    sema_base_rec_n  Int
+    incomplete_rids  List[Int]
+    key_hex          Text
+}
+
+fn resolve_libimage_cache_dir(opts options.LangOptions) Text
+    ensures result.len() >= 0
+{
+    if !opts.libimage_cache_dir.is_empty() { return opts.libimage_cache_dir }
+    let env_d = env.Env.get("CARVE_LIBIMAGE_CACHE_DIR") ?? ""
+    if !env_d.is_empty() { return env_d }
+    // @allow(hardcoded_posix_path: POSIX fallback only when TMPDIR/TEMP/TMP env vars are all unset)
+    let tmp = env.Env.get("TMPDIR") ?? (env.Env.get("TEMP") ?? (env.Env.get("TMP") ?? "/tmp"))
+    let clean = if tmp.ends_with("/") && tmp.len() > 1 { tmp[0..tmp.len() - 1] } else { tmp }
+    f"{clean}/carve_libimage_cache_v1"
+}
+
+fn resolve_header_cache_dir(opts options.LangOptions) Text
+    ensures result.len() >= 0
+{
+    if !opts.header_cache_dir.is_empty() { return opts.header_cache_dir }
+    let env_d = env.Env.get("CARVE_HEADER_CACHE_DIR") ?? ""
+    if !env_d.is_empty() { return env_d }
+    // @allow(hardcoded_posix_path: POSIX fallback only when TMPDIR/TEMP/TMP env vars are all unset)
+    let tmp = env.Env.get("TMPDIR") ?? (env.Env.get("TEMP") ?? (env.Env.get("TMP") ?? "/tmp"))
+    let clean = if tmp.ends_with("/") && tmp.len() > 1 { tmp[0..tmp.len() - 1] } else { tmp }
+    f"{clean}/carve_header_once_cache_v1"
+}
+
+pure fn compute_sema_summary_sha256(cu sema.CheckedUnit, ps front.ParserSnapshot) Text {
+    let recs = cu.syms.records
+    let fns = cu.syms.funcs
+    let nr = recs.len()
+    let nf = fns.len()
+    let tb = text.TextBuilder.new()
+    tb.push("carve-limg-sema-v1|")
+    tb.push(Text.from_int(cu.unit.decls.len()))
+    tb.push("|")
+    tb.push(Text.from_int(nr))
+    tb.push("|")
+    tb.push(Text.from_int(nf))
+    tb.push("|")
+    tb.push(Text.from_int(ps.typedef_set.len()))
+    tb.push("|R:")
+    var ri = 0
+    while ri < nr
+        invariant 0 <= ri && ri <= nr
+    {
+        let r = recs[ri]
+        tb.push(r.name)
+        tb.push(":")
+        tb.push(Text.from_int(r.size))
+        tb.push(";")
+        ri += 1
+    }
+    tb.push("|F:")
+    var fi = 0
+    while fi < nf
+        invariant 0 <= fi && fi <= nf
+    {
+        tb.push(fns[fi].mangled_name)
+        tb.push(";")
+        fi += 1
+    }
+    crypto.crypto_sha256_hex(tb.finish())
+}
+
+/// Builds a bit-exact Sema Pass-1 + Pass-2 snapshot (`pch_decl_count = 0`, preserving cold
+/// `from_hdr` semantics and recording any incomplete forward-declared `rid`s for TU completion).
+fn build_sema_image_snapshot(
+    ast_u front.AstUnit,
+    opts options.LangOptions,
+    inout prof PhaseProfile
+) Option[(sema.CheckedUnit, Int, Int, List[Int])]
+    ensures match result { Some(_) => ast_u.decls.len() >= 0, None => true }
+{
+    let empty_diags = options.DiagBag.new()
+    var cu = sema.CheckedUnit.new(ast_u, opts, empty_diags)
+    cu.set_pch_decl_count(0)
+    if !prof.enabled {
+        cu.run_pass1_types_phase()
+        cu.run_pass2_decls_and_vtables()
+    } else {
+        let t0 = time.monotonic_ns()
+        cu.run_pass1_types_phase()
+        let t1 = time.monotonic_ns()
+        let n_init = cu.run_pass2_decls_only()
+        let t2a = time.monotonic_ns()
+        cu.run_pass2_vtables_and_refresh()
+        let t2b = time.monotonic_ns()
+        cu.run_pass2_static_asserts(n_init)
+        let t2 = time.monotonic_ns()
+        wrapping {
+            prof.sema_pass1_ns += t1 - t0
+            prof.sema_pass2_ns += t2 - t1
+            prof.sema_p2_decls_ns += t2a - t1
+            prof.sema_p2_vtables_ns += t2b - t2a
+            prof.sema_p2_asserts_ns += t2 - t2b
+        }
+    }
+    if cu.diags.has_errors() { return None }
+    var incomp List[Int] = []
+    let nr = cu.syms.records.len()
+    var ri = 0
+    while ri < nr
+        invariant 0 <= ri && ri <= nr
+    {
+        if !cu.syms.records[ri].is_complete {
+            incomp.push(ri)
+        }
+        ri += 1
+    }
+    Some((cu, cu.unit.decls.len(), nr, incomp))
+}
+
+/// Resumes Sema on top of a bit-exact `LoadedImageSnap` Sema snapshot (`pch_decl_count = 0`).
+fn run_sema_from_image_snap_profiled(
+    snap_cu sema.CheckedUnit,
+    merged_unit front.AstUnit,
+    p_diags options.DiagBag,
+    base_decl_n Int,
+    base_rec_n Int,
+    incomplete_rids List[Int],
+    inout prof PhaseProfile
+) sema.CheckedUnit
+    ensures result.unit.decls.len() >= 0
+{
+    var cu = snap_cu
+    cu.unit = merged_unit
+    cu.diags = p_diags
+    cu.sync_expr_types_len()
+    cu.set_pch_decl_count(0)
+    if !prof.enabled {
+        cu.run_pass1_types_phase_range(base_decl_n)
+        let n_init = cu.run_pass2_decls_range(base_decl_n)
+        if cu.opts.is_cxx {
+            let nic = incomplete_rids.len()
+            var ii = 0
+            while ii < nic
+                invariant 0 <= ii && ii <= nic
+            {
+                let rid = incomplete_rids[ii]
+                if rid >= 0 && rid < cu.syms.records.len() && cu.syms.records[rid].is_complete {
+                    cu.build_class_vtable_and_specials(rid)
+                }
+                ii += 1
+            }
+        }
+        cu.run_pass2_vtables_range(base_rec_n)
+        cu.run_pass2_static_asserts_range(base_decl_n, n_init)
+        cu.run_pass3_bodies_and_inits(0)
+        return cu
+    }
+    wrapping {
+        prof.ast_decls += cu.unit.decls.len()
+        prof.pch_decls += base_decl_n
+    }
+    let e0 = cu.unit.exprs.len()
+    let s0 = cu.unit.stmts.len()
+    let t0 = time.monotonic_ns()
+    cu.run_pass1_types_phase_range(base_decl_n)
+    let t1 = time.monotonic_ns()
+    let n_init = cu.run_pass2_decls_range(base_decl_n)
+    let t2a = time.monotonic_ns()
+    if cu.opts.is_cxx {
+        let nic = incomplete_rids.len()
+        var ii = 0
+        while ii < nic
+            invariant 0 <= ii && ii <= nic
+        {
+            let rid = incomplete_rids[ii]
+            if rid >= 0 && rid < cu.syms.records.len() && cu.syms.records[rid].is_complete {
+                cu.build_class_vtable_and_specials(rid)
+            }
+            ii += 1
+        }
+    }
+    cu.run_pass2_vtables_range(base_rec_n)
+    let t2b = time.monotonic_ns()
+    cu.run_pass2_static_asserts_range(base_decl_n, n_init)
+    let t2 = time.monotonic_ns()
+    cu.run_pass3_prepare(0)
+    let t3a = time.monotonic_ns()
+    cu.check_initial_global_inits()
+    let t3b = time.monotonic_ns()
+    cu.check_all_function_bodies()
+    let t3 = time.monotonic_ns()
+    let (rc, fc) = cu.tpl_inst_counts()
+    let e1 = cu.unit.exprs.len()
+    let s1 = cu.unit.stmts.len()
+    let nf = cu.syms.funcs.len()
+    let st_ext = cu.state.ext.raw()
+    wrapping {
+        prof.sema_pass1_ns += t1 - t0
+        prof.sema_pass2_ns += t2 - t1
+        prof.sema_p2_decls_ns += t2a - t1
+        prof.sema_p2_vtables_ns += t2b - t2a
+        prof.sema_p2_asserts_ns += t2 - t2b
+        prof.sema_pass3_ns += t3 - t2
+        prof.sema_p3_prep_ns += t3a - t2
+        prof.sema_p3_globs_ns += t3b - t3a
+        prof.sema_p3_bodies_ns += t3 - t3b
+        prof.sema_funcs += nf
+        prof.tpl_rec_insts += rc
+        prof.tpl_fn_insts += fc
+        prof.cls_cloned += st_ext.prof_cls_cloned
+        prof.cls_methods_cloned += st_ext.prof_cls_methods_cloned
+        prof.bodies_checked += st_ext.prof_bodies_checked
+        prof.glob_inits_checked += st_ext.prof_glob_inits_checked
+        prof.fn_tpl_probes += st_ext.prof_fn_tpl_probes
+        prof.ast_exprs_delta += e1 - e0
+        prof.ast_stmts_delta += s1 - s0
+    }
+    cu
+}
+
+fn maybe_attach_image_sema_snap(
+    loaded LoadedImageSnap,
+    opts options.LangOptions,
+    is_multi_tu Bool,
+    inout prof PhaseProfile
+) LoadedImageSnap
+    ensures result.ast_unit.decls.len() >= 0
+{
+    if !is_multi_tu || loaded.sema_snap.is_some() { return loaded }
+    match build_sema_image_snapshot(loaded.ast_unit, opts, prof) {
+        Some((scu, base_d, base_r, incomp)) => LoadedImageSnap {
+            pp_snap = loaded.pp_snap,
+            parser_snap = loaded.parser_snap,
+            ast_unit = loaded.ast_unit,
+            sema_snap = Some(scu),
+            sema_base_decl_n = base_d,
+            sema_base_rec_n = base_r,
+            incomplete_rids = incomp,
+            key_hex = loaded.key_hex,
+        }
+        None => loaded
+    }
+}
+
+/// Builds a verified SHA-256-sealed `CARVE-LIMGV1` binary `LibImage` from `header_names`.
+fn build_libimage_bytes_and_snap(
+    header_names List[Text],
+    opts options.LangOptions,
+    attach_sema Bool,
+    inout prof PhaseProfile
+) Result[(Bytes, LoadedImageSnap), Text]
+    ensures match result { Ok(_) => header_names.len() > 0, Err(_) => true }
+{
+    if header_names.len() == 0 {
+        return Err("cannot build libimage with zero built-in headers")
+    }
+    let synth_src = preproc.format_builtin_header_includes(header_names)
+    let t_pp0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let (pp, pp_snap) = preproc.preprocess_source_with_snapshot("<libimage>", synth_src, opts, false)
+    if prof.enabled { wrapping { prof.preprocess_ns += time.monotonic_ns() - t_pp0 } }
+    if pp.diags.has_errors() {
+        return Err(pp.diags.format_all())
+    }
+    var diags = pp.diags
+    let t_lx0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let toks = front.lex_c_tokens(pp.output, "<libimage>", opts, diags)
+    if prof.enabled { wrapping { prof.lex_ns += time.monotonic_ns() - t_lx0 } }
+    if diags.has_errors() {
+        return Err(diags.format_all())
+    }
+    let t_pa0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let (ast_u, p_snap, p_diags) = front.parse_translation_unit_with_snapshot("<libimage>", toks, opts, diags)
+    if prof.enabled { wrapping { prof.parse_ns += time.monotonic_ns() - t_pa0 } }
+    if p_diags.has_errors() {
+        return Err(p_diags.format_all())
+    }
+    let sema_opt = build_sema_image_snapshot(ast_u, opts, prof)
+    let (scu, base_d, base_r, incomp) = match sema_opt {
+        Some(v) => v
+        None => { return Err("libimage Sema verification failed on built-in stdlib headers") }
+    }
+    let sym_sha = compute_sema_summary_sha256(scu, p_snap)
+    let summary = preproc.LibImageSemaSummary.new(
+        ast_u.decls.len(),
+        scu.syms.records.len(),
+        scu.syms.funcs.len(),
+        p_snap.typedef_set.len(),
+        false,
+        sym_sha
+    )
+    if !summary.is_valid() {
+        return Err("libimage Sema summary failed seal validation")
+    }
+    let key = preproc.LibImageKey.derive(CARVE_VERSION, opts, header_names)
+    var ast_buf = Bytes.with_capacity(65536)
+    front.encode_pch_ast_and_parser(p_snap, ast_u, ast_buf)
+    let container = key.encode_container_bytes(summary, pp_snap, ast_buf)
+    let snap = LoadedImageSnap {
+        pp_snap,
+        parser_snap = p_snap,
+        ast_unit = ast_u,
+        sema_snap = if attach_sema { Some(scu) } else { None },
+        sema_base_decl_n = if attach_sema { base_d } else { 0 },
+        sema_base_rec_n = if attach_sema { base_r } else { 0 },
+        incomplete_rids = if attach_sema { incomp } else { [] },
+        key_hex = key.composite_hex,
+    }
+    Ok((container, snap))
+}
+
+/// Loads and cryptographically validates a `CARVE-LIMGV1` binary file fail-closed.
+fn load_and_verify_libimage_file(
+    path Text,
+    expected_key preproc.LibImageKey,
+    inout prof PhaseProfile
+) Result[LoadedImageSnap, Text]
+    ensures match result { Ok(_) => path.len() > 0, Err(_) => true }
+{
+    if path.len() == 0 { return Err("empty libimage path") }
+    let t0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let raw = match fs.read_bytes(path) {
+        Ok(b) => b
+        Err(e) => { return Err(f"cannot read libimage `{path}`: {e.message()}") }
+    }
+    let dec = preproc.decode_and_verify_libimage_prefix(raw, expected_key)?
+    if prof.enabled { wrapping { prof.pch_read_hash_ns += time.monotonic_ns() - t0 } }
+    let t1 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    var pos = dec.ast_offset
+    let (p_snap, ast_u) = front.decode_pch_ast_and_parser(raw, pos)?
+    if pos != raw.len() {
+        return Err(f"malformed libimage `{path}`: trailing bytes after AST payload ({pos} != {raw.len()})")
+    }
+    if prof.enabled { wrapping { prof.pch_decode_ns += time.monotonic_ns() - t1 } }
+    Ok(LoadedImageSnap {
+            pp_snap = dec.pp_snap,
+            parser_snap = p_snap,
+            ast_unit = ast_u,
+            sema_snap = None,
+            sema_base_decl_n = 0,
+            sema_base_rec_n = 0,
+            incomplete_rids = [],
+            key_hex = dec.key.composite_hex,
+    })
+}
+
+/// Loads and cryptographically validates a `CARVE-HIMGV1` binary `HeaderImage` file fail-closed,
+/// verifying live disk integrity of ALL recorded transitive header dependencies.
+fn load_and_verify_header_image_file(
+    path Text,
+    expected_key preproc.HeaderImageKey,
+    inout prof PhaseProfile
+) Result[LoadedImageSnap, Text]
+    ensures match result { Ok(_) => path.len() > 0, Err(_) => true }
+{
+    if path.len() == 0 { return Err("empty header-image path") }
+    let t0 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let raw = match fs.read_bytes(path) {
+        Ok(b) => b
+        Err(e) => { return Err(f"cannot read header-image `{path}`: {e.message()}") }
+    }
+    let dec = preproc.decode_and_verify_header_image_prefix(raw, expected_key)?
+    if prof.enabled { wrapping { prof.pch_read_hash_ns += time.monotonic_ns() - t0 } }
+
+    let t_dep = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let deps_ok = verify_pch_deps_live(dec.pp_snap.dep_entries)
+    if prof.enabled { wrapping { prof.pch_deps_ns += time.monotonic_ns() - t_dep } }
+    if !dec.key.matches_expected(expected_key, deps_ok, true) {
+        return Err(f"header-image `{path}` is stale (one or more transitive headers changed on disk)")
+    }
+
+    let t1 = if prof.enabled { time.monotonic_ns() } else { 0 }
+    var pos = dec.ast_offset
+    let (p_snap, ast_u) = front.decode_pch_ast_and_parser(raw, pos)?
+    if pos != raw.len() {
+        return Err(f"malformed header-image `{path}`: trailing bytes ({pos} != {raw.len()})")
+    }
+    if prof.enabled { wrapping { prof.pch_decode_ns += time.monotonic_ns() - t1 } }
+    Ok(LoadedImageSnap {
+            pp_snap = dec.pp_snap,
+            parser_snap = p_snap,
+            ast_unit = ast_u,
+            sema_snap = None,
+            sema_base_decl_n = 0,
+            sema_base_rec_n = 0,
+            incomplete_rids = [],
+            key_hex = dec.key.composite_hex,
+    })
+}
+
+/// Finishes compiling a translation unit on top of a validated `LoadedImageSnap` (`LibImage` or `HeaderImage`).
+fn run_from_loaded_image(
+    in_path Text,
+    rest_src Text,
+    rest_line Int,
+    opts options.LangOptions,
+    loaded LoadedImageSnap,
+    inout prof PhaseProfile
+) Result[(sema.CheckedUnit, List[Text]), Text]
+    ensures match result { Ok(_) => in_path.len() > 0, Err(_) => true }
+{
+    if in_path.len() == 0 { return Err("empty input path") }
+    let t_pp = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let pp = preproc.preprocess_from_snapshot(in_path, rest_src, rest_line, opts, loaded.pp_snap)
+    if prof.enabled { wrapping { prof.preprocess_ns += time.monotonic_ns() - t_pp } }
+    if pp.diags.has_errors() { return Err(pp.diags.format_all()) }
+    var diags = pp.diags
+    let t_lx = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let toks = front.lex_c_tokens(pp.output, in_path, opts, diags)
+    if prof.enabled { wrapping { prof.lex_ns += time.monotonic_ns() - t_lx } }
+    if diags.has_errors() { return Err(diags.format_all()) }
+    match loaded.sema_snap {
+        Some(snap_cu) => {
+            let reuse_ok = spec.sema_preamble_snap_reuse_ok(
+                1,
+                if snap_cu.diags.has_errors() { 1 } else { 0 },
+                1,
+                1
+            )
+            if reuse_ok == 1 {
+                let t_pa = if prof.enabled { time.monotonic_ns() } else { 0 }
+                let (ast_u, p_diags) = front.parse_translation_unit_from_snapshot(
+                    in_path, toks, opts, diags, snap_cu.unit, loaded.parser_snap
+                )
+                if prof.enabled { wrapping { prof.parse_ns += time.monotonic_ns() - t_pa } }
+                if p_diags.has_errors() { return Err(p_diags.format_all()) }
+                let checked = run_sema_from_image_snap_profiled(
+                    snap_cu,
+                    ast_u,
+                    p_diags,
+                    loaded.sema_base_decl_n,
+                    loaded.sema_base_rec_n,
+                    loaded.incomplete_rids,
+                    prof
+                )
+                return Ok((checked, pp.deps))
+            }
+        }
+        None => {}
+    }
+    let t_pa = if prof.enabled { time.monotonic_ns() } else { 0 }
+    let (ast_u, p_diags) = front.parse_translation_unit_from_snapshot(
+        in_path, toks, opts, diags, loaded.ast_unit, loaded.parser_snap
+    )
+    if prof.enabled { wrapping { prof.parse_ns += time.monotonic_ns() - t_pa } }
+    if p_diags.has_errors() { return Err(p_diags.format_all()) }
+    let checked = run_sema_checked_profiled(ast_u, opts, p_diags, 0, prof)
+    Ok((checked, pp.deps))
+}
+
+pure fn has_later_include_step(steps List[preproc.HeaderIncludeStep], start_idx Int) Bool {
+    let n = steps.len()
+    var i = if start_idx < 0 { 0 } else if start_idx > n { n } else { start_idx }
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        if steps[i].kind == preproc.HeaderStepKind.Include { return true }
+        i += 1
+    }
+    false
+}
+
+/// Attempts `LibImage` (built-in stdlib) + composable `Header-Once` (guarded project/system headers)
+/// acceleration for `(in_path, src, opts)`.
+/// Returns:
+///   - `Ok(Some((checked, deps)))` when accelerated cleanly
+///   - `Ok(None)` when ineligible / non-strict fallback to regular PCH/cold path
+///   - `Err(msg)` on hard error (e.g., `--strict-libimage` rejection or real TU compile error)
+fn try_compile_with_libimage_and_header_once(
+    in_path Text,
+    src Text,
+    opts options.LangOptions,
+    is_multi_tu Bool,
+    inout mem_pch PchMemCache,
+    inout prof PhaseProfile
+) Result[Option[(sema.CheckedUnit, List[Text])], Text]
+    ensures match result { Ok(_) => in_path.len() >= 0, Err(_) => true }
+{
+    if in_path.len() == 0 { return Ok(None) }
+    let fl = opts.flags.raw()
+    let has_explicit_li = !opts.libimage_path.is_empty()
+    if !has_explicit_li && !fl.libimage_enabled && !fl.header_once_enabled {
+        return Ok(None)
+    }
+    if opts.stop_stage == options.PipelineStop.SyntaxOnly || opts.force_includes.len() > 0
+        || opts.module_files.len() > 0
+    {
+        if has_explicit_li && fl.strict_libimage {
+            return Err("carve: error: --strict-libimage incompatible with `-include` / C++20 modules / `-fsyntax-only`\n")
+        }
+        return Ok(None)
+    }
+    let steps_res = preproc.split_leading_header_steps(src)
+    if rest_may_use_cxx20_modules(steps_res.rest_src) {
+        return Ok(None)
+    }
+
+    var cur_img Option[LoadedImageSnap] = None
+    var step_idx = 0
+    var consumed_end = 0
+    var consumed_next_line = 1
+
+    // Stage A: Built-in stdlib `LibImage` (explicit `--libimage` OR automatic built-in prefix)
+    let bp = preproc.resolve_builtin_prefix_includes(src, in_path, opts)
+    if has_explicit_li {
+        let exp_key = preproc.LibImageKey.derive(CARVE_VERSION, opts, bp.header_names)
+        let mem_k = f"explicit:{opts.libimage_path}:{exp_key.composite_hex}"
+        var loaded_opt Option[LoadedImageSnap] = None
+        var load_err = ""
+        if bp.eligible {
+            match mem_pch.libimages.get(mem_k) {
+                Some(hit) => {
+                    loaded_opt = Some(hit)
+                    wrapping {
+                        prof.libimage_hits += 1
+                        prof.mem_pch_hits += 1
+                    }
+                }
+                None => {
+                    match load_and_verify_libimage_file(opts.libimage_path, exp_key, prof) {
+                        Ok(l0) => {
+                            let l1 = maybe_attach_image_sema_snap(l0, opts, is_multi_tu, prof)
+                            mem_pch.libimages.set(mem_k, l1)
+                            loaded_opt = Some(l1)
+                            wrapping { prof.libimage_hits += 1 }
+                        }
+                        Err(e) => { load_err = e }
+                    }
+                }
+            }
+        } else {
+            load_err = "translation unit does not have an eligible leading built-in stdlib prefix"
+        }
+        let is_val = if loaded_opt.is_some() { 1 } else { 0 }
+        let strict_i = if fl.strict_libimage { 1 } else { 0 }
+        let act = spec.libimage_load_action(is_val, strict_i)
+        if act == 0 {
+            return Err(f"carve: error: --strict-libimage rejected `{opts.libimage_path}`: {load_err}\n")
+        }
+        if act == 2 {
+            cur_img = loaded_opt
+            step_idx = bp.header_names.len()
+            consumed_end = bp.prefix_src.len()
+            consumed_next_line = bp.rest_line
+        }
+    } else if fl.libimage_enabled && bp.eligible {
+        let key = preproc.LibImageKey.derive(CARVE_VERSION, opts, bp.header_names)
+        var got Option[LoadedImageSnap] = None
+        match mem_pch.libimages.get(key.composite_hex) {
+            Some(hit) => {
+                got = Some(hit)
+                wrapping {
+                    prof.libimage_hits += 1
+                    prof.mem_pch_hits += 1
+                }
+            }
+            None => {
+                let cdir = resolve_libimage_cache_dir(opts)
+                let cpath = f"{cdir}/{key.composite_hex}.limg"
+                match load_and_verify_libimage_file(cpath, key, prof) {
+                    Ok(l0) => {
+                        let l1 = maybe_attach_image_sema_snap(l0, opts, is_multi_tu, prof)
+                        mem_pch.libimages.set(key.composite_hex, l1)
+                        got = Some(l1)
+                        wrapping { prof.libimage_hits += 1 }
+                    }
+                    Err(_) => {
+                        if fl.strict_libimage {
+                            return Err(f"carve: error: --strict-libimage cache miss/invalid at `{cpath}`\n")
+                        }
+                        match build_libimage_bytes_and_snap(bp.header_names, opts, is_multi_tu, prof) {
+                            Ok((bytes, snap)) => {
+                                let t_sv = if prof.enabled { time.monotonic_ns() } else { 0 }
+                                discard fs.mkdir_all(cdir)
+                                discard write_pch_atomic(cpath, bytes)
+                                if prof.enabled { wrapping { prof.pch_save_ns += time.monotonic_ns() - t_sv } }
+                                mem_pch.libimages.set(key.composite_hex, snap)
+                                got = Some(snap)
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        if got.is_some() {
+            cur_img = got
+            step_idx = bp.header_names.len()
+            consumed_end = bp.prefix_src.len()
+            consumed_next_line = bp.rest_line
+        }
+    }
+
+    // Stage B: Header-Once composable sharing over guarded project/system headers
+    // (Skip monolithic external `libc++` angled-only preambles so legacy single-file PCH handles them in 1 I/O!)
+    let ext_angled_only = !opts.cxx_stdlib.is_empty() && steps_res.steps.len() > 0
+        && steps_res.steps[0].kind == preproc.HeaderStepKind.Include && steps_res.steps[0].is_angled
+    if fl.header_once_enabled && !ext_angled_only && step_idx < steps_res.steps.len() {
+        let cwd = env.Env.cwd()
+        let hdir = resolve_header_cache_dir(opts)
+        let nsteps = steps_res.steps.len()
+        var pending_pp_opt Option[preproc.PpSnapshot] = None
+        var tot_hdr_steps = 0
+        var grd_hdr_steps = 0
+        var si = step_idx
+        while si < nsteps
+            invariant 0 <= si && si <= nsteps
+            invariant 0 <= tot_hdr_steps && tot_hdr_steps <= 4096
+            invariant 0 <= grd_hdr_steps && grd_hdr_steps <= 4096
+        {
+            let st = steps_res.steps[si]
+            if st.kind == preproc.HeaderStepKind.DefineOrUndef {
+                if !has_later_include_step(steps_res.steps, si + 1) {
+                    break
+                }
+                let base_pp = match pending_pp_opt {
+                    Some(p) => p
+                    None => match cur_img {
+                        Some(im) => im.pp_snap
+                        None => preproc.init_base_pp_snapshot("<header-once>", opts)
+                    }
+                }
+                let (dpp, next_pp) = preproc.preprocess_step_from_snapshot(
+                    "<header-once>", f"{st.raw_line}\n", st.start_line, opts, base_pp
+                )
+                if dpp.diags.has_errors() { break }
+                pending_pp_opt = Some(next_pp)
+                si += 1
+                continue
+            }
+
+            // HeaderStepKind.Include
+            let resolved = match preproc.resolve_include_path(
+                st.header_name, st.is_angled, in_path, false, preproc.NO_SEARCH_SLOT, opts
+            ) {
+                Some(r) => r
+                None => { break }
+            }
+            let (rpath, _, _) = resolved
+            let hsrc = match preproc.read_resolved_include(rpath, st.header_name, opts) {
+                Some(s) => s
+                None => { break }
+            }
+            let ga = preproc.analyze_header_guard_eligibility(hsrc, opts)
+            if tot_hdr_steps < 4096 { tot_hdr_steps += 1 }
+            if ga.eligible && grd_hdr_steps < 4096 { grd_hdr_steps += 1 }
+            if spec.header_once_trans_deps_guarded(tot_hdr_steps, grd_hdr_steps, 1) != 1 {
+                // Fail-closed X-macro / unguarded header firewall: NEVER cache!
+                break
+            }
+
+            let canon_p = if rpath.starts_with("<builtin>/") { rpath } else { canonical_dest_key(rpath, cwd) }
+            // In pre-scanned multi-TU mode, skip caching TU-private headers used by only 1 TU!
+            if mem_pch.shared_hdr_counts.len() > 0 {
+                let cnt = mem_pch.shared_hdr_counts.get(canon_p) ?? 0
+                if cnt < 2 { break }
+            }
+
+            let cur_pp = match pending_pp_opt {
+                Some(p) => p
+                None => match cur_img {
+                    Some(im) => im.pp_snap
+                    None => preproc.init_base_pp_snapshot("<header-once>", opts)
+                }
+            }
+            let base_key_hex = match cur_img {
+                Some(im) => im.key_hex
+                None => ""
+            }
+            let raw_me_fp = cur_pp.macro_env_fingerprint(opts)
+            let eff_me_fp = if base_key_hex.is_empty() {
+                raw_me_fp
+            } else {
+                crypto.crypto_sha256_hex(f"{base_key_hex}|{raw_me_fp}")
+            }
+            let eff_rpath = if ga.uses_file_macro || fl.debug_info || rpath.starts_with("<builtin>/") {
+                rpath
+            } else {
+                canon_p
+            }
+            let content_sha = crypto.crypto_sha256_hex(hsrc)
+            let hkey = preproc.HeaderImageKey.derive(
+                CARVE_VERSION, canon_p, eff_rpath, content_sha, eff_me_fp, opts, ga.eligible
+            )
+
+            var step_loaded Option[LoadedImageSnap] = None
+            match mem_pch.header_images.get(hkey.composite_hex) {
+                Some(hit) => {
+                    step_loaded = Some(hit)
+                    wrapping {
+                        prof.header_once_hits += 1
+                        prof.mem_pch_hits += 1
+                    }
+                }
+                None => {
+                    let hpath = f"{hdir}/{hkey.composite_hex}.himg"
+                    match load_and_verify_header_image_file(hpath, hkey, prof) {
+                        Ok(l0) => {
+                            let l1 = maybe_attach_image_sema_snap(l0, opts, is_multi_tu, prof)
+                            mem_pch.header_images.set(hkey.composite_hex, l1)
+                            step_loaded = Some(l1)
+                            wrapping { prof.header_once_hits += 1 }
+                        }
+                        Err(_) => {
+                            let inc_stmt = if st.is_angled {
+                                f"#include <{st.header_name}>\n"
+                            } else {
+                                f"#include \"{rpath}\"\n"
+                            }
+                            let t_pp1 = if prof.enabled { time.monotonic_ns() } else { 0 }
+                            let (step_pp, next_pp) = preproc.preprocess_step_from_snapshot(
+                                "<header-once>", inc_stmt, 1, opts, cur_pp
+                            )
+                            if prof.enabled { wrapping { prof.preprocess_ns += time.monotonic_ns() - t_pp1 } }
+                            if step_pp.diags.has_errors() { break }
+                            var step_diags = step_pp.diags
+                            let t_lx1 = if prof.enabled { time.monotonic_ns() } else { 0 }
+                            let step_toks = front.lex_c_tokens(step_pp.output, "<header-once>", opts, step_diags)
+                            if prof.enabled { wrapping { prof.lex_ns += time.monotonic_ns() - t_lx1 } }
+                            if step_diags.has_errors() { break }
+                            let t_pa1 = if prof.enabled { time.monotonic_ns() } else { 0 }
+                            let (next_ast, next_ps, next_diags) = match cur_img {
+                                Some(base_im) => front.parse_translation_unit_step_from_snapshot(
+                                    "<header-once>", step_toks, opts, step_diags, base_im.ast_unit, base_im.parser_snap
+                                )
+                                None => front.parse_translation_unit_with_snapshot(
+                                    "<header-once>", step_toks, opts, step_diags
+                                )
+                            }
+                            if prof.enabled { wrapping { prof.parse_ns += time.monotonic_ns() - t_pa1 } }
+                            if next_diags.has_errors() { break }
+                            let raw_snap = LoadedImageSnap {
+                                pp_snap = next_pp,
+                                parser_snap = next_ps,
+                                ast_unit = next_ast,
+                                sema_snap = None,
+                                sema_base_decl_n = 0,
+                                sema_base_rec_n = 0,
+                                incomplete_rids = [],
+                                key_hex = hkey.composite_hex,
+                            }
+                            let final_snap = maybe_attach_image_sema_snap(raw_snap, opts, is_multi_tu, prof)
+                            let t_sv = if prof.enabled { time.monotonic_ns() } else { 0 }
+                            var ast_buf = Bytes.with_capacity(65536)
+                            front.encode_pch_ast_and_parser(next_ps, next_ast, ast_buf)
+                            let hbytes = hkey.encode_container_bytes(next_pp, ast_buf)
+                            discard fs.mkdir_all(hdir)
+                            discard write_pch_atomic(hpath, hbytes)
+                            if prof.enabled { wrapping { prof.pch_save_ns += time.monotonic_ns() - t_sv } }
+                            mem_pch.header_images.set(hkey.composite_hex, final_snap)
+                            step_loaded = Some(final_snap)
+                        }
+                    }
+                }
+            }
+            match step_loaded {
+                Some(sl) => {
+                    cur_img = Some(sl)
+                    pending_pp_opt = None
+                    if st.end_byte >= 0 && st.end_byte <= src.len() {
+                        consumed_end = st.end_byte
+                    }
+                    if st.next_line >= 1 {
+                        consumed_next_line = st.next_line
+                    }
+                }
+                None => { break }
+            }
+            si += 1
+        }
+    }
+
+    match cur_img {
+        Some(final_img) => {
+            let rest_src = if consumed_end >= 0 && consumed_end <= src.len() {
+                src[consumed_end..src.len()]
+            } else {
+                ""
+            }
+            let res = run_from_loaded_image(in_path, rest_src, consumed_next_line, opts, final_img, prof)?
+            Ok(Some(res))
+        }
+        None => Ok(None)
+    }
+}
+
+/// Scans `src_files[0..nsrc)` to count canonical shared guarded headers (used to avoid caching
+/// single-TU private headers) and pre-warms shared `LibImage` + guarded `HeaderImage` snapshots
+/// ONCE onto disk before parallel `-j <N>` worker dispatch!
+fn populate_shared_header_counts_and_prewarm(
+    src_files List[Text],
+    raw_opts options.LangOptions,
+    auto_cxx_isystems List[Text],
+    do_prewarm_disk Bool,
+    inout mem_pch PchMemCache,
+    inout prof PhaseProfile
+) Int
+    ensures result >= 0
+{
+    let nsrc = src_files.len()
+    if nsrc < 2 { return 0 }
+    let cwd = env.Env.cwd()
+    var counts = collections.Map[Text, Int].new()
+    var si = 0
+    while si < nsrc
+        invariant 0 <= si && si <= nsrc
+    {
+        let sf = src_files[si]
+        let uopts = effective_unit_opts(raw_opts, sf, auto_cxx_isystems)
+        match fs.read(sf) {
+            Ok(src) => {
+                let steps = preproc.split_leading_header_steps(src).steps
+                var seen_in_tu = collections.Set[Text].new()
+                let nst = steps.len()
+                var k = 0
+                while k < nst
+                    invariant 0 <= k && k <= nst
+                {
+                    let st = steps[k]
+                    if st.kind == preproc.HeaderStepKind.Include {
+                        match preproc.resolve_include_path(
+                            st.header_name, st.is_angled, sf, false, preproc.NO_SEARCH_SLOT, uopts
+                        ) {
+                            Some((rpath, _, _)) => {
+                                let cp = if rpath.starts_with("<builtin>/") {
+                                    rpath
+                                } else {
+                                    canonical_dest_key(rpath, cwd)
+                                }
+                                if !seen_in_tu.contains(cp) {
+                                    seen_in_tu.insert(cp)
+                                    let prev = counts.get(cp) ?? 0
+                                    counts.set(cp, prev + 1)
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    k += 1
+                }
+            }
+            // @allow(silent_err_swallow: unreadable TU will be reported cleanly during main compile phase)
+            Err(_) => {}
+        }
+        si += 1
+    }
+    mem_pch.shared_hdr_counts = counts
+    if !do_prewarm_disk { return counts.len() }
+
+    // Pre-warm shared LibImage + guarded HeaderImage entries ONCE on disk before spawning `-j <N>` workers!
+    let fl = raw_opts.flags.raw()
+    if !fl.libimage_enabled && !fl.header_once_enabled { return counts.len() }
+    var warmed_li = collections.Set[Text].new()
+    var warmed_hi = collections.Set[Text].new()
+    let ldir = resolve_libimage_cache_dir(raw_opts)
+    let hdir = resolve_header_cache_dir(raw_opts)
+    si = 0
+    while si < nsrc
+        invariant 0 <= si && si <= nsrc
+    {
+        let sf = src_files[si]
+        let uopts = effective_unit_opts(raw_opts, sf, auto_cxx_isystems)
+        let ufl = uopts.flags.raw()
+        match fs.read(sf) {
+            Ok(src) => {
+                var cur_img Option[LoadedImageSnap] = None
+                var step_idx = 0
+                let bp = preproc.resolve_builtin_prefix_includes(src, sf, uopts)
+                if ufl.libimage_enabled && bp.eligible {
+                    let key = preproc.LibImageKey.derive(CARVE_VERSION, uopts, bp.header_names)
+                    let cpath = f"{ldir}/{key.composite_hex}.limg"
+                    if warmed_li.contains(key.composite_hex) {
+                        cur_img = mem_pch.libimages.get(key.composite_hex)
+                        step_idx = bp.header_names.len()
+                    } else {
+                        warmed_li.insert(key.composite_hex)
+                        match load_and_verify_libimage_file(cpath, key, prof) {
+                            Ok(l0) => {
+                                mem_pch.libimages.set(key.composite_hex, l0)
+                                cur_img = Some(l0)
+                                step_idx = bp.header_names.len()
+                            }
+                            Err(_) => {
+                                match build_libimage_bytes_and_snap(bp.header_names, uopts, false, prof) {
+                                    Ok((bytes, snap)) => {
+                                        discard fs.mkdir_all(ldir)
+                                        discard write_pch_atomic(cpath, bytes)
+                                        mem_pch.libimages.set(key.composite_hex, snap)
+                                        cur_img = Some(snap)
+                                        step_idx = bp.header_names.len()
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                let steps = preproc.split_leading_header_steps(src).steps
+                let ext_angled = !uopts.cxx_stdlib.is_empty() && steps.len() > 0
+                    && steps[0].kind == preproc.HeaderStepKind.Include && steps[0].is_angled
+                if ufl.header_once_enabled && !ext_angled && step_idx < steps.len() {
+                    var pending_pp Option[preproc.PpSnapshot] = None
+                    var k = step_idx
+                    while k < steps.len()
+                        invariant 0 <= k && k <= steps.len()
+                    {
+                        let st = steps[k]
+                        if st.kind == preproc.HeaderStepKind.DefineOrUndef {
+                            if !has_later_include_step(steps, k + 1) { break }
+                            let bpp = match pending_pp {
+                                Some(p) => p
+                                None => match cur_img {
+                                    Some(im) => im.pp_snap
+                                    None => preproc.init_base_pp_snapshot("<header-once>", uopts)
+                                }
+                            }
+                            let (dpp, npp) = preproc.preprocess_step_from_snapshot(
+                                "<header-once>", f"{st.raw_line}\n", st.start_line, uopts, bpp
+                            )
+                            if dpp.diags.has_errors() { break }
+                            pending_pp = Some(npp)
+                            k += 1
+                            continue
+                        }
+                        let (rpath, _, _) = match preproc.resolve_include_path(
+                            st.header_name, st.is_angled, sf, false, preproc.NO_SEARCH_SLOT, uopts
+                        ) {
+                            Some(v) => v
+                            None => { break }
+                        }
+                        let cp = if rpath.starts_with("<builtin>/") { rpath } else { canonical_dest_key(rpath, cwd) }
+                        if (counts.get(cp) ?? 0) < 2 { break }
+                        let hsrc = match preproc.read_resolved_include(rpath, st.header_name, uopts) {
+                            Some(s) => s
+                            None => { break }
+                        }
+                        let ga = preproc.analyze_header_guard_eligibility(hsrc, uopts)
+                        if !ga.eligible { break }
+                        let cur_pp = match pending_pp {
+                            Some(p) => p
+                            None => match cur_img {
+                                Some(im) => im.pp_snap
+                                None => preproc.init_base_pp_snapshot("<header-once>", uopts)
+                            }
+                        }
+                        let bhex = match cur_img {
+                            Some(im) => im.key_hex
+                            None => ""
+                        }
+                        let raw_me = cur_pp.macro_env_fingerprint(uopts)
+                        let eff_me = if bhex.is_empty() { raw_me } else { crypto.crypto_sha256_hex(f"{bhex}|{raw_me}") }
+                        let eff_rp = if ga.uses_file_macro || ufl.debug_info || rpath.starts_with("<builtin>/") {
+                            rpath
+                        } else {
+                            cp
+                        }
+                        let hkey = preproc.HeaderImageKey.derive(
+                            CARVE_VERSION, cp, eff_rp, crypto.crypto_sha256_hex(hsrc), eff_me, uopts, true
+                        )
+                        if warmed_hi.contains(hkey.composite_hex) {
+                            cur_img = mem_pch.header_images.get(hkey.composite_hex)
+                            pending_pp = None
+                            k += 1
+                            continue
+                        }
+                        warmed_hi.insert(hkey.composite_hex)
+                        let hpath = f"{hdir}/{hkey.composite_hex}.himg"
+                        match load_and_verify_header_image_file(hpath, hkey, prof) {
+                            Ok(l0) => {
+                                mem_pch.header_images.set(hkey.composite_hex, l0)
+                                cur_img = Some(l0)
+                                pending_pp = None
+                            }
+                            Err(_) => {
+                                let inc_s = if st.is_angled {
+                                    f"#include <{st.header_name}>\n"
+                                } else {
+                                    f"#include \"{rpath}\"\n"
+                                }
+                                let (spp, npp) = preproc.preprocess_step_from_snapshot(
+                                    "<header-once>", inc_s, 1, uopts, cur_pp
+                                )
+                                if spp.diags.has_errors() { break }
+                                var sd = spp.diags
+                                let stoks = front.lex_c_tokens(spp.output, "<header-once>", uopts, sd)
+                                if sd.has_errors() { break }
+                                let (nast, nps, nd) = match cur_img {
+                                    Some(bi) => front.parse_translation_unit_step_from_snapshot(
+                                        "<header-once>", stoks, uopts, sd, bi.ast_unit, bi.parser_snap
+                                    )
+                                    None => front.parse_translation_unit_with_snapshot(
+                                        "<header-once>", stoks, uopts, sd
+                                    )
+                                }
+                                if nd.has_errors() { break }
+                                var abuf = Bytes.with_capacity(65536)
+                                front.encode_pch_ast_and_parser(nps, nast, abuf)
+                                let hbytes = hkey.encode_container_bytes(npp, abuf)
+                                discard fs.mkdir_all(hdir)
+                                discard write_pch_atomic(hpath, hbytes)
+                                let sn = LoadedImageSnap {
+                                    pp_snap = npp,
+                                    parser_snap = nps,
+                                    ast_unit = nast,
+                                    sema_snap = None,
+                                    sema_base_decl_n = 0,
+                                    sema_base_rec_n = 0,
+                                    incomplete_rids = [],
+                                    key_hex = hkey.composite_hex,
+                                }
+                                mem_pch.header_images.set(hkey.composite_hex, sn)
+                                cur_img = Some(sn)
+                                pending_pp = None
+                            }
+                        }
+                        k += 1
+                    }
+                }
+            }
+            // @allow(silent_err_swallow: unreadable TU will be reported cleanly during main compile phase)
+            Err(_) => {}
+        }
+        si += 1
+    }
+    counts.len()
+}
+
+/// CLI handler for `--emit-libimage <path>`: builds and atomically seals a verified `CARVE-LIMGV1`
+/// snapshot for either the input file's built-in stdlib prefix or the active standard's built-in set.
+fn run_emit_libimage_driver(
+    src_files List[Text],
+    opts options.LangOptions,
+    auto_cxx_isystems List[Text],
+    inout prof PhaseProfile
+) Int
+    ensures result == 0 || result == 1
+{
+    let dst = opts.emit_libimage_path
+    if dst.is_empty() {
+        io.eprintln("carve: error: empty `--emit-libimage` output path")
+        return 1
+    }
+    let e_opts = if src_files.len() > 0 {
+        effective_unit_opts(opts, src_files[0], auto_cxx_isystems)
+    } else {
+        opts
+    }
+    var hnames List[Text] = []
+    if src_files.len() > 0 {
+        let sf = src_files[0]
+        match fs.read(sf) {
+            Ok(src) => {
+                let bp = preproc.resolve_builtin_prefix_includes(src, sf, e_opts)
+                if bp.eligible && bp.header_names.len() > 0 {
+                    hnames = bp.header_names
+                }
+            }
+            Err(e) => {
+                io.eprintln(f"carve: cannot open `{sf}`: {e.message()}")
+                return 1
+            }
+        }
+    }
+    if hnames.len() == 0 {
+        hnames = preproc.list_default_builtin_libimage_headers(e_opts)
+    }
+    match build_libimage_bytes_and_snap(hnames, e_opts, false, prof) {
+        Ok((bytes, _)) => match write_pch_atomic(dst, bytes) {
+            Ok(_) => 0
+            Err(msg) => {
+                io.eprintln(f"carve: {msg}")
+                1
+            }
+        }
+        Err(msg) => {
+            io.eprintln(f"carve: --emit-libimage failed:\n{msg}")
+            1
+        }
+    }
+}

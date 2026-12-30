@@ -1,0 +1,584 @@
+// preproc/libimage_snap.taut — SHA-256-Sealed Binary `libimage` Snapshot Codec & Key Authority (`carve#36`)
+//
+// Provides deterministic, fail-closed binary snapshot framing (`CARVE-LIMGV1`) and 5-tuple key
+// derivation `(carve_version, lang_std, target_triple, define_hash, header_set_hash)` for Carve's
+// verified built-in C & C++23 stdlib headers (`preproc/include/c/`, `preproc/include/cxx/`).
+//
+// Soundness invariants (backed by `spec/carve_libimage_spec.taut` & `CarveLibImageHeaderOnceSoundness.lean`):
+//   - Wire framing: 12B magic + 4B schema_ver + 4B flags + 32B key_sha256 + 32B payload_sha256 + 4B payload_len (88B)
+//   - Any 1-bit tamper, truncation, trailing garbage, magic/schema mismatch, or key-component drift
+//     fails closed (`Err(...)`) with ZERO silent semantic drift!
+
+import std.collections
+import std.crypto
+import std.text
+import options
+import spec
+
+pub const LIBIMAGE_MAGIC Text = "CARVE-LIMGV1"
+pub const LIBIMAGE_SCHEMA_VER Int = 1
+pub const LIBIMAGE_HDR_LEN Int = 88
+
+/// Explicit 5-tuple key `(carve_version, lang_std, target_triple, define_hash, header_set_hash)`
+/// governing `libimage` binary snapshot identity and fail-closed compatibility validation.
+pub record LibImageKey {
+    pub carve_version   Text
+    pub lang_std_tag    Int
+    pub std_year        Int
+    pub dialect_fp      Text
+    pub target_triple   Text
+    pub define_hash     Text
+    pub header_set_hash Text
+    pub header_names    List[Text]
+    pub composite_hex   Text
+}
+
+/// Verified Sema summary embedded inside a `CARVE-LIMGV1` snapshot.
+pub record LibImageSemaSummary {
+    pub decl_count          Int
+    pub record_count        Int
+    pub func_count          Int
+    pub typedef_count       Int
+    pub had_errors          Bool
+    pub symbol_table_sha256 Text
+}
+
+/// Result of splitting a translation unit's leading built-in `#include <...>` prefix.
+pub record BuiltinPrefixSplit {
+    pub header_names List[Text]
+    pub prefix_src   Text
+    pub rest_src     Text
+    pub rest_line    Int
+    pub all_builtin  Bool
+    pub eligible     Bool
+}
+
+/// Decoded & cryptographically verified prefix of a `CARVE-LIMGV1` binary snapshot.
+pub record LibImageDecodedPrefix {
+    pub key          LibImageKey
+    pub sema_summary LibImageSemaSummary
+    pub pp_snap      PpSnapshot
+    pub ast_offset   Int
+    pub total_len    Int
+}
+
+pure fn bytes_range_eq_32(a Bytes, a_off Int, b Bytes, b_off Int) Bool {
+    if a_off < 0 || b_off < 0 { return false }
+    if a.len() < 32 || b.len() < 32 { return false }
+    if a_off > a.len() - 32 || b_off > b.len() - 32 { return false }
+    var i = 0
+    while i < 32
+        invariant 0 <= i && i <= 32
+    {
+        if a.get(a_off + i) != b.get(b_off + i) { return false }
+        i += 1
+    }
+    true
+}
+
+pure fn extract_angled_includes_in_header(src Text) List[Text] {
+    var out List[Text] = []
+    let lines = src.split("\n")
+    let nl = lines.len()
+    var i = 0
+    while i < nl
+        invariant 0 <= i && i <= nl
+    {
+        let tr = lines[i].trim()
+        let trn = tr.len()
+        if tr.starts_with("#") && trn >= 1 {
+            let after_h = tr[1..trn].trim_start()
+            if after_h.starts_with("include") && after_h.len() > 7 {
+                let b7 = after_h.byte_at(7)
+                if b7.match(32 | 9 | 60) {
+                    let arg = after_h[7..after_h.len()].trim_start()
+                    if arg.starts_with("<") && arg.len() >= 2 {
+                        var j = 1
+                        while j < arg.len() && arg.byte_at(j) != 62
+                            invariant 1 <= j && j <= arg.len()
+                        {
+                            j += 1
+                        }
+                        if j < arg.len() && arg.byte_at(j) == 62 && j > 1 {
+                            out.push(arg[1..j])
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Computes a deterministic SHA-256 over the ordered built-in `header_names` PLUS the rendered
+/// content of every direct and transitive built-in header reachable from `header_names`.
+pub pure fn compute_builtin_header_set_hash(header_names List[Text], opts options.LangOptions) Text
+    ensures result.len() >= 0
+{
+    let tb = text.TextBuilder.new()
+    tb.push("carve-builtin-set-v1|order:")
+    let nh = header_names.len()
+    var work List[Text] = []
+    var seen = collections.Set[Text].new()
+    var i = 0
+    while i < nh
+        invariant 0 <= i && i <= nh
+    {
+        let hn = header_names[i]
+        tb.push(hn)
+        tb.push(";")
+        if !seen.contains(hn) {
+            seen.insert(hn)
+            work.push(hn)
+        }
+        i += 1
+    }
+    tb.push("|closure:")
+    var wi = 0
+    while wi < work.len() && wi < 256
+        invariant 0 <= wi && wi <= 256
+    {
+        let cur = work[wi]
+        wi += 1
+        match lookup_builtin_header(cur, opts) {
+            Some(body) => {
+                let h = crypto.crypto_sha256_hex(body)
+                tb.push(f"{cur}:{body.len()}:{h}\n")
+                let deps = extract_angled_includes_in_header(body)
+                let nd = deps.len()
+                var di = 0
+                while di < nd
+                    invariant 0 <= di && di <= nd
+                {
+                    let dn = deps[di]
+                    if !seen.contains(dn) && work.len() < 256 {
+                        seen.insert(dn)
+                        work.push(dn)
+                    }
+                    di += 1
+                }
+            }
+            None => {
+                tb.push(f"{cur}:MISSING\n")
+            }
+        }
+    }
+    crypto.crypto_sha256_hex(tb.finish())
+}
+
+/// Computes deterministic SHA-256 over `-D` defines, `-U` undefines, `-include` force includes,
+/// and include search paths that could affect built-in header resolution.
+pub pure fn compute_libimage_define_hash(opts options.LangOptions) Text
+    ensures result.len() >= 0
+{
+    crypto.crypto_sha256_hex(f"{opts.libimage_define_fingerprint()}|{opts.libimage_search_path_fingerprint()}")
+}
+
+/// Returns the standard curated list of active built-in C (or C++23) stdlib headers for `--emit-libimage`.
+pub pure fn list_default_builtin_libimage_headers(opts options.LangOptions) List[Text]
+    ensures result.len() >= 0
+{
+    var cands List[Text] = if opts.is_cxx {
+        [
+            "cstddef", "cstdint", "climits", "cfloat", "cstdarg", "cstdio", "cstdlib", "cstring", "cmath", "cassert",
+            "new", "type_traits", "utility", "tuple", "optional", "variant", "array", "span", "string_view", "string",
+            "vector", "algorithm", "numeric", "functional", "memory", "map", "set", "unordered_map", "deque", "list",
+            "bitset", "stdexcept", "exception", "compare", "concepts", "bit", "numbers", "ratio", "chrono", "ranges",
+            "format", "expected", "mdspan",
+        ]
+    } else {
+        [
+            "stddef.h", "stdint.h", "stdbool.h", "stdalign.h", "limits.h", "stdarg.h", "float.h",
+            "stdio.h", "stdlib.h", "string.h", "ctype.h", "math.h", "assert.h", "errno.h", "inttypes.h", "time.h",
+        ]
+    }
+    var out List[Text] = []
+    let n = cands.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        if lookup_builtin_header(cands[i], opts).is_some() {
+            out.push(cands[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// Formats an ordered list of built-in header names as synthetic `#include <name>\n` lines.
+pub pure fn format_builtin_header_includes(header_names List[Text]) Text
+    ensures result.len() >= 0
+{
+    let tb = text.TextBuilder.new()
+    let n = header_names.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        tb.push(f"#include <{header_names[i]}>\n")
+        i += 1
+    }
+    tb.finish()
+}
+
+impl LibImageKey {
+    /// Builds a canonical 5-tuple `LibImageKey` `(carve_version, lang_std, target_triple, define_hash, header_set_hash)`.
+    pub pure fn derive(carve_version Text, opts options.LangOptions, header_names List[Text]) LibImageKey
+        ensures result.std_year == opts.std_year
+    {
+        let lang_std_tag = opts.std.tag().as(Int)
+        let std_year = opts.std_year
+        let dialect_fp = opts.libimage_dialect_fingerprint()
+        let target_triple = opts.target.triple
+        let define_hash = compute_libimage_define_hash(opts)
+        let header_set_hash = compute_builtin_header_set_hash(header_names, opts)
+        let composite_hex = crypto.crypto_sha256_hex(
+            f"carve-limg-key-v1|{carve_version}|{lang_std_tag}|{std_year}|{dialect_fp}|{target_triple}|{define_hash}|{header_set_hash}"
+        )
+        LibImageKey {
+            carve_version,
+            lang_std_tag,
+            std_year,
+            dialect_fp,
+            target_triple,
+            define_hash,
+            header_set_hash,
+            header_names,
+            composite_hex,
+        }
+    }
+
+    pub pure fn composite_bytes(self) Bytes
+        ensures result.len() >= 0
+    {
+        crypto.crypto_sha256_bytes(Bytes.from_text(self.composite_hex))
+    }
+
+    pub pure fn encode_to(self, inout buf Bytes)
+        ensures buf.len() >= 0
+    {
+        push_len_text(buf, self.carve_version)
+        buf.push_u32_le(self.lang_std_tag)
+        buf.push_u32_le(self.std_year)
+        push_len_text(buf, self.dialect_fp)
+        push_len_text(buf, self.target_triple)
+        push_len_text(buf, self.define_hash)
+        push_len_text(buf, self.header_set_hash)
+        let nh = self.header_names.len()
+        buf.push_u32_le(nh)
+        var i = 0
+        while i < nh
+            invariant 0 <= i && i <= nh
+        {
+            push_len_text(buf, self.header_names[i])
+            i += 1
+        }
+    }
+
+    pub pure fn decode_from(buf Bytes, inout pos Int) Result[LibImageKey, Text]
+        ensures match result { Ok(_) => buf.len() >= 4, Err(_) => true }
+    {
+        if buf.len() < 4 { return Err("truncated libimage key") }
+        let carve_version = read_len_text(buf, pos)?
+        let lang_std_tag = read_u32_checked(buf, pos)?
+        let std_year = read_u32_checked(buf, pos)?
+        let dialect_fp = read_len_text(buf, pos)?
+        let target_triple = read_len_text(buf, pos)?
+        let define_hash = read_len_text(buf, pos)?
+        let header_set_hash = read_len_text(buf, pos)?
+        let nh = read_u32_checked(buf, pos)?
+        if nh < 0 || nh > 4096 { return Err("invalid libimage header_names count") }
+        var header_names List[Text] = []
+        var i = 0
+        while i < nh
+            invariant 0 <= i && i <= nh
+        {
+            header_names.push(read_len_text(buf, pos)?)
+            i += 1
+        }
+        let composite_hex = crypto.crypto_sha256_hex(
+            f"carve-limg-key-v1|{carve_version}|{lang_std_tag}|{std_year}|{dialect_fp}|{target_triple}|{define_hash}|{header_set_hash}"
+        )
+        Ok(LibImageKey {
+                carve_version,
+                lang_std_tag,
+                std_year,
+                dialect_fp,
+                target_triple,
+                define_hash,
+                header_set_hash,
+                header_names,
+                composite_hex,
+        })
+    }
+
+    /// Evaluates exact 6-way key & SHA-256 compatibility via verified `spec.libimage_key_match`.
+    pub pure fn matches_expected(self, expected LibImageKey, sha256_ok Bool) Bool
+        ensures !result || sha256_ok
+    {
+        if !sha256_ok { return false }
+        let ver_ok = if self.carve_version == expected.carve_version { 1 } else { 0 }
+        let std_ok = if self.lang_std_tag == expected.lang_std_tag && self.std_year == expected.std_year
+            && self.dialect_fp == expected.dialect_fp { 1 } else { 0 }
+        let target_ok = if self.target_triple == expected.target_triple { 1 } else { 0 }
+        let define_ok = if self.define_hash == expected.define_hash { 1 } else { 0 }
+        let hset_ok = if self.header_set_hash == expected.header_set_hash { 1 } else { 0 }
+        spec.libimage_key_match(ver_ok, std_ok, target_ok, define_ok, hset_ok, 1) == 1
+    }
+
+    /// Encodes a complete, deterministic, SHA-256-sealed `CARVE-LIMGV1` binary snapshot container.
+    pub pure fn encode_container_bytes(
+        self,
+        sema_summary LibImageSemaSummary,
+        pp_snap PpSnapshot,
+        ast_payload Bytes
+    ) Bytes
+        ensures result.len() >= 0
+    {
+        var payload = Bytes.with_capacity(65536)
+        self.encode_to(payload)
+        sema_summary.encode_to(payload)
+        pp_snap.encode_to(payload)
+        payload.append(ast_payload)
+
+        let key_dig = self.composite_bytes()
+        let pay_dig = crypto.crypto_sha256_bytes(payload)
+        let pay_len = payload.len()
+        let total_cap = if pay_len <= 1073741824 - LIBIMAGE_HDR_LEN {
+            LIBIMAGE_HDR_LEN + pay_len
+        } else {
+            LIBIMAGE_HDR_LEN
+        }
+        var out = Bytes.with_capacity(total_cap)
+        out.push_text(LIBIMAGE_MAGIC)
+        out.push_u32_le(LIBIMAGE_SCHEMA_VER)
+        out.push_u32_le(1) // bit0: has verified Sema summary
+        out.append(key_dig)
+        out.append(pay_dig)
+        out.push_u32_le(pay_len)
+        out.append(payload)
+        out
+    }
+}
+
+impl LibImageSemaSummary {
+    pub pure fn new(
+        decl_count Int,
+        record_count Int,
+        func_count Int,
+        typedef_count Int,
+        had_errors Bool,
+        symbol_table_sha256 Text
+    ) LibImageSemaSummary {
+        LibImageSemaSummary {
+            decl_count,
+            record_count,
+            func_count,
+            typedef_count,
+            had_errors,
+            symbol_table_sha256,
+        }
+    }
+
+    pub pure fn is_valid(self) Bool
+        ensures !result || !self.had_errors
+    {
+        if self.had_errors { return false }
+        let dc = if self.decl_count < -1 { -1 } else if self.decl_count > 1048576 { 1048576 } else { self.decl_count }
+        let rc = if self.record_count < -1 { -1 } else if self.record_count > 1048576 { 1048576 } else { self.record_count }
+        let seal_ok = if self.symbol_table_sha256.len() == 64 { 1 } else { 0 }
+        spec.libimage_sema_summary_valid(dc, rc, 0, seal_ok) == 1
+    }
+
+    pub pure fn encode_to(self, inout buf Bytes)
+        ensures buf.len() >= 0
+    {
+        buf.push_u32_le(self.decl_count)
+        buf.push_u32_le(self.record_count)
+        buf.push_u32_le(self.func_count)
+        buf.push_u32_le(self.typedef_count)
+        buf.push(if self.had_errors { 1u8 } else { 0u8 })
+        push_len_text(buf, self.symbol_table_sha256)
+    }
+
+    pub pure fn decode_from(buf Bytes, inout pos Int) Result[LibImageSemaSummary, Text]
+        ensures match result { Ok(_) => buf.len() >= 17, Err(_) => true }
+    {
+        if buf.len() < 17 { return Err("truncated libimage sema summary") }
+        let decl_count = read_u32_checked(buf, pos)?
+        let record_count = read_u32_checked(buf, pos)?
+        let func_count = read_u32_checked(buf, pos)?
+        let typedef_count = read_u32_checked(buf, pos)?
+        let err_b = read_u8_checked(buf, pos)?
+        let sym_sha = read_len_text(buf, pos)?
+        Ok(LibImageSemaSummary {
+                decl_count,
+                record_count,
+                func_count,
+                typedef_count,
+                had_errors = err_b != 0,
+                symbol_table_sha256 = sym_sha,
+        })
+    }
+}
+
+/// Splits the longest contiguous leading sequence of angled `#include <h>` directives where
+/// EVERY `h` resolves to `<builtin>/<h>` (never shadowed by a disk header in `-I`/`-isystem`).
+pub fn resolve_builtin_prefix_includes(
+    src Text,
+    in_path Text,
+    opts options.LangOptions
+) BuiltinPrefixSplit
+    ensures result.rest_line >= 1
+{
+    let steps = split_leading_header_steps(src)
+    let src_len = src.len()
+    var header_names List[Text] = []
+    var last_end = 0
+    var last_line = 1
+    var all_builtin = true
+    let n = steps.steps.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let st = steps.steps[i]
+        if st.kind != HeaderStepKind.Include || !st.is_angled {
+            break
+        }
+        match resolve_include_path(st.header_name, true, in_path, false, NO_SEARCH_SLOT, opts) {
+            Some((rpath, _, _)) => {
+                if rpath.starts_with("<builtin>/") {
+                    header_names.push(st.header_name)
+                    if st.end_byte >= 0 && st.end_byte <= src_len {
+                        last_end = st.end_byte
+                    }
+                    if st.next_line >= 1 {
+                        last_line = st.next_line
+                    }
+                } else {
+                    if header_names.len() == 0 { all_builtin = false }
+                    break
+                }
+            }
+            None => {
+                if header_names.len() == 0 { all_builtin = false }
+                break
+            }
+        }
+        i += 1
+    }
+
+    let has_bi = if header_names.len() > 0 { 1 } else { 0 }
+    let all_bi = if all_builtin && header_names.len() > 0 { 1 } else { 0 }
+    let has_fi = if opts.force_includes.len() > 0 { 1 } else { 0 }
+    let has_mod = if opts.module_files.len() > 0 { 1 } else { 0 }
+    let has_nsi = if opts.flags.raw().nostdinc { 1 } else { 0 }
+    let ext_stl = if !opts.cxx_stdlib.is_empty() { 1 } else { 0 }
+    let elig = spec.libimage_builtin_prefix_eligible(has_bi, all_bi, has_fi, has_mod, has_nsi, ext_stl) == 1
+    if !elig || last_end <= 0 || last_end > src_len || last_line < 1 {
+        return BuiltinPrefixSplit {
+            header_names = [],
+            prefix_src = "",
+            rest_src = src,
+            rest_line = 1,
+            all_builtin,
+            eligible = false,
+        }
+    }
+    BuiltinPrefixSplit {
+        header_names,
+        prefix_src = src[0..last_end],
+        rest_src = src[last_end..src.len()],
+        rest_line = last_line,
+        all_builtin = true,
+        eligible = true,
+    }
+}
+
+/// Cryptographically verifies and decodes a `CARVE-LIMGV1` binary container fail-closed:
+/// checks magic, schema version, exact payload framing (no truncation or trailing garbage),
+/// live SHA-256 payload digest, full 5-tuple `LibImageKey` match, and valid Sema summary.
+pub pure fn decode_and_verify_libimage_prefix(
+    raw Bytes,
+    expected_key LibImageKey
+) Result[LibImageDecodedPrefix, Text]
+    ensures match result { Ok(_) => raw.len() >= 88, Err(_) => true }
+{
+    let total_len = raw.len()
+    if raw.len() < 88 || total_len < 88 || total_len > 1073741824 {
+        return Err(f"invalid libimage: truncated container ({total_len} bytes < {LIBIMAGE_HDR_LEN})")
+    }
+    var magic_b = Bytes.with_capacity(12)
+    magic_b.append_range(raw, 0, 12)
+    let magic_ok = if magic_b.to_text() == LIBIMAGE_MAGIC { 1 } else { 0 }
+    let schema = raw.read_u32_le(12).as(Int)
+    let schema_ok = if schema == LIBIMAGE_SCHEMA_VER { 1 } else { 0 }
+    let decl_pay_len = raw.read_u32_le(84).as(Int)
+    if decl_pay_len < 0 || decl_pay_len > 1073741824 || decl_pay_len > total_len - 88 {
+        return Err(f"invalid libimage payload length ({decl_pay_len} vs total {total_len})")
+    }
+    if spec.libimage_header_valid(magic_ok, schema_ok, decl_pay_len, total_len, 88) != 1 {
+        return Err(
+            f"invalid libimage header (magic_ok={magic_ok}, schema={schema}, declared_len={decl_pay_len}, total={total_len})"
+        )
+    }
+
+    var pay_slice = Bytes.with_capacity(decl_pay_len)
+    pay_slice.append_range(raw, 88, decl_pay_len)
+    let actual_pay_dig = crypto.crypto_sha256_bytes(pay_slice)
+    let sha_ok = bytes_range_eq_32(raw, 52, actual_pay_dig, 0)
+    if !sha_ok {
+        return Err("tampered or corrupted libimage: payload SHA-256 mismatch")
+    }
+    let exp_key_dig = expected_key.composite_bytes()
+    let hdr_key_ok = bytes_range_eq_32(raw, 20, exp_key_dig, 0)
+
+    var pos = 88
+    let stored_key = LibImageKey.decode_from(raw, pos)?
+    if !hdr_key_ok || !stored_key.matches_expected(expected_key, sha_ok) {
+        return Err(
+            f"libimage key mismatch (ver={stored_key.carve_version} vs {expected_key.carve_version}, std={stored_key.lang_std_tag} vs {expected_key.lang_std_tag}, target={stored_key.target_triple} vs {expected_key.target_triple})"
+        )
+    }
+    let sema_summary = LibImageSemaSummary.decode_from(raw, pos)?
+    if !sema_summary.is_valid() {
+        return Err("invalid libimage: Sema summary seal failed validation")
+    }
+    let pp_snap = PpSnapshot.decode_from(raw, pos)?
+    if pos < 88 || pos > total_len {
+        return Err("malformed libimage: AST offset out of bounds")
+    }
+    Ok(LibImageDecodedPrefix {
+            key = stored_key,
+            sema_summary,
+            pp_snap,
+            ast_offset = pos,
+            total_len,
+    })
+}
+
+/// Decodes an explicit `--libimage <path>` file against caller's `opts` (matching version, std,
+/// target, defines, and verifying the stored `header_names` still hash identically to Carve's
+/// live embedded built-in headers!).
+pub pure fn decode_and_verify_explicit_libimage_prefix(
+    raw Bytes,
+    carve_version Text,
+    opts options.LangOptions
+) Result[LibImageDecodedPrefix, Text]
+    ensures match result { Ok(_) => raw.len() >= 88, Err(_) => true }
+{
+    let total_len = raw.len()
+    if raw.len() < 88 || total_len < 88 || total_len > 1073741824 {
+        return Err(f"invalid libimage: truncated container ({total_len} bytes < {LIBIMAGE_HDR_LEN})")
+    }
+    var probe_pos = 88
+    let stored_key = LibImageKey.decode_from(raw, probe_pos)?
+    let expected_key = LibImageKey.derive(carve_version, opts, stored_key.header_names)
+    match decode_and_verify_libimage_prefix(raw, expected_key) {
+        Ok(v) => Ok(v)
+        Err(e) => Err(e)
+    }
+}
