@@ -7,6 +7,8 @@
 //   - Deterministic input-order `.o` link assembly & strict `0..nsrc-1` diagnostic ordering
 //   - Fail-closed error & missing-object aggregation via `spec.parallel_tu_all_ok`
 
+import std.collections
+import std.os.env
 import std.os.fs
 import std.os.io
 import std.os.process
@@ -48,7 +50,7 @@ pub pure fn build_parallel_worker_args(
     {
         let a = raw_args[i]
         // Two-arg flags that belong exclusively to parent driver / linker
-        if a.match("-o" | "-j" | "--jobs" | "-L" | "-l" | "-MF" | "--emit-kir" | "--emit-kbc") {
+        if a.match("-o" | "-j" | "--jobs" | "-L" | "-l" | "-MF" | "--emit-kir" | "--emit-kbc" | "--batch-obj") {
             i = if i + 2 <= n { i + 2 } else { n }
             continue
         }
@@ -56,6 +58,7 @@ pub pure fn build_parallel_worker_args(
         if a.match(
             "-target" | "--target" | "-x" | "-I" | "-isystem" | "-iquote" | "-idirafter"
             | "-D" | "-U" | "-include" | "-include-pch" | "--pch-cache-dir" | "--run-cache-dir"
+            | "--libimage" | "--emit-libimage" | "--libimage-cache-dir" | "--header-cache-dir"
             | "-MT" | "--fn" | "--contract" | "--verify-timeout" | "--verify-slow-ms"
             | "--verify-rlimit" | "--svcomp-property" | "--svcomp-witness"
         ) {
@@ -77,6 +80,7 @@ pub pure fn build_parallel_worker_args(
             || a.starts_with("-Wl,")
             || a.starts_with("--emit-kir=")
             || a.starts_with("--emit-kbc=")
+            || a.starts_with("--batch-obj=")
         {
             i += 1
             continue
@@ -94,6 +98,105 @@ pub pure fn build_parallel_worker_args(
     out.push(tu_obj)
     out.push("-j")
     out.push("1")
+    out
+}
+
+/// Builds a batched child worker invocation for `slice_srcs[0..m)` -> `slice_objs[0..m)` so
+/// a single worker process shares its in-memory `LibImage`/`HeaderImage` + Sema snapshots
+/// across all TUs in its deterministic round-robin slice!
+pub pure fn build_parallel_batch_worker_args(
+    raw_args List[Text],
+    all_inputs List[Text],
+    slice_srcs List[Text],
+    slice_objs List[Text],
+    libimage_dir Text,
+    header_dir Text
+) List[Text]
+    ensures result.len() >= 3
+{
+    if slice_srcs.len() == 1 && slice_objs.len() == 1 {
+        var one = build_parallel_worker_args(raw_args, all_inputs, slice_srcs[0], slice_objs[0])
+        if !libimage_dir.is_empty() {
+            one.push("--libimage-cache-dir")
+            one.push(libimage_dir)
+        }
+        if !header_dir.is_empty() {
+            one.push("--header-cache-dir")
+            one.push(header_dir)
+        }
+        return one
+    }
+    var out List[Text] = []
+    let n = raw_args.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let a = raw_args[i]
+        if a.match("-o" | "-j" | "--jobs" | "-L" | "-l" | "-MF" | "--emit-kir" | "--emit-kbc" | "--batch-obj") {
+            i = if i + 2 <= n { i + 2 } else { n }
+            continue
+        }
+        if a.match(
+            "-target" | "--target" | "-x" | "-I" | "-isystem" | "-iquote" | "-idirafter"
+            | "-D" | "-U" | "-include" | "-include-pch" | "--pch-cache-dir" | "--run-cache-dir"
+            | "--libimage" | "--emit-libimage" | "--libimage-cache-dir" | "--header-cache-dir"
+            | "-MT" | "--fn" | "--contract" | "--verify-timeout" | "--verify-slow-ms"
+            | "--verify-rlimit" | "--svcomp-property" | "--svcomp-witness"
+        ) {
+            out.push(a)
+            if i + 1 < n {
+                out.push(raw_args[i + 1])
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if a.match("-c" | "--time" | "-shared" | "-static")
+            || (a.starts_with("-o") && a.len() > 2)
+            || (a.starts_with("-j") && a.len() > 2)
+            || a.starts_with("--jobs=")
+            || (a.starts_with("-L") && a.len() > 2)
+            || (a.starts_with("-l") && a.len() > 2)
+            || a.starts_with("-Wl,")
+            || a.starts_with("--emit-kir=")
+            || a.starts_with("--emit-kbc=")
+            || a.starts_with("--batch-obj=")
+        {
+            i += 1
+            continue
+        }
+        if text_in_list(all_inputs, a) {
+            i += 1
+            continue
+        }
+        out.push(a)
+        i += 1
+    }
+    if !libimage_dir.is_empty() {
+        out.push("--libimage-cache-dir")
+        out.push(libimage_dir)
+    }
+    if !header_dir.is_empty() {
+        out.push("--header-cache-dir")
+        out.push(header_dir)
+    }
+    out.push("-c")
+    out.push("-j")
+    out.push("1")
+    let ns = slice_srcs.len()
+    let no = slice_objs.len()
+    let m = if ns < no { ns } else { no }
+    var si = 0
+    while si < m
+        invariant 0 <= si && si <= m
+    {
+        out.push(slice_srcs[si])
+        out.push("--batch-obj")
+        out.push(slice_objs[si])
+        si += 1
+    }
     out
 }
 
@@ -143,57 +246,66 @@ pure fn safe_text_at(xs List[Text], idx Int) Text {
     if idx >= 0 && idx < xs.len() { xs[idx] } else { "" }
 }
 
-fn parallel_worker_loop(
+fn parallel_batch_worker_run(
     argv0 Text,
     raw_args List[Text],
     all_inputs List[Text],
-    src_files List[Text],
-    tu_objs List[Text],
-    next_idx AtomicInt,
+    slice_srcs List[Text],
+    slice_objs List[Text],
+    libimage_dir Text,
+    header_dir Text,
     worker_fails AtomicInt
 ) Int
     ensures result == 0
 {
-    let lim = src_files.len()
-    var iter = 0
-    while iter < lim
-        invariant 0 <= iter && iter <= lim
-    {
-        let idx = next_idx.fetch_add(1, sync.ORDER_SEQ_CST)
-        if idx >= 0 && idx < src_files.len() && idx < tu_objs.len() {
-            let src_p = safe_text_at(src_files, idx)
-            let obj_p = safe_text_at(tu_objs, idx)
-            let err_p = f"{obj_p}.carve.err"
-            let w_args = build_parallel_worker_args(raw_args, all_inputs, src_p, obj_p)
-            let out = process.Process.spawn_capture(argv0, w_args)
-            if out.exit_code != 0 {
-                let msg = if !out.stderr.is_empty() {
-                    out.stderr
-                } else if !out.stdout.is_empty() {
-                    out.stdout
-                } else {
-                    f"carve: parallel compile failed for `{src_p}` (exit {out.exit_code})\n"
-                }
-                discard fs.remove_file(obj_p)
-                discard fs.write(err_p, msg)
-                discard worker_fails.fetch_add(1, sync.ORDER_SEQ_CST)
-            }
+    if slice_srcs.len() == 0 || slice_objs.len() == 0 { return 0 }
+    let w_args = build_parallel_batch_worker_args(
+        raw_args, all_inputs, slice_srcs, slice_objs, libimage_dir, header_dir
+    )
+    let out = process.Process.spawn_capture(argv0, w_args)
+    if out.exit_code != 0 {
+        let msg = if !out.stderr.is_empty() {
+            out.stderr
+        } else if !out.stdout.is_empty() {
+            out.stdout
         } else {
-            break
+            f"carve: parallel batch compile failed (exit {out.exit_code})\n"
         }
-        iter += 1
+        // Ensure at least one failing TU in the slice carries a `.carve.err` sidecar!
+        let m = if slice_srcs.len() < slice_objs.len() { slice_srcs.len() } else { slice_objs.len() }
+        var has_err_file = false
+        var i = 0
+        while i < m
+            invariant 0 <= i && i <= m
+        {
+            if fs.exists(f"{safe_text_at(slice_objs, i)}.carve.err") {
+                has_err_file = true
+                break
+            }
+            i += 1
+        }
+        if !has_err_file && m > 0 {
+            let obj0 = safe_text_at(slice_objs, 0)
+            discard fs.remove_file(obj0)
+            discard fs.write(f"{obj0}.carve.err", msg)
+        }
+        discard worker_fails.fetch_add(1, sync.ORDER_SEQ_CST)
     }
     0
 }
 
-/// Compiles `src_files[0..nsrc)` into `tu_objs[0..nsrc)` across `workers` OS threads,
+/// Compiles `src_files[0..nsrc)` into `tu_objs[0..nsrc)` across `workers` OS threads using
+/// parent-prewarmed `LibImage`/`HeaderImage` caches + deterministic round-robin batched workers,
 /// aggregating exit codes and object-existence checks in strict `0..nsrc-1` order (fail-closed).
 fn parallel_compile_tus(
     argv0 Text,
     raw_args List[Text],
     opts options.LangOptions,
+    auto_cxx_isystems List[Text],
     src_files List[Text],
-    tu_objs List[Text]
+    tu_objs List[Text],
+    inout mem_pch PchMemCache,
+    inout prof PhaseProfile
 ) Result[Unit, Text]
     ensures match result { Ok(_) => src_files.len() > 0, Err(_) => true }
 {
@@ -207,7 +319,14 @@ fn parallel_compile_tus(
     if nsrc > 4096 {
         return Err("carve: error: too many translation units for parallel dispatch (> 4096)\n")
     }
-    let workers = opts.effective_jobs(nsrc)
+    // Pre-warm shared `LibImage` + guarded `HeaderImage` snapshots ONCE before spawning workers!
+    discard populate_shared_header_counts_and_prewarm(src_files, opts, auto_cxx_isystems, true, mem_pch, prof)
+    let ldir = resolve_libimage_cache_dir(opts)
+    let hdir = resolve_header_cache_dir(opts)
+
+    let req_jobs = opts.flags.raw().jobs.raw()
+    let workers_raw = spec.header_once_batch_worker_count(req_jobs, nsrc, 64)
+    let workers = if workers_raw >= 1 && workers_raw <= 64 { workers_raw } else { 1 }
     let all_inputs = opts.input_files
     // Clear any stale per-TU error sidecars before spawning bounded OS workers
     var ci = 0
@@ -219,15 +338,27 @@ fn parallel_compile_tus(
         ci += 1
     }
 
-    let next_idx = AtomicInt.new(0)
     let worker_fails = AtomicInt.new(0)
     var threads List[sync.Thread] = []
     var wi = 0
     while wi < workers
         invariant 0 <= wi && wi <= workers
     {
+        // Deterministic round-robin slice: worker `wi` owns every TU `idx` with `idx % workers == wi`!
+        var slice_srcs List[Text] = []
+        var slice_objs List[Text] = []
+        var ti = wi
+        while ti < nsrc
+            invariant wi <= ti && ti <= nsrc + workers
+        {
+            slice_srcs.push(safe_text_at(src_files, ti))
+            slice_objs.push(safe_text_at(tu_objs, ti))
+            ti += workers
+        }
+        let s_srcs = slice_srcs
+        let s_objs = slice_objs
         let th = sync.thread_start(|| {
-                parallel_worker_loop(argv0, raw_args, all_inputs, src_files, tu_objs, next_idx, worker_fails)
+                parallel_batch_worker_run(argv0, raw_args, all_inputs, s_srcs, s_objs, ldir, hdir, worker_fails)
         })
         threads.push(th)
         wi += 1
@@ -292,9 +423,11 @@ fn parallel_run_multi_c(
     argv0 Text,
     rest List[Text],
     opts options.LangOptions,
+    auto_cxx_isystems List[Text],
     src_files List[Text],
     primary Text,
     t_total0 Int,
+    inout mem_pch PchMemCache,
     inout prof PhaseProfile
 ) Int
     ensures result == 0 || result == 1
@@ -308,7 +441,7 @@ fn parallel_run_multi_c(
         par_objs.push(default_output_name(src_files[pi], opts))
         pi += 1
     }
-    match parallel_compile_tus(argv0, rest, opts, src_files, par_objs) {
+    match parallel_compile_tus(argv0, rest, opts, auto_cxx_isystems, src_files, par_objs, mem_pch, prof) {
         Ok(_) => {
             discard prof.print_report(primary, opts, wrapping { time.monotonic_ns() - t_total0 })
             0
@@ -326,6 +459,7 @@ fn parallel_run_multi_link(
     argv0 Text,
     rest List[Text],
     opts options.LangOptions,
+    auto_cxx_isystems List[Text],
     drv kova.KovaDriver,
     src_files List[Text],
     obj_files List[Text],
@@ -333,6 +467,7 @@ fn parallel_run_multi_link(
     primary Text,
     any_cxx_input Bool,
     t_total0 Int,
+    inout mem_pch PchMemCache,
     inout prof PhaseProfile
 ) Int
     ensures result == 0 || result == 1
@@ -347,7 +482,7 @@ fn parallel_run_multi_link(
         par_objs.push(f"{out_path}.tu{pi}.{pobj_ext}")
         pi += 1
     }
-    match parallel_compile_tus(argv0, rest, opts, src_files, par_objs) {
+    match parallel_compile_tus(argv0, rest, opts, auto_cxx_isystems, src_files, par_objs, mem_pch, prof) {
         Ok(_) => {}
         Err(msg) => {
             discard cleanup_temp_objs(par_objs)
@@ -387,4 +522,159 @@ fn parallel_run_multi_link(
     discard cleanup_temp_objs(par_objs)
     discard prof.print_report(primary, opts, wrapping { time.monotonic_ns() - t_total0 })
     link_rc_p
+}
+
+/// Runs multi-file `-c` compilation (either parent-dispatched parallel workers, batched worker
+/// mode with `--batch-obj`, or serial multi-TU sharing in-memory `LibImage`/`HeaderImage` caches).
+fn run_multi_c_compile_driver(
+    argv0 Text,
+    rest List[Text],
+    opts options.LangOptions,
+    auto_cxx_isystems List[Text],
+    inout drv kova.KovaDriver,
+    src_files List[Text],
+    primary Text,
+    allow_kbc_direct Bool,
+    t_total0 Int,
+    inout pcm_map collections.Map[Text, Text],
+    inout mem_pch PchMemCache,
+    inout prof PhaseProfile
+) Int
+    ensures result == 0 || result == 1
+{
+    let nsrc = src_files.len()
+    if !opts.dep_file.is_empty() && opts.dep_mode != options.DepMode.None {
+        io.eprintln("carve: error: cannot specify `-MF` when compiling multiple source files with `-c`")
+        return 1
+    }
+    let cwd = env.Env.cwd()
+    var seen_dests = collections.Map[Text, Text].new()
+    let is_batch_worker = opts.batch_obj_paths.len() == nsrc
+    var ci = 0
+    while ci < nsrc
+        invariant 0 <= ci && ci <= nsrc
+    {
+        let sf = src_files[ci]
+        let o_p = if is_batch_worker { safe_text_at(opts.batch_obj_paths, ci) } else { default_output_name(sf, opts) }
+        let ok = canonical_dest_key(o_p, cwd)
+        match seen_dests.get(ok) {
+            Some(prev) => {
+                io.eprintln(f"carve: error: duplicate output destination `{o_p}` for `{prev}` and `{sf}`")
+                return 1
+            }
+            None => { seen_dests.set(ok, f"{sf} ({o_p})") }
+        }
+        if opts.dep_mode == options.DepMode.MD || opts.dep_mode == options.DepMode.MMD {
+            let df = f"{strip_ext(o_p)}.d"
+            let dk = canonical_dest_key(df, cwd)
+            match seen_dests.get(dk) {
+                Some(prev) => {
+                    io.eprintln(f"carve: error: duplicate output destination `{df}` for `{prev}` and `{sf}`")
+                    return 1
+                }
+                None => { seen_dests.set(dk, f"{sf} ({df})") }
+            }
+        }
+        ci += 1
+    }
+    if !is_batch_worker && parallel_dispatch_eligible(opts, nsrc, false, false) {
+        return parallel_run_multi_c(argv0, rest, opts, auto_cxx_isystems, src_files, primary, t_total0, mem_pch, prof)
+    }
+    discard populate_shared_header_counts_and_prewarm(src_files, opts, auto_cxx_isystems, false, mem_pch, prof)
+    var batch_failed = false
+    var si = 0
+    while si < nsrc
+        invariant 0 <= si && si <= nsrc
+    {
+        let sf = src_files[si]
+        let o_p = if is_batch_worker { safe_text_at(opts.batch_obj_paths, si) } else { default_output_name(sf, opts) }
+        let cu_i = match compile_single_unit(
+            sf, opts, auto_cxx_isystems, true, false, allow_kbc_direct, true, pcm_map, mem_pch, prof
+        ) {
+            Ok(v) => v
+            Err(msg) => {
+                if is_batch_worker {
+                    discard fs.remove_file(o_p)
+                    discard fs.write(f"{o_p}.carve.err", msg)
+                    batch_failed = true
+                    si += 1
+                    continue
+                }
+                io.eprint(msg)
+                return 1
+            }
+        }
+        match emit_depfile_if_requested(sf, o_p, cu_i.deps, opts) {
+            Ok(_) => {}
+            Err(msg) => {
+                if is_batch_worker {
+                    discard fs.remove_file(o_p)
+                    discard fs.write(f"{o_p}.carve.err", msg)
+                    batch_failed = true
+                    si += 1
+                    continue
+                }
+                io.eprint(msg)
+                return 1
+            }
+        }
+        if cu_i.has_kbc && allow_kbc_direct {
+            match drv.compile_kbc_object(cu_i.kbc_bytes, "", o_p, opts) {
+                Ok(_) => {}
+                Err(msg) => {
+                    let em = f"carve: object compile (kbc) failed for `{sf}`:\n{msg}\n"
+                    if is_batch_worker {
+                        discard fs.remove_file(o_p)
+                        discard fs.write(f"{o_p}.carve.err", em)
+                        batch_failed = true
+                        si += 1
+                        continue
+                    }
+                    io.eprint(em)
+                    return 1
+                }
+            }
+        } else {
+            let k_p = f"{o_p}.carve.kir"
+            match fs.write(k_p, cu_i.kir_text) {
+                Ok(_) => {}
+                Err(e) => {
+                    let em = f"carve: error writing `{k_p}`: {e.message()}\n"
+                    if is_batch_worker {
+                        discard fs.remove_file(o_p)
+                        discard fs.write(f"{o_p}.carve.err", em)
+                        batch_failed = true
+                        si += 1
+                        continue
+                    }
+                    io.eprint(em)
+                    return 1
+                }
+            }
+            let c_res = drv.compile_object(cu_i.kir_text, k_p, o_p, opts)
+            discard fs.remove_file(k_p)
+            match c_res {
+                Ok(_) => {}
+                Err(msg) => {
+                    let em = f"carve: object compile failed for `{sf}`:\n{msg}\n"
+                    if is_batch_worker {
+                        discard fs.remove_file(o_p)
+                        discard fs.write(f"{o_p}.carve.err", em)
+                        batch_failed = true
+                        si += 1
+                        continue
+                    }
+                    io.eprint(em)
+                    return 1
+                }
+            }
+        }
+        si += 1
+    }
+    if batch_failed { return 1 }
+    prof.kova_codegen_ns = drv.total_codegen_ns
+    prof.link_ns = drv.total_link_ns
+    prof.used_kova_exe = drv.used_kova_exe
+    discard prof.print_report(primary, opts, wrapping { time.monotonic_ns() - t_total0 })
+    0
 }

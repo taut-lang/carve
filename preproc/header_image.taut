@@ -1,0 +1,836 @@
+// preproc/header_image.taut — Content-Addressed Header-Once Multi-TU Guard Analyzer & Codec (`carve#36`)
+//
+// Parses each shared guarded project/system header ONCE into an immutable SHA-256-sealed
+// `CARVE-HIMGV1` snapshot keyed by `(header_canon_path, content_sha256, macro_env_fingerprint,
+// search_path_fingerprint, lang_std, target)`.
+//
+// Soundness (backed by `spec/carve_libimage_spec.taut` & `CarveLibImageHeaderOnceSoundness.lean`):
+//   - X-Macro safety: NEVER caches a header lacking unconditional `#pragma once` or a complete
+//     top-level `#ifndef GUARD ... #define GUARD ... #endif` with ZERO trailing tokens, or any
+//     header referencing `__BASE_FILE__`, `__COUNTER__`, or `#include_next`!
+//   - Macro-environment isolation: computes a canonically sorted SHA-256 over the COMPLETE active
+//     macro table (`PpSnapshot.macros`), `pragma_once`, `include_guards`, `counter`, `-D`/`-U`,
+//     and `-I`/`-isystem`/`-iquote`/`-idirafter` before entering the header. Any macro divergence
+//     produces a distinct key -> zero stale-macro poisoning!
+
+import std.collections
+import std.crypto
+import std.ffi
+import std.text
+import options
+import spec
+
+pub const HEADER_IMAGE_MAGIC Text = "CARVE-HIMGV1"
+pub const HEADER_IMAGE_SCHEMA_VER Int = 1
+pub const HEADER_IMAGE_HDR_LEN Int = 88
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum HeaderStepKind {
+    DefineOrUndef = 0
+    Include = 1
+}
+
+/// Static include-guard / `#pragma once` analysis result for a single header file.
+pub record HeaderGuardAnalysis {
+    pub has_pragma_once       Bool
+    pub has_include_guard     Bool
+    pub guard_macro           Text
+    pub has_trailing_tokens   Bool
+    pub uses_dynamic_tu_macro Bool
+    pub uses_file_macro       Bool
+    pub eligible              Bool
+}
+
+/// Single leading preprocessor directive step (`#define`/`#undef` or `#include`).
+pub record HeaderIncludeStep {
+    pub kind        HeaderStepKind
+    pub header_name Text
+    pub is_angled   Bool
+    pub raw_line    Text
+    pub start_line  Int
+    pub end_byte    Int
+    pub next_line   Int
+}
+
+/// Result of scanning leading `#define`/`#undef` and `#include` steps at the top of a TU.
+pub record LeadingHeaderSteps {
+    pub steps     List[HeaderIncludeStep]
+    pub rest_src  Text
+    pub rest_line Int
+}
+
+/// Content-addressed key `(canon_path, content_sha256, macro_env_fp, search_path_fp, lang_std, target)`.
+pub record HeaderImageKey {
+    pub carve_version  Text
+    pub canon_path     Text
+    pub resolved_path  Text
+    pub content_sha256 Text
+    pub macro_env_fp   Text
+    pub search_path_fp Text
+    pub lang_std_tag   Int
+    pub std_year       Int
+    pub dialect_fp     Text
+    pub target_triple  Text
+    pub guard_ok       Bool
+    pub composite_hex  Text
+}
+
+/// Decoded & cryptographically verified prefix of a `CARVE-HIMGV1` binary snapshot.
+pub record HeaderImageDecodedPrefix {
+    pub key        HeaderImageKey
+    pub pp_snap    PpSnapshot
+    pub ast_offset Int
+    pub total_len  Int
+}
+
+pure fn sort_texts_lex(xs_in List[Text]) List[Text] {
+    var xs List[Text] = []
+    let n = xs_in.len()
+    var k = 0
+    while k < n
+        invariant 0 <= k && k <= n
+    {
+        xs.push(xs_in[k])
+        k += 1
+    }
+    let m = xs.len()
+    var i = 1
+    while i < m
+        invariant 1 <= i && i <= m + 1
+    {
+        let key = xs[i]
+        var j = i - 1
+        while j >= 0 && j < m - 1 && xs[j] > key
+            invariant -1 <= j && j < m
+        {
+            xs[j + 1] = xs[j]
+            j -= 1
+        }
+        if j + 1 >= 0 && j + 1 < m {
+            xs[j + 1] = key
+        }
+        i += 1
+    }
+    xs
+}
+
+pure fn parse_directive_kw_and_rest(raw_line Text, allow_digraphs Bool) (Bool, Text, Text) {
+    let n = raw_line.len()
+    var pos = 0
+    while pos < n && raw_line.byte_at(pos).match(32 | 9 | 11 | 12)
+        invariant 0 <= pos && pos <= n
+    {
+        pos += 1
+    }
+    if pos >= n { return (false, "", "") }
+    var after_h = pos
+    if raw_line.byte_at(pos) == 35 {
+        after_h = pos + 1
+    } else if allow_digraphs && pos + 1 < n && raw_line.byte_at(pos) == 37 && raw_line.byte_at(pos + 1) == 58 {
+        after_h = pos + 2
+    } else {
+        return (false, "", "")
+    }
+    if after_h < 0 { after_h = 0 }
+    if after_h > n { after_h = n }
+    while after_h < n && raw_line.byte_at(after_h).match(32 | 9 | 11 | 12)
+        invariant 0 <= after_h && after_h <= n
+    {
+        after_h += 1
+    }
+    var kw_end = after_h
+    while kw_end < n && pp_is_alnum(raw_line.byte_at(kw_end))
+        invariant after_h <= kw_end && kw_end <= n
+    {
+        kw_end += 1
+    }
+    let dkw = raw_line[after_h..kw_end]
+    let rest = if kw_end < n { raw_line[kw_end..n].trim() } else { "" }
+    (true, dkw, rest)
+}
+
+pure fn extract_define_ident(rest Text) Text {
+    let s = rest.trim_start()
+    let n = s.len()
+    if n == 0 || !pp_is_alpha(s.byte_at(0)) { return "" }
+    var i = 1
+    while i < n && pp_is_alnum(s.byte_at(i))
+        invariant 1 <= i && i <= n
+    {
+        i += 1
+    }
+    s[0..i]
+}
+
+/// Statically analyzes whether a header file has an unconditional `#pragma once` or a complete
+/// top-level `#ifndef GUARD ... #define GUARD ... #endif` with zero trailing tokens and zero
+/// TU-dependent dynamic macros (`__BASE_FILE__`, `__COUNTER__`, `#include_next`).
+/// Strictly disqualifies unguarded X-macro headers (`#include "fields.def"`) via
+/// `spec.header_once_guard_eligible`.
+pub pure fn analyze_header_guard_eligibility(src Text, opts options.LangOptions) HeaderGuardAnalysis
+    ensures !result.eligible || !result.uses_dynamic_tu_macro
+{
+    let uses_dyn = src.contains("__BASE_FILE__") || src.contains("__COUNTER__")
+        || src.contains("include_next")
+    let uses_file = src.contains("__FILE__")
+    var tmp_diags = options.DiagBag.new()
+    let lines = prepare_logical_lines(src, "<header-guard-scan>", opts, tmp_diags)
+    let allow_dig = opts.flags.raw().digraphs
+
+    var has_pragma_once = false
+    var gstate = 0 // 0=init, 1=inside outer guard, 2=closed outer guard, -1=disqualified
+    var guard_macro = ""
+    var saw_guard_define = false
+    var has_trailing_tokens = false
+    var depth = 0
+
+    let nl = lines.len()
+    var li = 0
+    while li < nl
+        invariant 0 <= li && li <= nl
+        invariant 0 <= depth && depth <= 1048576
+    {
+        let raw_line = lines[li].text
+        let tr = raw_line.trim()
+        if tr.is_empty() {
+            li += 1
+            continue
+        }
+        let (is_dir, dkw, rest) = parse_directive_kw_and_rest(raw_line, allow_dig)
+        if is_dir {
+            if dkw.match("if" | "ifdef" | "ifndef") {
+                if depth == 0 {
+                    if gstate == 0 {
+                        let gn = extract_include_guard_macro(dkw, rest)
+                        if !gn.is_empty() {
+                            gstate = 1
+                            guard_macro = gn
+                        } else {
+                            gstate = -1
+                        }
+                    } else if gstate == 2 {
+                        has_trailing_tokens = true
+                    } else {
+                        gstate = -1
+                    }
+                }
+                if depth < 1048576 { depth += 1 }
+            } else if dkw.match("elif" | "elifdef" | "elifndef" | "else") {
+                if depth == 1 && gstate == 1 {
+                    gstate = -1
+                }
+            } else if dkw == "endif" {
+                if depth == 1 && gstate == 1 {
+                    gstate = 2
+                }
+                if depth > 0 {
+                    depth -= 1
+                } else {
+                    gstate = -1
+                }
+            } else if dkw == "pragma" {
+                if rest == "once" && depth == 0 {
+                    has_pragma_once = true
+                }
+                if depth == 0 && gstate == 2 && rest != "once" {
+                    has_trailing_tokens = true
+                }
+            } else if dkw == "define" {
+                if depth == 1 && gstate == 1 && !saw_guard_define {
+                    if extract_define_ident(rest) == guard_macro {
+                        saw_guard_define = true
+                    }
+                } else if depth == 0 {
+                    if gstate == 0 { gstate = -1 } else if gstate == 2 { has_trailing_tokens = true }
+                }
+            } else {
+                if depth == 0 {
+                    if gstate == 0 { gstate = -1 } else if gstate == 2 { has_trailing_tokens = true }
+                }
+            }
+        } else {
+            if depth == 0 {
+                if gstate == 0 { gstate = -1 } else if gstate == 2 { has_trailing_tokens = true }
+            }
+        }
+        li += 1
+    }
+
+    let has_ig = gstate == 2 && saw_guard_define && !guard_macro.is_empty() && depth == 0
+    let po_i = if has_pragma_once { 1 } else { 0 }
+    let ig_i = if has_ig { 1 } else { 0 }
+    let tr_i = if has_trailing_tokens { 1 } else { 0 }
+    let dyn_flag = uses_dyn || tmp_diags.has_errors()
+    if dyn_flag {
+        return HeaderGuardAnalysis {
+            has_pragma_once,
+            has_include_guard = has_ig,
+            guard_macro,
+            has_trailing_tokens,
+            uses_dynamic_tu_macro = true,
+            uses_file_macro = uses_file,
+            eligible = false,
+        }
+    }
+    let eligible = spec.header_once_guard_eligible(po_i, ig_i, tr_i, 0) == 1
+    HeaderGuardAnalysis {
+        has_pragma_once,
+        has_include_guard = has_ig,
+        guard_macro,
+        has_trailing_tokens,
+        uses_dynamic_tu_macro = false,
+        uses_file_macro = uses_file,
+        eligible,
+    }
+}
+
+/// Scans leading comments, blank lines, simple `#define`/`#undef` directives, and consecutive
+/// `#include <...>` / `#include "..."` directives at the top of a translation unit.
+pub pure fn split_leading_header_steps(src Text) LeadingHeaderSteps
+    ensures result.rest_line >= 1
+{
+    let n = src.len()
+    var pos = 0
+    var line_no = 1
+    var in_block_comment = false
+    var steps List[HeaderIncludeStep] = []
+    var last_end = 0
+    var last_line = 1
+
+    while pos < n
+        invariant 0 <= pos && pos <= n
+        invariant 1 <= line_no && line_no <= n + 1
+        invariant 0 <= last_end && last_end <= n
+        invariant 1 <= last_line && last_line <= n + 2
+    {
+        let line_start = pos
+        while pos < n && src.byte_at(pos) != 10
+            invariant line_start <= pos && pos <= n
+        {
+            pos += 1
+        }
+        let line_end = if pos < n { pos + 1 } else { pos }
+        var line = src[line_start..pos]
+        if line.ends_with("\r") && line.len() >= 1 { line = line[..line.len() - 1] }
+        let ln = line.len()
+        if ln > 0 && line.byte_at(ln - 1) == 92 { break }
+
+        if in_block_comment {
+            var ci = 0
+            var closed_at = -1
+            while ci + 1 < ln
+                invariant 0 <= ci && ci <= ln
+            {
+                if line.byte_at(ci) == 42 && line.byte_at(ci + 1) == 47 {
+                    closed_at = ci + 2
+                    break
+                }
+                ci += 1
+            }
+            if closed_at < 0 {
+                pos = line_end
+                if line_no <= n { line_no += 1 }
+                continue
+            }
+            in_block_comment = false
+            let tail = if closed_at <= ln { line[closed_at..ln].trim() } else { "" }
+            if tail.is_empty() || tail.starts_with("//") {
+                pos = line_end
+                if line_no <= n { line_no += 1 }
+                continue
+            }
+            break
+        }
+
+        let tr = line.trim()
+        let trn = tr.len()
+        if trn == 0 || tr.starts_with("//") {
+            pos = line_end
+            if line_no <= n { line_no += 1 }
+            continue
+        }
+        if tr.starts_with("/*") && trn >= 2 {
+            var ci = 2
+            var closed_at = -1
+            while ci + 1 < trn
+                invariant 2 <= ci && ci <= trn
+            {
+                if tr.byte_at(ci) == 42 && tr.byte_at(ci + 1) == 47 {
+                    closed_at = ci + 2
+                    break
+                }
+                ci += 1
+            }
+            if closed_at < 0 {
+                in_block_comment = true
+                pos = line_end
+                if line_no <= n { line_no += 1 }
+                continue
+            }
+            let tail = if closed_at <= trn { tr[closed_at..trn].trim() } else { "" }
+            if tail.is_empty() || tail.starts_with("//") {
+                pos = line_end
+                if line_no <= n { line_no += 1 }
+                continue
+            }
+            break
+        }
+        if tr.starts_with("#") && trn >= 1 {
+            let after_h = tr[1..trn].trim_start()
+            if after_h.starts_with("include") && after_h.len() > 7 && after_h.byte_at(7).match(32 | 9 | 60 | 34) {
+                let arg = after_h[7..after_h.len()].trim_start()
+                if arg.starts_with("<") && arg.len() >= 2 {
+                    var j = 1
+                    while j < arg.len() && arg.byte_at(j) != 62
+                        invariant 1 <= j && j <= arg.len()
+                    {
+                        j += 1
+                    }
+                    if j < arg.len() && arg.byte_at(j) == 62 && j > 1 {
+                        let hn = arg[1..j]
+                        steps.push(HeaderIncludeStep {
+                                kind = HeaderStepKind.Include,
+                                header_name = hn,
+                                is_angled = true,
+                                raw_line = line,
+                                start_line = line_no,
+                                end_byte = line_end,
+                                next_line = line_no + 1,
+                        })
+                        last_end = line_end
+                        last_line = line_no + 1
+                        pos = line_end
+                        if line_no <= n { line_no += 1 }
+                        continue
+                    }
+                } else if arg.starts_with("\"") && arg.len() >= 2 {
+                    var j = 1
+                    while j < arg.len() && arg.byte_at(j) != 34
+                        invariant 1 <= j && j <= arg.len()
+                    {
+                        j += 1
+                    }
+                    if j < arg.len() && arg.byte_at(j) == 34 && j > 1 {
+                        let hn = arg[1..j]
+                        steps.push(HeaderIncludeStep {
+                                kind = HeaderStepKind.Include,
+                                header_name = hn,
+                                is_angled = false,
+                                raw_line = line,
+                                start_line = line_no,
+                                end_byte = line_end,
+                                next_line = line_no + 1,
+                        })
+                        last_end = line_end
+                        last_line = line_no + 1
+                        pos = line_end
+                        if line_no <= n { line_no += 1 }
+                        continue
+                    }
+                }
+            } else if (after_h.starts_with("define") && after_h.len() > 6 && after_h.byte_at(6).match(32 | 9))
+                || (after_h.starts_with("undef") && after_h.len() > 5 && after_h.byte_at(5).match(32 | 9))
+            {
+                steps.push(HeaderIncludeStep {
+                        kind = HeaderStepKind.DefineOrUndef,
+                        header_name = "",
+                        is_angled = false,
+                        raw_line = line,
+                        start_line = line_no,
+                        end_byte = line_end,
+                        next_line = line_no + 1,
+                })
+                last_end = line_end
+                last_line = line_no + 1
+                pos = line_end
+                if line_no <= n { line_no += 1 }
+                continue
+            }
+        }
+        break
+    }
+
+    if steps.len() == 0 || last_end <= 0 {
+        return LeadingHeaderSteps {
+            steps = [],
+            rest_src = src,
+            rest_line = 1,
+        }
+    }
+    LeadingHeaderSteps {
+        steps,
+        rest_src = src[last_end..n],
+        rest_line = last_line,
+    }
+}
+
+/// Internal implementation for `PpSnapshot.macro_env_fingerprint`.
+pure fn compute_macro_env_fingerprint_impl(pp_snap PpSnapshot, opts options.LangOptions) Text
+    ensures result.len() >= 0
+{
+    let tb = text.TextBuilder.new()
+    tb.push("carve-macro-env-v1|ctr=")
+    tb.push(Text.from_int(pp_snap.counter.raw()))
+    tb.push("|defs=")
+    tb.push(opts.libimage_define_fingerprint())
+    tb.push("|inc=")
+    tb.push(opts.libimage_search_path_fingerprint())
+    tb.push("|macros:")
+    let mkeys = sort_texts_lex(pp_snap.macros.keys())
+    let nmk = mkeys.len()
+    var i = 0
+    while i < nmk
+        invariant 0 <= i && i <= nmk
+    {
+        let k = mkeys[i]
+        match pp_snap.macros.get(k) {
+            Some(m) => {
+                tb.push(m.name)
+                tb.push("|")
+                tb.push(if m.is_func { "F" } else { "O" })
+                tb.push(if m.is_variadic { "V" } else { "_" })
+                tb.push(m.va_param)
+                tb.push("(")
+                let np = m.params.len()
+                var pi = 0
+                while pi < np
+                    invariant 0 <= pi && pi <= np
+                {
+                    if pi > 0 { tb.push(",") }
+                    tb.push(m.params[pi])
+                    pi += 1
+                }
+                tb.push(")=")
+                let nb = m.body.len()
+                var bi = 0
+                while bi < nb
+                    invariant 0 <= bi && bi <= nb
+                {
+                    let bt = m.body[bi]
+                    tb.push(Text.from_int(bt.kind.tag().as(Int)))
+                    tb.push(":")
+                    tb.push(bt.text)
+                    tb.push(";")
+                    bi += 1
+                }
+                tb.push("\n")
+            }
+            None => {}
+        }
+        i += 1
+    }
+    tb.push("|po:")
+    let pos_sorted = sort_texts_lex(pp_snap.pragma_once.items())
+    let npo = pos_sorted.len()
+    i = 0
+    while i < npo
+        invariant 0 <= i && i <= npo
+    {
+        tb.push(pos_sorted[i])
+        tb.push("\n")
+        i += 1
+    }
+    tb.push("|guards:")
+    let gks = sort_texts_lex(pp_snap.include_guards.keys())
+    let ngk = gks.len()
+    i = 0
+    while i < ngk
+        invariant 0 <= i && i <= ngk
+    {
+        let gk = gks[i]
+        tb.push(gk)
+        tb.push("=")
+        tb.push(pp_snap.include_guards.get(gk) ?? "")
+        tb.push("\n")
+        i += 1
+    }
+    crypto.crypto_sha256_hex(tb.finish())
+}
+
+/// Initializes a baseline `PpSnapshot` containing ONLY predefined + CLI `-D`/`-U` macros (no files yet).
+pub fn init_base_pp_snapshot(filename Text, opts options.LangOptions) PpSnapshot
+    ensures result.deps.len() >= 0
+{
+    let (_, snap) = preprocess_source_with_snapshot(filename, "", opts, false)
+    snap
+}
+
+/// Advances preprocessing of `src` (starting at 1-based line `start_line`) on top of `base_snap`
+/// and returns BOTH the preprocessed output and the updated `PpSnapshot` (preserving all prior
+/// `dep_entries` and recording SHA-256 hashes of every newly included disk header!).
+pub fn preprocess_step_from_snapshot(
+    filename Text,
+    src Text,
+    start_line Int,
+    opts options.LangOptions,
+    base_snap PpSnapshot
+) (PreprocResult, PpSnapshot)
+    ensures result.0.output.len() >= 0
+{
+    var st = PpState.new(filename, opts)
+    st.macros = base_snap.macros
+    st.pragma_once = base_snap.pragma_once
+    st.include_guards = base_snap.include_guards
+    st.deps = base_snap.deps
+    st.dep_entries = base_snap.dep_entries
+    st.track_dep_hashes = true
+    st.counter = base_snap.counter
+    let nsd = base_snap.deps.len()
+    var di = 0
+    while di < nsd
+        invariant 0 <= di && di <= nsd
+    {
+        st.deps_seen.insert(base_snap.deps[di])
+        di += 1
+    }
+    let nde = base_snap.dep_entries.len()
+    var ei = 0
+    while ei < nde
+        invariant 0 <= ei && ei <= nde
+    {
+        st.dep_hash_seen.insert(base_snap.dep_entries[ei].path)
+        ei += 1
+    }
+
+    let out = text.TextBuilder.new()
+    let eff_line = if start_line > 0 { start_line } else { 1 }
+    let full_src = if eff_line > 1 {
+        let pad = text.TextBuilder.new()
+        var k = 1
+        while k < eff_line
+            invariant 1 <= k && k <= eff_line
+        {
+            pad.push("\n")
+            k += 1
+        }
+        pad.push(src)
+        pad.finish()
+    } else {
+        src
+    }
+    out.push(f"# 1 \"{filename}\"\n")
+    st.preprocess_source_inner(full_src, filename, NO_SEARCH_SLOT, out)
+
+    let out_raw = out.finish()
+    let out_safe = if out_raw != "" { out_raw } else { "\n" }
+    let res = PreprocResult {
+        output = out_safe,
+        deps = st.deps,
+        diags = st.diags,
+    }
+    let next_snap = PpSnapshot {
+        macros = st.macros,
+        pragma_once = st.pragma_once,
+        include_guards = st.include_guards,
+        deps = st.deps,
+        dep_entries = st.dep_entries,
+        counter = st.counter,
+    }
+    (res, next_snap)
+}
+
+impl HeaderImageKey {
+    /// Builds a canonical content-addressed `HeaderImageKey` for a guarded header.
+    pub pure fn derive(
+        carve_version Text,
+        canon_path Text,
+        resolved_path Text,
+        content_sha256 Text,
+        macro_env_fp Text,
+        opts options.LangOptions,
+        guard_ok Bool
+    ) HeaderImageKey
+        ensures result.std_year == opts.std_year && result.guard_ok == guard_ok
+    {
+        let search_path_fp = crypto.crypto_sha256_hex(opts.libimage_search_path_fingerprint())
+        let lang_std_tag = opts.std.tag().as(Int)
+        let std_year = opts.std_year
+        let dialect_fp = opts.libimage_dialect_fingerprint()
+        let target_triple = opts.target.triple
+        let g_s = if guard_ok { "1" } else { "0" }
+        let composite_hex = crypto.crypto_sha256_hex(
+            f"carve-himg-key-v1|{carve_version}|{canon_path}|{resolved_path}|{content_sha256}|{macro_env_fp}|{search_path_fp}|{lang_std_tag}|{std_year}|{dialect_fp}|{target_triple}|{g_s}"
+        )
+        HeaderImageKey {
+            carve_version,
+            canon_path,
+            resolved_path,
+            content_sha256,
+            macro_env_fp,
+            search_path_fp,
+            lang_std_tag,
+            std_year,
+            dialect_fp,
+            target_triple,
+            guard_ok,
+            composite_hex,
+        }
+    }
+
+    pub pure fn composite_bytes(self) Bytes
+        ensures result.len() >= 0
+    {
+        crypto.crypto_sha256_bytes(Bytes.from_text(self.composite_hex))
+    }
+
+    pub pure fn encode_to(self, inout buf Bytes)
+        ensures buf.len() >= 0
+    {
+        push_len_text(buf, self.carve_version)
+        push_len_text(buf, self.canon_path)
+        push_len_text(buf, self.resolved_path)
+        push_len_text(buf, self.content_sha256)
+        push_len_text(buf, self.macro_env_fp)
+        push_len_text(buf, self.search_path_fp)
+        buf.push_u32_le(self.lang_std_tag)
+        buf.push_u32_le(self.std_year)
+        push_len_text(buf, self.dialect_fp)
+        push_len_text(buf, self.target_triple)
+        buf.push(if self.guard_ok { 1u8 } else { 0u8 })
+    }
+
+    pub pure fn decode_from(buf Bytes, inout pos Int) Result[HeaderImageKey, Text]
+        ensures match result { Ok(_) => buf.len() >= 4, Err(_) => true }
+    {
+        if buf.len() < 4 { return Err("truncated header-image key") }
+        let carve_version = read_len_text(buf, pos)?
+        let canon_path = read_len_text(buf, pos)?
+        let resolved_path = read_len_text(buf, pos)?
+        let content_sha256 = read_len_text(buf, pos)?
+        let macro_env_fp = read_len_text(buf, pos)?
+        let search_path_fp = read_len_text(buf, pos)?
+        let lang_std_tag = read_u32_checked(buf, pos)?
+        let std_year = read_u32_checked(buf, pos)?
+        let dialect_fp = read_len_text(buf, pos)?
+        let target_triple = read_len_text(buf, pos)?
+        let gb = read_u8_checked(buf, pos)?
+        let guard_ok = gb == 1
+        let g_s = if guard_ok { "1" } else { "0" }
+        let composite_hex = crypto.crypto_sha256_hex(
+            f"carve-himg-key-v1|{carve_version}|{canon_path}|{resolved_path}|{content_sha256}|{macro_env_fp}|{search_path_fp}|{lang_std_tag}|{std_year}|{dialect_fp}|{target_triple}|{g_s}"
+        )
+        Ok(HeaderImageKey {
+                carve_version,
+                canon_path,
+                resolved_path,
+                content_sha256,
+                macro_env_fp,
+                search_path_fp,
+                lang_std_tag,
+                std_year,
+                dialect_fp,
+                target_triple,
+                guard_ok,
+                composite_hex,
+        })
+    }
+
+    /// Evaluates full 9-way cache-admission safety via verified `spec.header_once_reuse_valid`.
+    pub pure fn matches_expected(
+        self,
+        expected HeaderImageKey,
+        deps_live_ok Bool,
+        payload_sha_ok Bool
+    ) Bool
+        ensures !result || (self.guard_ok && expected.guard_ok && deps_live_ok && payload_sha_ok)
+    {
+        if !self.guard_ok || !expected.guard_ok || !deps_live_ok || !payload_sha_ok {
+            return false
+        }
+        let cp_ok = if self.canon_path == expected.canon_path
+            && self.resolved_path == expected.resolved_path
+            && self.carve_version == expected.carve_version { 1 } else { 0 }
+        let cs_ok = if self.content_sha256 == expected.content_sha256 { 1 } else { 0 }
+        let me_ok = if self.macro_env_fp == expected.macro_env_fp { 1 } else { 0 }
+        let me_req = spec.header_once_macro_env_eq_required(0, 0, me_ok)
+        let sp_ok = if self.search_path_fp == expected.search_path_fp { 1 } else { 0 }
+        let ls_ok = if self.lang_std_tag == expected.lang_std_tag && self.std_year == expected.std_year
+            && self.dialect_fp == expected.dialect_fp { 1 } else { 0 }
+        let tg_ok = if self.target_triple == expected.target_triple { 1 } else { 0 }
+        spec.header_once_reuse_valid(1, cp_ok, cs_ok, me_req, sp_ok, ls_ok, tg_ok, 1, 1) == 1
+    }
+
+    /// Encodes a deterministic, SHA-256-sealed `CARVE-HIMGV1` binary `HeaderImage` container.
+    pub pure fn encode_container_bytes(
+        self,
+        pp_snap PpSnapshot,
+        ast_payload Bytes
+    ) Bytes
+        ensures result.len() >= 0
+    {
+        var payload = Bytes.with_capacity(65536)
+        self.encode_to(payload)
+        pp_snap.encode_to(payload)
+        payload.append(ast_payload)
+
+        let key_dig = self.composite_bytes()
+        let pay_dig = crypto.crypto_sha256_bytes(payload)
+        let pay_len = payload.len()
+        let total_cap = if pay_len <= 1073741824 - HEADER_IMAGE_HDR_LEN {
+            HEADER_IMAGE_HDR_LEN + pay_len
+        } else {
+            HEADER_IMAGE_HDR_LEN
+        }
+        var out = Bytes.with_capacity(total_cap)
+        out.push_text(HEADER_IMAGE_MAGIC)
+        out.push_u32_le(HEADER_IMAGE_SCHEMA_VER)
+        out.push_u32_le(0)
+        out.append(key_dig)
+        out.append(pay_dig)
+        out.push_u32_le(pay_len)
+        out.append(payload)
+        out
+    }
+}
+
+/// Cryptographically verifies and decodes a `CARVE-HIMGV1` binary `HeaderImage` container fail-closed.
+pub pure fn decode_and_verify_header_image_prefix(
+    raw Bytes,
+    expected_key HeaderImageKey
+) Result[HeaderImageDecodedPrefix, Text]
+    ensures match result { Ok(_) => raw.len() >= 88, Err(_) => true }
+{
+    let total_len = raw.len()
+    if raw.len() < 88 || total_len < 88 || total_len > 1073741824 {
+        return Err(f"invalid header-image: truncated container ({total_len} bytes < {HEADER_IMAGE_HDR_LEN})")
+    }
+    var magic_b = Bytes.with_capacity(12)
+    magic_b.append_range(raw, 0, 12)
+    let magic_ok = if magic_b.to_text() == HEADER_IMAGE_MAGIC { 1 } else { 0 }
+    let schema = raw.read_u32_le(12).as(Int)
+    let schema_ok = if schema == HEADER_IMAGE_SCHEMA_VER { 1 } else { 0 }
+    let decl_pay_len = raw.read_u32_le(84).as(Int)
+    if decl_pay_len < 0 || decl_pay_len > 1073741824 || decl_pay_len > total_len - 88 {
+        return Err(f"invalid header-image payload length ({decl_pay_len} vs total {total_len})")
+    }
+    if spec.libimage_header_valid(magic_ok, schema_ok, decl_pay_len, total_len, 88) != 1 {
+        return Err(f"invalid header-image framing (magic_ok={magic_ok}, schema={schema}, len={decl_pay_len}/{total_len})")
+    }
+
+    var pay_slice = Bytes.with_capacity(decl_pay_len)
+    pay_slice.append_range(raw, 88, decl_pay_len)
+    let actual_pay_dig = crypto.crypto_sha256_bytes(pay_slice)
+    let sha_ok = bytes_range_eq_32(raw, 52, actual_pay_dig, 0)
+    if !sha_ok {
+        return Err("tampered or corrupted header-image: payload SHA-256 mismatch")
+    }
+    let exp_key_dig = expected_key.composite_bytes()
+    let hdr_key_ok = bytes_range_eq_32(raw, 20, exp_key_dig, 0)
+
+    var pos = 88
+    let stored_key = HeaderImageKey.decode_from(raw, pos)?
+    if !hdr_key_ok || !stored_key.matches_expected(expected_key, true, sha_ok) {
+        return Err("header-image key or guard mismatch")
+    }
+    let pp_snap = PpSnapshot.decode_from(raw, pos)?
+    if pos < 88 || pos > total_len {
+        return Err("malformed header-image: AST offset out of bounds")
+    }
+    Ok(HeaderImageDecodedPrefix {
+            key = stored_key,
+            pp_snap,
+            ast_offset = pos,
+            total_len,
+    })
+}

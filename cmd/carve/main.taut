@@ -51,6 +51,10 @@ pure fn format_help() Text {
     tb.push("  --emit-kbc-v2-facts   Opt-in .kbc v2 proof-carrying SHA-256 FACT trailer emission (OPT-10)\n")
     tb.push("  -c                    Compile to native object file (.o / .obj)\n")
     tb.push("  -j <N>, --jobs <N>    Compile multiple translation units in parallel (1..64 workers)\n")
+    tb.push("  --emit-libimage <f>   Build & SHA-256-seal binary built-in stdlib `libimage` snapshot\n")
+    tb.push("  --libimage <f>        Load SHA-256-sealed built-in stdlib `libimage` (--strict-libimage)\n")
+    tb.push("  --no-libimage         Disable automatic built-in stdlib `libimage` snapshot cache\n")
+    tb.push("  --header-once         Share guarded project headers across multi-TU builds (--no-header-once)\n")
     tb.push("  -o <file>             Write output to <file>\n")
     tb.push("  -O0|-O1|-O2|-O3|-Oz   Optimization level\n")
     tb.push("  -g / -gdwarf-5        Emit DWARF v5 debug info\n")
@@ -469,6 +473,10 @@ pub fn main() Int {
         io.println(format_version(opts))
         return 0
     }
+    if !opts.emit_libimage_path.is_empty() {
+        var li_prof = PhaseProfile.new(opts.flags.raw().show_time)
+        return run_emit_libimage_driver(inp_files, opts, auto_cxx_isystems, li_prof)
+    }
     if opts.flags.raw().show_help || ninp == 0 {
         if ninp == 0 && !opts.flags.raw().show_help {
             io.eprintln("carve: error: no input files")
@@ -813,115 +821,12 @@ pub fn main() Int {
         && !opts.flags.raw().verify_mode
         && opts.emit_kir_path.is_empty() && opts.stop_stage != options.PipelineStop.EmitKir
 
-    // Handle multi-file `-c` (`carve -c a.c b.c`) cleanly
+    // Handle multi-file `-c` (`carve -c a.c b.c` & batched `-j <N>` workers) cleanly
     if is_obj && nsrc > 1 {
-        if !opts.dep_file.is_empty() && opts.dep_mode != options.DepMode.None {
-            io.eprintln("carve: error: cannot specify `-MF` when compiling multiple source files with `-c`")
-            return 1
-        }
-        let cwd = env.Env.cwd()
-        // Unified destination registry covering BOTH object (`.o`/`.obj`) and dependency (`.d`) outputs!
-        var seen_dests = collections.Map[Text, Text].new()
-        var ci = 0
-        while ci < nsrc
-            invariant 0 <= ci && ci <= nsrc
-        {
-            let sf = src_files[ci]
-            let o_p = default_output_name(sf, opts)
-            let ok = canonical_dest_key(o_p, cwd)
-            match seen_dests.get(ok) {
-                Some(prev) => {
-                    io.eprintln(
-                        f"carve: error: duplicate output destination `{o_p}` for `{prev}` and `{sf}`"
-                    )
-                    return 1
-                }
-                None => { seen_dests.set(ok, f"{sf} ({o_p})") }
-            }
-            if opts.dep_mode == options.DepMode.MD || opts.dep_mode == options.DepMode.MMD {
-                let df = f"{strip_ext(o_p)}.d"
-                let dk = canonical_dest_key(df, cwd)
-                match seen_dests.get(dk) {
-                    Some(prev) => {
-                        io.eprintln(
-                            f"carve: error: duplicate output destination `{df}` for `{prev}` and `{sf}`"
-                        )
-                        return 1
-                    }
-                    None => { seen_dests.set(dk, f"{sf} ({df})") }
-                }
-            }
-            ci += 1
-        }
-        if parallel_dispatch_eligible(opts, nsrc, false, false) {
-            return parallel_run_multi_c(argv0, rest, opts, src_files, primary, t_total0, prof)
-        }
-        var si = 0
-        while si < nsrc
-            invariant 0 <= si && si <= nsrc
-        {
-            let sf = src_files[si]
-            let cu_i = match compile_single_unit(
-                sf,
-                opts,
-                auto_cxx_isystems,
-                true,
-                false,
-                allow_kbc_direct,
-                true,
-                pcm_map,
-                mem_pch,
-                prof
-            ) {
-                Ok(v) => v
-                Err(msg) => {
-                    io.eprint(msg)
-                    return 1
-                }
-            }
-            let o_p = default_output_name(sf, opts)
-            // P2-09 / F8: emit per-TU dependency file in multi-file `-c` mode & propagate ALL write errors!
-            match emit_depfile_if_requested(sf, o_p, cu_i.deps, opts) {
-                Ok(_) => {}
-                Err(msg) => {
-                    io.eprint(msg)
-                    return 1
-                }
-            }
-            if cu_i.has_kbc && allow_kbc_direct {
-                match drv.compile_kbc_object(cu_i.kbc_bytes, "", o_p, opts) {
-                    Ok(_) => {}
-                    Err(msg) => {
-                        io.eprintln(f"carve: object compile (kbc) failed for `{sf}`:\n{msg}")
-                        return 1
-                    }
-                }
-            } else {
-                let k_p = f"{o_p}.carve.kir"
-                match fs.write(k_p, cu_i.kir_text) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        io.eprintln(f"carve: error writing `{k_p}`: {e.message()}")
-                        return 1
-                    }
-                }
-                let c_res = drv.compile_object(cu_i.kir_text, k_p, o_p, opts)
-                discard fs.remove_file(k_p)
-                match c_res {
-                    Ok(_) => {}
-                    Err(msg) => {
-                        io.eprintln(f"carve: object compile failed for `{sf}`:\n{msg}")
-                        return 1
-                    }
-                }
-            }
-            si += 1
-        }
-        prof.kova_codegen_ns = drv.total_codegen_ns
-        prof.link_ns = drv.total_link_ns
-        prof.used_kova_exe = drv.used_kova_exe
-        discard prof.print_report(primary, opts, wrapping { time.monotonic_ns() - t_total0 })
-        return 0
+        return run_multi_c_compile_driver(
+            argv0, rest, opts, auto_cxx_isystems, drv, src_files, primary, allow_kbc_direct, t_total0, pcm_map, mem_pch,
+            prof
+        )
     }
 
     // Deterministic Multi-TU Parallel Link Path (`-j <N>` / `--jobs <N>`, N >= 2)
@@ -931,11 +836,26 @@ pub fn main() Int {
         && parallel_dispatch_eligible(opts, nsrc, need_win_weak, false)
     {
         return parallel_run_multi_link(
-            argv0, rest, opts, drv, src_files, obj_files, out_path, primary, any_cxx_input, t_total0, prof
+            argv0,
+            rest,
+            opts,
+            auto_cxx_isystems,
+            drv,
+            src_files,
+            obj_files,
+            out_path,
+            primary,
+            any_cxx_input,
+            t_total0,
+            mem_pch,
+            prof
         )
     }
 
     // Compile all `.c`/`.cpp` translation units
+    if nsrc > 1 {
+        discard populate_shared_header_counts_and_prewarm(src_files, opts, auto_cxx_isystems, false, mem_pch, prof)
+    }
     var compiled List[CompiledUnit] = []
     var si = 0
     while si < nsrc
