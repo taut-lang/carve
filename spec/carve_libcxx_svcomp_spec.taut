@@ -1,0 +1,609 @@
+// spec/carve_libcxx_svcomp_spec.taut — Formally Verified C++20/23 Upstream `libc++` Wave 2
+// Coroutine/Sync/Filesystem/Sema/ABI & SV-COMP 2027 Verifier Soundness Kernels (`carve#36`)
+//
+// Single-source-of-truth `@verify.checkfree` + `@verify.lean(...)` production decision kernels:
+//   Part A — C++20/23 Coroutines, Sync, Filesystem, Itanium ABI & Sema Soundness (12 kernels):
+//     - Exact aligned CoroFrame promise offset & `__builtin_coro_promise` signed inverse delta
+//     - `std::noop_coroutine()` non-terminating done predicate
+//     - ISO C++ `[dcl.typedef]/9` & Itanium ABI §5.1.5 first-typedef linkage naming of anonymous records
+//     - C++ standalone forward-declared opaque class emission (`class __barrier_algorithm_base;`)
+//     - Idempotent lambda closure caching across CTAD + var-decl re-checks (`std::barrier b(n, lam)`)
+//     - Constructor member-initializer ODR-use propagation (`std::atomic` in `std::stop_source`)
+//     - ISO C++ `[temp.deduct.type]/2` inconsistent template-argument deduction SFINAE rejection
+//     - Multi-hop local-typedef scope prefix expansion (`_String::__alloc_traits::...`)
+//     - Local/global variable lvalue shadowing over enumerators (`__error` in `std::unexpected`)
+//     - `std::source_location::__impl` ABI layout bytes & `consteval current()` admission
+//   Part B — SV-COMP 2027 Verifier Lattice, Memory/Pointer/Overflow & Witness Soundness (12 kernels):
+//     - Complete 7-value SV-COMP 2027 verdict classifier (`TRUE`, `FALSE(unreach-call|no-overflow|valid-deref|valid-free|valid-memtrack)`, `UNKNOWN`)
+//     - Associative/commutative/idempotent fail-closed verdict lattice join
+//     - Heap `free(p)` soundness classifier (null no-op, double-free, non-base free, non-heap free)
+//     - Exit memory-leak (`valid-memtrack`), heap deref (`valid-deref` / UAF / OOB), pointer relational comparison provenance,
+//       symbolic `malloc(bytes)` element count, signed division UB, shift UB, `do-while` bounded unrolling,
+//       and Witness YAML 2.0 / GraphML 1.0 emission + SHA-256 integrity seal.
+
+import std.verify
+
+// =========================================================================
+// Part A: C++20/23 Coroutines, Sync, Filesystem, Itanium ABI & Sema Kernels
+// =========================================================================
+
+/// Exact aligned byte offset of `promise_type` inside Carve's CoroFrame:
+/// given frame header size `hdr_sz` (12B on 32-bit, 24B on 64-bit) and promise alignment
+/// `promise_align` (power of 2 in `1..64`), aligns `hdr_sz` up to `max(8, promise_align)`.
+/// Guarantees `result >= hdr_sz`, `result % 8 == 0`, and exact alignment for over-aligned promises!
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#coro_promise_offset_aligned_and_ge_hdr")
+pub pure fn coro_promise_offset(
+    hdr_sz Int where 12 <= self && self <= 64,
+    promise_align Int where 1 <= self && self <= 64
+) Int
+    ensures result >= hdr_sz
+    ensures result <= hdr_sz + 64
+    ensures !(promise_align <= 8) || (result >= hdr_sz && result % 8 == 0)
+    ensures !(promise_align == 16) || (result >= hdr_sz && result % 16 == 0)
+    ensures !(promise_align == 32) || (result >= hdr_sz && result % 32 == 0)
+    ensures !(promise_align == 64) || (result >= hdr_sz && result % 64 == 0)
+{
+    if promise_align <= 8 {
+        let r = hdr_sz % 8
+        if r == 0 { hdr_sz } else { hdr_sz + (8 - r) }
+    } else if promise_align <= 16 {
+        let r = hdr_sz % 16
+        if r == 0 { hdr_sz } else { hdr_sz + (16 - r) }
+    } else if promise_align <= 32 {
+        let r = hdr_sz % 32
+        if r == 0 { hdr_sz } else { hdr_sz + (32 - r) }
+    } else {
+        let r = hdr_sz % 64
+        if r == 0 { hdr_sz } else { hdr_sz + (64 - r) }
+    }
+}
+
+/// Signed byte adjustment for `__builtin_coro_promise(addr, align, from_promise)`:
+///   - `from_promise == 0`: converts `frame_ptr -> promise_ptr` (`+coro_promise_offset(...)`)
+///   - `from_promise == 1`: converts `promise_ptr -> frame_ptr` (`-coro_promise_offset(...)`)
+/// Proved exact additive inverse (`delta(..., 0) + delta(..., 1) == 0`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#coro_promise_addr_delta_inverse")
+pub pure fn coro_promise_addr_delta(
+    hdr_sz Int where 12 <= self && self <= 64,
+    promise_align Int where 1 <= self && self <= 64,
+    from_promise Int where 0 <= self && self <= 1
+) Int
+    ensures !(from_promise == 0) || result >= hdr_sz
+    ensures !(from_promise == 1) || result <= 0 - hdr_sz
+{
+    let off = coro_promise_offset(hdr_sz, promise_align)
+    if from_promise == 1 { 0 - off } else { off }
+}
+
+/// Coroutine `done()` observer predicate:
+/// `std::noop_coroutine()` (`is_noop == 1`) is NEVER done (`0`); ordinary coroutine frames
+/// report done (`1`) iff `state_idx < 0` (`-1` final-suspend sentinel).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#coro_noop_state_done_spec")
+pub pure fn coro_noop_state_done(
+    is_noop Int where 0 <= self && self <= 1,
+    state_idx Int where -1 <= self && self <= 4096
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_noop == 1) || result == 0
+    ensures !(is_noop == 0 && state_idx < 0) || result == 1
+    ensures !(is_noop == 0 && state_idx >= 0) || result == 0
+{
+    if is_noop == 1 {
+        0
+    } else if state_idx < 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// ISO C++ `[dcl.typedef]/9` & Itanium C++ ABI §5.1.5 first-typedef linkage naming of unnamed classes/unions:
+/// Assigns `typedef` name as the record's linkage name (`1`, e.g. `typedef union { ... } __mbstate_t;`)
+/// iff the record is anonymous (`is_anon_rec == 1`), has not already received a typedef linkage name
+/// (`already_named == 0`), and the typedef provides a non-empty identifier (`has_typedef_name == 1`).
+/// Downstream aliases (`typedef __mbstate_t __darwin_mbstate_t;`) MUST NOT overwrite (`0`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#cxx_anon_typedef_linkage_assign_iff")
+pub pure fn cxx_anon_typedef_linkage_assign(
+    is_anon_rec Int where 0 <= self && self <= 1,
+    already_named Int where 0 <= self && self <= 1,
+    has_typedef_name Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_anon_rec == 1 && already_named == 0 && has_typedef_name == 1) || result == 1
+    ensures !(result == 1) || (is_anon_rec == 1 && already_named == 0 && has_typedef_name == 1)
+    ensures !(is_anon_rec == 0 || already_named == 1 || has_typedef_name == 0) || result == 0
+{
+    if is_anon_rec == 1 && already_named == 0 && has_typedef_name == 1 { 1 } else { 0 }
+}
+
+/// Standalone C++ forward-declared incomplete record emission predicate (`class __barrier_algorithm_base;`):
+/// Emits a bodyless `DeclKind.Record` (`1`) iff in C++ mode (`is_cxx == 1`), bodyless (`has_body == 0`),
+/// with a non-empty tag name (`has_tag == 1`), and not a template specialization (`is_tpl_spec == 0`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#cxx_forward_decl_emits_record_iff")
+pub pure fn cxx_forward_decl_emits_record(
+    is_cxx Int where 0 <= self && self <= 1,
+    has_body Int where 0 <= self && self <= 1,
+    has_tag Int where 0 <= self && self <= 1,
+    is_tpl_spec Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_cxx == 1 && has_body == 0 && has_tag == 1 && is_tpl_spec == 0) || result == 1
+    ensures !(result == 1) || (is_cxx == 1 && has_body == 0 && has_tag == 1 && is_tpl_spec == 0)
+    ensures !(is_cxx == 0 || has_body == 1 || has_tag == 0 || is_tpl_spec == 1) || result == 0
+{
+    if is_cxx == 1 && has_body == 0 && has_tag == 1 && is_tpl_spec == 0 { 1 } else { 0 }
+}
+
+/// Lambda closure synthesis idempotency predicate across CTAD + variable initializer re-checks:
+/// Reuses the previously synthesized closure record for `expr_id` (`1`) iff `has_cached_rec == 1`
+/// AND we are in an evaluated non-SFINAE context (`in_sfinae_probe == 0 && in_uneval == 0`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#cxx_lambda_expr_reuses_closure_iff")
+pub pure fn cxx_lambda_expr_reuses_closure(
+    has_cached_rec Int where 0 <= self && self <= 1,
+    in_sfinae_probe Int where 0 <= self && self <= 1,
+    in_uneval Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(has_cached_rec == 1 && in_sfinae_probe == 0 && in_uneval == 0) || result == 1
+    ensures !(result == 1) || (has_cached_rec == 1 && in_sfinae_probe == 0 && in_uneval == 0)
+    ensures !(has_cached_rec == 0 || in_sfinae_probe == 1 || in_uneval == 1) || result == 0
+{
+    if has_cached_rec == 1 && in_sfinae_probe == 0 && in_uneval == 0 { 1 } else { 0 }
+}
+
+/// Constructor member-initializer ODR-use propagation predicate (`[basic.def.odr]/8`):
+/// Every resolved base/field/delegating constructor (`resolved_fid >= 0`) MUST be marked ODR-used (`1`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#cxx_member_init_ctor_marks_odr_iff")
+pub pure fn cxx_member_init_ctor_marks_odr(
+    resolved_fid Int where -1 <= self && self <= 1048576
+) Int
+    ensures result == 0 || result == 1
+    ensures !(resolved_fid >= 0) || result == 1
+    ensures !(resolved_fid < 0) || result == 0
+{
+    if resolved_fid >= 0 { 1 } else { 0 }
+}
+
+/// ISO C++ `[temp.deduct.type]/2` inconsistent template-argument deduction SFINAE rejection:
+/// When template parameter `T` was already deduced (`already_bound == 1`) and a second argument
+/// deduces a non-equivalent type (`types_equal == 0`) during SFINAE (`in_sfinae == 1`), deduction
+/// MUST fail (`1`) rather than silently retaining the stale binding.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#cxx_tpl_deduct_conflict_rejects_iff")
+pub pure fn cxx_tpl_deduct_conflict_rejects(
+    already_bound Int where 0 <= self && self <= 1,
+    types_equal Int where 0 <= self && self <= 1,
+    in_sfinae Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(already_bound == 1 && types_equal == 0 && in_sfinae == 1) || result == 1
+    ensures !(result == 1) || (already_bound == 1 && types_equal == 0 && in_sfinae == 1)
+    ensures !(already_bound == 0 || types_equal == 1 || in_sfinae == 0) || result == 0
+{
+    if already_bound == 1 && types_equal == 0 && in_sfinae == 1 { 1 } else { 0 }
+}
+
+/// Multi-hop local-typedef scope prefix expansion eligibility (`_String::__alloc_traits::...`):
+/// Triggers (`1`) for ANY scope chain of length `>= 1` whose leading segment names a local typedef
+/// (`first_is_local_td == 1`), fixing 2+ segment chains inside function templates (`std::__concatenate_strings`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#cxx_local_typedef_chain_eligible_iff")
+pub pure fn cxx_local_typedef_chain_eligible(
+    scopes_len Int where 0 <= self && self <= 64,
+    first_is_local_td Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(scopes_len >= 1 && first_is_local_td == 1) || result == 1
+    ensures !(result == 1) || (scopes_len >= 1 && first_is_local_td == 1)
+    ensures !(scopes_len == 0 || first_is_local_td == 0) || result == 0
+{
+    if scopes_len >= 1 && first_is_local_td == 1 { 1 } else { 0 }
+}
+
+/// ISO C++ `[expr.prim.id]` lvalue-category precedence for unqualified identifiers:
+/// A local variable/parameter (`is_local_var == 1`) OR global variable (`is_global_var == 1`)
+/// is ALWAYS an lvalue (`1`), shadowing any unrelated enumerator with the same name (`is_enumerator == 1`);
+/// only an unshadowed enumerator (`is_local_var == 0 && is_global_var == 0 && is_enumerator == 1`) is a prvalue (`0`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#cxx_ident_lvalue_local_shadows_enum_iff")
+pub pure fn cxx_ident_lvalue_local_shadows_enum(
+    is_local_var Int where 0 <= self && self <= 1,
+    is_global_var Int where 0 <= self && self <= 1,
+    is_enumerator Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_local_var == 1) || result == 1
+    ensures !(is_global_var == 1) || result == 1
+    ensures !(is_local_var == 0 && is_global_var == 0 && is_enumerator == 1) || result == 0
+    ensures !(is_enumerator == 0) || result == 1
+{
+    if is_local_var == 1 || is_global_var == 1 || is_enumerator == 0 { 1 } else { 0 }
+}
+
+/// Exact byte size of LLVM `libc++` `std::source_location::__impl`:
+/// `{ const char* _M_file_name; const char* _M_function_name; unsigned _M_line; unsigned _M_column; }`
+/// -> `2 * ptr_size + 8` (`24` bytes on 64-bit LP64/LLP64, `16` bytes on 32-bit ILP32).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#cxx_source_location_impl_bytes_exact")
+pub pure fn cxx_source_location_impl_bytes(
+    ptr_size Int where 4 <= self && self <= 8 && (self == 4 || self == 8)
+) Int
+    ensures result == 2 * ptr_size + 8
+    ensures !(ptr_size == 4) || result == 16
+    ensures !(ptr_size == 8) || result == 24
+    ensures (!(ptr_size == 4) || result % 4 == 0) && (!(ptr_size == 8) || result % 8 == 0)
+{
+    if ptr_size == 4 { 16 } else { 24 }
+}
+
+/// C++20 `consteval` immediate-function call admission:
+/// Permits a call to a `consteval` function (`1`) iff scalar constant evaluation succeeded (`int_eval_ok == 1`)
+/// OR the call targets compiler-evaluated `std::source_location::current()` (`is_source_loc_current == 1`);
+/// fails closed (`0`) on all other non-constant `consteval` calls.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#cxx_consteval_agg_source_loc_ok_iff")
+pub pure fn cxx_consteval_agg_source_loc_ok(
+    is_consteval Int where 0 <= self && self <= 1,
+    is_source_loc_current Int where 0 <= self && self <= 1,
+    int_eval_ok Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_consteval == 0) || result == 1
+    ensures !(is_consteval == 1 && (int_eval_ok == 1 || is_source_loc_current == 1)) || result == 1
+    ensures !(is_consteval == 1 && int_eval_ok == 0 && is_source_loc_current == 0) || result == 0
+{
+    if is_consteval == 0 || int_eval_ok == 1 || is_source_loc_current == 1 { 1 } else { 0 }
+}
+
+// =========================================================================
+// Part B: SV-COMP 2027 Verifier Lattice, Memory/Pointer/Overflow & Witness Kernels
+// =========================================================================
+
+/// Extended SV-COMP 2027 fail-closed verdict classifier across all 7 property modes:
+///   `prop_kind`: `0=all`, `1=unreach-call`, `2=no-overflow`, `3=valid-deref`,
+///                `4=valid-memsafety` (`valid-deref` + `valid-free` + `valid-memtrack`),
+///                `5=valid-free`, `6=valid-memtrack`
+///   Returns:
+///     `0` = `TRUE` (ONLY when zero relevant violations AND `has_unk == 0`!)
+///     `1` = `FALSE(unreach-call)`
+///     `2` = `FALSE(no-overflow)`
+///     `3` = `FALSE(valid-deref)`
+///     `4` = `FALSE(valid-free)`
+///     `5` = `FALSE(valid-memtrack)`
+///     `6` = `UNKNOWN` (strictly fail-closed whenever `has_unk == 1` with no relevant counterexample!)
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_memsafety_verdict_fail_closed")
+pub pure fn svcomp_memsafety_verdict_code(
+    prop_kind Int where 0 <= self && self <= 6,
+    has_reach Int where 0 <= self && self <= 1,
+    has_ovf Int where 0 <= self && self <= 1,
+    has_deref Int where 0 <= self && self <= 1,
+    has_free Int where 0 <= self && self <= 1,
+    has_memtrack Int where 0 <= self && self <= 1,
+    has_unk Int where 0 <= self && self <= 1
+) Int
+    ensures result >= 0 && result <= 6
+    ensures !(result == 0) || has_unk == 0
+    ensures !(has_unk == 1) || result != 0
+    ensures !(prop_kind == 1 && has_reach == 1) || result == 1
+    ensures !(prop_kind == 2 && has_ovf == 1) || result == 2
+    ensures !(prop_kind == 3 && has_deref == 1) || result == 3
+    ensures !(prop_kind == 5 && has_free == 1) || result == 4
+    ensures !(prop_kind == 6 && has_memtrack == 1) || result == 5
+    ensures !(prop_kind == 4 && has_deref == 1) || result == 3
+    ensures !(prop_kind == 4 && has_deref == 0 && has_free == 1) || result == 4
+    ensures !(prop_kind == 4 && has_deref == 0 && has_free == 0 && has_memtrack == 1) || result == 5
+{
+    if prop_kind == 1 {
+        if has_reach == 1 { 1 } else if has_unk == 1 { 6 } else { 0 }
+    } else if prop_kind == 2 {
+        if has_ovf == 1 { 2 } else if has_unk == 1 { 6 } else { 0 }
+    } else if prop_kind == 3 {
+        if has_deref == 1 { 3 } else if has_unk == 1 { 6 } else { 0 }
+    } else if prop_kind == 4 {
+        if has_deref == 1 {
+            3
+        } else if has_free == 1 {
+            4
+        } else if has_memtrack == 1 {
+            5
+        } else if has_unk == 1 {
+            6
+        } else {
+            0
+        }
+    } else if prop_kind == 5 {
+        if has_free == 1 { 4 } else if has_unk == 1 { 6 } else { 0 }
+    } else if prop_kind == 6 {
+        if has_memtrack == 1 { 5 } else if has_unk == 1 { 6 } else { 0 }
+    } else {
+        if has_reach == 1 {
+            1
+        } else if has_ovf == 1 {
+            2
+        } else if has_deref == 1 {
+            3
+        } else if has_free == 1 {
+            4
+        } else if has_memtrack == 1 {
+            5
+        } else if has_unk == 1 {
+            6
+        } else {
+            0
+        }
+    }
+}
+
+/// Fail-closed SV-COMP verdict lattice join over `{0=TRUE, 1..5=FALSE(*), 6=UNKNOWN}`:
+///   - Any concrete refutation (`1..5`) dominates `UNKNOWN` (`6`) and `TRUE` (`0`), choosing the smaller priority code.
+///   - `UNKNOWN` (`6`) dominates `TRUE` (`0`) so partial unknowns NEVER collapse to `TRUE`!
+///   - `TRUE` (`0`) is the lattice identity element.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_verdict_join_semilattice")
+pub pure fn svcomp_verdict_join(
+    v1 Int where 0 <= self && self <= 6,
+    v2 Int where 0 <= self && self <= 6
+) Int
+    ensures result >= 0 && result <= 6
+    ensures !(v1 == 0) || result == v2
+    ensures !(v2 == 0) || result == v1
+    ensures !(v1 == v2) || result == v1
+    ensures !(result == 0) || (v1 == 0 && v2 == 0)
+{
+    if v1 == 0 {
+        v2
+    } else if v2 == 0 {
+        v1
+    } else if v1 == 6 {
+        v2
+    } else if v2 == 6 {
+        v1
+    } else if v1 <= v2 {
+        v1
+    } else {
+        v2
+    }
+}
+
+/// SV-COMP `MemSafety-MemFree` (`free(p)`) soundness classifier:
+///   - `0`: valid (`p == NULL` no-op OR tracked live heap base pointer)
+///   - `1`: double-free (`ub_valid_free`)
+///   - `2`: non-base pointer offset free (`ub_valid_free`)
+///   - `3`: freeing non-heap / stack / untracked pointer (`ub_valid_free`)
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_heap_free_ub_kind_sound")
+pub pure fn svcomp_heap_free_ub_kind(
+    is_nonnull Int where 0 <= self && self <= 1,
+    is_heap_tracked Int where 0 <= self && self <= 1,
+    already_freed Int where 0 <= self && self <= 1,
+    off_nonzero Int where 0 <= self && self <= 1
+) Int
+    ensures result >= 0 && result <= 3
+    ensures !(is_nonnull == 0) || result == 0
+    ensures !(is_nonnull == 1 && is_heap_tracked == 0) || result == 3
+    ensures !(is_nonnull == 1 && is_heap_tracked == 1 && already_freed == 1) || result == 1
+    ensures !(is_nonnull == 1 && is_heap_tracked == 1 && already_freed == 0 && off_nonzero == 1) || result == 2
+    ensures !(is_nonnull == 1 && is_heap_tracked == 1 && already_freed == 0 && off_nonzero == 0) || result == 0
+{
+    if is_nonnull == 0 {
+        0
+    } else if is_heap_tracked == 0 {
+        3
+    } else if already_freed == 1 {
+        1
+    } else if off_nonzero == 1 {
+        2
+    } else {
+        0
+    }
+}
+
+/// SV-COMP `MemSafety-MemTrack` memory-leak predicate at function exit:
+/// Returns `1` (`ub_memleak`) iff a heap allocation succeeded (`is_nonnull == 1`) and was NEVER freed (`is_freed == 0`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_heap_memleak_ub_iff")
+pub pure fn svcomp_heap_memleak_ub(
+    is_nonnull Int where 0 <= self && self <= 1,
+    is_freed Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_nonnull == 1 && is_freed == 0) || result == 1
+    ensures !(result == 1) || (is_nonnull == 1 && is_freed == 0)
+    ensures !(is_nonnull == 0 || is_freed == 1) || result == 0
+{
+    if is_nonnull == 1 && is_freed == 0 { 1 } else { 0 }
+}
+
+/// SV-COMP `MemSafety-MemDeref` unified heap/slice dereference classifier:
+///   - `1`: null pointer dereference (`is_nonnull == 0`)
+///   - `2`: use-after-free (`is_nonnull == 1 && is_freed == 1`)
+///   - `3`: out-of-bounds access (`off < 0 || slice_len <= 0 || off >= slice_len`)
+///   - `0`: safe dereference (non-null, live, and `0 <= off < slice_len`)
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_heap_deref_ub_kind_sound")
+pub pure fn svcomp_heap_deref_ub_kind(
+    is_nonnull Int where 0 <= self && self <= 1,
+    is_freed Int where 0 <= self && self <= 1,
+    off Int where -2147483648 <= self && self <= 2147483647,
+    slice_len Int where -2147483648 <= self && self <= 2147483647
+) Int
+    ensures result >= 0 && result <= 3
+    ensures !(is_nonnull == 0) || result == 1
+    ensures !(is_nonnull == 1 && is_freed == 1) || result == 2
+    ensures !(is_nonnull == 1 && is_freed == 0 && (off < 0 || slice_len <= 0 || off >= slice_len)) || result == 3
+    ensures !(result == 0) || (is_nonnull == 1 && is_freed == 0 && off >= 0 && slice_len > 0 && off < slice_len)
+{
+    if is_nonnull == 0 {
+        1
+    } else if is_freed == 1 {
+        2
+    } else if off < 0 || slice_len <= 0 || off >= slice_len {
+        3
+    } else {
+        0
+    }
+}
+
+/// ISO C `[expr.rel]` / `[expr.add]` relational pointer comparison (`<`, `<=`, `>`, `>=`) and pointer
+/// subtraction (`p - q`) provenance gate:
+/// Permitted (`1`) iff BOTH pointers share the exact same allocation base (`same_base == 1`)
+/// AND identical element width/signedness (`elem_ty_match == 1`); distinct bases fail closed (`0`)!
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_ptr_rel_cmp_allowed_iff")
+pub pure fn svcomp_ptr_rel_cmp_allowed(
+    same_base Int where 0 <= self && self <= 1,
+    elem_ty_match Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(same_base == 1 && elem_ty_match == 1) || result == 1
+    ensures !(result == 1) || (same_base == 1 && elem_ty_match == 1)
+    ensures !(same_base == 0 || elem_ty_match == 0) || result == 0
+{
+    if same_base == 1 && elem_ty_match == 1 { 1 } else { 0 }
+}
+
+/// Bounded symbolic `malloc(bytes)` element-count soundness gate:
+/// Given `elem_count = total_bytes / elem_bytes` and `rem_bytes = total_bytes % elem_bytes`,
+/// valid (`1`) iff `elem_count > 0`, `rem_bytes == 0`, and `elem_count <= max_elems`;
+/// zero/negative/unaligned/oversized allocations fail closed (`0`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_sym_malloc_count_valid_iff")
+pub pure fn svcomp_sym_malloc_count_valid(
+    elem_count Int where -1048576 <= self && self <= 1048576,
+    rem_bytes Int where -128 <= self && self <= 128,
+    max_elems Int where 1 <= self && self <= 1048576
+) Int
+    ensures result == 0 || result == 1
+    ensures !(elem_count <= 0 || rem_bytes != 0 || elem_count > max_elems) || result == 0
+    ensures !(result == 1) || (elem_count > 0 && rem_bytes == 0 && elem_count <= max_elems)
+{
+    if elem_count > 0 && rem_bytes == 0 && elem_count <= max_elems {
+        1
+    } else {
+        0
+    }
+}
+
+/// Pre-optimization signed integer division / modulo UB classifier (`lhs / rhs`, `lhs % rhs`):
+/// Returns `1` (`ub_div_zero`) iff `rhs == 0` OR (`lhs == min_int && rhs == -1`), else `0`.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_signed_div_ub_iff")
+pub pure fn svcomp_signed_div_ub(
+    lhs Int where -2147483648 <= self && self <= 2147483647,
+    rhs Int where -2147483648 <= self && self <= 2147483647,
+    min_int Int where -2147483648 <= self && self <= -128
+) Int
+    ensures result == 0 || result == 1
+    ensures !(rhs == 0) || result == 1
+    ensures !(lhs == min_int && rhs == -1) || result == 1
+    ensures !(rhs != 0 && !(lhs == min_int && rhs == -1)) || result == 0
+{
+    if rhs == 0 || (lhs == min_int && rhs == -1) { 1 } else { 0 }
+}
+
+/// Pre-optimization shift UB classifier (`lhs << rhs`, `lhs >> rhs`):
+/// Returns `1` (`ub_shift_range` / `ub_signed_shift`) iff shift count leaves `[0, width)`
+/// OR signed left-shift of negative `lhs` under strict ISO C (`wrapv == 0`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_shift_ub_iff")
+pub pure fn svcomp_shift_ub(
+    lhs Int where -2147483648 <= self && self <= 2147483647,
+    rhs Int where -2147483648 <= self && self <= 2147483647,
+    width Int where 8 <= self && self <= 64,
+    is_signed Int where 0 <= self && self <= 1,
+    is_left Int where 0 <= self && self <= 1,
+    wrapv Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(rhs < 0 || rhs >= width) || result == 1
+    ensures !(is_signed == 1 && is_left == 1 && wrapv == 0 && lhs < 0) || result == 1
+    ensures !(rhs >= 0 && rhs < width && !(is_signed == 1 && is_left == 1 && wrapv == 0 && lhs < 0)) || result == 0
+{
+    if rhs < 0 || rhs >= width || (is_signed == 1 && is_left == 1 && wrapv == 0 && lhs < 0) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Fail-closed bounded `do { ... } while (cond);` unrolling soundness verdict:
+///   - `1` (`Refuted`): any UB or reach_error fires (`ub_sat == 1`)
+///   - `2` (`Unknown`): no UB within `K` iterations, but loop condition still satisfiable (`bound_sat == 1`)
+///   - `0` (`Proved`): BOTH `ub_sat == 0` AND `bound_sat == 0` (complete loop exhaustion proved!)
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_dowhile_unroll_verdict_sound")
+pub pure fn svcomp_dowhile_unroll_verdict(
+    ub_sat Int where 0 <= self && self <= 1,
+    bound_sat Int where 0 <= self && self <= 1
+) Int
+    ensures result >= 0 && result <= 2
+    ensures !(ub_sat == 1) || result == 1
+    ensures !(ub_sat == 0 && bound_sat == 1) || result == 2
+    ensures !(ub_sat == 0 && bound_sat == 0) || result == 0
+    ensures !(result == 0) || (ub_sat == 0 && bound_sat == 0)
+{
+    if ub_sat == 1 {
+        1
+    } else if bound_sat == 1 {
+        2
+    } else {
+        0
+    }
+}
+
+/// SV-COMP 2027 Witness Emission Mode classifier (`verdict_code` in `0..6`, `is_graphml` in `{0, 1}`):
+///   - `0`: emit NO witness (MANDATORY for `UNKNOWN`, `verdict_code == 6`!)
+///   - `1`: Witness Format 2.0 YAML `correctness_witness` (`verdict_code == 0, is_graphml == 0`)
+///   - `2`: Witness Format 2.0 YAML `violation_witness` (`verdict_code in 1..5, is_graphml == 0`)
+///   - `3`: Witness Format 1.0 GraphML `correctness_witness` (`verdict_code == 0, is_graphml == 1`)
+///   - `4`: Witness Format 1.0 GraphML `violation_witness` (`verdict_code in 1..5, is_graphml == 1`)
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_witness_emit_mode_sound")
+pub pure fn svcomp_witness_emit_mode(
+    verdict_code Int where 0 <= self && self <= 6,
+    is_graphml Int where 0 <= self && self <= 1
+) Int
+    ensures result >= 0 && result <= 4
+    ensures !(verdict_code == 6) || result == 0
+    ensures !(result == 0) || verdict_code == 6
+    ensures !(verdict_code == 0 && is_graphml == 0) || result == 1
+    ensures !(verdict_code >= 1 && verdict_code <= 5 && is_graphml == 0) || result == 2
+    ensures !(verdict_code == 0 && is_graphml == 1) || result == 3
+    ensures !(verdict_code >= 1 && verdict_code <= 5 && is_graphml == 1) || result == 4
+{
+    if verdict_code == 6 {
+        0
+    } else if verdict_code == 0 {
+        if is_graphml == 1 { 3 } else { 1 }
+    } else if is_graphml == 1 {
+        4
+    } else {
+        2
+    }
+}
+
+/// SV-COMP Witness & Archive SHA-256 integrity seal predicate:
+/// Valid (`1`) iff BOTH source program digest (`src_hex_len == 64`) and witness/manifest digest
+/// (`wit_hex_len == 64`) are exact 256-bit hex digests AND live recomputation matches (`hash_matches == 1`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveLibcxxWave2SvcompSoundness.lean#svcomp_witness_sha256_integrity_iff")
+pub pure fn svcomp_witness_sha256_integrity(
+    src_hex_len Int where 0 <= self && self <= 128,
+    wit_hex_len Int where 0 <= self && self <= 128,
+    hash_matches Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(src_hex_len == 64 && wit_hex_len == 64 && hash_matches == 1) || result == 1
+    ensures !(result == 1) || (src_hex_len == 64 && wit_hex_len == 64 && hash_matches == 1)
+    ensures !(src_hex_len != 64 || wit_hex_len != 64 || hash_matches == 0) || result == 0
+{
+    if src_hex_len == 64 && wit_hex_len == 64 && hash_matches == 1 { 1 } else { 0 }
+}

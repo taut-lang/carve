@@ -11,10 +11,10 @@ Carve's fast built-in freestanding/STL headers remain the default (`-stdlib=carv
 | **All top-level unmodified upstream LLVM 23.1.7 `libc++` headers (`-std=c++23 -fsyntax-only`, `0` errors)** | **109** | 109 | **100.0%** |
 | Native runtime E2E (`libcxx_upstream_smoke.cpp`: 15 headers, bit-exact vs `clang++ -O2`) | **15** | 15 | **100.0%** |
 | Native runtime E2E (`libcxx_upstream_full_smoke.cpp`: all 33 core headers in one TU, bit-exact vs `clang++ -O2`) | **33** | 33 | **100.0%** |
-| **Native runtime conformance & real-world C++20/C++23 parity suites** (`smoke`, `full33`, `vector`, `string`, dynamic `span`, `ranges`, `eh_raii`, 2-TU `-c` link, `map`/`set`/`stack`/`priority_queue`, `atomic`/`complex`/`charconv`/`numbers`/`any`/`optional`/`tuple`/`variant`, `chrono`, `unordered_map`/`unordered_set`/`map<string>`, `list`/`forward_list`/`deque`/`queue`, `tuple`/`random`/`mutex`/`memory`, C++23 `expected`/`optional`/`to_underlying`/`byteswap`/`mdspan`, IEEE-754 STL stress, `array`/`string`/`vector` SWAR+dot, C++23 `ranges`/`format`/`rtti`, **`<sstream>`/`<iostream>`/`<iomanip>`/`<format>`/`<print>`**, **C++23 `<ranges>` (`zip`/`enumerate`/`chunk`/`slide`/`join`/`adjacent`/`zip_transform`/`fold_left`/`ranges::to`) + `<flat_map>`/`<flat_set>`/`<bitset>`/`<valarray>`**, **`shared_ptr`/`weak_ptr`/`enable_shared_from_this` + `<thread>`/`<future>`/`<condition_variable>`/`<shared_mutex>`**, **`<regex>` (`regex_match`/`regex_search`/`regex_replace`/`sregex_iterator`)**, **Deep Itanium EH & RTTI (`dynamic_cast` diamond/cross-cast, `std::bad_cast`, `typeid`, `std::exception_ptr`, `std::nested_exception`, multi-catch)**, and **Real-World `rw10_cxx23_format_ranges_rtti.cpp`** — all bit-exact vs host `clang++ 23.1.7 -O2`, with all 13 C++20/C++23 expansion suites verified bit-exact at BOTH `-O0` and `-O2`) | **24** | 24 | **100.0%** |
+| **Native runtime conformance & real-world C++20/C++23 parity suites** (`smoke`, `full33`, `vector`, `string`, dynamic `span`, `ranges`, `eh_raii`, 2-TU `-c` link, `map`/`set`/`stack`/`priority_queue`, `atomic`/`complex`/`charconv`/`numbers`/`any`/`optional`/`tuple`/`variant`, `chrono`, `unordered_map`/`unordered_set`/`map<string>`, `list`/`forward_list`/`deque`/`queue`, `tuple`/`random`/`mutex`/`memory`, C++23 `expected`/`optional`/`to_underlying`/`byteswap`/`mdspan`, IEEE-754 STL stress, `array`/`string`/`vector` SWAR+dot, C++23 `ranges`/`format`/`rtti`, `<sstream>`/`<iostream>`/`<iomanip>`/`<format>`/`<print>`, C++23 `<ranges>` + `<flat_map>`/`<flat_set>`/`<bitset>`/`<valarray>`, `shared_ptr`/`weak_ptr`/`enable_shared_from_this` + `<thread>`/`<future>`/`<condition_variable>`/`<shared_mutex>`, `<regex>`, Deep Itanium EH & RTTI, Real-World `rw10`, **Wave 2 Suite A `<chrono>`/`<ratio>`/`<ctime>`/`<cctype>`/`<cinttypes>`/`<cerrno>`/`<clocale>`/`<cwchar>`/`<cwctype>`**, **Wave 2 Suite B `<latch>`/`<barrier>`/`<semaphore>`/`<stop_token>`/`std::jthread`**, **Wave 2 Suite C `<filesystem>`/`<fstream>`/`<ios>`/`<iosfwd>`/`<istream>`/`<ostream>`/`<streambuf>`/`<locale>`/`<system_error>`**, **Wave 2 Suite D `<coroutine>` (`co_yield` Generator + `co_await`/`co_return` Task + over-aligned `alignas(16)` promise + RAII unwind + `std::noop_coroutine`)**, and **Wave 2 Suite E `<memory_resource>` + 3D `<mdspan>` + `<expected>` + `<print>` + `<source_location>` + `<typeindex>` + `<cfenv>` + `<version>`** — all bit-exact vs host `clang++ 23.1.7 -O2`, with all 18 C++20/C++23 expansion suites verified bit-exact at BOTH `-O0` and `-O2`) | **29** | 29 | **100.0%** |
 | Built-in Carve STL headers (default `-stdlib=carve`) | **53** | 53 | **100.0%** |
 
-*(Progression: expanded unmodified upstream LLVM 23.1.7 `libc++` passing headers to **`109/109` (`100.0%`)** under BOTH `-std=c++20` and `-std=c++23`, and expanded bit-exact native runtime parity suites from `16` -> `18` -> **`24/24` (`100.0%`)** covering **69 unique unmodified upstream LLVM 23.1.7 `libc++` headers** at runtime!)*
+*(Progression: expanded unmodified upstream LLVM 23.1.7 `libc++` passing headers to **`109/109` (`100.0%`)** under BOTH `-std=c++20` and `-std=c++23`, and expanded bit-exact native runtime parity suites from `16` -> `18` -> `24` -> **`29/29` (`100.0%`)** covering **95 unique unmodified upstream LLVM 23.1.7 `libc++` headers** at runtime!)*
 
 ## Complete 109-Header Sweep (`-stdlib=libc++ -std=c++20` AND `-std=c++23 -fsyntax-only`)
 
@@ -26,11 +26,11 @@ Carve's fast built-in freestanding/STL headers remain the default (`-stdlib=carv
   - **Concurrency & synchronization (`10`)**: `<atomic>`, `<barrier>`, `<condition_variable>`, `<future>`, `<latch>`, `<mutex>`, `<semaphore>`, `<shared_mutex>`, `<stop_token>`, `<thread>`
 - **Remaining (`0 / 109`)**: None — **100.0%** pass rate across both C++20 and C++23!
 
-## Runtime-Verified Upstream `libc++` Headers (69 Unique Headers Exercised Natively vs `clang++ 23.1.7 -O2`)
+## Runtime-Verified Upstream `libc++` Headers (95 Unique Headers Exercised Natively vs `clang++ 23.1.7 -O2`)
 
 | Header | Syntax + Sema (`-std=c++20` & `c++23`) | Native Runtime Verified vs `clang++` | Notes |
 |---|---|---|---|
-| `<cstddef>`, `<cstdint>`, `<climits>`, `<cfloat>`, `<cstdarg>`, `<cassert>`, `<cstring>`, `<cstdio>`, `<cstdlib>` | **PASS** | Yes | Clean (`0` errors; exercised across all 24 runtime suites) |
+| `<cstddef>`, `<cstdint>`, `<climits>`, `<cfloat>`, `<cstdarg>`, `<cassert>`, `<cstring>`, `<cstdio>`, `<cstdlib>` | **PASS** | Yes | Clean (`0` errors; exercised across all 29 runtime suites) |
 | `<new>`, `<initializer_list>`, `<limits>`, `<type_traits>`, `<concepts>`, `<compare>`, `<bit>`, `<utility>` | **PASS** | Yes | Clean (`0` errors; LLVM 23 TMP, `numeric_limits`, `<=>`, `std::exchange`, C++23 `std::to_underlying` & `std::byteswap`) |
 | `<expected>`, `<mdspan>` | **PASS** | Yes | Clean (`0` errors; C++23 `std::expected` monadic + `bad_expected_access<int>` EH; `std::mdspan` static `extents<int,2,3>` + dynamic `dextents<int,2>` + `m[i, j]`, `-O0` & `-O2` bit-exact) |
 | `<variant>`, `<optional>`, `<tuple>`, `<any>` | **PASS** | Yes | Clean (`0` errors; C++23 `optional` monadic `.transform`/`.and_then`/`.or_else`, `tuple` `std::apply` + `piecewise_construct` + `forward_as_tuple`, `-O0` & `-O2` bit-exact) |
@@ -47,7 +47,12 @@ Carve's fast built-in freestanding/STL headers remain the default (`-stdlib=carv
 | `<atomic>` | **PASS** | Yes | Clean (`0` errors; `std::atomic<int>` exchange/load/CAS, `std::atomic_flag`, `__atomic_always_lock_free`) |
 | `<complex>`, `<cmath>`, `<numbers>`, `<ratio>` | **PASS** | Yes | Clean (`0` errors; `complex<double>` `*=`/`abs`, `std::fma`, C++14 `5.0if` UDL, `std::numbers::pi`, 120+ `__builtin_<math>`) |
 | `<charconv>` | **PASS** | Yes | Clean (`0` errors; `std::to_chars` + `std::from_chars` round-trip) |
-| `<chrono>` | **PASS** | Yes | Clean (`0` errors; `duration`/`duration_cast`/`floor`/`ceil`/`round`, `time_point`, clocks, C++20 calendar types, `hh_mm_ss`, UDL suffixes) |
+| `<chrono>` | **PASS** | Yes (**EXPANDED**) | Clean (`0` errors; `duration`/`duration_cast`/`floor`/`ceil`/`round`, `time_point`, clocks, C++20 calendars `year_month_day_last`/`sys_days`/`weekday`, `hh_mm_ss`, UDL suffixes) |
+| `<ctime>`, `<cctype>`, `<cinttypes>`, `<cerrno>`, `<clocale>`, `<cwchar>`, `<cwctype>` | **PASS** | Yes (**WAVE 2**) | Clean (`0` errors; `std::tm`/`strftime`/`difftime`, `isalpha`/`isdigit`/`tolower`, `imaxabs`/`PRIdMAX`, `errno`, `setlocale`, `wcslen`/`iswalpha`/`iswdigit`, `-O0` & `-O2` bit-exact) |
+| `<latch>`, `<barrier>`, `<semaphore>`, `<stop_token>` | **PASS** | Yes (**WAVE 2**) | Clean (`0` errors; `std::latch`, `std::barrier` with CTAD lambda completion callback, `std::counting_semaphore`/`binary_semaphore`, `std::stop_source`/`stop_token`/`stop_callback`/`std::jthread`, `-O0` & `-O2` bit-exact) |
+| `<filesystem>`, `<fstream>`, `<ios>`, `<iosfwd>`, `<istream>`, `<ostream>`, `<streambuf>`, `<locale>`, `<system_error>` | **PASS** | Yes (**WAVE 2**) | Clean (`0` errors; `std::filesystem::path` normalization/relative/replace_extension/`operator/`/temp-dir file I/O, `std::ofstream`/`std::ifstream` + `std::getline`, `std::locale::classic()`, `std::error_code`, `-O0` & `-O2` bit-exact) |
+| `<coroutine>` | **PASS** | Yes (**WAVE 2**) | Clean (`0` errors; `co_yield` Generator + `co_await`/`co_return` Task, over-aligned `alignas(16)` promise, RAII normal & early `destroy()` cleanup, `std::coroutine_handle<Promise>`/`std::noop_coroutine()`, `-O0` & `-O2` bit-exact) |
+| `<memory_resource>`, `<source_location>`, `<typeindex>`, `<cfenv>`, `<version>` | **PASS** | Yes (**WAVE 2**) | Clean (`0` errors; `pmr::monotonic_buffer_resource`/`pmr::vector`/`pmr::string`, 3D `<mdspan>` `layout_right` & `layout_left`, `std::source_location::current()` direct & default-arg call-site capture, `std::type_index` hash map, `fegetround`, C++23 feature macros, `-O0` & `-O2` bit-exact) |
 
 ## Runtime Reproduction
 
@@ -108,7 +113,27 @@ Carve's fast built-in freestanding/STL headers remain the default (`-stdlib=carv
 ./carve++ -stdlib=libc++ -std=c++23 -O2 tests/cxx_conformance/libcxx_deep_eh_rtti_runtime.cpp -o /tmp/libcxx_ehrtti && /tmp/libcxx_ehrtti
 # ehrtti:dc=20,30,20,40,1,0,3,0,1|ti=1,1,1,1|cat=1210,77,20,1|eh=1,2,1,0
 
-# 24. NEW: Real-World C++23 Corpus Workload (rw10: diamond virtual inheritance + enable_shared_from_this + dynamic_cast + views::zip_transform/adjacent/fold_left + flat_map + std::format/ostringstream + thread/future + nested_exception/exception_ptr)
+# 24. Real-World C++23 Corpus Workload (rw10: diamond virtual inheritance + enable_shared_from_this + dynamic_cast + views::zip_transform/adjacent/fold_left + flat_map + std::format/ostringstream + thread/future + nested_exception/exception_ptr)
 ./carve++ -stdlib=libc++ -std=c++23 -O2 tests/cxx_realworld/rw10_cxx23_format_ranges_rtti.cpp -o /tmp/libcxx_rw10 && /tmp/libcxx_rw10
 # rw10:H=115 R=1177 W=175 Q=14.38|hex=0499|rtti=1,1,eh=2,10,live=0
+
+# 25. WAVE 2 Suite A: Calendars, Ratios & C Time/Locale/Wide-Char (<chrono>, <ratio>, <ctime>, <cctype>, <cinttypes>, <cerrno>, <clocale>, <cwchar>, <cwctype>)
+./carve++ -stdlib=libc++ -std=c++23 -O2 tests/cxx_conformance/libcxx_chrono_ratio_ctime_runtime.cpp -o /tmp/libcxx_w2a && /tmp/libcxx_w2a
+# ctc:1/2,2/3,1/3,3/2|2024-2-29,2025-3,2026-7-4,6,251500|19,2026-07-04 12:30:15,750|7,9876543210,0,5,1
+
+# 26. WAVE 2 Suite B: C++20 Synchronization & Cooperative Cancellation (<latch>, <barrier>, <semaphore>, <stop_token>, std::jthread)
+./carve++ -stdlib=libc++ -std=c++23 -O2 tests/cxx_conformance/libcxx_sync_jthread_runtime.cpp -o /tmp/libcxx_w2b && /tmp/libcxx_w2b
+# sync:60|33,2|1,1,0,1|7,99
+
+# 27. WAVE 2 Suite C: Filesystem, File Streams, Locale & System Error (<filesystem>, <fstream>, <ios>, <iosfwd>, <istream>, <ostream>, <streambuf>, <locale>, <system_error>)
+./carve++ -stdlib=libc++ -std=c++23 -O2 tests/cxx_conformance/libcxx_filesystem_fstream_runtime.cpp -o /tmp/libcxx_w2c && /tmp/libcxx_w2c
+# fs:/alpha/gamma/report.tar.gz|gamma/report.tar.gz|report.tar.gz|doc.md|15|hello-fs,12345|1,0|1,1
+
+# 28. WAVE 2 Suite D: C++20 Stackless Coroutines (<coroutine>: co_yield Generator + co_await/co_return Task + alignas(16) promise + RAII unwind + std::noop_coroutine)
+./carve++ -stdlib=libc++ -std=c++23 -O2 tests/cxx_conformance/libcxx_coroutine_runtime.cpp -o /tmp/libcxx_w2d && /tmp/libcxx_w2d
+# coro:100,10,12,1,32,0
+
+# 29. WAVE 2 Suite E: Advanced C++23 (<memory_resource>, 3D <mdspan>, <expected>, <print>, <source_location>, <typeindex>, <cfenv>, <version>)
+./carve++ -stdlib=libc++ -std=c++23 -O2 tests/cxx_conformance/libcxx_cxx23_advanced_runtime.cpp -o /tmp/libcxx_w2e && /tmp/libcxx_w2e
+# adv:204,pmr-ok|2424|50,50,1,5|1,33,1,1
 ```

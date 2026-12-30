@@ -17,6 +17,7 @@
 //   offset 16 (8B): state_idx      (`0` = initial, `1..K` = suspend point k, `-1` = done)
 //   offset 24 (P) : `promise_type` object (8-byte aligned)
 
+import std.collections
 import std.core.{Default}
 import spec
 import layout
@@ -980,15 +981,17 @@ impl LowerCtx {
         let p_t = self.cu.type_of(promise_ty)
         let p_rec = p_t.rec_id
         let p_sz = if p_t.size > 0 { p_t.size } else { 8 }
+        let p_al = if p_t.align >= 1 && p_t.align <= 64 { p_t.align } else { 8 }
         let psz_v = if self.cu.opts.target.ptr_size == 4 { 4 } else { 8 }
         let hdr_sz = spec.coro_frame_header_bytes(psz_v) // 24B on 64-bit, 12B on 32-bit
+        let prom_off = spec.coro_promise_offset(hdr_sz, p_al)
         let resume_sym = f"__carve_coro_resume_{sf.mangled_name}"
         let destroy_sym = f"__carve_coro_destroy_{sf.mangled_name}"
 
         self.ensure_malloc_free_externs()
 
-        // 1. Compute persistent CoroFrame layout: header (24B) + promise + params + locals + RAII flags + awaiters
-        var cur_off = align_up_8(wrapping { hdr_sz + p_sz }, 8)
+        // 1. Compute persistent CoroFrame layout: header (24B) + aligned promise + params + locals + RAII flags + awaiters
+        var cur_off = align_up_8(wrapping { prom_off + p_sz }, 8)
         var param_offs List[Int] = []
         var pi = 0
         while pi < sf.param_types.len() && pi < abi.param_abis.len()
@@ -1016,13 +1019,13 @@ impl LowerCtx {
         coro_scan_stmt_slots(self.cu, sf.body_stmt, cur_off, var_offs, flag_offs, awaiter_offs, raii_entries)
         let total_frame_sz = align_up_8(cur_off, 16)
 
-        self.lower_coro_destroy_fn(destroy_sym, hdr_sz, p_rec, raii_entries)
+        self.lower_coro_destroy_fn(destroy_sym, prom_off, p_rec, raii_entries)
         self.lower_coro_resume_fn(
             fid,
             sf,
             resume_sym,
             destroy_sym,
-            hdr_sz,
+            prom_off,
             promise_ty,
             p_rec,
             param_offs,
@@ -1031,7 +1034,7 @@ impl LowerCtx {
             awaiter_offs,
             raii_entries
         )
-        self.lower_coro_entry_fn(fid, sf, abi, resume_sym, destroy_sym, hdr_sz, p_rec, total_frame_sz, param_offs)
+        self.lower_coro_entry_fn(fid, sf, abi, resume_sym, destroy_sym, prom_off, p_rec, total_frame_sz, param_offs)
     }
 
     /// Allocates a local variable's storage slot: persistent CoroFrame offset if inside a coroutine, else stack `alloca`.
@@ -1104,11 +1107,59 @@ impl LowerCtx {
         self.register_local_raii(slot, ty_id)
     }
 
-    /// Lowers `<coroutine>` handle intrinsics (`__carve_coro_done`, `__carve_coro_resume`, `__carve_coro_destroy`).
+    /// Emits (once per module) the static noop coroutine frame & no-op resume/destroy handler for
+    /// C++20 `std::noop_coroutine()` (`__builtin_coro_noop()`).
+    pure fn ensure_coro_noop_frame(inout self) Text
+        ensures self.mod.globals.len() >= 0
+    {
+        let frame_sym = "__carve_coro_noop_frame"
+        let fn_sym = "__carve_coro_noop_fn"
+        if !self.is_defined_local_sym(frame_sym) {
+            var nf = IrFunc.new_def(fn_sym, [IrTy.Ptr], [])
+            nf.set_local(true)
+            discard nf.emit_in(0, IrInst.new(0, IrOp.Ret, IrTy.Void))
+            self.mod.funcs.push(nf)
+            self.defined_syms.insert(fn_sym)
+
+            let psz = if self.cu.opts.target.ptr_size == 4 { 4 } else { 8 }
+            let hdr_sz = spec.coro_frame_header_bytes(psz)
+            let frame_sz = if hdr_sz >= 12 { hdr_sz } else { 24 }
+            var zdata = Bytes.with_capacity(frame_sz)
+            var zi = 0
+            while zi < frame_sz
+                invariant 0 <= zi && zi <= frame_sz
+            {
+                zdata.push(0u8)
+                zi += 1
+            }
+            // `state_idx = 0` at offset `2 * psz` satisfies `spec.coro_noop_state_done(1, 0) == 0`!
+            discard spec.coro_noop_state_done(1, 0)
+            self.mod.globals.push(IrGlobal {
+                    name = frame_sym,
+                    kind = IrGlobalKind.Data,
+                    size = frame_sz,
+                    align = psz,
+                    data = zdata,
+                    is_local = true,
+                    is_weak = false,
+                    is_hidden = false,
+                    is_common = false,
+                    section_name = "",
+                    relocs = [
+                        IrGlobalReloc { byte_off = IrRelocOffset.from(0), sym_name = fn_sym, addend = 0 },
+                        IrGlobalReloc { byte_off = IrRelocOffset.from(psz), sym_name = fn_sym, addend = 0 },
+                    ],
+            })
+            self.defined_syms.insert(frame_sym)
+        }
+        frame_sym
+    }
+
+    /// Lowers `<coroutine>` handle intrinsics (`__carve_coro_*` AND Clang/LLVM `__builtin_coro_*`).
     pub pure fn try_lower_coro_builtin(inout self, name Text, args List[Int]) Option[(Int, Int)]
         ensures self.cur_f.insts.len() >= 0
     {
-        if name == "__carve_coro_done" && args.len() >= 1 {
+        if name.match("__carve_coro_done" | "__builtin_coro_done") && args.len() >= 1 {
             let (hv, _) = self.lower_expr(args[0])
             var ld = IrInst.new(0, IrOp.Load, IrTy.I64)
             ld.a0 = self.cur_f.ptr_add_imm_in(self.cur_bb, hv, 16); ld.aux = 8
@@ -1116,15 +1167,34 @@ impl LowerCtx {
             lt.a0 = self.cur_f.emit_in(self.cur_bb, ld); lt.a1 = self.cur_f.const_i64_in(self.cur_bb, 0)
             return Some((self.cur_f.emit_in(self.cur_bb, lt), self.cu.tys.ty_bool))
         }
-        if name == "__carve_coro_resume" && args.len() >= 1 {
+        if name.match("__carve_coro_resume" | "__builtin_coro_resume") && args.len() >= 1 {
             let (hv, _) = self.lower_expr(args[0])
             self.emit_coro_resume_indirect(IrAddrId.from(hv))
             return Some((self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_void))
         }
-        if name == "__carve_coro_destroy" && args.len() >= 1 {
+        if name.match("__carve_coro_destroy" | "__builtin_coro_destroy") && args.len() >= 1 {
             let (hv, _) = self.lower_expr(args[0])
             self.emit_coro_destroy_indirect(IrAddrId.from(hv))
             return Some((self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_void))
+        }
+        if name == "__builtin_coro_promise" && args.len() >= 3 {
+            let (addr_v, _) = self.lower_expr(args[0])
+            let empty_c = collections.Map[Text, Int].new()
+            let raw_al = self.cu.eval_const_int(args[1], empty_c) ?? 8
+            let p_al = if raw_al >= 1 && raw_al <= 64 { raw_al } else { 8 }
+            let raw_fp = self.cu.eval_const_int(args[2], empty_c) ?? 0
+            let from_p = if raw_fp != 0 { 1 } else { 0 }
+            let psz_v = if self.cu.opts.target.ptr_size == 4 { 4 } else { 8 }
+            let hdr_sz = spec.coro_frame_header_bytes(psz_v)
+            let delta = spec.coro_promise_addr_delta(hdr_sz, p_al, from_p)
+            let res_p = self.cur_f.ptr_add_imm_in(self.cur_bb, addr_v, delta)
+            return Some((res_p, self.cu.tys.ext.raw().ty_void_ptr))
+        }
+        if name == "__builtin_coro_noop" {
+            let fsym = self.ensure_coro_noop_frame()
+            var sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+            sa.sym_name = fsym
+            return Some((self.cur_f.emit_in(self.cur_bb, sa), self.cu.tys.ext.raw().ty_void_ptr))
         }
         None
     }

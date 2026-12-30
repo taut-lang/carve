@@ -134,13 +134,23 @@ impl CheckedUnit {
             if (inner_pat.kind == front.AstTypeKind.TemplateParamRef || inner_pat.kind == front.AstTypeKind.TypedefRef)
                 && !inner_pat.is_const && tp_names.contains(inner_pat.tag_name)
             {
-                if !deduced.contains_key(inner_pat.tag_name) {
-                    let bound = if arg_is_lval && !arg_is_xval {
-                        self.make_ref(raw_arg, false)
-                    } else {
-                        raw_arg
+                let bound = if arg_is_lval && !arg_is_xval {
+                    self.make_ref(raw_arg, false)
+                } else {
+                    raw_arg
+                }
+                match deduced.get(inner_pat.tag_name) {
+                    None => { deduced.set(inner_pat.tag_name, bound) }
+                    Some(prev_ty) => {
+                        let eq = if self.types_equal_unqual(prev_ty, bound) { 1 } else { 0 }
+                        if spec.cxx_tpl_deduct_conflict_rejects(
+                            1,
+                            eq,
+                            if self.tpl.in_sfinae_probe { 1 } else { 0 }
+                        ) == 1 {
+                            self.tpl.sfinae_failed = true
+                        }
                     }
-                    deduced.set(inner_pat.tag_name, bound)
                 }
                 return
             }
@@ -149,19 +159,29 @@ impl CheckedUnit {
         if (pat.kind == front.AstTypeKind.TemplateParamRef || pat.kind == front.AstTypeKind.TypedefRef)
             && tp_names.contains(pat.tag_name)
         {
-            if !deduced.contains_key(pat.tag_name) {
-                var dty = raw_arg
-                let is_arr_or_fn = arg_t.kind == SemaTypeKind.Array || arg_t.kind == SemaTypeKind.Func
-                if spec.by_value_tpl_deduct_decays(
-                    if allow_by_val_decay { 0 } else { 1 },
-                    if is_arr_or_fn { 1 } else { 0 }
-                ) == 1 {
-                    dty = self.decay_type(raw_arg)
+            var dty = raw_arg
+            let is_arr_or_fn = arg_t.kind == SemaTypeKind.Array || arg_t.kind == SemaTypeKind.Func
+            if spec.by_value_tpl_deduct_decays(
+                if allow_by_val_decay { 0 } else { 1 },
+                if is_arr_or_fn { 1 } else { 0 }
+            ) == 1 {
+                dty = self.decay_type(raw_arg)
+            }
+            if allow_by_val_decay || (pat.is_const && arg_t.is_const) {
+                dty = self.unqual_sema_type(dty)
+            }
+            match deduced.get(pat.tag_name) {
+                None => { deduced.set(pat.tag_name, dty) }
+                Some(prev_ty) => {
+                    let eq = if self.types_equal_unqual(prev_ty, dty) { 1 } else { 0 }
+                    if spec.cxx_tpl_deduct_conflict_rejects(
+                        1,
+                        eq,
+                        if self.tpl.in_sfinae_probe { 1 } else { 0 }
+                    ) == 1 {
+                        self.tpl.sfinae_failed = true
+                    }
                 }
-                if allow_by_val_decay || (pat.is_const && arg_t.is_const) {
-                    dty = self.unqual_sema_type(dty)
-                }
-                deduced.set(pat.tag_name, dty)
             }
             return
         }
@@ -299,6 +319,7 @@ impl CheckedUnit {
         ensures self.unit.types.len() >= 0
     {
         let empty_c = collections.Map[Text, Int].new()
+        var explicit_tp_names = collections.Set[Text].new()
         var ei = 0
         while ei >= 0 && ei < explicit_targs.len() && ei < prim.template_params.len()
             invariant ei >= 0
@@ -319,7 +340,10 @@ impl CheckedUnit {
             if tp.is_type && explicit_targs[ei].is_type {
                 let st_ty = self.resolve_ast_type(explicit_targs[ei].type_id)
                 st.explicit_ty_pos.set(ei, st_ty)
-                if !tp.name.is_empty() { st.deduced_tys.set(tp.name, st_ty) }
+                if !tp.name.is_empty() {
+                    st.deduced_tys.set(tp.name, st_ty)
+                    explicit_tp_names.insert(tp.name)
+                }
             } else if !tp.is_type && !explicit_targs[ei].is_type {
                 let (kc, _, _) = self.bind_nontype_template_arg(tp, explicit_targs[ei].expr_id, empty_c, sm)
                 st.explicit_nttp_pos.set(ei, kc)
@@ -329,6 +353,19 @@ impl CheckedUnit {
                 break
             }
             ei += 1
+        }
+        // ISO C++ `[temp.deduct.call]/1`: explicitly specified template arguments are non-deduced contexts
+        // (they allow implicit conversions such as `std::min<size_t>(size_t, ptrdiff_t)`!).
+        var deduct_tp_names = collections.Set[Text].new()
+        let all_tpn = st.tp_names.items()
+        var ti = 0
+        while ti < all_tpn.len()
+            invariant 0 <= ti && ti <= all_tpn.len()
+        {
+            if !explicit_tp_names.contains(all_tpn[ti]) {
+                deduct_tp_names.insert(all_tpn[ti])
+            }
+            ti += 1
         }
 
         var pi = 0
@@ -392,7 +429,7 @@ impl CheckedUnit {
                     arg_tys[pi],
                     lv,
                     xv,
-                    st.tp_names,
+                    deduct_tp_names,
                     st.val_tp_names,
                     st.deduced_tys,
                     st.deduced_vals
