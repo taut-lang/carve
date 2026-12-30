@@ -63,16 +63,23 @@ impl CheckedUnit {
             if gd_id >= 0 && gd_id < self.unit.decls.len() {
                 let gd = self.unit.decls[gd_id]
                 var min_req = 0
+                var has_pack_param = false
                 var pk = 0
                 while pk < gd.params.len()
                     invariant pk >= 0
                 {
-                    if gd.params[pk].default_expr < 0 { min_req = pk + 1 }
+                    if gd.params[pk].is_pack {
+                        has_pack_param = true
+                    } else if gd.params[pk].default_expr < 0 {
+                        min_req = pk + 1
+                    }
                     pk += 1
                 }
-                if arg_tys.len() >= min_req && arg_tys.len() <= gd.params.len() {
+                let arity_ok = arg_tys.len() >= min_req && (has_pack_param || arg_tys.len() <= gd.params.len())
+                if arity_ok {
                     var g_tp_names = collections.Set[Text].new()
                     var g_val_names = collections.Set[Text].new()
+                    var g_pack_tp_name = ""
                     var g_req_tps = 0
                     var gti = 0
                     while gti < gd.template_params.len()
@@ -80,7 +87,9 @@ impl CheckedUnit {
                     {
                         let gtp = gd.template_params[gti]
                         if !gtp.name.is_empty() {
-                            if gtp.is_type {
+                            if gtp.is_pack && gtp.is_type {
+                                g_pack_tp_name = gtp.name
+                            } else if gtp.is_type {
                                 g_tp_names.insert(gtp.name)
                                 if gtp.default_ty < 0 { wrapping { g_req_tps += 1 } }
                             } else {
@@ -91,8 +100,13 @@ impl CheckedUnit {
                     }
                     var g_ded = collections.Map[Text, Int].new()
                     var g_vded = collections.Map[Text, Int].new()
+                    var g_pack_ast_tys List[Int] = []
+                    var fixed_p_cnt = gd.params.len()
+                    if has_pack_param && fixed_p_cnt > 0 && gd.params[fixed_p_cnt - 1].is_pack {
+                        fixed_p_cnt -= 1
+                    }
                     var k = 0
-                    while k < arg_tys.len() && k < gd.params.len()
+                    while k < arg_tys.len() && k < fixed_p_cnt
                         invariant k >= 0
                     {
                         let lv = if k < arg_lvs.len() { arg_lvs[k] } else { false }
@@ -109,14 +123,47 @@ impl CheckedUnit {
                         )
                         k += 1
                     }
-                    if g_ded.len() >= g_req_tps {
+                    var pack_ded_ok = true
+                    if has_pack_param && !g_pack_tp_name.is_empty() && fixed_p_cnt < gd.params.len() {
+                        var pk_base_tid = gd.params[fixed_p_cnt].type_id
+                        if pk_base_tid >= 0 && pk_base_tid < self.unit.types.len()
+                            && self.unit.types[pk_base_tid].kind == front.AstTypeKind.PackExpansion
+                        {
+                            pk_base_tid = self.unit.types[pk_base_tid].inner
+                        }
+                        var ptp_set = collections.Set[Text].new()
+                        ptp_set.insert(g_pack_tp_name)
+                        var pki = fixed_p_cnt
+                        while pki < arg_tys.len()
+                            invariant pki >= 0
+                        {
+                            let lv = if pki < arg_lvs.len() { arg_lvs[pki] } else { false }
+                            let xv = if pki < arg_xvs.len() { arg_xvs[pki] } else { false }
+                            var p_ded = collections.Map[Text, Int].new()
+                            var p_vded = collections.Map[Text, Int].new()
+                            self.deduce_type_param_fwd(
+                                pk_base_tid, arg_tys[pki], lv, xv, ptp_set, g_val_names, p_ded, p_vded
+                            )
+                            match p_ded.get(g_pack_tp_name) {
+                                Some(p_sty) => g_pack_ast_tys.push(self.sema_type_to_ast_type(p_sty))
+                                None => {
+                                    pack_ded_ok = false
+                                    break
+                                }
+                            }
+                            pki += 1
+                        }
+                    }
+                    if pack_ded_ok && g_ded.len() >= g_req_tps {
                         var gsm = SubstMap.empty()
                         gti = 0
                         while gti < gd.template_params.len()
                             invariant gti >= 0
                         {
                             let gtp = gd.template_params[gti]
-                            if gtp.is_type {
+                            if gtp.is_pack && gtp.is_type {
+                                gsm.set_ty_pack(gtp.name, g_pack_ast_tys)
+                            } else if gtp.is_type {
                                 match g_ded.get(gtp.name) {
                                     Some(st) => gsm.type_map.set(gtp.name, self.sema_type_to_ast_type(st))
                                     None => if gtp.default_ty >= 0 { gsm.type_map.set(gtp.name, self.subst_ast_type(gtp.default_ty, gsm)) }
@@ -131,7 +178,7 @@ impl CheckedUnit {
                         }
                         var params_ok = true
                         k = 0
-                        while k < arg_tys.len() && k < gd.params.len()
+                        while k < arg_tys.len() && k < fixed_p_cnt
                             invariant k >= 0
                         {
                             let sub_pt = self.subst_ast_type(gd.params[k].type_id, gsm)
@@ -177,6 +224,35 @@ impl CheckedUnit {
     ) (Bool, collections.Map[Text, Int])
         ensures self.unit.decls.len() >= 0
     {
+        // ISO C++17 `[over.match.class.deduct]/1`: expand injected class name (`basic_format_context`
+        // -> `basic_format_context<_OutIt, _CharT>`) in constructor parameter patterns so template params
+        // appearing inside `basic_format_args<basic_format_context>` are deduced cleanly.
+        var icn_sm = SubstMap.empty()
+        if !prim.name.is_empty() && prim.template_params.len() > 0 {
+            var icn_targs List[front.TemplateArg] = []
+            var can_icn = true
+            var iti = 0
+            while iti < prim.template_params.len()
+                invariant iti >= 0
+            {
+                let itp = prim.template_params[iti]
+                if itp.is_pack || !itp.is_type || itp.name.is_empty() {
+                    can_icn = false
+                    break
+                }
+                var tpr = front.AstType.simple(front.AstTypeKind.TemplateParamRef)
+                tpr.tag_name = itp.name
+                icn_targs.push(front.TemplateArg { is_type = true, type_id = self.unit.add_type(tpr), expr_id = -1 })
+                iti += 1
+            }
+            if can_icn && icn_targs.len() > 0 {
+                var icn_ts = front.AstType.simple(front.AstTypeKind.TemplateSpec)
+                icn_ts.tag_name = prim.name
+                icn_ts.scopes = prim.scopes
+                icn_ts.template_args = icn_targs
+                icn_sm.type_map.set(prim.name, self.unit.add_type(icn_ts))
+            }
+        }
         var mi = 0
         while mi < prim.method_decls.len()
             invariant mi >= 0
@@ -199,7 +275,12 @@ impl CheckedUnit {
                         while k < arg_tys.len() && k < md.params.len()
                             invariant k >= 0
                         {
-                            self.deduce_type_param_from_arg(md.params[k].type_id, arg_tys[k], tp_names, cand_ded)
+                            let pat_ty = if !icn_sm.type_map.is_empty() {
+                                self.subst_ast_type(md.params[k].type_id, icn_sm)
+                            } else {
+                                md.params[k].type_id
+                            }
+                            self.deduce_type_param_from_arg(pat_ty, arg_tys[k], tp_names, cand_ded)
                             k += 1
                         }
                         let nd_c = if cand_ded.len() > 64 { 64 } else { cand_ded.len() }
@@ -228,6 +309,19 @@ impl CheckedUnit {
     {
         if ast_ty_id < 0 || ast_ty_id >= self.unit.types.len() { return self.tys.ty_int }
         let at = self.unit.types[ast_ty_id]
+
+        // ISO C++17 `[over.match.class.deduct]/1` copy-deduction candidate:
+        // when initializing `Tpl x = expr` where `expr` is already a specialization of `Tpl`
+        // (e.g. `__format::__parse_number_result __r = __format::__parse_arg_id(...)`), deduce directly!
+        if arg_tys.len() == 1 {
+            let a0 = self.type_of(self.strip_ref(arg_tys[0]))
+            if a0.rec_id >= 0 && a0.rec_id < self.syms.records.len() {
+                let arec = self.syms.records[a0.rec_id]
+                if arec.orig_tpl_name == at.tag_name || arec.name == at.tag_name {
+                    return self.strip_ref(arg_tys[0])
+                }
+            }
+        }
 
         let gqn = self.resolve_nested_tpl_name(at.scopes, at.tag_name)
         match self.try_deduce_ctad_from_guides(gqn, at.tag_name, arg_tys, arg_lvs, arg_xvs) {

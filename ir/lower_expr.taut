@@ -94,7 +94,8 @@ impl LowerCtx {
             sema.SemaTypeKind.UInt => "operator unsigned"
             sema.SemaTypeKind.Char | sema.SemaTypeKind.SChar => "operator char"
             sema.SemaTypeKind.Void | sema.SemaTypeKind.Bool | sema.SemaTypeKind.UChar
-                | sema.SemaTypeKind.Char8 | sema.SemaTypeKind.Short | sema.SemaTypeKind.UShort
+                | sema.SemaTypeKind.Char8 | sema.SemaTypeKind.WChar | sema.SemaTypeKind.Char16
+                | sema.SemaTypeKind.Char32 | sema.SemaTypeKind.Short | sema.SemaTypeKind.UShort
                 | sema.SemaTypeKind.Int | sema.SemaTypeKind.ULong | sema.SemaTypeKind.ULLong
                 | sema.SemaTypeKind.BitInt | sema.SemaTypeKind.Ptr | sema.SemaTypeKind.Array
                 | sema.SemaTypeKind.Func | sema.SemaTypeKind.Struct | sema.SemaTypeKind.Union
@@ -162,6 +163,18 @@ impl LowerCtx {
             return self.lower_coerce_complex(val, src_ty, dst_ty)
         }
         if dt.kind == sema.SemaTypeKind.Void || self.cu.is_aggregate(dst_ty) { return val }
+        if dt.kind == sema.SemaTypeKind.Ptr && self.cu.type_of(dt.inner).kind == sema.SemaTypeKind.Func
+            && st.rec_id >= 0 && st.rec_id < self.cu.syms.records.len()
+        {
+            let fp_fid = self.cu.syms.records[st.rec_id].lambda_fn_ptr_fid
+            let has_lfp = if fp_fid >= 0 && fp_fid < self.cu.syms.funcs.len() { 1 } else { 0 }
+            if spec.cxx_captureless_lambda_decays_to_fn_ptr(has_lfp, 1) == 1
+                && fp_fid >= 0 && fp_fid < self.cu.syms.funcs.len()
+            {
+                let fp_sym = self.cu.syms.funcs[fp_fid].mangled_name
+                return self.sym_addr(fp_sym)
+            }
+        }
         if self.cu.opts.is_cxx && st.rec_id >= 0 && !self.cu.is_aggregate(dst_ty) {
             match self.try_lower_cxx_scalar_conv_op(val, src_ty, st, dst_ty, dt) {
                 Some(rv) => { return rv }
@@ -292,6 +305,10 @@ impl LowerCtx {
                 }
             }
         }
+        let tpl_fid = self.cu.cxx.call_target_fn.get(expr_id) ?? -1
+        if spec.cxx_lval_ident_uses_tpl_target(if tpl_fid >= 0 { 1 } else { 0 }, 0) == 1 && tpl_fid >= 0 {
+            return self.fn_addr_by_fid(tpl_fid)
+        }
         match self.cu.cxx.expr_global_id.get(expr_id) {
             Some(gid) if gid >= 0 && gid < self.cu.syms.globals.len() => {
                 let gsym = self.cu.syms.globals[gid].mangled_name
@@ -384,11 +401,18 @@ impl LowerCtx {
     pure fn lower_lval_member(inout self, expr_id Int, e front.ExprNode) Int
         ensures self.cur_f.insts.len() >= 0
     {
+        match self.cu.cxx.expr_global_id.get(expr_id) {
+            Some(gid) if gid >= 0 && gid < self.cu.syms.globals.len() => {
+                let gsym = self.cu.syms.globals[gid].mangled_name
+                return self.global_addr(gsym)
+            }
+            _ => {}
+        }
         let op_fid = self.cu.cxx.call_target_fn.get(expr_id) ?? -1
         let bt_id = self.cu.strip_ref(self.expr_ty(e.a))
         let bt = self.cu.type_of(bt_id)
         let (base_addr, rec_id) = if op_fid >= 0 && e.op == "->" {
-            let (pv, rty) = self.lower_cxx_operator_expr(expr_id, op_fid, e.a, -1)
+            let (pv, rty) = self.lower_cxx_arrow_chain(expr_id, op_fid, e.a)
             let pt = self.cu.type_of(self.cu.strip_ref(rty))
             (pv, if pt.inner >= 0 { self.cu.type_of(pt.inner).rec_id } else { -1 })
         } else if e.op == "->" && (bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array) {
@@ -602,6 +626,13 @@ impl LowerCtx {
                     }
                 }
             }
+        }
+        match self.try_lower_bitfield_lval(expr_id) {
+            Some((bf_base, bf)) if spec.cxx_implicit_this_bitfield_uses_bf_load(1) == 1 => {
+                let is_vol = self.cu.type_of(bf.type_id).is_volatile
+                return (self.read_bitfield(IrAddrId.from(bf_base), bf, is_vol), ty_id)
+            }
+            _ => {}
         }
         let addr = self.lower_lval_addr(expr_id)
         let t = self.cu.type_of(ty_id)
@@ -900,6 +931,10 @@ impl LowerCtx {
             return (self.load_ty(IrAddrId.from(addr), ty_id), ty_id)
         }
         if e.kind == front.ExprKind.Member {
+            match self.try_lower_const_global_ident(expr_id, ty_id) {
+                Some(cv) => { return (self.cur_f.const_i64_in(self.cur_bb, cv), ty_id) }
+                None => {}
+            }
             match self.try_lower_bitfield_lval(expr_id) {
                 Some((base_addr, bf)) => {
                     return (

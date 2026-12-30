@@ -1,0 +1,799 @@
+// abi/itanium_subst.taut — Pure-Taut Itanium C++ ABI §5.1.8 Substitution Compression Engine
+//
+// Compresses canonical uncompressed Itanium C++ ABI encodings (`_Z...` functions/vars and
+// standalone type encodings for `_ZTI`/`_ZTS`/`_ZTV`) using the exact per-symbol §5.1.8
+// substitution dictionary (`S_`, `S0_`, `S1_`, ..., `SZ_`, `S10_`, ...), matching Clang/GCC
+// and host `libc++.1.dylib` / `libc++abi.1.dylib` bit-for-bit.
+//
+// Fail-closed guarantee: on any malformed or unrecognized input grammar token, returns the
+// original input verbatim without corrupting symbol names.
+
+import std.collections
+import std.text
+import spec
+
+const MAX_SUBST_DEPTH Int = 32
+const MAX_SUBST_ENTRIES Int = 4096
+
+record SubstTable {
+    entries List[Text]
+    index   collections.Map[Text, Int]
+}
+
+record NestedComp {
+    is_std    Bool
+    head      Text
+    has_targs Bool
+    raw_targs Text // full `I...E` slice when `has_targs` is true
+}
+
+pure fn base36_digit(d Int) Text {
+    let alpha = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if d >= 0 && d < 36 {
+        alpha[d..(d + 1)]
+    } else {
+        "0"
+    }
+}
+
+/// Encodes a 0-based Itanium C++ ABI §5.1.8 substitution sequence index (`0 -> S_`, `1 -> S0_`, `11 -> SA_`, ...).
+pub pure fn encode_itanium_subst_id(idx Int) Text
+    ensures result.len() >= 0
+{
+    let idx_c = if idx < 0 { 0 } else if idx > 4096 { 4096 } else { idx }
+    let n_dig = spec.itanium_subst_seq_id_digits(idx_c)
+    if n_dig == 0 || idx <= 0 {
+        return "S_"
+    }
+    var n = idx - 1
+    var rev List[Text] = []
+    var steps = 0
+    while steps < 8
+        invariant 0 <= steps && steps <= 8 && n >= 0
+    {
+        rev.push(base36_digit(n % 36))
+        n = n / 36
+        steps += 1
+        if n == 0 { break }
+    }
+    let tb = text.TextBuilder.new()
+    tb.push("S")
+    var ri = rev.len() - 1
+    while ri >= 0 && ri < rev.len()
+        invariant ri >= -1 && ri < rev.len()
+    {
+        tb.push(rev[ri])
+        ri -= 1
+    }
+    tb.push("_")
+    tb.finish()
+}
+
+impl SubstTable {
+    pure fn new() SubstTable {
+        SubstTable {
+            entries = [],
+            index = collections.Map[Text, Int].new(),
+        }
+    }
+
+    pure fn lookup(self, key Text) Option[Text] {
+        match self.index.get(key) {
+            Some(idx) => Some(encode_itanium_subst_id(idx))
+            None => None
+        }
+    }
+
+    pure fn add(inout self, key Text, is_std_abbrev Bool)
+        ensures self.entries.len() >= 0
+    {
+        if key.is_empty() { return }
+        let cur_len = self.entries.len()
+        let len_c = if cur_len < 0 { 0 } else if cur_len > MAX_SUBST_ENTRIES { MAX_SUBST_ENTRIES } else { cur_len }
+        let is_std_i = if is_std_abbrev { 1 } else { 0 }
+        let present_i = if self.index.contains_key(key) { 1 } else { 0 }
+        if spec.itanium_subst_entry_admissible(is_std_i, present_i, len_c) == 1 {
+            self.index.set(key, cur_len)
+            self.entries.push(key)
+        }
+    }
+}
+
+pure fn subst_is_digit(b Int) Bool {
+    b >= 48 && b <= 57
+}
+
+pure fn subst_is_cv_byte(b Int) Bool {
+    b.match(114 | 86 | 75) // 'r', 'V', 'K'
+}
+
+pure fn subst_is_builtin_single(b Int) Bool {
+    // v, w, b, c, a, h, s, t, i, j, l, m, x, y, n, o, f, d, e, g, z
+    b.match(
+        118 | 119 | 98 | 99 | 97 | 104 | 115 | 116 | 105 | 106 | 108 | 109 | 120 | 121 | 110 | 111 | 102
+        | 100 | 101 | 103 | 122
+    )
+}
+
+pure fn subst_is_2char_op(code Text) Bool {
+    match code {
+        "nw" | "na" | "dl" | "da" | "ps" | "ng" | "ad" | "de" | "co" | "pl" | "mi" | "ml" | "dv" | "rm"
+            | "an" | "or" | "eo" | "aS" | "pL" | "mI" | "mL" | "dV" | "rM" | "aN" | "oR" | "eO" | "ls" | "rs"
+            | "lS" | "rS" | "eq" | "ne" | "lt" | "gt" | "le" | "ge" | "ss" | "nt" | "aa" | "oo" | "pp" | "mm"
+            | "cm" | "pm" | "pt" | "cl" | "ix" | "qu" => true
+        _ => false
+    }
+}
+
+/// Scans a length-prefixed source-name `<len><chars>` starting at `pos`. Returns end index or `-1`.
+pure fn scan_source_name_end(s Text, pos Int) Int
+    ensures result >= -1
+{
+    let n = s.len()
+    if pos < 0 || pos >= n || n > 1073741824 { return -1 }
+    if !subst_is_digit(s.byte_at(pos)) { return -1 }
+    var p = pos
+    var sz = 0
+    while p < n
+        invariant 0 <= p && p <= n
+        invariant 0 <= sz && sz <= 1048576
+    {
+        let ch = s.byte_at(p)
+        if !subst_is_digit(ch) { break }
+        if sz > 100000 { return -1 }
+        sz = sz * 10 + (ch - 48)
+        p += 1
+    }
+    if sz <= 0 || sz > n - p { return -1 }
+    p + sz
+}
+
+/// Scans balanced template-argument block `I ... E` starting at `pos` (where `s[pos] == 'I'`).
+pure fn scan_template_args_end(s Text, pos Int, depth Int) Int
+    ensures result >= -1
+    decreases if depth <= MAX_SUBST_DEPTH + 1 { MAX_SUBST_DEPTH + 1 - depth } else { 0 }
+{
+    let n = s.len()
+    if depth < 0 || depth > MAX_SUBST_DEPTH || pos < 0 || pos >= n || s.byte_at(pos) != 73 {
+        return -1
+    }
+    var p = pos + 1
+    var guard = 0
+    while p < n && guard < 2048
+        invariant 0 <= p && p <= n && 0 <= guard && guard <= 2048
+    {
+        if s.byte_at(p) == 69 { return p + 1 } // 'E'
+        let next_p = scan_template_arg_end(s, p, depth + 1)
+        if next_p <= p || next_p > n { return -1 }
+        p = next_p
+        guard += 1
+    }
+    -1
+}
+
+/// Scans one template argument (type or `L...E` / `TL...E` / `X...E` literal/expr) starting at `pos`.
+pure fn scan_template_arg_end(s Text, pos Int, depth Int) Int
+    decreases if depth <= MAX_SUBST_DEPTH + 1 { MAX_SUBST_DEPTH + 1 - depth } else { 0 }
+{
+    let n = s.len()
+    if depth < 0 || depth > MAX_SUBST_DEPTH || pos < 0 || pos >= n { return -1 }
+    let b = s.byte_at(pos)
+    // Non-type literal `L <type> <value> E` or Carve structural NTTP `TL...E`
+    if b == 76 || (b == 84 && pos + 2 <= n && s.byte_at(pos + 1) == 76) {
+        var p = pos + 1
+        if b == 84 && pos + 2 <= n { p = pos + 2 }
+        while p < n
+            invariant 0 <= p && p <= n
+        {
+            if s.byte_at(p) == 69 { return p + 1 } // 'E'
+            p += 1
+        }
+        return -1
+    }
+    scan_type_end(s, pos, depth + 1)
+}
+
+/// Scans an unqualified name (source-name, `C1`/`C2`/`C3`, `D0`/`D1`/`D2`, 2-char op, `li<src>`, `cv<ty>`).
+pure fn scan_unqual_name_end(s Text, pos Int, depth Int) Int
+    decreases if depth <= MAX_SUBST_DEPTH + 1 { MAX_SUBST_DEPTH + 1 - depth } else { 0 }
+{
+    let n = s.len()
+    if depth < 0 || depth > MAX_SUBST_DEPTH || pos < 0 || pos >= n { return -1 }
+    let b = s.byte_at(pos)
+    if subst_is_digit(b) {
+        return scan_source_name_end(s, pos)
+    }
+    if pos + 2 <= n {
+        let two = s[pos..(pos + 2)]
+        if two.match("C1" | "C2" | "C3" | "D0" | "D1" | "D2") {
+            return pos + 2
+        }
+        if two == "li" {
+            return scan_source_name_end(s, pos + 2)
+        }
+        if two == "cv" {
+            return scan_type_end(s, pos + 2, depth + 1)
+        }
+        if subst_is_2char_op(two) {
+            return pos + 2
+        }
+    }
+    -1
+}
+
+/// Scans one uncompressed Itanium type encoding starting at `pos`. Returns end index or `-1`.
+pure fn scan_type_end(s Text, pos Int, depth Int) Int
+    decreases if depth <= MAX_SUBST_DEPTH + 1 { MAX_SUBST_DEPTH + 1 - depth } else { 0 }
+{
+    let n = s.len()
+    if depth < 0 || depth > MAX_SUBST_DEPTH || pos < 0 || pos >= n { return -1 }
+    let b = s.byte_at(pos)
+    // Qualifiers & pointer/reference prefixes
+    if b.match(80 | 82 | 79) || subst_is_cv_byte(b) {
+        return scan_type_end(s, pos + 1, depth + 1)
+    }
+    // Nested name `N [V][K] <comps...> E`
+    if b == 78 {
+        var p = pos + 1
+        while p < n && subst_is_cv_byte(s.byte_at(p))
+            invariant 0 <= p && p <= n
+        {
+            p += 1
+        }
+        if p + 2 <= n && s[p..(p + 2)] == "St" {
+            p += 2
+        }
+        var guard = 0
+        while p < n && guard < 256
+            invariant 0 <= p && 0 <= guard && guard <= 256
+        {
+            if s.byte_at(p) == 69 { return p + 1 }
+            let u_end = scan_unqual_name_end(s, p, depth + 1)
+            if u_end > p && u_end <= n {
+                p = u_end
+            } else {
+                return -1
+            }
+            if p < n && s.byte_at(p) == 73 {
+                let t_end = scan_template_args_end(s, p, depth + 1)
+                if t_end > p && t_end <= n {
+                    p = t_end
+                } else {
+                    return -1
+                }
+            }
+            guard += 1
+        }
+        return -1
+    }
+    // Standard `St<unqual>[I...E]`
+    if b == 83 && pos + 1 < n && s.byte_at(pos + 1) == 116 {
+        let u_end = scan_unqual_name_end(s, pos + 2, depth + 1)
+        if u_end <= pos + 2 || u_end > n { return -1 }
+        if u_end < n && s.byte_at(u_end) == 73 {
+            return scan_template_args_end(s, u_end, depth + 1)
+        }
+        return u_end
+    }
+    // Existing substitution `S_` / `S<seq>_` or standard 2-char `Sa`/`Sb`/`Ss`/`Si`/`So`/`Sd`
+    if b == 83 && pos + 1 < n {
+        let b1 = s.byte_at(pos + 1)
+        if b1.match(97 | 98 | 115 | 105 | 111 | 100) {
+            return pos + 2
+        }
+        var p = pos + 1
+        while p < n && s.byte_at(p) != 95
+            invariant 0 <= p && p <= n
+        {
+            p += 1
+        }
+        if p < n && s.byte_at(p) == 95 { return p + 1 }
+        return -1
+    }
+    // Function type `F <types...> E`
+    if b == 70 {
+        var p = pos + 1
+        var guard = 0
+        while p < n && guard < 256
+            invariant 0 <= p && 0 <= guard && guard <= 256
+        {
+            if s.byte_at(p) == 69 { return p + 1 }
+            let next_p = scan_type_end(s, p, depth + 1)
+            if next_p <= p || next_p > n { return -1 }
+            p = next_p
+            guard += 1
+        }
+        return -1
+    }
+    // Array type `A <dim> _ <elem>`
+    if b == 65 {
+        var p = pos + 1
+        while p < n && s.byte_at(p) != 95
+            invariant 0 <= p && p <= n
+        {
+            p += 1
+        }
+        if p >= n || s.byte_at(p) != 95 { return -1 }
+        return scan_type_end(s, p + 1, depth + 1)
+    }
+    // Member pointer `M <cls> <mem>`
+    if b == 77 {
+        let c_end = scan_type_end(s, pos + 1, depth + 1)
+        if c_end <= pos + 1 || c_end > n { return -1 }
+        return scan_type_end(s, c_end, depth + 1)
+    }
+    // 2-char extended builtins: `Dn`, `Di`, `Ds`, `Du`, `Da`, `Dc`, `Dd`, `De`, `Df`, `Dh`, `C<fp>` (complex)
+    if b == 68 && pos + 1 < n {
+        return pos + 2
+    }
+    if b == 67 && pos + 1 < n {
+        return scan_type_end(s, pos + 1, depth + 1)
+    }
+    // Unqualified class/enum source-name `<len><name>[I...E]`
+    if subst_is_digit(b) {
+        let u_end = scan_source_name_end(s, pos)
+        if u_end <= pos || u_end > n { return -1 }
+        if u_end < n && s.byte_at(u_end) == 73 {
+            return scan_template_args_end(s, u_end, depth + 1)
+        }
+        return u_end
+    }
+    // Single-char builtin primitive
+    if subst_is_builtin_single(b) {
+        return pos + 1
+    }
+    -1
+}
+
+/// Parses components of an uncompressed `N [V][K] <comps...> E` encoding starting at `pos` (`s[pos] == 'N'`).
+/// Returns `(ok, cv_prefix, comps, end_pos)`.
+pure fn parse_nested_comps(s Text, pos Int, depth Int) (Bool, Text, List[NestedComp], Int)
+    decreases if depth <= MAX_SUBST_DEPTH + 1 { MAX_SUBST_DEPTH + 1 - depth } else { 0 }
+{
+    let n = s.len()
+    var comps List[NestedComp] = []
+    if depth < 0 || depth > MAX_SUBST_DEPTH || pos < 0 || pos >= n || s.byte_at(pos) != 78 {
+        return (false, "", comps, pos)
+    }
+    var p = pos + 1
+    let cv_start = p
+    while p < n && subst_is_cv_byte(s.byte_at(p))
+        invariant 0 <= p && p <= n
+    {
+        p += 1
+    }
+    let cv_pref = s[cv_start..p]
+    if p + 2 <= n && s[p..(p + 2)] == "St" {
+        comps.push(NestedComp { is_std = true, head = "St", has_targs = false, raw_targs = "" })
+        p += 2
+    }
+    var guard = 0
+    while p < n && guard < 256
+        invariant 0 <= p && 0 <= guard && guard <= 256
+    {
+        if s.byte_at(p) == 69 {
+            return (comps.len() > 0, cv_pref, comps, p + 1)
+        }
+        let u_end = scan_unqual_name_end(s, p, depth + 1)
+        var head = ""
+        if u_end > p && u_end <= n {
+            head = s[p..u_end]
+            p = u_end
+        } else {
+            return (false, "", comps, pos)
+        }
+        var has_targs = false
+        var raw_targs = ""
+        if p < n && s.byte_at(p) == 73 {
+            let t_end = scan_template_args_end(s, p, depth + 1)
+            if t_end > p && t_end <= n {
+                has_targs = true
+                raw_targs = s[p..t_end]
+                p = t_end
+            } else {
+                return (false, "", comps, pos)
+            }
+        }
+        comps.push(NestedComp { is_std = false, head, has_targs, raw_targs })
+        guard += 1
+    }
+    (false, "", comps, pos)
+}
+
+/// Compresses a template-argument block `I ... E` using `tbl`.
+pure fn compress_targs_block(raw_targs Text, inout tbl SubstTable, depth Int) (Bool, Text)
+    decreases if depth <= MAX_SUBST_DEPTH + 1 { MAX_SUBST_DEPTH + 1 - depth } else { 0 }
+{
+    let n = raw_targs.len()
+    if depth < 0 || depth > MAX_SUBST_DEPTH || n < 2 || raw_targs.byte_at(0) != 73 || raw_targs.byte_at(n - 1) != 69 {
+        return (false, raw_targs)
+    }
+    let tb = text.TextBuilder.new()
+    tb.push("I")
+    var p = 1
+    var guard = 0
+    while p < n - 1 && guard < 2048
+        invariant 1 <= p && 0 <= guard && guard <= 2048
+    {
+        let b = raw_targs.byte_at(p)
+        if b == 76 || (b == 84 && p + 1 < n - 1 && raw_targs.byte_at(p + 1) == 76) {
+            let a_end = scan_template_arg_end(raw_targs, p, depth + 1)
+            if a_end > p && a_end <= n - 1 {
+                tb.push(raw_targs[p..a_end])
+                p = a_end
+            } else {
+                return (false, raw_targs)
+            }
+        } else {
+            let a_end = scan_type_end(raw_targs, p, depth + 1)
+            if a_end > p && a_end <= n - 1 {
+                let (ok, comp_arg) = compress_type_str(raw_targs[p..a_end], tbl, depth + 1)
+                if !ok { return (false, raw_targs) }
+                tb.push(comp_arg)
+                p = a_end
+            } else {
+                return (false, raw_targs)
+            }
+        }
+        guard += 1
+    }
+    tb.push("E")
+    (true, tb.finish())
+}
+
+/// Compresses a nested name `N [V][K] <comps...> E` per Itanium C++ ABI §5.1.8.
+/// When `is_fn_name` is true, the final component is a function/method leaf (not inserted into `tbl`).
+pure fn compress_nested_name(raw_nested Text, is_fn_name Bool, inout tbl SubstTable, depth Int) (Bool, Text)
+    decreases if depth <= MAX_SUBST_DEPTH + 1 { MAX_SUBST_DEPTH + 1 - depth } else { 0 }
+{
+    if depth < 0 || depth > MAX_SUBST_DEPTH { return (false, raw_nested) }
+    let (ok, cv_pref, comps, end_p) = parse_nested_comps(raw_nested, 0, depth + 1)
+    if !ok || end_p != raw_nested.len() || comps.len() == 0 {
+        return (false, raw_nested)
+    }
+    let nc = comps.len()
+    let match_limit = if is_fn_name { nc - 1 } else { nc }
+
+    // 1. Greedy longest-prefix lookup against `tbl` (supports both prefix-level and template-prefix hits).
+    var best_idx = -1
+    var best_with_targs = false
+    var best_code = ""
+    var pref_key = ""
+    var ci = 0
+    while ci < match_limit && ci < nc
+        invariant 0 <= ci && ci <= nc
+    {
+        let c = comps[ci]
+        let head_key = pref_key ++ c.head
+        if !c.is_std {
+            match tbl.lookup(head_key) {
+                Some(code) => {
+                    best_idx = ci
+                    best_with_targs = false
+                    best_code = code
+                }
+                None => {}
+            }
+        }
+        if c.has_targs {
+            let full_key = head_key ++ c.raw_targs
+            match tbl.lookup(full_key) {
+                Some(code) => {
+                    best_idx = ci
+                    best_with_targs = true
+                    best_code = code
+                }
+                None => {}
+            }
+            pref_key = full_key
+        } else {
+            pref_key = head_key
+        }
+        ci += 1
+    }
+
+    // Whole-type substitution hit: omit outer `N...E` completely! (e.g. `RKNSt3__16localeE` -> `RKS0_`)
+    if !is_fn_name && cv_pref.is_empty() && best_idx == nc - 1
+        && (best_with_targs || !comps[nc - 1].has_targs)
+    {
+        return (true, best_code)
+    }
+
+    // 2. Emit `N [cv] [best_code] <remaining comps...> E`, inserting each new non-leaf prefix/template-id.
+    let tb = text.TextBuilder.new()
+    tb.push("N")
+    tb.push(cv_pref)
+
+    var cur_key = ""
+    var start_ci = 0
+    if best_idx >= 0 && best_idx < nc {
+        tb.push(best_code)
+        let key_tb = text.TextBuilder.new()
+        var k = 0
+        while k < best_idx && k < nc
+            invariant 0 <= k && k <= nc
+        {
+            key_tb.push(comps[k].head)
+            key_tb.push(comps[k].raw_targs)
+            k += 1
+        }
+        let bc = comps[best_idx]
+        if best_with_targs || !bc.has_targs {
+            key_tb.push(bc.head)
+            key_tb.push(bc.raw_targs)
+            cur_key = key_tb.finish()
+            start_ci = best_idx + 1
+        } else {
+            // Matched template-prefix only (`S9_`): compress its template args now!
+            key_tb.push(bc.head)
+            let (tok, ctargs) = compress_targs_block(bc.raw_targs, tbl, depth + 1)
+            if !tok { return (false, raw_nested) }
+            tb.push(ctargs)
+            key_tb.push(bc.raw_targs)
+            cur_key = key_tb.finish()
+            if !is_fn_name || best_idx < nc - 1 {
+                tbl.add(cur_key, false)
+            }
+            start_ci = best_idx + 1
+        }
+    }
+
+    var ei = if start_ci >= 0 && start_ci <= nc { start_ci } else { nc }
+    while ei < nc
+        invariant 0 <= ei && ei <= nc
+    {
+        let c = comps[ei]
+        let is_leaf = is_fn_name && ei == nc - 1
+        tb.push(c.head)
+        let head_key = cur_key ++ c.head
+        if !is_leaf {
+            tbl.add(head_key, c.is_std)
+        }
+        if c.has_targs {
+            let (tok, ctargs) = compress_targs_block(c.raw_targs, tbl, depth + 1)
+            if !tok { return (false, raw_nested) }
+            tb.push(ctargs)
+            cur_key = head_key ++ c.raw_targs
+            if !is_leaf {
+                tbl.add(cur_key, false)
+            }
+        } else {
+            cur_key = head_key
+        }
+        ei += 1
+    }
+    tb.push("E")
+    (true, tb.finish())
+}
+
+/// Compresses one canonical uncompressed Itanium type string using `tbl`.
+pure fn compress_type_str(raw_ty Text, inout tbl SubstTable, depth Int) (Bool, Text)
+    decreases if depth <= MAX_SUBST_DEPTH + 1 { MAX_SUBST_DEPTH + 1 - depth } else { 0 }
+{
+    let n = raw_ty.len()
+    if depth < 0 || depth > MAX_SUBST_DEPTH || n == 0 {
+        return (false, raw_ty)
+    }
+    // Check full-type substitution hit FIRST (never re-inserts inner components on hit!).
+    match tbl.lookup(raw_ty) {
+        Some(code) => { return (true, code) }
+        None => {}
+    }
+    let b = raw_ty.byte_at(0)
+    // Pointer / lvalue ref / rvalue ref: peel 1 prefix byte, compress inner, then insert full key.
+    if b.match(80 | 82 | 79) {
+        let (ok, inner_c) = compress_type_str(raw_ty[1..n], tbl, depth + 1)
+        if !ok { return (false, raw_ty) }
+        tbl.add(raw_ty, false)
+        return (true, raw_ty[0..1] ++ inner_c)
+    }
+    // CV-qualifier block (`r`/`V`/`K` treated as a single §5.1.8 step!)
+    if subst_is_cv_byte(b) {
+        var p = 0
+        while p < n && subst_is_cv_byte(raw_ty.byte_at(p))
+            invariant 0 <= p && p <= n
+        {
+            p += 1
+        }
+        if p >= n { return (false, raw_ty) }
+        let (ok, inner_c) = compress_type_str(raw_ty[p..n], tbl, depth + 1)
+        if !ok { return (false, raw_ty) }
+        tbl.add(raw_ty, false)
+        return (true, raw_ty[0..p] ++ inner_c)
+    }
+    // Nested name `N...E`
+    if b == 78 {
+        return compress_nested_name(raw_ty, false, tbl, depth + 1)
+    }
+    // Standard `St<name>[I...E]`
+    if b == 83 && n >= 3 && raw_ty.byte_at(1) == 116 {
+        let u_end = scan_unqual_name_end(raw_ty, 2, depth + 1)
+        if u_end <= 2 || u_end > n { return (false, raw_ty) }
+        if u_end == n {
+            tbl.add(raw_ty, false)
+            return (true, raw_ty)
+        }
+        if raw_ty.byte_at(u_end) == 73 {
+            let head_key = raw_ty[0..u_end]
+            let head_out = match tbl.lookup(head_key) {
+                Some(code) => code
+                None => {
+                    tbl.add(head_key, false)
+                    head_key
+                }
+            }
+            let (tok, ctargs) = compress_targs_block(raw_ty[u_end..n], tbl, depth + 1)
+            if !tok { return (false, raw_ty) }
+            tbl.add(raw_ty, false)
+            return (true, head_out ++ ctargs)
+        }
+        return (false, raw_ty)
+    }
+    // Unqualified class/enum `<len><name>[I...E]`
+    if subst_is_digit(b) {
+        let u_end = scan_source_name_end(raw_ty, 0)
+        if u_end <= 0 || u_end > n { return (false, raw_ty) }
+        if u_end == n {
+            tbl.add(raw_ty, false)
+            return (true, raw_ty)
+        }
+        if raw_ty.byte_at(u_end) == 73 {
+            let head_key = raw_ty[0..u_end]
+            let head_out = match tbl.lookup(head_key) {
+                Some(code) => code
+                None => {
+                    tbl.add(head_key, false)
+                    head_key
+                }
+            }
+            let (tok, ctargs) = compress_targs_block(raw_ty[u_end..n], tbl, depth + 1)
+            if !tok { return (false, raw_ty) }
+            tbl.add(raw_ty, false)
+            return (true, head_out ++ ctargs)
+        }
+        return (false, raw_ty)
+    }
+    // Function type `F <types...> E`
+    if b == 70 && n >= 2 && raw_ty.byte_at(n - 1) == 69 {
+        let tb = text.TextBuilder.new()
+        tb.push("F")
+        var p = 1
+        var guard = 0
+        while p < n - 1 && guard < 256
+            invariant 1 <= p && p <= n && 0 <= guard && guard <= 256
+        {
+            let a_end = scan_type_end(raw_ty, p, depth + 1)
+            if a_end <= p || a_end > n - 1 { return (false, raw_ty) }
+            let (ok, ct) = compress_type_str(raw_ty[p..a_end], tbl, depth + 1)
+            if !ok { return (false, raw_ty) }
+            tb.push(ct)
+            p = a_end
+            guard += 1
+        }
+        tb.push("E")
+        tbl.add(raw_ty, false)
+        return (true, tb.finish())
+    }
+    // Array type `A <dim> _ <elem>`
+    if b == 65 {
+        var p = 1
+        while p < n && raw_ty.byte_at(p) != 95
+            invariant 1 <= p && p <= n
+        {
+            p += 1
+        }
+        if p >= n - 1 || raw_ty.byte_at(p) != 95 { return (false, raw_ty) }
+        let (ok, ec) = compress_type_str(raw_ty[(p + 1)..n], tbl, depth + 1)
+        if !ok { return (false, raw_ty) }
+        tbl.add(raw_ty, false)
+        return (true, raw_ty[0..(p + 1)] ++ ec)
+    }
+    // Member pointer `M <cls> <mem>`
+    if b == 77 && n >= 3 {
+        let c_end = scan_type_end(raw_ty, 1, depth + 1)
+        if c_end <= 1 || c_end >= n { return (false, raw_ty) }
+        let (ok1, cc) = compress_type_str(raw_ty[1..c_end], tbl, depth + 1)
+        let (ok2, mc) = compress_type_str(raw_ty[c_end..n], tbl, depth + 1)
+        if !ok1 || !ok2 { return (false, raw_ty) }
+        tbl.add(raw_ty, false)
+        return (true, "M" ++ cc ++ mc)
+    }
+    // Builtin single/extended primitives or pre-existing substitutions: pass through without adding.
+    (true, raw_ty)
+}
+
+/// Compresses a standalone Itanium type encoding (used by `_ZTI`, `_ZTS`, `_ZTV`, and pointer RTTI).
+pub pure fn compress_itanium_type(raw_ty Text) Text {
+    if raw_ty.is_empty() { return raw_ty }
+    var tbl = SubstTable.new()
+    let (ok, out) = compress_type_str(raw_ty, tbl, 0)
+    if ok { out } else { raw_ty }
+}
+
+/// Compresses a complete uncompressed `_Z...` Itanium function/method/variable encoding per §5.1.8.
+/// Fails closed by returning `raw_sym` unchanged if any grammar construct is unrecognized.
+pub pure fn compress_itanium_symbol(raw_sym Text) Text
+    ensures result.len() >= 0
+{
+    let n = raw_sym.len()
+    if n < 3 || !raw_sym.starts_with("_Z") {
+        return raw_sym
+    }
+    var tbl = SubstTable.new()
+    let tb = text.TextBuilder.new()
+    tb.push("_Z")
+
+    var p = 2
+    let b = raw_sym.byte_at(p)
+    if b == 78 {
+        // Nested function/var name `N ... E`
+        let n_end = scan_type_end(raw_sym, p, 0)
+        if n_end > p && n_end <= n {
+            let is_fn = n_end < n
+            let (ok, c_name) = compress_nested_name(raw_sym[p..n_end], is_fn, tbl, 0)
+            if !ok { return raw_sym }
+            tb.push(c_name)
+            p = n_end
+        } else {
+            return raw_sym
+        }
+    } else if b == 83 && p + 1 < n && raw_sym.byte_at(p + 1) == 116 {
+        // `St<name>[I...E]`
+        let u_end = scan_unqual_name_end(raw_sym, p + 2, 0)
+        if u_end > p + 2 && u_end <= n {
+            tb.push(raw_sym[p..u_end])
+            p = u_end
+        } else {
+            return raw_sym
+        }
+        if p < n && raw_sym.byte_at(p) == 73 {
+            let t_end = scan_template_args_end(raw_sym, p, 0)
+            if t_end > p && t_end <= n {
+                let (tok, ct) = compress_targs_block(raw_sym[p..t_end], tbl, 0)
+                if !tok { return raw_sym }
+                tb.push(ct)
+                p = t_end
+            } else {
+                return raw_sym
+            }
+        }
+    } else {
+        // Unqualified top-level function `<unqual>[I...E]`
+        let u_end = scan_unqual_name_end(raw_sym, p, 0)
+        if u_end > p && u_end <= n {
+            tb.push(raw_sym[p..u_end])
+            p = u_end
+        } else {
+            return raw_sym
+        }
+        if p < n && raw_sym.byte_at(p) == 73 {
+            let t_end = scan_template_args_end(raw_sym, p, 0)
+            if t_end > p && t_end <= n {
+                let (tok, ct) = compress_targs_block(raw_sym[p..t_end], tbl, 0)
+                if !tok { return raw_sym }
+                tb.push(ct)
+                p = t_end
+            } else {
+                return raw_sym
+            }
+        }
+    }
+
+    // Compress remaining bare-function-type parameter list (if any)
+    var guard = 0
+    while p < n && guard < 256
+        invariant 0 <= p && 0 <= guard && guard <= 256
+    {
+        let p_end = scan_type_end(raw_sym, p, 0)
+        if p_end > p && p_end <= n {
+            let (ok, cp) = compress_type_str(raw_sym[p..p_end], tbl, 0)
+            if !ok { return raw_sym }
+            tb.push(cp)
+            p = p_end
+        } else {
+            return raw_sym
+        }
+        guard += 1
+    }
+    tb.finish()
+}

@@ -49,6 +49,13 @@ record SwitchCtx {
     end_bb     IrBlockId
 }
 
+record PtrRttiEntry {
+    ti_sym      Text
+    ts_sym      Text
+    pointee_sym Text
+    flags       Int
+}
+
 /// Auxiliary lowering counters and per-function cursor slots behind zero-cost nominal handle
 /// `LowerAuxHandle` (`D-54`) to keep `LowerCtx` compact during verification.
 record LowerAuxState {
@@ -61,6 +68,7 @@ record LowerAuxState {
     defined_globs_synced Int
     defined_mod_fns_sync Int
     defined_cu_fns_sync  Int
+    ptr_rtti_list        List[PtrRttiEntry]
 }
 
 impl LowerAuxState {
@@ -75,6 +83,7 @@ impl LowerAuxState {
             defined_globs_synced = 0,
             defined_mod_fns_sync = 0,
             defined_cu_fns_sync = 0,
+            ptr_rtti_list = [],
         }
     }
 }
@@ -141,7 +150,8 @@ pure fn scalar_ir_ty(cu sema.CheckedUnit, ty_id Int) IrTy {
         sema.SemaTypeKind.Double | sema.SemaTypeKind.LDouble => IrTy.F64
         sema.SemaTypeKind.Ptr | sema.SemaTypeKind.Array | sema.SemaTypeKind.NullPtr
             | sema.SemaTypeKind.Ref | sema.SemaTypeKind.RValueRef => IrTy.Ptr
-        sema.SemaTypeKind.Int | sema.SemaTypeKind.UInt => IrTy.I32
+        sema.SemaTypeKind.Int | sema.SemaTypeKind.UInt | sema.SemaTypeKind.WChar
+            | sema.SemaTypeKind.Char16 | sema.SemaTypeKind.Char32 => IrTy.I32
         sema.SemaTypeKind.Long | sema.SemaTypeKind.ULong => {
             if t.size == 4 { IrTy.I32 } else { IrTy.I64 }
         }
@@ -349,7 +359,9 @@ impl LowerCtx {
             invariant fi >= 0
         {
             let sf = self.cu.syms.funcs[fi]
-            if sf.has_body { self.defined_syms.insert(sf.mangled_name) }
+            let is_skipped_lazy = self.cu.tpl.lazy_class_tpl_methods.contains(fi)
+                && !self.cu.tpl.odr_used_tpl_methods.contains(fi)
+            if sf.has_body && !is_skipped_lazy { self.defined_syms.insert(sf.mangled_name) }
             fi += 1
         }
         ax.defined_cu_fns_sync = fi
@@ -383,7 +395,11 @@ impl LowerCtx {
         while i >= 0 && i < self.cu.syms.funcs.len()
             invariant i >= 0
         {
-            if self.cu.syms.funcs[i].mangled_name == sym && self.cu.syms.funcs[i].has_body { return true }
+            let is_skipped_lazy = self.cu.tpl.lazy_class_tpl_methods.contains(i)
+                && !self.cu.tpl.odr_used_tpl_methods.contains(i)
+            if self.cu.syms.funcs[i].mangled_name == sym && self.cu.syms.funcs[i].has_body && !is_skipped_lazy {
+                return true
+            }
             i += 1
         }
         i = 0
@@ -393,6 +409,29 @@ impl LowerCtx {
         {
             if self.mod.funcs[i].name == sym { return true }
             i += 1
+        }
+        false
+    }
+
+    /// True ONLY when `sym` is actually emitted in `self.mod.globals` or `self.mod.funcs`
+    /// (excludes unemitted lazy template `SemaFunc`s so vtable/RTTI initializers never emit
+    /// unresolved `SymAddr` references).
+    pure fn is_emitted_mod_sym(self, sym Text) Bool
+        ensures self.mod.globals.len() >= 0
+    {
+        var gi = 0
+        while gi < self.mod.globals.len()
+            invariant gi >= 0
+        {
+            if self.mod.globals[gi].name == sym { return true }
+            gi += 1
+        }
+        var fi = 0
+        while fi < self.mod.funcs.len()
+            invariant fi >= 0
+        {
+            if self.mod.funcs[fi].name == sym { return true }
+            fi += 1
         }
         false
     }
@@ -857,6 +896,7 @@ impl LowerCtx {
     pure fn lower_all_funcs(inout self)
         ensures self.mod.funcs.len() >= 0
     {
+        var emitted_fn_syms = sema.FastSet[Text].new()
         var fi = 0
         while fi < self.cu.syms.funcs.len()
             invariant fi >= 0
@@ -880,9 +920,26 @@ impl LowerCtx {
                 continue
             }
             if sf.thunk_target_id >= 0 {
-                let tabi = self.fn_abis[fi]
-                let th_fn = self.lower_cxx_thunk_func(sf, tabi)
-                self.mod.funcs.push(th_fn)
+                let tid = sf.thunk_target_id
+                if tid >= 0 && tid < self.cu.syms.funcs.len() {
+                    let tsf = self.cu.syms.funcs[tid]
+                    let t_skipped = tsf.is_deleted || tsf.is_pure_virtual
+                        || (self.cu.tpl.lazy_class_tpl_methods.contains(tid)
+                        && !self.cu.tpl.odr_used_tpl_methods.contains(tid))
+                    if t_skipped && !self.extern_set.contains(tsf.mangled_name) {
+                        let tabi_t = self.ensure_fn_abi(tid)
+                        self.extern_set.insert(tsf.mangled_name)
+                        let fpc_t = if tsf.is_variadic { tabi_t.param_tys.len() } else { -1 }
+                        var ef_t = IrFunc.new_extern(tsf.mangled_name, tabi_t.param_tys, tabi_t.ret_tys, fpc_t)
+                        ef_t.param_attrs = tabi_t.param_attrs
+                        self.mod.externs.push(ef_t)
+                    }
+                }
+                if fi >= 0 && fi < self.fn_abis.len() {
+                    let tabi = self.fn_abis[fi]
+                    let th_fn = self.lower_cxx_thunk_func(sf, tabi)
+                    self.mod.funcs.push(th_fn)
+                }
                 fi += 1
                 continue
             }
@@ -900,6 +957,12 @@ impl LowerCtx {
                 None => {}
             }
             let abi = self.fn_abis[fi]
+            let emit_fn_sym = if !abi.internal_va_sym.is_empty() { abi.internal_va_sym } else { sf.mangled_name }
+            if emitted_fn_syms.contains(emit_fn_sym) {
+                fi += 1
+                continue
+            }
+            emitted_fn_syms.insert(emit_fn_sym)
             self.reset_fn_state(fi, sf, abi)
             self.push_scope()
             self.bind_fn_params(sf, abi)

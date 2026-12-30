@@ -1,0 +1,480 @@
+// sema/cxx_tpl_cxx23_ext.taut — C++20/23 Template Extern-Instantiation, Overload Converting-Ctor,
+// Pack-in-Stmt, `__make_integer_seq`, and ODR Static-Member Helpers
+//
+// Extracted from `sema/cxx_variadic_lookup.taut`, `sema/cxx_templates_spec.taut`,
+// `sema/cxx_nested_tpl.taut`, `sema/cxx_templates_outofline.taut`, and `sema/cxx20_coro_mod.taut`
+// to keep every semantic module cleanly below 1,300 LOC.
+
+import std.collections
+import spec
+import front
+
+impl CheckedUnit {
+    /// Returns true iff `tpl_name` has any visible `extern template class` declaration in this TU.
+    pub pure fn has_extern_tpl_class_decl(self, tpl_name Text) Bool
+        ensures self.syms.records.len() >= 0
+    {
+        !tpl_name.is_empty() && self.tpl.extern_tpl_class_decls.contains_key(tpl_name)
+    }
+
+    /// Returns true iff the instantiated class specialization `(chosen, outer_rid)` matches a visible
+    /// ISO C++11 `[temp.explicit]/11` `extern template class Name<Args...>;` declaration.
+    pure fn is_extern_template_class_inst(
+        inout self,
+        chosen front.DeclNode,
+        outer_rid Int,
+        use_sm SubstMap
+    ) Bool
+        ensures self.syms.records.len() >= 0
+    {
+        if outer_rid < 0 || outer_rid >= self.syms.records.len() { return false }
+        let outer_qkey = if chosen.scopes.len() > 0 { join_scopes(chosen.scopes, chosen.name) } else { chosen.name }
+        var ed_ids List[Int] = self.tpl.extern_tpl_class_decls.get(outer_qkey) ?? []
+        if ed_ids.len() == 0 && outer_qkey != chosen.name {
+            ed_ids = self.tpl.extern_tpl_class_decls.get(chosen.name) ?? []
+        }
+        if ed_ids.len() == 0 { return false }
+        let rec = self.syms.records[outer_rid]
+        let empty_c = collections.Map[Text, Int].new()
+        let prev_sc = self.state.cur_eval_scopes
+        var ei = 0
+        while ei < ed_ids.len()
+            invariant ei >= 0
+        {
+            let ed_id Int = ed_ids[ei]
+            if ed_id >= 0 && ed_id < self.unit.decls.len() {
+                let ed = self.unit.decls[ed_id]
+                if ed.spec_targs.len() > 0 && ed.spec_targs.len() <= rec.orig_tpl_arg_is_ty.len() {
+                    if ed.scopes.len() > 0 { self.state.cur_eval_scopes = ed.scopes }
+                    var all_ok = true
+                    var k = 0
+                    while k < ed.spec_targs.len() && all_ok
+                        invariant k >= 0
+                    {
+                        let sta = ed.spec_targs[k]
+                        if sta.is_type {
+                            if !rec.orig_tpl_arg_is_ty[k] || k >= rec.orig_tpl_arg_tys.len() {
+                                all_ok = false
+                            } else {
+                                let sty = self.resolve_ast_type(sta.type_id)
+                                if !self.types_equal_unqual(sty, rec.orig_tpl_arg_tys[k]) {
+                                    all_ok = false
+                                }
+                            }
+                        } else {
+                            if rec.orig_tpl_arg_is_ty[k] || k >= rec.orig_tpl_arg_vals.len() {
+                                all_ok = false
+                            } else {
+                                match self.eval_const_int(sta.expr_id, empty_c) {
+                                    Some(cv) if cv == rec.orig_tpl_arg_vals[k] => {}
+                                    _ => { all_ok = false }
+                                }
+                            }
+                        }
+                        k += 1
+                    }
+                    // Verify any trailing defaulted template parameters match the concrete instantiation
+                    var dk = ed.spec_targs.len()
+                    while dk < rec.orig_tpl_arg_is_ty.len() && dk < chosen.template_params.len() && all_ok
+                        invariant dk >= 0
+                    {
+                        let tp = chosen.template_params[dk]
+                        if tp.is_type {
+                            if tp.default_ty < 0 || !rec.orig_tpl_arg_is_ty[dk] || dk >= rec.orig_tpl_arg_tys.len() {
+                                all_ok = false
+                            } else {
+                                let sub_def = self.subst_ast_type(tp.default_ty, use_sm)
+                                let dty = self.resolve_ast_type(sub_def)
+                                if !self.types_equal_unqual(dty, rec.orig_tpl_arg_tys[dk]) {
+                                    all_ok = false
+                                }
+                            }
+                        } else {
+                            if tp.default_expr < 0 || rec.orig_tpl_arg_is_ty[dk] || dk >= rec.orig_tpl_arg_vals.len() {
+                                all_ok = false
+                            } else {
+                                let sub_de = self.subst_ast_expr(tp.default_expr, use_sm)
+                                match self.eval_const_int(sub_de, empty_c) {
+                                    Some(dv) if dv == rec.orig_tpl_arg_vals[dk] => {}
+                                    _ => { all_ok = false }
+                                }
+                            }
+                        }
+                        dk += 1
+                    }
+                    self.state.cur_eval_scopes = prev_sc
+                    if all_ok { return true }
+                }
+            }
+            ei += 1
+        }
+        self.state.cur_eval_scopes = prev_sc
+        false
+    }
+
+    /// Mutable overload-resolution fallback that probes templated converting constructors
+    /// (e.g. `__wrap_iter<const T*>(__wrap_iter<T*>)` for `flat_map::begin()` & `vector::erase()`).
+    pub pure fn resolve_overload_with_tpl_conv(
+        inout self,
+        candidates List[(Int, Int)],
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+        is_const_obj Bool,
+        is_vol_obj Bool,
+        is_rval_obj Bool
+    ) (Int, Int, Int)
+        ensures self.syms.funcs.len() >= 0
+    {
+        var best_fid = -1
+        var best_adj = 0
+        var best_score = 999999
+        var best_cspec = -1
+        var ci = 0
+        while ci < candidates.len()
+            invariant ci >= 0
+        {
+            let (fid, adj) = candidates[ci]
+            if fid >= 0 && fid < self.syms.funcs.len() {
+                let f = self.syms.funcs[fid]
+                let p_off = if f.is_method { 1 } else { 0 }
+                let n_params = f.param_types.len() - p_off
+                var min_req = 0
+                var k = 0
+                while k < n_params
+                    invariant k >= 0
+                {
+                    let has_def = k < f.param_defaults.len() && f.param_defaults[k] >= 0
+                    if !has_def { min_req = k + 1 }
+                    k += 1
+                }
+                let n_args = arg_tys.len()
+                if n_args >= min_req && (n_args <= n_params || f.is_variadic) {
+                    let is_self_cm = if f.is_ctor && f.owner_rec_id >= 0 && f.owner_rec_id < self.syms.records.len()
+                        && (fid == self.syms.records[f.owner_rec_id].copy_ctor_id
+                        || fid == self.syms.records[f.owner_rec_id].move_ctor_id)
+                    {
+                        1
+                    } else {
+                        0
+                    }
+                    var viable = true
+                    var score = 0
+                    if f.is_method && !f.is_ctor {
+                        if f.ref_qual == front.RefQual.RVal && !is_rval_obj {
+                            viable = false
+                        } else if f.ref_qual == front.RefQual.LVal && is_rval_obj && !f.is_const_method {
+                            viable = false
+                        }
+                        if is_const_obj && !f.is_const_method { score += 500 }
+                        else if !is_const_obj && f.is_const_method { score += 10 }
+                        if is_vol_obj && !f.is_volatile_method { score += 500 }
+                        else if !is_vol_obj && f.is_volatile_method { score += 10 }
+                    }
+                    var ai = 0
+                    while viable && ai < n_args
+                        invariant ai >= 0
+                    {
+                        let pidx = p_off + ai
+                        if ai < n_params && pidx >= 0 && pidx < f.param_types.len() {
+                            let pty = f.param_types[pidx]
+                            let ai_c = if ai > 64 { 64 } else { ai }
+                            let udc_d = spec.copy_move_ctor_forbids_self_udc(is_self_cm, ai_c)
+                            let alv = if ai < arg_lvals.len() { arg_lvals[ai] } else { false }
+                            let axv = if ai < arg_xvals.len() { arg_xvals[ai] } else { false }
+                            var r = self.rank_arg_conversion_d(pty, arg_tys[ai], alv, axv, udc_d)
+                            if r < 0 && udc_d == 0 {
+                                r = self.probe_tpl_converting_ctor_rank(pty, arg_tys[ai], alv, axv)
+                            }
+                            if r < 0 {
+                                viable = false
+                                break
+                            }
+                            score += r * 10
+                        } else {
+                            score += 250
+                        }
+                        ai += 1
+                    }
+                    if viable && (score < best_score || (score == best_score && f.constraint_spec > best_cspec)) {
+                        best_score = score
+                        best_cspec = f.constraint_spec
+                        best_fid = fid
+                        best_adj = adj
+                    }
+                }
+            }
+            ci += 1
+        }
+        (best_fid, best_adj, best_score)
+    }
+
+    /// Collects all active type packs, value packs, and var pack referenced inside AST expr `eid`.
+    pub pure fn collect_packs_in_ast_expr(
+        self,
+        eid Int,
+        sm SubstMap,
+        depth Int,
+        inout ref_ty_packs List[Text],
+        inout ref_val_packs List[Text],
+        inout ref_var_pack Bool
+    )
+        ensures self.unit.exprs.len() >= 0
+    {
+        if depth < 0 || depth > 20 || eid < 0 || eid >= self.unit.exprs.len() { return }
+        let e = self.unit.exprs[eid]
+        if e.kind == front.ExprKind.Ident {
+            if !sm.pack_var_name.is_empty() && e.text_val == sm.pack_var_name { ref_var_pack = true }
+            if sm.has_val_pack(e.text_val) && !list_contains_text(ref_val_packs, e.text_val) {
+                ref_val_packs.push(e.text_val)
+            }
+            if sm.has_ty_pack(e.text_val) && !list_contains_text(ref_ty_packs, e.text_val) {
+                ref_ty_packs.push(e.text_val)
+            }
+        }
+        var si = 0
+        while si < e.scopes.len()
+            invariant si >= 0
+        {
+            let sc = e.scopes[si]
+            if sm.has_ty_pack(sc) && !list_contains_text(ref_ty_packs, sc) { ref_ty_packs.push(sc) }
+            si += 1
+        }
+        if e.a >= 0 { self.collect_packs_in_ast_expr(e.a, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack) }
+        if e.b >= 0 { self.collect_packs_in_ast_expr(e.b, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack) }
+        if e.c >= 0 { self.collect_packs_in_ast_expr(e.c, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack) }
+        if e.stmt_id >= 0 {
+            self.collect_packs_in_ast_stmt(e.stmt_id, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack)
+        }
+        if e.type_id >= 0 { self.collect_packs_in_ast_type(e.type_id, sm, depth + 1, ref_ty_packs, ref_val_packs) }
+        var ai = 0
+        while ai < e.args.len()
+            invariant ai >= 0
+        {
+            self.collect_packs_in_ast_expr(e.args[ai], sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack)
+            ai += 1
+        }
+        var ti = 0
+        while ti < e.template_args.len()
+            invariant ti >= 0
+        {
+            let ta = e.template_args[ti]
+            if ta.is_type {
+                self.collect_packs_in_ast_type(ta.type_id, sm, depth + 1, ref_ty_packs, ref_val_packs)
+            } else {
+                self.collect_packs_in_ast_expr(ta.expr_id, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack)
+            }
+            ti += 1
+        }
+        var ii = 0
+        while ii < e.init_elems.len()
+            invariant ii >= 0
+        {
+            self.collect_packs_in_ast_expr(
+                e.init_elems[ii].value,
+                sm,
+                depth + 1,
+                ref_ty_packs,
+                ref_val_packs,
+                ref_var_pack
+            )
+            ii += 1
+        }
+    }
+
+    /// Recursively scans statement `sid` (e.g. an immediately-invoked lambda body inside a fold
+    /// expression like `([&] { ... __args ... }(), ...)`) for active template/parameter packs.
+    pub pure fn collect_packs_in_ast_stmt(
+        self,
+        sid Int,
+        sm SubstMap,
+        depth Int,
+        inout ref_ty_packs List[Text],
+        inout ref_val_packs List[Text],
+        inout ref_var_pack Bool
+    )
+        ensures self.unit.stmts.len() >= 0
+    {
+        if depth < 0 || depth > 20 || sid < 0 || sid >= self.unit.stmts.len() { return }
+        let s = self.unit.stmts[sid]
+        if s.expr_a >= 0 {
+            self.collect_packs_in_ast_expr(s.expr_a, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack)
+        }
+        if s.expr_b >= 0 {
+            self.collect_packs_in_ast_expr(s.expr_b, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack)
+        }
+        if s.expr_c >= 0 {
+            self.collect_packs_in_ast_expr(s.expr_c, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack)
+        }
+        if s.stmt_a >= 0 {
+            self.collect_packs_in_ast_stmt(s.stmt_a, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack)
+        }
+        if s.stmt_b >= 0 {
+            self.collect_packs_in_ast_stmt(s.stmt_b, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack)
+        }
+        var si = 0
+        while si < s.stmts.len()
+            invariant si >= 0
+        {
+            self.collect_packs_in_ast_stmt(s.stmts[si], sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack)
+            si += 1
+        }
+        var di = 0
+        while di < s.decls.len()
+            invariant di >= 0
+        {
+            let lv = s.decls[di]
+            if lv.type_id >= 0 {
+                self.collect_packs_in_ast_type(lv.type_id, sm, depth + 1, ref_ty_packs, ref_val_packs)
+            }
+            if lv.init_expr >= 0 {
+                self.collect_packs_in_ast_expr(lv.init_expr, sm, depth + 1, ref_ty_packs, ref_val_packs, ref_var_pack)
+            }
+            di += 1
+        }
+    }
+
+    /// Evaluates Clang's `__make_integer_seq<_Seq, _Tp, _N>` builtin (backing `std::make_index_sequence<N>`
+    /// and `std::index_sequence_for<Args...>`), instantiating `_Seq<_Tp, 0, 1, ..., N-1>`.
+    pub pure fn try_instantiate_make_integer_seq(
+        inout self,
+        name Text,
+        targs List[front.TemplateArg],
+        file Text,
+        line Int,
+        col Int
+    ) Int
+        ensures self.unit.exprs.len() >= 0
+    {
+        if (name == "__type_pack_element" || name.ends_with("::__type_pack_element")) && targs.len() >= 2 {
+            let idx Int = if !targs[0].is_type && targs[0].expr_id >= 0 {
+                self.eval_const_int(targs[0].expr_id, collections.Map[Text, Int].new()) ?? -1
+            } else {
+                -1
+            }
+            let plen = targs.len() - 1
+            let elem_i Int = 1 + idx
+            if spec.type_pack_elem_idx_ok(idx, plen) == 1 && elem_i >= 0 && elem_i < targs.len()
+                && targs[elem_i].is_type {
+                return self.resolve_ast_type(targs[elem_i].type_id)
+            }
+            return -1
+        }
+        if !(name == "__make_integer_seq" || name.ends_with("::__make_integer_seq")) || targs.len() != 3 {
+            return -1
+        }
+        let seq_tid Int = targs[0].type_id
+        if !targs[0].is_type || seq_tid < 0 || seq_tid >= self.unit.types.len() {
+            return -1
+        }
+        let seq_at = self.unit.types[seq_tid]
+        if seq_at.tag_name.is_empty() { return -1 }
+        let seq_qn = self.resolve_nested_tpl_name(seq_at.scopes, seq_at.tag_name)
+        let n_val = if !targs[2].is_type && targs[2].expr_id >= 0 {
+            self.eval_const_int(targs[2].expr_id, collections.Map[Text, Int].new()) ?? -1
+        } else {
+            -1
+        }
+        if spec.make_integer_seq_len_ok(n_val) == 0 { return -1 }
+        var syn_args List[front.TemplateArg] = [targs[1]]
+        var k = 0
+        while k < n_val
+            invariant k >= 0
+        {
+            var il = front.ExprNode.empty(front.ExprKind.IntLit, file, line, col)
+            il.int_val = k
+            let eid = self.unit.add_expr(il)
+            self.sync_expr_arrays()
+            syn_args.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = eid })
+            k += 1
+        }
+        self.instantiate_template_spec_type(seq_qn, syn_args, file, line, col)
+    }
+
+    /// Applies a namespace-scope `using [::] [ns::]* sym;` declaration (e.g. `using ::printf;` in `<cstdio>`).
+    pub pure fn apply_using_symbol_decl(inout self, d front.DeclNode)
+        ensures self.syms.funcs.len() >= 0
+    {
+        let src_qn = join_scopes(d.using_ns, d.name)
+        let dst_qn = join_scopes(d.scopes, d.name)
+        if src_qn == dst_qn { return }
+        self.ensure_lazy_free_fns(d.name)
+        match self.syms.fn_overloads.get(src_qn) {
+            Some(fids) => {
+                var i = 0
+                while i < fids.len()
+                    invariant i >= 0
+                {
+                    self.register_fn_overload(dst_qn, fids[i])
+                    i += 1
+                }
+            }
+            None => {
+                match self.syms.fn_by_name.get(src_qn) {
+                    Some(fid) => self.register_fn_overload(dst_qn, fid)
+                    None => {}
+                }
+            }
+        }
+        match self.syms.global_by_name.get(src_qn) {
+            Some(gid) => {
+                if !self.syms.global_by_name.contains_key(dst_qn) {
+                    self.syms.global_by_name.set(dst_qn, gid)
+                }
+            }
+            None => {}
+        }
+        match self.syms.enumerator_vals.get(src_qn) {
+            Some(ev) => {
+                if !self.syms.enumerator_vals.contains_key(dst_qn) {
+                    self.syms.enumerator_vals.set(dst_qn, ev)
+                }
+            }
+            None => {}
+        }
+    }
+
+    pure fn global_init_has_call_expr(self, expr_id Int, depth Int) Bool
+        ensures self.unit.exprs.len() >= 0
+    {
+        if depth < 0 || depth > 12 || expr_id < 0 || expr_id >= self.unit.exprs.len() { return false }
+        let e = self.unit.exprs[expr_id]
+        if e.kind == front.ExprKind.Call { return true }
+        if e.kind == front.ExprKind.InitList {
+            var i = 0
+            while i < e.init_elems.len()
+                invariant i >= 0
+            {
+                if self.global_init_has_call_expr(e.init_elems[i].value, depth + 1) { return true }
+                i += 1
+            }
+            return false
+        }
+        if e.a >= 0 && self.global_init_has_call_expr(e.a, depth + 1) { return true }
+        if e.b >= 0 && self.global_init_has_call_expr(e.b, depth + 1) { return true }
+        false
+    }
+
+    /// ISO C++ `[temp.inst]/3`: when a class-template static data member global (`gid`) is ODR-used
+    /// inside a checked function body, type-check its dynamic-call initializer in its owning class scope
+    /// so `constexpr` factory calls (e.g. `__static_partial_sums::__result{__static_partial_sums_impl()}`)
+    /// get resolved and marked ODR-used.
+    pub pure fn mark_global_odr_used(inout self, gid Int)
+        ensures self.syms.globals.len() >= 0
+    {
+        if !self.opts.is_cxx || gid < 0 || gid >= self.syms.globals.len() { return }
+        if self.syms.checked_dyn_globals.contains(gid) { return }
+        let g = self.syms.globals[gid]
+        if g.owner_rec_id < 0 || g.init_expr < 0 || g.has_const_val { return }
+        if !self.global_init_has_call_expr(g.init_expr, 0) { return }
+        self.syms.checked_dyn_globals.insert(gid)
+        let prev_own = self.state.cur_owner_rec_id
+        let prev_sc = self.state.cur_eval_scopes
+        self.state.cur_owner_rec_id = RecordId.from(g.owner_rec_id)
+        self.state.cur_eval_scopes = g.scopes
+        var gctx = CheckCtx.new(self.tys.ty_void, g.owner_rec_id, g.scopes, self.syms.using_namespaces)
+        discard self.check_expr(gctx, g.init_expr)
+        self.state.cur_owner_rec_id = prev_own
+        self.state.cur_eval_scopes = prev_sc
+    }
+}

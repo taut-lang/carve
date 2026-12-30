@@ -305,10 +305,28 @@ impl CheckedUnit {
             mangle_pcodes.push(self.mangle_type(pt))
             pi += 1
         }
-        let expl_ret = if e.type_id >= 0 { self.resolve_ast_type(e.type_id) } else { -1 }
+        var is_auto_ret = false
+        var is_auto_ref = false
+        var is_auto_rval_ref = false
+        var is_decltype_auto = false
+        if e.type_id >= 0 && e.type_id < self.unit.types.len() {
+            let rat = self.unit.types[e.type_id]
+            if rat.kind == front.AstTypeKind.Auto {
+                is_auto_ret = true
+                is_decltype_auto = rat.tag_name == "decltype(auto)"
+            } else if (rat.kind == front.AstTypeKind.Ref || rat.kind == front.AstTypeKind.RValueRef)
+                && rat.inner >= 0 && rat.inner < self.unit.types.len()
+                && self.unit.types[rat.inner].kind == front.AstTypeKind.Auto
+            {
+                is_auto_ret = true
+                is_auto_ref = true
+                is_auto_rval_ref = rat.kind == front.AstTypeKind.RValueRef
+            }
+        }
+        let expl_ret = if e.type_id >= 0 && !is_auto_ret { self.resolve_ast_type(e.type_id) } else { -1 }
         let op_mangled = abi.mangle_itanium_fn([lname], "operator()", mangle_pcodes, !e.is_unsigned, false)
         var op_fn = SemaFunc.empty(-1, "operator()", op_mangled)
-        op_fn.scopes = [lname]
+        op_fn.scopes = append_text(ctx.fn_scopes, lname)
         op_fn.owner_rec_id = rid
         op_fn.is_method = true
         op_fn.has_explicit_this = has_exp_this
@@ -321,7 +339,7 @@ impl CheckedUnit {
         let op_fid = self.push_sema_func(op_fn)
         self.register_method_overload(rid, "operator()", op_fid)
 
-        // Type-check lambda body immediately to deduce return type if unspecified!
+        // Type-check lambda body immediately to deduce return type if unspecified or `-> auto` / `-> auto&&`!
         var lctx = CheckCtx.new(op_fn.ret_type, rid, ctx.fn_scopes, ctx.using_ns)
         lctx.push()
         var k2 = 0
@@ -350,7 +368,21 @@ impl CheckedUnit {
         let final_ret = if expl_ret >= 0 {
             expl_ret
         } else if lctx.deduced_ret_ty >= 0 {
-            lctx.deduced_ret_ty
+            let rmode = spec.decltype_auto_ret_mode(
+                if is_decltype_auto { 1 } else { 0 },
+                if is_auto_ref { 1 } else { 0 }
+            )
+            if rmode == 2 && lctx.deduced_ret_raw_ty >= 0 {
+                lctx.deduced_ret_raw_ty
+            } else if rmode == 1 {
+                if is_auto_rval_ref && lctx.deduced_ret_raw_ty >= 0 && self.is_ref(lctx.deduced_ret_raw_ty) {
+                    lctx.deduced_ret_raw_ty
+                } else {
+                    self.make_ref(lctx.deduced_ret_ty, is_auto_rval_ref)
+                }
+            } else {
+                lctx.deduced_ret_ty
+            }
         } else {
             self.tys.ty_void
         }
@@ -386,6 +418,7 @@ impl CheckedUnit {
             }
             let fp_name = f"{lname}__fn"
             var fp_fn = SemaFunc.empty(-1, fp_name, fp_name)
+            fp_fn.scopes = append_text(ctx.fn_scopes, lname)
             fp_fn.ret_type = final_ret
             fp_fn.param_types = fp_ptys
             fp_fn.param_names = fp_pnames
@@ -466,7 +499,7 @@ impl CheckedUnit {
                 gp_tpl_params.push(front.TemplateParam {
                         name = tp_name,
                         is_type = true,
-                        is_pack = false,
+                        is_pack = lp.is_pack,
                         is_tpl_tpl = false,
                         non_type_ty = -1,
                         default_ty = -1,
@@ -480,7 +513,7 @@ impl CheckedUnit {
                         name = lp.name,
                         type_id = replaced_ty,
                         default_expr = lp.default_expr,
-                        is_pack = false,
+                        is_pack = lp.is_pack,
                         is_explicit_this = false,
                 })
             } else {
@@ -505,9 +538,32 @@ impl CheckedUnit {
             md.body_stmt = e.stmt_id
             md.template_params = gp_tpl_params
             let md_id = self.unit.add_decl(md)
-            match self.tpl.nested_lambda_outer_sm.get(expr_id) {
-                Some(osm) => { self.tpl.nested_fn_outer_sm.set(md_id, osm) }
-                None => {}
+            var has_osm = false
+            var osm = match self.tpl.nested_lambda_outer_sm.get(expr_id) {
+                Some(v) => {
+                    has_osm = true
+                    v
+                }
+                None => SubstMap.empty()
+            }
+            var lti2 = 0
+            while lti2 < self.state.local_td_names.len()
+                invariant lti2 >= 0
+            {
+                let td_nm = self.state.local_td_names[lti2]
+                if !td_nm.is_empty() && !osm.type_map.contains_key(td_nm) {
+                    match self.state.cur_local_typedefs.get(td_nm) {
+                        Some(td_sty) => {
+                            osm.type_map.set(td_nm, self.sema_type_to_ast_type(td_sty))
+                            has_osm = true
+                        }
+                        None => {}
+                    }
+                }
+                lti2 += 1
+            }
+            if has_osm {
+                self.tpl.nested_fn_outer_sm.set(md_id, osm)
             }
             let mkey = f"{rid}:operator()"
             var mlst = self.tpl.template_methods.get(mkey) ?? []

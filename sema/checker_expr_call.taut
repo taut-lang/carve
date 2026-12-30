@@ -133,13 +133,27 @@ impl CheckedUnit {
             }
             var best_ord_score = 999999
             if resolved_fid < 0 {
+                let obj_is_rval = ce.op != "->"
+                    && (self.type_of(bt_raw).kind == SemaTypeKind.RValueRef
+                    || self.is_xvalue_expr(ce.a)
+                    || (self.type_of(bt_raw).kind != SemaTypeKind.Ref && !self.is_lvalue_expr(ce.a)))
                 let mcands = self.collect_method_candidates_mut(target_rid, mname)
-                let (bfid, badj, bscore) = self.resolve_overload_with_score_cv(
-                    mcands, arg_tys, arg_lvals, arg_xvals, rec_t.is_const, rec_t.is_volatile
+                let (bfid, badj, bscore) = self.resolve_overload_with_score_cvref(
+                    mcands, arg_tys, arg_lvals, arg_xvals, rec_t.is_const, rec_t.is_volatile, obj_is_rval
                 )
                 resolved_fid = bfid
                 resolved_adj = resolved_adj.wrapping_add(badj)
                 best_ord_score = bscore
+                if resolved_fid < 0 && mcands.len() > 0 && !self.tpl.in_sfinae_probe {
+                    let (tfid, tadj, tsc) = self.resolve_overload_with_tpl_conv(
+                        mcands, arg_tys, arg_lvals, arg_xvals, rec_t.is_const, rec_t.is_volatile, obj_is_rval
+                    )
+                    if tfid >= 0 {
+                        resolved_fid = tfid
+                        resolved_adj = resolved_adj.wrapping_add(tadj)
+                        best_ord_score = tsc
+                    }
+                }
             }
             if tm_all_cands.len() > 0
                 && (resolved_fid < 0 || (e.template_args.len() == 0 && best_ord_score > 0))
@@ -272,8 +286,26 @@ impl CheckedUnit {
                 e.col
             )
         }
+        if resolved_f < 0 && e.template_args.len() > 0 && ctx.cur_rec_id >= 0 {
+            let tfid = self.try_instantiate_implicit_tpl_method(
+                ctx.cur_rec_id,
+                ce.text_val,
+                e.template_args,
+                arg_tys,
+                arg_lvals,
+                arg_xvals,
+                ctx.cur_is_const_meth,
+                e.file,
+                e.line,
+                e.col
+            )
+            if tfid >= 0 {
+                resolved_f = tfid
+                resolved_adj = 0
+            }
+        }
         var best_ord_score = 999999
-        if resolved_f < 0 {
+        if resolved_f < 0 && e.template_args.len() == 0 {
             var fcands = self.collect_visible_fn_cands(ctx, ce.text_val)
             if self.opts.is_cxx {
                 var adl_seen = collections.Set[Int].new()
@@ -287,7 +319,9 @@ impl CheckedUnit {
                 }
                 self.append_adl_fn_cands(ce.text_val, arg_tys, adl_seen, fcands)
             }
-            let (bfid, badj, bscore) = self.resolve_overload_with_score(fcands, arg_tys, arg_lvals, arg_xvals, false)
+            let (bfid, badj, bscore) = self.resolve_overload_with_score_cv(
+                fcands, arg_tys, arg_lvals, arg_xvals, ctx.cur_is_const_meth, ctx.cur_is_volatile_meth
+            )
             resolved_f = bfid
             resolved_adj = badj
             best_ord_score = bscore
@@ -326,22 +360,42 @@ impl CheckedUnit {
                 }
             }
         }
-        if resolved_f < 0 && ctx.cur_rec_id >= 0 {
-            let tfid = self.try_instantiate_implicit_tpl_method(
-                ctx.cur_rec_id,
-                ce.text_val,
-                e.template_args,
-                arg_tys,
-                arg_lvals,
-                arg_xvals,
-                ctx.cur_is_const_meth,
-                e.file,
-                e.line,
-                e.col
-            )
-            if tfid >= 0 {
-                resolved_f = tfid
-                resolved_adj = 0
+        if (resolved_f < 0 || (e.template_args.len() == 0 && best_ord_score > 0)) && ctx.cur_rec_id >= 0 {
+            let eff_rid = self.effective_this_rec_id(ctx.cur_rec_id)
+            let (itm_cands, _) = self.collect_template_methods_with_bases_mut(eff_rid, ce.text_val)
+            let try_itm = if resolved_f < 0 {
+                itm_cands.len() > 0
+            } else if itm_cands.len() > 0 {
+                let itm_sc = self.probe_best_func_template_conv_score(
+                    itm_cands,
+                    e.template_args,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    true,
+                    ctx.cur_is_const_meth
+                )
+                itm_sc < best_ord_score
+            } else {
+                false
+            }
+            if try_itm {
+                let tfid = self.try_instantiate_implicit_tpl_method(
+                    ctx.cur_rec_id,
+                    ce.text_val,
+                    e.template_args,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    ctx.cur_is_const_meth,
+                    e.file,
+                    e.line,
+                    e.col
+                )
+                if tfid >= 0 {
+                    resolved_f = tfid
+                    resolved_adj = 0
+                }
             }
         }
         match self.func_opt(resolved_f) {
@@ -419,31 +473,57 @@ impl CheckedUnit {
                 return Some(self.tys.ty_int)
             }
         }
-        if self.opts.is_cxx && ctx.cur_rec_id >= 0 {
-            // Complete-class functional temporary construction (`__destroy_vector(*this)`)
-            // parsed as `Call` when nested class appears later in the class body!
-            match self.lookup_member_typedef_in_chain(ctx.cur_rec_id, ce.text_val) {
-                Some(cty) => {
-                    let ct = self.type_of(self.strip_ref(cty))
-                    if ct.rec_id >= 0 && ct.rec_id < self.syms.records.len() {
-                        let cfid = self.resolve_ctor_overload(
-                            ct.rec_id,
-                            arg_tys,
-                            arg_lvals,
-                            arg_xvals,
-                            false,
-                            e.file,
-                            e.line,
-                            e.col
-                        )
-                        if cfid >= 0 {
-                            self.cxx.expr_ctor_target.set(expr_id, cfid)
-                            self.mark_func_odr_used(cfid)
+        if self.opts.is_cxx {
+            let eff_targs = if e.template_args.len() > 0 { e.template_args } else { ce.template_args }
+            var cast_cty = -1
+            if eff_targs.len() > 0 {
+                if ctx.cur_rec_id >= 0 {
+                    match self.lookup_member_tpl_class_in_chain(ctx.cur_rec_id, ce.text_val) {
+                        Some(mck) => {
+                            cast_cty = self.instantiate_template_spec_type(mck, eff_targs, e.file, e.line, e.col)
                         }
-                        return Some(cty)
+                        None => {}
                     }
                 }
-                None => {}
+                if cast_cty < 0 {
+                    let tqn = self.resolve_nested_tpl_name([], ce.text_val)
+                    if self.tpl.template_records.contains_key(tqn) || self.tpl.template_aliases.contains_key(tqn) {
+                        cast_cty = self.instantiate_template_spec_type(tqn, eff_targs, e.file, e.line, e.col)
+                    }
+                }
+            } else {
+                match self.state.cur_local_typedefs.get(ce.text_val) {
+                    Some(ltid) => { cast_cty = ltid }
+                    None => {}
+                }
+                if cast_cty < 0 && ctx.cur_rec_id >= 0 {
+                    // Complete-class functional temporary construction (`__destroy_vector(*this)`)
+                    // parsed as `Call` when nested class appears later in the class body!
+                    match self.lookup_member_typedef_in_chain(ctx.cur_rec_id, ce.text_val) {
+                        Some(cty) => { cast_cty = cty }
+                        None => {}
+                    }
+                }
+            }
+            if cast_cty >= 0 {
+                let ct = self.type_of(self.strip_ref(cast_cty))
+                if ct.rec_id >= 0 && ct.rec_id < self.syms.records.len() {
+                    let cfid = self.resolve_ctor_overload(
+                        ct.rec_id,
+                        arg_tys,
+                        arg_lvals,
+                        arg_xvals,
+                        false,
+                        e.file,
+                        e.line,
+                        e.col
+                    )
+                    if cfid >= 0 {
+                        self.cxx.expr_ctor_target.set(expr_id, cfid)
+                        self.mark_func_odr_used(cfid)
+                    }
+                    return Some(cast_cty)
+                }
             }
         }
         None

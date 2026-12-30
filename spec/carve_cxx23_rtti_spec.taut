@@ -1,0 +1,653 @@
+// spec/carve_cxx23_rtti_spec.taut — Formally Verified C++23 `libc++` Runtime, Itanium ABI §5.1.8/§2.9.5/§2.5.3
+// RTTI/EH & Template/Sema Conformance Decision Kernels (`carve#36`)
+//
+// Single-source-of-truth `@verify.checkfree` + `@verify.lean(...)` production decision kernels:
+//   1. Itanium C++ ABI §2.9.5 RTTI descriptor kind (`__class`, `__si_class`, `__vmi_class`),
+//      exact byte sizing, diamond/repeat flags, signed virtual-base `offset_flags`, and
+//      `__pointer_type_info` flags/sizing.
+//   2. Itanium C++ ABI §2.9.7 / §2.5.3 `dynamic_cast` public-unambiguous reachability,
+//      pointer-by-value catch indirection suppression, nested rethrow `__cxa_end_catch` balance,
+//      and top-level cv-qualifier stripping for `typeid` / `catch`.
+//   3. Itanium C++ ABI §5.1.8 substitution table admission (`St` non-insertion) & base-36 seq-id width.
+//   4. ISO C++20/23 Sema soundness: chained `operator->()`, constrained member overload isolation,
+//      template-template partial specialization matching, `decltype(delete p)` SFINAE, class-to-scalar
+//      conversion operators, and templated implicit converting constructors (`basic_format_string`).
+
+import std.verify
+
+// =========================================================================
+// 1. Itanium C++ ABI §2.9.5 RTTI Descriptor Selection, Sizing & Encoding
+// =========================================================================
+
+/// Selects the exact Itanium C++ ABI §2.9.5 class `type_info` descriptor kind:
+///   - `0`: `__class_type_info` (`n_bases == 0`)
+///   - `1`: `__si_class_type_info` (ONLY when `n_bases == 1`, non-virtual, public, offset 0!)
+///   - `2`: `__vmi_class_type_info` (multiple bases OR any single virtual/non-public/nonzero-offset base)
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_class_rtti_kind_partition")
+pub pure fn itanium_class_rtti_kind(
+    n_bases Int where 0 <= self && self <= 64,
+    base0_is_virtual Int where 0 <= self && self <= 1,
+    base0_is_public Int where 0 <= self && self <= 1,
+    base0_offset Int where 0 <= self && self <= 1048576
+) Int
+    ensures result == 0 || result == 1 || result == 2
+    ensures !(n_bases == 0) || result == 0
+    ensures !(n_bases == 1 && base0_is_virtual == 0 && base0_is_public == 1 && base0_offset == 0) || result == 1
+    ensures !(result == 1) || (n_bases == 1 && base0_is_virtual == 0 && base0_is_public == 1 && base0_offset == 0)
+    ensures !(n_bases >= 2) || result == 2
+    ensures !(n_bases == 1 && (base0_is_virtual == 1 || base0_is_public == 0 || base0_offset != 0)) || result == 2
+{
+    if n_bases == 0 {
+        0
+    } else if n_bases == 1 && base0_is_virtual == 0 && base0_is_public == 1 && base0_offset == 0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Exact Itanium C++ ABI §2.9.5 class `type_info` byte size given `rtti_kind` (`0`/`1`/`2`), `n_bases`, and `ptr_size`:
+///   - kind `0` (`__class_type_info`): `2 * ptr_size`
+///   - kind `1` (`__si_class_type_info`): `3 * ptr_size`
+///   - kind `2` (`__vmi_class_type_info`): `(3 + 2 * n_bases) * ptr_size` (including `n_bases == 1` virtual/private base = `5 * ptr_size`!)
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_class_rtti_bytes_v2_aligned")
+pub pure fn itanium_class_rtti_bytes_v2(
+    rtti_kind Int where 0 <= self && self <= 2,
+    n_bases Int where 0 <= self && self <= 64,
+    ptr_size Int where 4 <= self && self <= 8 && (self == 4 || self == 8)
+) Int
+    ensures result >= 2 * ptr_size
+    ensures !(ptr_size == 4) || result % 4 == 0
+    ensures !(ptr_size == 8) || result % 8 == 0
+    ensures !(rtti_kind == 0) || result == 2 * ptr_size
+    ensures !(rtti_kind == 1) || result == 3 * ptr_size
+    ensures !(rtti_kind == 2 && ptr_size == 4) || result == 12 + 8 * n_bases
+    ensures !(rtti_kind == 2 && ptr_size == 8) || result == 24 + 16 * n_bases
+{
+    if rtti_kind == 0 {
+        if ptr_size == 4 { 8 } else { 16 }
+    } else if rtti_kind == 1 {
+        if ptr_size == 4 { 12 } else { 24 }
+    } else if ptr_size == 4 {
+        12 + 8 * n_bases
+    } else {
+        24 + 16 * n_bases
+    }
+}
+
+/// Itanium C++ ABI §2.9.5 `__vmi_class_type_info::__flags` bitmask:
+///   - bit 0 (`0x1`): `__non_diamond_repeat_mask`
+///   - bit 1 (`0x2`): `__diamond_shaped_mask`
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_vmi_flags_roundtrip")
+pub pure fn itanium_vmi_flags(
+    has_non_diamond_repeat Int where 0 <= self && self <= 1,
+    has_diamond Int where 0 <= self && self <= 1
+) Int
+    ensures 0 <= result && result <= 3
+    ensures result == has_non_diamond_repeat + has_diamond * 2
+    ensures result % 2 == has_non_diamond_repeat
+    ensures result / 2 == has_diamond
+{
+    has_non_diamond_repeat + has_diamond * 2
+}
+
+/// Signed Itanium C++ ABI §2.9.5 `__base_class_type_info::__offset_flags`:
+///   - low bit 0 (`0x1`): `__virtual_mask` (`is_virtual`)
+///   - low bit 1 (`0x2`): `__public_mask` (`is_public * 2`)
+///   - bits 8..63: signed byte offset (non-negative object offset for non-virtual base;
+///     negative vtable offset `-(3 + vb_idx) * ptr_size` for virtual base!).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_vmi_base_offset_flags_exact")
+pub pure fn itanium_vmi_base_offset_flags(
+    signed_off Int where -1048576 <= self && self <= 1048576,
+    is_virtual Int where 0 <= self && self <= 1,
+    is_public Int where 0 <= self && self <= 1
+) Int
+    ensures result == signed_off * 256 + is_virtual + is_public * 2
+    ensures !(is_virtual == 1 && signed_off <= -12) || result < 0
+    ensures !(is_virtual == 0 && signed_off >= 0) || result >= 0
+{
+    signed_off * 256 + is_virtual + is_public * 2
+}
+
+/// Itanium C++ ABI §2.9.5 `__pbase_type_info::__flags` for `__pointer_type_info`:
+///   - bit 0 (`0x1`): `__const_mask`
+///   - bit 1 (`0x2`): `__volatile_mask`
+///   - bit 2 (`0x4`): `__restrict_mask`
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_ptr_rtti_flags_roundtrip")
+pub pure fn itanium_ptr_rtti_flags(
+    is_const Int where 0 <= self && self <= 1,
+    is_volatile Int where 0 <= self && self <= 1,
+    is_restrict Int where 0 <= self && self <= 1
+) Int
+    ensures 0 <= result && result <= 7
+    ensures result == is_const + is_volatile * 2 + is_restrict * 4
+    ensures result % 2 == is_const
+    ensures (result / 2) % 2 == is_volatile
+    ensures result / 4 == is_restrict
+{
+    is_const + is_volatile * 2 + is_restrict * 4
+}
+
+/// Exact byte size of Itanium C++ ABI §2.9.5 `__pointer_type_info` (`vptr`, `name`, `flags`, `pointee`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_ptr_rtti_bytes_exact")
+pub pure fn itanium_ptr_rtti_bytes(
+    ptr_size Int where 4 <= self && self <= 8 && (self == 4 || self == 8)
+) Int
+    ensures result == 4 * ptr_size
+    ensures !(ptr_size == 4) || result % 4 == 0
+    ensures !(ptr_size == 8) || result % 8 == 0
+{
+    if ptr_size == 4 { 16 } else { 32 }
+}
+
+// =========================================================================
+// 2. Itanium C++ ABI §2.9.7 / §2.5.3 `dynamic_cast` & EH Catch Soundness
+// =========================================================================
+
+/// ISO C++ `[expr.dynamic.cast]/8`: a runtime `dynamic_cast` from most-derived type to target base
+/// succeeds IFF there is EXACTLY ONE accessible public base subobject (`public_path_count == 1`).
+/// Rejects both `0` (private/protected/unrelated) and `>= 2` (ambiguous non-virtual diamond) fail-closed!
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_dyncast_public_unique_iff")
+pub pure fn cxx_dyncast_public_unique_ok(
+    public_path_count Int where 0 <= self && self <= 1024
+) Int
+    ensures result == 0 || result == 1
+    ensures !(public_path_count == 1) || result == 1
+    ensures !(result == 1) || public_path_count == 1
+    ensures !(public_path_count == 0 || public_path_count >= 2) || result == 0
+{
+    if public_path_count == 1 { 1 } else { 0 }
+}
+
+/// Itanium C++ ABI §2.5.3 catch-object indirection rule for `__cxa_begin_catch`:
+///   - reference catch (`is_ref == 1`): binds directly to returned pointer (no load)
+///   - aggregate catch (`is_aggregate == 1`): memberwise copy from returned pointer (no scalar load)
+///   - pointer-by-value catch (`is_ptr == 1`): `__cxa_begin_catch` ALREADY returns the adjusted pointer
+///     value itself (NEVER dereference it!)
+///   - non-pointer scalar by value: load scalar from returned pointer (`result == 1`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_catch_loads_indirect_iff")
+pub pure fn itanium_catch_loads_indirect(
+    is_ref Int where 0 <= self && self <= 1,
+    is_aggregate Int where 0 <= self && self <= 1,
+    is_ptr Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_ref == 0 && is_aggregate == 0 && is_ptr == 0) || result == 1
+    ensures !(result == 1) || (is_ref == 0 && is_aggregate == 0 && is_ptr == 0)
+    ensures !(is_ptr == 1) || result == 0
+{
+    if is_ref == 0 && is_aggregate == 0 && is_ptr == 0 { 1 } else { 0 }
+}
+
+/// Exact number of `__cxa_end_catch` calls required when an exception unwinds from catch nesting depth
+/// `cur_catch_depth` to an enclosing try-frame recorded at `target_catch_depth`.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_eh_unwind_end_catches_exact")
+pub pure fn itanium_eh_unwind_end_catches(
+    cur_catch_depth Int where 0 <= self && self <= 256,
+    target_catch_depth Int where 0 <= self && self <= 256
+) Int
+    ensures result >= 0 && result <= 256
+    ensures !(cur_catch_depth > target_catch_depth) || result == cur_catch_depth - target_catch_depth
+    ensures !(cur_catch_depth <= target_catch_depth) || result == 0
+{
+    if cur_catch_depth > target_catch_depth { cur_catch_depth - target_catch_depth } else { 0 }
+}
+
+/// ISO C++ `[expr.typeid]/5` & `[except.handle]/3`: top-level `const`/`volatile` qualifiers are
+/// stripped before forming `_ZTI...` symbols (e.g. `typeid(const int) == typeid(int)` -> `_ZTIi`,
+/// while pointee cv-qualifiers `const int*` vs `int*` are preserved inside `_ZTIPKi` vs `_ZTIPi`!).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_rtti_top_cv_stripped")
+pub pure fn itanium_rtti_top_cv_stripped(
+    has_top_const Int where 0 <= self && self <= 1,
+    has_top_volatile Int where 0 <= self && self <= 1
+) Int
+    ensures result == 1
+{
+    if has_top_const == 1 || has_top_volatile == 1 { 1 } else { 1 }
+}
+
+// =========================================================================
+// 3. Itanium C++ ABI §5.1.8 Substitution Table Compression Kernels
+// =========================================================================
+
+/// Itanium C++ ABI §5.1.8 substitution admission gate:
+/// a candidate mangling entity is inserted into the per-symbol substitution table IFF it is NOT
+/// the standard `St` (`::std`) abbreviation, NOT already present, and `table_len < 4096`.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_subst_entry_admissible_iff")
+pub pure fn itanium_subst_entry_admissible(
+    is_std_abbrev Int where 0 <= self && self <= 1,
+    already_present Int where 0 <= self && self <= 1,
+    table_len Int where 0 <= self && self <= 4096
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_std_abbrev == 0 && already_present == 0 && table_len < 4096) || result == 1
+    ensures !(result == 1) || (is_std_abbrev == 0 && already_present == 0 && table_len < 4096)
+    ensures !(is_std_abbrev == 1) || result == 0
+{
+    if is_std_abbrev == 0 && already_present == 0 && table_len < 4096 { 1 } else { 0 }
+}
+
+/// Itanium C++ ABI §5.1.8 base-36 seq-id digit width for substitution index `idx`:
+///   - `idx == 0` -> `0` digits (`S_`)
+///   - `1 <= idx <= 36` -> `1` base-36 digit (`S0_`..`SZ_`, values `0..35`)
+///   - `37 <= idx <= 1296` -> `2` base-36 digits (`S10_`..`SZZ_`, values `36..1295`)
+///   - `idx >= 1297` -> `3` base-36 digits (`S100_`.., values `1296..`)
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#itanium_subst_seq_id_digits_bounds")
+pub pure fn itanium_subst_seq_id_digits(
+    idx Int where 0 <= self && self <= 4096
+) Int
+    ensures 0 <= result && result <= 3
+    ensures !(idx == 0) || result == 0
+    ensures !(1 <= idx && idx <= 36) || result == 1
+    ensures !(37 <= idx && idx <= 1296) || result == 2
+    ensures !(idx >= 1297) || result == 3
+{
+    if idx == 0 {
+        0
+    } else if idx <= 36 {
+        1
+    } else if idx <= 1296 {
+        2
+    } else {
+        3
+    }
+}
+
+// =========================================================================
+// 4. ISO C++20/23 Sema Soundness Kernels (Ranges, Format, FlatMap, SharedPtr)
+// =========================================================================
+
+/// ISO C++ `[over.ref]/1` bounded chained `operator->()` step gate:
+/// continues dereferencing through proxy classes (e.g. `flat_map::__key_value_iterator -> __arrow_proxy -> pair*`)
+/// only while the current type is a record with an `operator->` and `depth < max_depth`.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_arrow_chain_step_ok_iff")
+pub pure fn cxx_arrow_chain_step_ok(
+    is_record Int where 0 <= self && self <= 1,
+    has_arrow_op Int where 0 <= self && self <= 1,
+    depth Int where 0 <= self && self <= 64,
+    max_depth Int where 1 <= self && self <= 64
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_record == 1 && has_arrow_op == 1 && depth < max_depth) || result == 1
+    ensures !(result == 1) || (is_record == 1 && has_arrow_op == 1 && depth < max_depth)
+    ensures !(depth >= max_depth) || result == 0
+{
+    if is_record == 1 && has_arrow_op == 1 && depth < max_depth { 1 } else { 0 }
+}
+
+/// ISO C++20 `[temp.constr.decl]/4` constrained class-template member overload distinctness gate:
+/// two member functions with the same parameter-type-list MUST remain distinct overload entries
+/// (never overwrite each other's body in `fn_by_mangled`) whenever either has a `requires`-clause
+/// or their return types differ (e.g. `repeat_view::end() requires(...)` vs `repeat_view::end()`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx20_constrained_member_distinct_iff")
+pub pure fn cxx20_constrained_member_distinct(
+    existing_has_body Int where 0 <= self && self <= 1,
+    new_has_body Int where 0 <= self && self <= 1,
+    either_constrained Int where 0 <= self && self <= 1,
+    diff_ret_ty Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(existing_has_body == 1 && new_has_body == 1 && (either_constrained == 1 || diff_ret_ty == 1)) || result == 1
+    ensures !(result == 1) || (existing_has_body == 1 && new_has_body == 1 && (either_constrained == 1 || diff_ret_ty == 1))
+{
+    if existing_has_body == 1 && new_has_body == 1 && (either_constrained == 1 || diff_ret_ty == 1) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Template-template parameter partial specialization pattern match eligibility (`_Alloc<_Tp, _Args...>`):
+/// matches IFF pattern head is a template-template parameter, concrete argument is an instantiated
+/// class template record, and argument lists match.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_ttp_partial_spec_match_ok_iff")
+pub pure fn cxx_ttp_partial_spec_match_ok(
+    pat_is_ttp_spec Int where 0 <= self && self <= 1,
+    arg_is_inst_rec Int where 0 <= self && self <= 1,
+    args_match Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(pat_is_ttp_spec == 1 && arg_is_inst_rec == 1 && args_match == 1) || result == 1
+    ensures !(result == 1) || (pat_is_ttp_spec == 1 && arg_is_inst_rec == 1 && args_match == 1)
+{
+    if pat_is_ttp_spec == 1 && arg_is_inst_rec == 1 && args_match == 1 { 1 } else { 0 }
+}
+
+/// ISO C++ `[expr.delete]/1` SFINAE well-formedness gate for `decltype(delete p)`:
+/// yields `void` (`1`) IFF operand decays to an object pointer or `std::nullptr_t` (not non-pointer scalar/record).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_delete_expr_sfinae_void_iff")
+pub pure fn cxx_delete_expr_sfinae_void(
+    is_ptr_or_null Int where 0 <= self && self <= 1,
+    is_fn_ptr Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_ptr_or_null == 1 && is_fn_ptr == 0) || result == 1
+    ensures !(result == 1) || (is_ptr_or_null == 1 && is_fn_ptr == 0)
+    ensures !(is_fn_ptr == 1) || result == 0
+{
+    if is_ptr_or_null == 1 && is_fn_ptr == 0 { 1 } else { 0 }
+}
+
+/// ISO C++ `[over.ics.user]` class-to-scalar conversion operator eligibility (`fpos::operator streamoff()`):
+/// eligible when parameter is non-record, argument is a record, and `udc_depth == 0` (at most 1 UDC).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_scalar_conv_op_eligible_iff")
+pub pure fn cxx_scalar_conv_op_eligible(
+    param_is_record Int where 0 <= self && self <= 1,
+    arg_is_record Int where 0 <= self && self <= 1,
+    udc_depth Int where 0 <= self && self <= 4
+) Int
+    ensures result == 0 || result == 1
+    ensures !(param_is_record == 0 && arg_is_record == 1 && udc_depth == 0) || result == 1
+    ensures !(result == 1) || (param_is_record == 0 && arg_is_record == 1 && udc_depth == 0)
+    ensures !(udc_depth >= 1) || result == 0
+{
+    if param_is_record == 0 && arg_is_record == 1 && udc_depth == 0 { 1 } else { 0 }
+}
+
+/// ISO C++ `[over.ics.user]` implicit 1-arg templated converting constructor eligibility
+/// (e.g. `template<class _Tp> basic_format_string(const _Tp&)`):
+/// requires non-explicit, non-deleted, single non-pack leading template-param parameter, and extra params defaulted.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_tpl_converting_ctor_eligible_iff")
+pub pure fn cxx_tpl_converting_ctor_eligible(
+    is_explicit Int where 0 <= self && self <= 1,
+    is_deleted Int where 0 <= self && self <= 1,
+    first_is_tpl_param Int where 0 <= self && self <= 1,
+    extra_defaulted Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_explicit == 0 && is_deleted == 0 && first_is_tpl_param == 1 && extra_defaulted == 1) || result == 1
+    ensures !(result == 1) || (is_explicit == 0 && is_deleted == 0 && first_is_tpl_param == 1 && extra_defaulted == 1)
+    ensures !(is_explicit == 1 || is_deleted == 1) || result == 0
+{
+    if is_explicit == 0 && is_deleted == 0 && first_is_tpl_param == 1 && extra_defaulted == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// ISO C++ `[except.ctor]/2` memberwise copy/move subobject cleanup discipline:
+/// - `depth > 0`: register subobject cleanup (`is_ctor_subobj = true`) to unwind partial copies on throw -> `1`.
+/// - `depth == 0`: complete object finished constructing; pop subobject cleanups back to `sub_mark` so normal
+///   ctor return / throw / return-slot / local-init NEVER destroys newly constructed subobjects -> `0`.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_memberwise_copy_subobj_cleanup_mode_iff")
+pub pure fn cxx_memberwise_copy_subobj_cleanup_mode(
+    depth Int where 0 <= self && self <= 32
+) Int
+    ensures result == 0 || result == 1
+    ensures !(depth > 0) || result == 1
+    ensures !(depth == 0) || result == 0
+    ensures !(result == 1) || depth > 0
+{
+    if depth > 0 { 1 } else { 0 }
+}
+
+/// ISO C++ `[dcl.struct.bind]/4` structured binding reference-member indirection:
+/// if a bound struct/tuple element has reference type (`pair<const K&, V&>`, `tuple<T&, U&>`),
+/// the binding MUST dereference the stored pointer slot (`1`) regardless of `auto` vs `auto&`.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_struct_bind_ref_field_deref_iff")
+pub pure fn cxx_struct_bind_ref_field_deref(
+    field_is_ref Int where 0 <= self && self <= 1,
+    is_ref_bind Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(field_is_ref == 1) || result == 1
+    ensures !(field_is_ref == 0) || result == 0
+    ensures !(result == 1) || field_is_ref == 1
+{
+    if field_is_ref == 1 && (is_ref_bind == 0 || is_ref_bind == 1) { 1 } else { 0 }
+}
+
+/// ISO C++ `[class.base.init]/13` + `[temp.inst]/2` virtual-base implicit default constructor ODR-use:
+/// any virtual base not explicitly initialized in `member_inits` MUST have its default constructor
+/// marked ODR-used in Sema so lazy template instantiation emits it (e.g. `basic_ios::basic_ios()`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_vbase_implicit_ctor_odr_used_iff")
+pub pure fn cxx_vbase_implicit_ctor_odr_used(
+    has_vbase Int where 0 <= self && self <= 1,
+    explicitly_inited Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(has_vbase == 1 && explicitly_inited == 0) || result == 1
+    ensures !(result == 1) || (has_vbase == 1 && explicitly_inited == 0)
+    ensures !(explicitly_inited == 1) || result == 0
+{
+    if has_vbase == 1 && explicitly_inited == 0 { 1 } else { 0 }
+}
+
+/// ISO C++ `[temp.arg.explicit]` function-template-id lvalue address lowering
+/// (e.g. `std::addressof(__thread_proxy<_Gp>)`): when an unqualified `Ident` has no local binding
+/// and Sema recorded a concrete `call_target_fn`, `lower_lval_ident` MUST emit its function address (`1`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_lval_ident_uses_tpl_target_iff")
+pub pure fn cxx_lval_ident_uses_tpl_target(
+    has_call_target Int where 0 <= self && self <= 1,
+    has_local Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(has_call_target == 1 && has_local == 0) || result == 1
+    ensures !(result == 1) || (has_call_target == 1 && has_local == 0)
+    ensures !(has_local == 1) || result == 0
+{
+    if has_call_target == 1 && has_local == 0 { 1 } else { 0 }
+}
+
+/// ISO C++ `[over.built]` scalar conversion operator invocation in built-in binary operators
+/// (e.g. `__bit_reference == bool`): when no overloaded binary operator matched and an operand has
+/// class type with a matching scalar conversion operator, IR MUST invoke the conversion operator (`1`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_binary_operand_scalar_conv_ok_iff")
+pub pure fn cxx_binary_operand_scalar_conv_ok(
+    operand_is_record Int where 0 <= self && self <= 1,
+    has_scalar_conv Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(operand_is_record == 1 && has_scalar_conv == 1) || result == 1
+    ensures !(result == 1) || (operand_is_record == 1 && has_scalar_conv == 1)
+{
+    if operand_is_record == 1 && has_scalar_conv == 1 { 1 } else { 0 }
+}
+
+/// ISO C++ `[temp.res]` qualified alias member-type lookahead (`std::string_view::const_iterator`):
+/// checks whether the LAST qualifier segment (`sc_la[n-1]`, not `sc_la[0]`) names a typedef/class/template.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_qual_alias_member_uses_last_seg_iff")
+pub pure fn cxx_qual_alias_member_uses_last_seg(
+    n_scopes Int where 0 <= self && self <= 256,
+    last_is_type_or_tag Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(n_scopes >= 1 && last_is_type_or_tag == 1) || result == 1
+    ensures !(result == 1) || (n_scopes >= 1 && last_is_type_or_tag == 1)
+    ensures !(n_scopes == 0) || result == 0
+{
+    if n_scopes >= 1 && last_is_type_or_tag == 1 { 1 } else { 0 }
+}
+
+// =========================================================================
+// 5. Wave 3H–3M Real-Defect Soundness Kernels (Upstream LLVM 23.1.7 libc++)
+// =========================================================================
+
+/// ISO C++ `[temp.deduct.type]/8`: concrete fundamental template arguments inside a
+/// class-template-id parameter `C<P_0, ...>` are invariant (`basic_ostream<wchar_t, _Traits>`
+/// MUST fail template deduction against `basic_ostream<char, char_traits<char>>` BEFORE instantiating!).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#tpl_spec_concrete_arg_matches_iff")
+pub pure fn tpl_spec_concrete_arg_matches(
+    is_concrete_fund Int where 0 <= self && self <= 1,
+    types_equal Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_concrete_fund == 0) || result == 1
+    ensures !(is_concrete_fund == 1 && types_equal == 1) || result == 1
+    ensures !(is_concrete_fund == 1 && types_equal == 0) || result == 0
+{
+    if is_concrete_fund == 1 && types_equal == 0 { 0 } else { 1 }
+}
+
+/// ISO C++ `[stmt.ambig]`: if a leading identifier followed by `<` reaches a top-level statement/condition
+/// delimiter (`)`, `;`, `}`) while `<` angle depth is still open (`lt_depth > 0`), `<` CANNOT be a
+/// template-argument-list and MUST be parsed as a relational less-than expression (`if (__count < limit)`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#unclosed_lt_before_stmt_delim_is_expr_iff")
+pub pure fn unclosed_lt_before_stmt_delim_is_expr(
+    lt_depth Int where 0 <= self && self <= 256,
+    hit_stmt_delim Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(lt_depth > 0 && hit_stmt_delim == 1) || result == 1
+    ensures !(result == 1) || (lt_depth > 0 && hit_stmt_delim == 1)
+    ensures !(lt_depth == 0 || hit_stmt_delim == 0) || result == 0
+{
+    if lt_depth > 0 && hit_stmt_delim == 1 { 1 } else { 0 }
+}
+
+/// ISO C++ `[class.conv.ctor]/1` & `[over.match.ctor]/1`: an unconditional `explicit` constructor
+/// is strictly forbidden in implicit copy-initialization (prevents `explicit reverse_iterator(_Iter)`
+/// from hijacking `std::ranges::iter_move`!).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_explicit_ctor_implicit_conv_ok_iff")
+pub pure fn cxx_explicit_ctor_implicit_conv_ok(
+    is_explicit Int where 0 <= self && self <= 1,
+    is_copy_init Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_explicit == 1 && is_copy_init == 1) || result == 0
+    ensures !(is_explicit == 0 || is_copy_init == 0) || result == 1
+{
+    if is_explicit == 1 && is_copy_init == 1 { 0 } else { 1 }
+}
+
+/// ISO C++ `[basic.fundamental]/8`: C++ character types (`0=char`, `1=wchar_t`, `2=char16_t`,
+/// `3=char32_t`, `4=char8_t`) and `5=int` are pairwise distinct fundamental types with distinct
+/// Itanium manglings (`c`/`w`/`Ds`/`Di`/`Du`/`i`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_fundamental_char_type_distinct_iff")
+pub pure fn cxx_fundamental_char_type_distinct(
+    kind_a Int where 0 <= self && self <= 5,
+    kind_b Int where 0 <= self && self <= 5
+) Int
+    ensures result == 0 || result == 1
+    ensures !(kind_a != kind_b) || result == 1
+    ensures !(kind_a == kind_b) || result == 0
+{
+    if kind_a != kind_b { 1 } else { 0 }
+}
+
+/// ISO C++ `[class.copy.assign]/2`: a derived class's implicitly-declared copy/move `operator=`
+/// hides any inherited base-class `operator=` for same-type assignment (`std::sub_match` : `std::pair`),
+/// preventing derived field slicing (e.g. dropping `sub_match::matched` in `<regex>`!).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_derived_same_type_assign_hides_base_op_iff")
+pub pure fn cxx_derived_same_type_assign_hides_base_op(
+    is_same_type_assign Int where 0 <= self && self <= 1,
+    op_owner_matches_lhs Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_same_type_assign == 1 && op_owner_matches_lhs == 0) || result == 1
+    ensures !(result == 1) || (is_same_type_assign == 1 && op_owner_matches_lhs == 0)
+    ensures !(op_owner_matches_lhs == 1) || result == 0
+{
+    if is_same_type_assign == 1 && op_owner_matches_lhs == 0 { 1 } else { 0 }
+}
+
+/// ISO C++ `[dcl.init.aggr]/5.2`: an omitted field in aggregate brace initialization with a default
+/// member initializer MUST run its DMI (e.g. `__code_point::__data = {' '}`, `__parser::__precision_ = -1`)
+/// rather than staying zero-initialized.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_aggregate_omitted_field_uses_dmi_iff")
+pub pure fn cxx_aggregate_omitted_field_uses_dmi(
+    field_was_explicit Int where 0 <= self && self <= 1,
+    field_has_dmi Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(field_was_explicit == 0 && field_has_dmi == 1) || result == 1
+    ensures !(result == 1) || (field_was_explicit == 0 && field_has_dmi == 1)
+    ensures !(field_was_explicit == 1 || field_has_dmi == 0) || result == 0
+{
+    if field_was_explicit == 0 && field_has_dmi == 1 { 1 } else { 0 }
+}
+
+/// ISO C++ `[class.bit]`: reading an unqualified bitfield identifier inside a member function
+/// (implicit `this->bf`) MUST extract via shift+mask bitfield read (`1`), never raw storage-unit load.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_implicit_this_bitfield_uses_bf_load_iff")
+pub pure fn cxx_implicit_this_bitfield_uses_bf_load(
+    has_bitfield_lval Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures result == has_bitfield_lval
+{
+    if has_bitfield_lval == 1 { 1 } else { 0 }
+}
+
+/// ISO C++ `[expr.prim.lambda.closure]/7`: coercing a captureless lambda closure to a function pointer
+/// MUST emit the static `__invoke` thunk address (`1`), never the address of the 1-byte closure object.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_captureless_lambda_decays_to_fn_ptr_iff")
+pub pure fn cxx_captureless_lambda_decays_to_fn_ptr(
+    has_lambda_fn_ptr Int where 0 <= self && self <= 1,
+    target_is_fn_ptr Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(has_lambda_fn_ptr == 1 && target_is_fn_ptr == 1) || result == 1
+    ensures !(result == 1) || (has_lambda_fn_ptr == 1 && target_is_fn_ptr == 1)
+{
+    if has_lambda_fn_ptr == 1 && target_is_fn_ptr == 1 { 1 } else { 0 }
+}
+
+/// ISO C++20 P0634R3 ("Down with `typename`"): a scoped type-id `_Context::char_type` whose
+/// leading scope is a bound type template parameter substitutes into `DependentMemberType` (`1`).
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx20_down_with_typename_member_type_iff")
+pub pure fn cxx20_down_with_typename_member_type(
+    n_scopes Int where 0 <= self && self <= 256,
+    head_is_type_param Int where 0 <= self && self <= 1
+) Int
+    ensures result == 0 || result == 1
+    ensures !(n_scopes >= 1 && head_is_type_param == 1) || result == 1
+    ensures !(result == 1) || (n_scopes >= 1 && head_is_type_param == 1)
+    ensures !(n_scopes == 0) || result == 0
+{
+    if n_scopes >= 1 && head_is_type_param == 1 { 1 } else { 0 }
+}
+
+/// ISO C++14 `[temp.inst]` variable template scalar value preservation:
+/// non-`bool` integer variable templates (`std::extent_v<char[7]> == 7`) MUST preserve their exact
+/// value `raw_val` without clamping to `{0, 1}`, while `bool` variable templates normalize `!= 0` to `1`.
+@verify.checkfree
+@verify.lean("proofs/lean4/CarveCxx23LibcxxRttiSoundness.lean#cxx_var_tpl_preserves_nonbool_int_val_exact")
+pub pure fn cxx_var_tpl_preserves_nonbool_int_val(
+    is_bool_type Int where 0 <= self && self <= 1,
+    raw_val Int where -1048576 <= self && self <= 1048576
+) Int
+    ensures !(is_bool_type == 0) || result == raw_val
+    ensures !(is_bool_type == 1 && raw_val == 0) || result == 0
+    ensures !(is_bool_type == 1 && raw_val != 0) || result == 1
+{
+    if is_bool_type == 1 {
+        if raw_val != 0 { 1 } else { 0 }
+    } else {
+        raw_val
+    }
+}

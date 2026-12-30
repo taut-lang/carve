@@ -40,7 +40,7 @@ impl LowerCtx {
                 let ce = self.cu.unit.exprs[ea]
                 let mem_op_fid = self.cu.cxx.call_target_fn.get(ea) ?? -1
                 if mem_op_fid >= 0 && ce.op == "->" {
-                    let (pv, _) = self.lower_cxx_operator_expr(ea, mem_op_fid, ce.a, -1)
+                    let (pv, _) = self.lower_cxx_arrow_chain(ea, mem_op_fid, ce.a)
                     this_ptr = pv
                 } else if ce.op == "->" {
                     let (pv, _) = self.lower_expr(ce.a)
@@ -185,7 +185,12 @@ impl LowerCtx {
     pure fn lower_call_indirect_expr(inout self, e front.ExprNode, ty_id Int, elided_dst Int) (Int, Int)
         ensures self.cur_f.insts.len() >= 0
     {
-        let (fp_val, fp_ty_id) = self.lower_expr(e.a)
+        let (fp_val0, fp_ty0) = self.lower_expr(e.a)
+        let (fp_val, fp_ty_id) = if self.cu.is_ref(fp_ty0) {
+            self.lower_deref_scalar_ref(fp_val0, fp_ty0)
+        } else {
+            (fp_val0, fp_ty0)
+        }
         let fp_t = self.cu.type_of(fp_ty_id)
         let fn_t = if fp_t.kind == sema.SemaTypeKind.Ptr { self.cu.type_of(fp_t.inner) } else { fp_t }
         let ind_r_tr = self.classify_abi_transfer(ty_id, true)
@@ -351,6 +356,8 @@ impl LowerCtx {
                 return (addr, ty_id)
             }
             if ce0.kind == front.ExprKind.Member && ce0.text_val.starts_with("~") {
+                // ISO C++ `[expr.call]/5`: pseudo-destructor call `(--p)->~T()` MUST evaluate the object expression!
+                if ce0.a >= 0 { discard self.lower_expr(ce0.a) }
                 return (self.cur_f.const_i64_in(self.cur_bb, 0), self.cu.tys.ty_void)
             }
         }
@@ -663,8 +670,49 @@ impl LowerCtx {
         let pt = self.cu.type_of(val_ty)
         let arg_ty = self.cu.strip_ref(self.cu.cxx.expr_types[arg_expr])
         let at = self.cu.type_of(arg_ty)
-        if pt.rec_id < 0 || at.rec_id < 0 || pt.rec_id == at.rec_id { return false }
-        if self.cu.is_derived_from(at.rec_id, pt.rec_id).0 { return false }
+        if at.rec_id < 0 { return false }
+        if pt.rec_id >= 0 {
+            if pt.rec_id == at.rec_id { return false }
+            if self.cu.is_derived_from(at.rec_id, pt.rec_id).0 { return false }
+            let conv_list List[Int] = self.cu.syms.conv_op_methods.get(at.rec_id) ?? []
+            var conv_fid = -1
+            var ci = 0
+            while ci < conv_list.len()
+                invariant ci >= 0
+            {
+                let fi Int = conv_list[ci]
+                if fi >= 0 && fi < self.cu.syms.funcs.len() {
+                    let mf = self.cu.syms.funcs[fi]
+                    if mf.param_types.len() == 1
+                        && self.cu.type_of(self.cu.strip_ref(mf.ret_type)).rec_id == pt.rec_id {
+                        conv_fid = fi
+                        break
+                    }
+                }
+                ci += 1
+            }
+            if conv_fid < 0 { return false }
+            let (obj_ptr, _) = self.lower_expr(arg_expr)
+            let tsz = if pt.size > 0 { pt.size } else { 8 }
+            let tal = if pt.align > 0 { pt.align } else { 8 }
+            let tmp = self.cur_f.alloca_in(self.cur_bb, tsz, tal)
+            let (cv, _) = self.lower_direct_fn_call_to(conv_fid, IrAddrId.from(obj_ptr), [], tmp)
+            if cv != tmp {
+                var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+                mc.a0 = tmp; mc.a1 = cv; mc.int_val = tsz
+                discard self.cur_f.emit_in(self.cur_bb, mc)
+            }
+            if is_ref_p {
+                if self.in_call_temp_scope { self.register_local_raii(tmp, val_ty) }
+                cargs.push(tmp)
+                catys.push(IrTy.Ptr)
+            } else {
+                self.push_abi_transfer_arg(tmp, param_ty, param_ty, tr, cargs, catys)
+            }
+            return true
+        }
+        // Class-to-scalar conversion operator (e.g. `std::fpos::operator streamoff()` -> `long long`)
+        if spec.cxx_scalar_conv_op_eligible(0, 1, 0) == 0 { return false }
         let conv_list List[Int] = self.cu.syms.conv_op_methods.get(at.rec_id) ?? []
         var conv_fid = -1
         var ci = 0
@@ -674,30 +722,30 @@ impl LowerCtx {
             let fi Int = conv_list[ci]
             if fi >= 0 && fi < self.cu.syms.funcs.len() {
                 let mf = self.cu.syms.funcs[fi]
-                if mf.param_types.len() == 1 && self.cu.type_of(self.cu.strip_ref(mf.ret_type)).rec_id == pt.rec_id {
-                    conv_fid = fi
-                    break
+                if !mf.is_deleted && mf.param_types.len() == 1 {
+                    let r_raw = self.cu.strip_ref(mf.ret_type)
+                    if self.cu.type_of(r_raw).rec_id < 0
+                        && self.cu.rank_arg_conversion_d(val_ty, r_raw, false, true, 1) >= 0 {
+                        conv_fid = fi
+                        break
+                    }
                 }
             }
             ci += 1
         }
         if conv_fid < 0 { return false }
         let (obj_ptr, _) = self.lower_expr(arg_expr)
-        let tsz = if pt.size > 0 { pt.size } else { 8 }
-        let tal = if pt.align > 0 { pt.align } else { 8 }
-        let tmp = self.cur_f.alloca_in(self.cur_bb, tsz, tal)
-        let (cv, _) = self.lower_direct_fn_call_to(conv_fid, IrAddrId.from(obj_ptr), [], tmp)
-        if cv != tmp {
-            var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
-            mc.a0 = tmp; mc.a1 = cv; mc.int_val = tsz
-            discard self.cur_f.emit_in(self.cur_bb, mc)
-        }
+        let (cv_raw, cty) = self.lower_direct_fn_call_to(conv_fid, IrAddrId.from(obj_ptr), [], -1)
+        let cv = self.lower_coerce(cv_raw, self.cu.strip_ref(cty), val_ty)
         if is_ref_p {
-            if self.in_call_temp_scope { self.register_local_raii(tmp, val_ty) }
+            let tsz = if pt.size > 0 { pt.size } else { 8 }
+            let tal = if pt.align > 0 { pt.align } else { 8 }
+            let tmp = self.cur_f.alloca_in(self.cur_bb, tsz, tal)
+            self.store_ty(IrAddrId.from(tmp), cv, val_ty, val_ty)
             cargs.push(tmp)
             catys.push(IrTy.Ptr)
         } else {
-            self.push_abi_transfer_arg(tmp, param_ty, param_ty, tr, cargs, catys)
+            self.push_abi_transfer_arg(cv, val_ty, param_ty, tr, cargs, catys)
         }
         true
     }
@@ -808,7 +856,8 @@ pure fn is_str_for_char_array(cu sema.CheckedUnit, expr_id Int, ty_id Int) Bool
     let et = cu.type_of(t.inner)
     et.kind.match(
         sema.SemaTypeKind.Char | sema.SemaTypeKind.SChar | sema.SemaTypeKind.UChar
-        | sema.SemaTypeKind.Int | sema.SemaTypeKind.UShort
+        | sema.SemaTypeKind.Char8 | sema.SemaTypeKind.WChar | sema.SemaTypeKind.Char16
+        | sema.SemaTypeKind.Char32 | sema.SemaTypeKind.Int | sema.SemaTypeKind.UShort
     )
 }
 

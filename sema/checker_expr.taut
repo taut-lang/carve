@@ -178,14 +178,22 @@ impl CheckedUnit {
             }
             front.ExprKind.CompoundLit => self.check_expr_compound_lit(ctx, expr_id, e)
             front.ExprKind.InitList => {
+                var first_el_ty = -1
                 var ii = 0
                 while ii < e.init_elems.len()
                     invariant ii >= 0
                 {
-                    discard self.check_expr(ctx, e.init_elems[ii].value)
+                    let et = self.check_expr(ctx, e.init_elems[ii].value)
+                    if ii == 0 { first_el_ty = self.unqual_sema_type(self.strip_ref(et)) }
                     ii += 1
                 }
-                self.tys.ext.raw().ty_init_list
+                if first_el_ty >= 0 {
+                    var il_t = self.type_of(self.tys.ext.raw().ty_init_list)
+                    il_t.inner = first_el_ty
+                    self.add_type(il_t)
+                } else {
+                    self.tys.ext.raw().ty_init_list
+                }
             }
             front.ExprKind.FoldExpr | front.ExprKind.PackExpand => self.tys.ty_int
             front.ExprKind.SizeofType | front.ExprKind.AlignofType | front.ExprKind.SizeofExpr
@@ -226,7 +234,10 @@ impl CheckedUnit {
                 let mr = self.syms.records[ctx.cur_rec_id]
                 let mqn = join_scopes(append_text(mr.scopes, mr.name), e.text_val)
                 match self.syms.global_by_name.get(mqn) {
-                    Some(gid) => { self.mark_global_odr_used(gid) }
+                    Some(gid) => {
+                        self.mark_global_odr_used(gid)
+                        self.cxx.expr_global_id.set(expr_id, gid)
+                    }
                     None => {}
                 }
             }
@@ -254,11 +265,26 @@ impl CheckedUnit {
                     None => match self.syms.global_by_name.get(own_qn) {
                         Some(gid) => {
                             self.mark_global_odr_used(gid)
+                            self.cxx.expr_global_id.set(expr_id, gid)
                             if gid >= 0 && gid < self.syms.globals.len() {
                                 found_ty = self.strip_ref(self.syms.globals[gid].type_id)
                             }
                         }
-                        None => {}
+                        None => {
+                            let mcands = self.collect_method_candidates_mut(walk_rid, e.text_val)
+                            var mci = 0
+                            while mci < mcands.len() && found_ty < 0
+                                invariant mci >= 0
+                            {
+                                let sfid Int = mcands[mci].0
+                                if sfid >= 0 && sfid < self.syms.funcs.len() && self.syms.funcs[sfid].is_static {
+                                    self.mark_func_odr_used(sfid)
+                                    self.set_call_target(expr_id, sfid)
+                                    found_ty = self.func_sema_type(sfid)
+                                }
+                                mci += 1
+                            }
+                        }
                     }
                 }
                 walk_rid = owr.enclosing_rec_id
@@ -266,7 +292,7 @@ impl CheckedUnit {
             }
         }
         if found_ty < 0 {
-            found_ty = self.lookup_ident_in_enclosing_scopes(ctx.fn_scopes, e.text_val)
+            found_ty = self.lookup_ident_in_enclosing_scopes(expr_id, ctx.fn_scopes, e.text_val)
         }
         // Search `using namespace` scopes (with inline-namespace expansion)!
         if found_ty < 0 {
@@ -624,6 +650,24 @@ impl CheckedUnit {
                     }
                 }
                 if !done_b {
+                    if self.opts.is_cxx && self.is_aggregate(lt_raw) {
+                        let l_tgt = if !self.is_aggregate(rt_raw) { self.decay_type(rt_raw) } else { self.tys.ty_int }
+                        let l_cfid = self.find_scalar_conv_op(lt_raw, l_tgt)
+                        if spec.cxx_binary_operand_scalar_conv_ok(1, if l_cfid >= 0 { 1 } else { 0 }) == 1
+                            && l_cfid >= 0
+                        {
+                            self.mark_func_odr_used(l_cfid)
+                        }
+                    }
+                    if self.opts.is_cxx && self.is_aggregate(rt_raw) {
+                        let r_tgt = if !self.is_aggregate(lt_raw) { self.decay_type(lt_raw) } else { self.tys.ty_int }
+                        let r_cfid = self.find_scalar_conv_op(rt_raw, r_tgt)
+                        if spec.cxx_binary_operand_scalar_conv_ok(1, if r_cfid >= 0 { 1 } else { 0 }) == 1
+                            && r_cfid >= 0
+                        {
+                            self.mark_func_odr_used(r_cfid)
+                        }
+                    }
                     let lt = self.decay_type(lt_raw)
                     let rt = self.decay_type(rt_raw)
                     let lt_p = self.promote_expr_type(be.a, lt)
@@ -675,6 +719,17 @@ impl CheckedUnit {
             )
             var op_fid Int = r0.0
             var is_mem = r0.1
+            // ISO C++ [class.copy.assign]/2: every class's implicitly-declared copy/move `operator=`
+            // hides base-class `operator=`; never call a base-class `operator=` directly for same-type
+            // derived assignment (e.g. `std::sub_match` : `std::pair`), which would slice derived fields!
+            let lt_rid0 = self.type_of(lt).rec_id
+            if e.op == "=" && is_mem && op_fid >= 0 && op_fid < self.syms.funcs.len() && lt_rid0 >= 0 {
+                let same_t = if self.types_equal_unqual(lt, self.strip_ref(rt)) { 1 } else { 0 }
+                let own_m = if self.syms.funcs[op_fid].owner_rec_id == lt_rid0 { 1 } else { 0 }
+                if spec.cxx_derived_same_type_assign_hides_base_op(same_t, own_m) == 1 {
+                    op_fid = -1
+                }
+            }
             if op_fid < 0 && !(e.op == "=" && self.types_equal_unqual(lt, self.strip_ref(rt))) {
                 let r1 = self.try_resolve_template_binary_op(
                     op_nm,
@@ -856,6 +911,7 @@ impl CheckedUnit {
             match self.syms.global_by_name.get(sqn) {
                 Some(gid) => {
                     self.mark_global_odr_used(gid)
+                    self.cxx.expr_global_id.set(expr_id, gid)
                     if gid >= 0 && gid < self.syms.globals.len() {
                         return self.strip_ref(self.syms.globals[gid].type_id)
                     }
@@ -883,6 +939,7 @@ impl CheckedUnit {
         let ct = self.resolve_compound_lit_type(ctx, e.type_id, e.a)
         let it = self.check_expr(ctx, e.a)
         let final_ct = self.deduce_array_or_auto_type(e.type_id, ct, e.a, it)
+        self.ensure_record_complete(final_ct)
         self.mark_type_dtor_odr_used(final_ct)
         let fct = self.type_of(final_ct)
         if self.opts.is_cxx && fct.rec_id >= 0 && fct.rec_id < self.syms.records.len() {
