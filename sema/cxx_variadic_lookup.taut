@@ -3,6 +3,7 @@
 // Extracted from `sema/cxx_variadic.taut` and `sema/cxx_nested_tpl.taut` to keep every semantic module <= 1,450 LOC.
 
 import std.collections
+import spec
 import front
 
 impl CheckedUnit {
@@ -289,6 +290,7 @@ impl CheckedUnit {
             sd_ids = self.tpl.out_of_line_tpl_statics.get(chosen.name) ?? []
         }
         if sd_ids.len() == 0 { return }
+        let is_ext_tpl = self.is_extern_template_class_inst(chosen, outer_rid, use_sm)
         let empty_c = collections.Map[Text, Int].new()
         let conc_scopes = append_text(chosen.scopes, conc_name)
         var si = 0
@@ -323,8 +325,13 @@ impl CheckedUnit {
                 match self.syms.global_by_name.get(qn) {
                     Some(gid) if gid >= 0 && gid < self.syms.globals.len() => {
                         var sg = self.syms.globals[gid]
-                        sg.is_extern = false
-                        sg.is_weak = true
+                        if !is_ext_tpl {
+                            sg.is_extern = false
+                            sg.is_weak = true
+                        } else {
+                            sg.is_extern = true
+                            sg.is_weak = false
+                        }
                         if sub_init >= 0 {
                             sg.init_expr = sub_init
                             sg.is_tentative = false
@@ -370,7 +377,7 @@ impl CheckedUnit {
     /// Walks enclosing namespace/class scope prefixes (`["ns", "Cls"]` -> `"ns::Cls::x"`, `"ns::x"`, `"x"`)
     /// to resolve unqualified globals visible in enclosing namespaces, while checking `fn_by_name` only at
     /// exact local scope or global scope so intermediate `std::__1` non-template helpers never shadow templates.
-    pub pure fn lookup_ident_in_enclosing_scopes(inout self, fn_scopes List[Text], name Text) Int
+    pub pure fn lookup_ident_in_enclosing_scopes(inout self, expr_id Int, fn_scopes List[Text], name Text) Int
         ensures self.syms.funcs.len() >= 0
     {
         var plen Int = fn_scopes.len()
@@ -389,6 +396,7 @@ impl CheckedUnit {
             match self.syms.global_by_name.get(qn) {
                 Some(gid) if gid >= 0 && gid < self.syms.globals.len() => {
                     self.mark_global_odr_used(gid)
+                    if expr_id >= 0 { self.cxx.expr_global_id.set(expr_id, gid) }
                     if gid < self.syms.globals.len() {
                         return self.strip_ref(self.syms.globals[gid].type_id)
                     }
@@ -823,7 +831,25 @@ impl CheckedUnit {
         ensures self.cxx.expr_types.len() >= 0
     {
         self.state.set_last_var_tpl_f64(None)
+        self.state.set_last_var_tpl_gid(None)
         let iv = self.eval_concept_or_var_tpl_int(cname, cscopes, targs)
+        match self.state.ext.raw().last_var_tpl_gid {
+            Some(gid) => {
+                match self.global_opt(gid) {
+                    Some(g) => {
+                        let gty = self.strip_ref(g.type_id)
+                        let gr_id = self.type_of(gty).rec_id
+                        if gr_id >= 0 { self.complete_deferred_class_inst(gr_id) }
+                        self.mark_global_odr_used(gid)
+                        self.cxx.expr_global_id.set(expr_id, gid)
+                        self.set_expr_type_safe(expr_id, gty)
+                        return gty
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
         match self.state.ext.raw().last_var_tpl_f64_bits {
             Some(bits) => {
                 self.cxx.expr_const_f64_bits.set(expr_id, bits)
@@ -832,7 +858,38 @@ impl CheckedUnit {
             }
             None => {}
         }
-        self.cxx.expr_const_bool.set(expr_id, if iv != 0 { 1 } else { 0 })
+        let qn_vt = if cscopes.len() > 0 { join_scopes(cscopes, cname) } else { cname }
+        let vt_did = self.tpl.concepts.get(qn_vt) ?? (self.tpl.concepts.get(cname) ?? -1)
+        match self.ast_decl_opt(vt_did) {
+            Some(vcd) => {
+                match self.ast_type_opt(vcd.type_id) {
+                    Some(vty) => {
+                        if vty.kind != front.AstTypeKind.Auto {
+                            let prev_vt_sc = self.state.cur_eval_scopes
+                            if vcd.scopes.len() > 0 { self.state.cur_eval_scopes = vcd.scopes }
+                            let vt_sty = self.resolve_ast_type(vcd.type_id)
+                            self.state.cur_eval_scopes = prev_vt_sc
+                            if self.type_of(vt_sty).kind != SemaTypeKind.Bool {
+                                var stored_iv = iv
+                                if iv >= -1048576 && iv <= 1048576 {
+                                    stored_iv = spec.cxx_var_tpl_preserves_nonbool_int_val(0, iv)
+                                }
+                                self.cxx.expr_const_bool.set(expr_id, stored_iv)
+                                self.set_expr_type_safe(expr_id, vt_sty)
+                                return vt_sty
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        var bool_iv = if iv != 0 { 1 } else { 0 }
+        if iv >= -1048576 && iv <= 1048576 {
+            bool_iv = spec.cxx_var_tpl_preserves_nonbool_int_val(1, iv)
+        }
+        self.cxx.expr_const_bool.set(expr_id, bool_iv)
         self.set_expr_type_safe(expr_id, self.tys.ty_bool)
         self.tys.ty_bool
     }
@@ -906,6 +963,14 @@ impl CheckedUnit {
                 for _, k in osm.extra_val_packs.keys() {
                     if !use_sm.has_val_pack(k) {
                         use_sm.extra_val_packs.set(k, osm.extra_val_packs.get(k) ?? [])
+                    }
+                }
+                for _, k in osm.type_map.keys() {
+                    if !use_sm.type_map.contains_key(k) {
+                        match osm.type_map.get(k) {
+                            Some(tid) => { use_sm.type_map.set(k, tid) }
+                            None => {}
+                        }
                     }
                 }
             }

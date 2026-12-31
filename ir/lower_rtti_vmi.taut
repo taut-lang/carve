@@ -1,0 +1,344 @@
+// ir/lower_rtti_vmi.taut — Itanium C++ ABI §2.9.5 Virtual/MI RTTI & `__pointer_type_info` Helpers
+//
+// Keeps `ir/lower_rtti.taut` well under the 1,450 LOC cap while implementing:
+//   - Direct non-virtual + direct virtual base list collection for `__si_class_type_info` vs
+//     `__vmi_class_type_info` (handling single virtual/private bases, signed negative vtable
+//     vbase-offset `offset_flags`, and diamond / non-diamond repeat flags)
+//   - On-demand weak `__pointer_type_info` (`_ZTIP...`/`_ZTSP...`) emission & `@__carve_init_globals` init
+
+import std.collections
+import abi
+import front
+import sema
+import spec
+
+record RttiBaseEntry {
+    base_rec_id Int
+    signed_off  Int  // byte_offset for non-virtual; negative vtable offset `-(3+vb_idx)*psz` for virtual!
+    is_virtual  Bool
+    is_public   Bool
+}
+
+pure fn rec_has_vbase_id(rec sema.SemaRecord, vbrid Int) Bool
+    ensures rec.vbases.len() >= 0
+{
+    var i = 0
+    while i < rec.vbases.len()
+        invariant i >= 0
+    {
+        if rec.vbases[i].base_rec_id == vbrid { return true }
+        i += 1
+    }
+    false
+}
+
+/// Collects the direct bases (non-virtual + direct virtual) of record `r` for Itanium §2.9.5 RTTI,
+/// computing exact signed vtable vbase offsets `-(3 + vb_idx) * psz` for virtual bases.
+pure fn collect_rtti_direct_bases(cu sema.CheckedUnit, r sema.SemaRecord, psz_v Int) List[RttiBaseEntry]
+    ensures cu.syms.records.len() >= 0
+{
+    let psz_c = if psz_v == 4 { 4 } else { 8 }
+    var out List[RttiBaseEntry] = []
+    var bi = 0
+    while bi < r.bases.len() && out.len() < 64
+        invariant bi >= 0
+    {
+        let b = r.bases[bi]
+        let boff = if b.byte_offset >= 0 && b.byte_offset <= 1048576 { b.byte_offset } else { 0 }
+        out.push(RttiBaseEntry {
+                base_rec_id = b.base_rec_id,
+                signed_off = boff,
+                is_virtual = false,
+                is_public = b.access == front.AccessSpec.Public,
+        })
+        bi += 1
+    }
+    // Add direct virtual bases (those in `r.vbases` not already inherited via a direct non-virtual base).
+    var vi = 0
+    while vi < r.vbases.len() && out.len() < 64
+        invariant vi >= 0
+    {
+        let vb = r.vbases[vi]
+        var covered_by_nv = false
+        var nbi = 0
+        while nbi < r.bases.len()
+            invariant nbi >= 0
+        {
+            let brid = r.bases[nbi].base_rec_id
+            if brid >= 0 && brid < cu.syms.records.len() && rec_has_vbase_id(cu.syms.records[brid], vb.base_rec_id) {
+                covered_by_nv = true
+                break
+            }
+            nbi += 1
+        }
+        if !covered_by_nv {
+            let vb_c = if vi <= 64 { vi } else { 64 }
+            let vbo = abi.vbase_offset_from_vptr_bytes(vb_c, psz_c)
+            out.push(RttiBaseEntry {
+                    base_rec_id = vb.base_rec_id,
+                    signed_off = vbo,
+                    is_virtual = true,
+                    is_public = vb.access == front.AccessSpec.Public,
+            })
+        }
+        vi += 1
+    }
+    out
+}
+
+/// Computes `(rtti_kind, ti_bytes)` per Itanium C++ ABI §2.9.5 (`0`=`__class`, `1`=`__si_class`, `2`=`__vmi_class`).
+pure fn compute_record_rtti_kind_and_bytes(
+    cu sema.CheckedUnit,
+    r sema.SemaRecord,
+    psz_v Int
+) (Int, Int, List[RttiBaseEntry])
+    ensures cu.syms.records.len() >= 0
+{
+    let psz_c = if psz_v == 4 { 4 } else { 8 }
+    let dbases = collect_rtti_direct_bases(cu, r, psz_c)
+    let nb = if dbases.len() <= 64 { dbases.len() } else { 64 }
+    let b0_virt = nb == 1 && dbases.len() > 0 && dbases[0].is_virtual
+    let b0_pub = nb == 1 && dbases.len() > 0 && dbases[0].is_public
+    let b0_off = if nb == 1 && dbases.len() > 0 && dbases[0].signed_off >= 0 && dbases[0].signed_off <= 1048576 {
+        dbases[0].signed_off
+    } else {
+        0
+    }
+    let kind = abi.itanium_class_rtti_kind(nb, b0_virt, b0_pub, b0_off)
+    let sz = abi.itanium_class_rtti_bytes_v2(kind, nb, psz_c)
+    (kind, sz, dbases)
+}
+
+/// Collects all transitive non-virtual base record IDs reachable from `rid` (with multiplicity for repeat detection).
+pure fn collect_nv_base_ancestors(
+    cu sema.CheckedUnit,
+    rid Int,
+    depth Int,
+    inout seen collections.Set[Int],
+    inout has_repeat Bool
+)
+    ensures cu.syms.records.len() >= 0
+{
+    if depth > 12 || rid < 0 || rid >= cu.syms.records.len() { return }
+    let rec = cu.syms.records[rid]
+    var bi = 0
+    while bi < rec.bases.len()
+        invariant bi >= 0
+    {
+        let brid = rec.bases[bi].base_rec_id
+        if seen.contains(brid) {
+            has_repeat = true
+        } else {
+            seen.insert(brid)
+        }
+        collect_nv_base_ancestors(cu, brid, depth + 1, seen, has_repeat)
+        bi += 1
+    }
+}
+
+/// Computes Itanium C++ ABI §2.9.5 `__vmi_class_type_info::__flags` (`0x1` non-diamond repeat, `0x2` diamond).
+pure fn compute_record_vmi_flags(cu sema.CheckedUnit, r sema.SemaRecord) Int
+    ensures result >= 0 && result <= 3
+{
+    var has_diamond_b = false
+    if r.vbases.len() > 0 && r.bases.len() >= 2 {
+        var vi = 0
+        while vi < r.vbases.len()
+            invariant vi >= 0
+        {
+            let vbrid = r.vbases[vi].base_rec_id
+            var hits = 0
+            var bi = 0
+            while bi < r.bases.len()
+                invariant bi >= 0
+            {
+                let brid = r.bases[bi].base_rec_id
+                if brid >= 0 && brid < cu.syms.records.len() && rec_has_vbase_id(cu.syms.records[brid], vbrid) {
+                    hits += 1
+                }
+                bi += 1
+            }
+            if hits >= 2 {
+                has_diamond_b = true
+                break
+            }
+            vi += 1
+        }
+    }
+    var seen = collections.Set[Int].new()
+    var has_rep_b = false
+    var bi2 = 0
+    while bi2 < r.bases.len()
+        invariant bi2 >= 0
+    {
+        let brid = r.bases[bi2].base_rec_id
+        if seen.contains(brid) { has_rep_b = true } else { seen.insert(brid) }
+        collect_nv_base_ancestors(cu, brid, 0, seen, has_rep_b)
+        bi2 += 1
+    }
+    let has_non_diamond = if has_rep_b { 1 } else { 0 }
+    let has_diamond = if has_diamond_b { 1 } else { 0 }
+    let fl = spec.itanium_vmi_flags(has_non_diamond, has_diamond)
+    if fl >= 0 && fl <= 3 { fl } else { 0 }
+}
+
+impl LowerCtx {
+    /// Emits RTTI globals on demand for ANY type used in `throw`, `catch`, or `typeid`:
+    ///   - Class types -> `_ZTI` / `_ZTS` via `ensure_class_rtti_emitted`
+    ///   - Pointer types -> weak `__pointer_type_info` (`_ZTIP...` / `_ZTSP...`) + recursive pointee RTTI!
+    pub pure fn ensure_type_rtti_emitted(inout self, ty_id Int)
+        ensures self.mod.globals.len() >= 0
+    {
+        self.ensure_type_rtti_emitted_d(ty_id, 0)
+    }
+
+    pure fn ensure_type_rtti_emitted_d(inout self, ty_id Int, depth Int)
+        ensures self.mod.globals.len() >= 0
+    {
+        if depth > 8 || !self.cu.opts.is_cxx { return }
+        let raw = self.cu.unqual_sema_type(self.cu.strip_ref(ty_id))
+        let t = self.cu.type_of(raw)
+        if t.rec_id >= 0 && t.rec_id < self.cu.syms.records.len() {
+            self.ensure_class_rtti_emitted(t.rec_id)
+            return
+        }
+        if t.kind != sema.SemaTypeKind.Ptr || t.inner < 0 { return }
+
+        let inner_is_c = self.cu.is_const_type(t.inner)
+        let inner_is_v = self.cu.is_volatile_type(t.inner)
+        let inner_unqual = self.cu.unqual_sema_type(t.inner)
+        self.ensure_type_rtti_emitted_d(inner_unqual, depth + 1)
+
+        let name_code = abi.compress_itanium_type(self.cu.mangle_type(raw))
+        let ti_sym = f"_ZTI{name_code}"
+        let ts_sym = f"_ZTS{name_code}"
+        self.sync_defined_syms()
+        if self.is_defined_local_sym(ti_sym) { return }
+
+        let pointee_sym = cxx_typeinfo_sym_for_sema_ty(self.cu, inner_unqual)
+        let flags = abi.itanium_ptr_rtti_flags(inner_is_c, inner_is_v, false)
+        let psz_v = if self.cu.opts.target.ptr_size == 4 { 4 } else { 8 }
+        let ti_sz = abi.itanium_ptr_rtti_bytes(psz_v)
+        let use_weak = !self.cu.opts.target.is_windows
+        if use_weak { self.mod.set_has_weak(true) }
+
+        var raw_ts = name_code.to_bytes()
+        raw_ts.push(0u8)
+        self.mod.globals.push(IrGlobal {
+                name = ts_sym,
+                kind = IrGlobalKind.Rodata,
+                size = raw_ts.len(),
+                align = 1,
+                data = raw_ts,
+                is_local = false,
+                is_weak = use_weak,
+                is_hidden = false,
+                is_common = false,
+                section_name = "",
+                relocs = [],
+        })
+        self.mod.globals.push(IrGlobal {
+                name = ti_sym,
+                kind = IrGlobalKind.Data,
+                size = ti_sz,
+                align = psz_v,
+                data = make_zero_bytes(ti_sz),
+                is_local = false,
+                is_weak = use_weak,
+                is_hidden = false,
+                is_common = false,
+                section_name = "",
+                relocs = [],
+        })
+        self.defined_syms.insert(ts_sym)
+        self.defined_syms.insert(ti_sym)
+
+        var ax = self.aux.raw()
+        ax.ptr_rtti_list.push(PtrRttiEntry {
+                ti_sym,
+                ts_sym,
+                pointee_sym,
+                flags,
+        })
+        self.aux = LowerAuxHandle.from(ax)
+    }
+
+    /// Initializes all emitted `__pointer_type_info` globals (`vptr`, `_ZTS`, `flags`, `pointee_ti`)
+    /// inside `@__carve_init_globals()`.
+    pure fn emit_ptr_rtti_inits_into(
+        inout self,
+        inout f IrFunc,
+        glob_idx collections.Map[Text, Int],
+        psz Int,
+        use_unix_abi_rtti Bool,
+        static_targets collections.Set[Text]
+    ) Bool
+        ensures self.mod.globals.len() >= 0
+    {
+        let entries = self.aux.raw().ptr_rtti_list
+        if entries.len() == 0 { return false }
+        var any = false
+        var ei = 0
+        while ei < entries.len()
+            invariant ei >= 0
+        {
+            let ent = entries[ei]
+            let ti_gi Int = glob_idx.get(ent.ti_sym) ?? -1
+            if ti_gi >= 0 && ti_gi < self.mod.globals.len() {
+                var ti_g = self.mod.globals[ti_gi]
+                var ti_addr = -1
+                if use_unix_abi_rtti {
+                    any = true
+                    let ta = ensure_init_sym_addr(f, ent.ti_sym, ti_addr)
+                    self.mod.set_uses_rtti_abi(true)
+                    let abi_vt = "_ZTVN10__cxxabiv119__pointer_type_infoE"
+                    self.ensure_ext_data_sym(abi_vt)
+                    var le = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
+                    le.sym_name = abi_vt
+                    let raw_vt = f.emit_in(0, le)
+                    var pa = IrInst.new(0, IrOp.PtrAddImm, IrTy.I64)
+                    pa.a0 = raw_vt; pa.int_val = wrapping { 2 * psz }
+                    let vptr_val = f.emit_in(0, pa)
+                    f.init_fn_store_word(IrAddrId.from(ta), 0, vptr_val, psz)
+                }
+                if reloc_is_static_elidable(psz, 0, ent.ts_sym, static_targets) {
+                    if psz >= 0 {
+                        ti_g.relocs.push(IrGlobalReloc {
+                                byte_off = IrRelocOffset.from(psz),
+                                sym_name = ent.ts_sym,
+                                addend = 0,
+                        })
+                    }
+                } else {
+                    any = true
+                    let ta = ensure_init_sym_addr(f, ent.ti_sym, ti_addr)
+                    var ts_sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+                    ts_sa.sym_name = ent.ts_sym
+                    let ts_addr = f.emit_in(0, ts_sa)
+                    f.init_fn_store_word(IrAddrId.from(ta), 1, ts_addr, psz)
+                }
+                // Word 2: `__pbase_type_info::__flags` (`unsigned int` at offset `2 * psz`)
+                write_le_bytes(ti_g.data, wrapping { 2 * psz }, ent.flags, psz)
+                // Word 3: `__pbase_type_info::__pointee` (`const type_info*` at offset `3 * psz`)
+                let p_off = wrapping { 3 * psz }
+                if p_off >= 0 && reloc_is_static_elidable(psz, 0, ent.pointee_sym, static_targets) {
+                    ti_g.relocs.push(IrGlobalReloc {
+                            byte_off = IrRelocOffset.from(p_off),
+                            sym_name = ent.pointee_sym,
+                            addend = 0,
+                    })
+                } else {
+                    any = true
+                    let ta = ensure_init_sym_addr(f, ent.ti_sym, ti_addr)
+                    let pt_ti = self.emit_rtti_load_sym_or_extern(f, ent.pointee_sym)
+                    f.init_fn_store_word(IrAddrId.from(ta), 3, pt_ti, psz)
+                }
+                if ti_gi < self.mod.globals.len() {
+                    self.mod.globals[ti_gi] = ti_g
+                }
+            }
+            ei += 1
+        }
+        any
+    }
+}

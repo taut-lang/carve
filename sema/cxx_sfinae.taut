@@ -102,6 +102,31 @@ impl CheckedUnit {
         let pat = self.unit.types[param_ast_id]
         let raw_arg = self.strip_ref(arg_sema_id)
         let arg_t = self.type_of(raw_arg)
+        // ISO C++ `[temp.deduct.call]/1.1`: braced-init-list `{e1, e2}` deduces `P` in `std::initializer_list<P>`
+        if arg_t.is_init_list && arg_t.inner >= 0 {
+            var il_pat = pat
+            if (il_pat.kind == front.AstTypeKind.Ref || il_pat.kind == front.AstTypeKind.RValueRef)
+                && il_pat.inner >= 0 && il_pat.inner < self.unit.types.len()
+            {
+                il_pat = self.unit.types[il_pat.inner]
+            }
+            if il_pat.kind == front.AstTypeKind.TemplateSpec && il_pat.tag_name == "initializer_list"
+                && il_pat.template_args.len() == 1 && il_pat.template_args[0].is_type
+            {
+                self.deduce_type_param_fwd_inner(
+                    il_pat.template_args[0].type_id,
+                    arg_t.inner,
+                    false,
+                    false,
+                    false,
+                    tp_names,
+                    val_tp_names,
+                    deduced,
+                    deduced_vals
+                )
+                return
+            }
+        }
         if spec.init_list_is_nondeduced(if arg_t.is_init_list { 1 } else { 0 }) == 1 { return }
 
         if pat.kind == front.AstTypeKind.RValueRef && pat.inner >= 0 && pat.inner < self.unit.types.len() {
@@ -109,13 +134,23 @@ impl CheckedUnit {
             if (inner_pat.kind == front.AstTypeKind.TemplateParamRef || inner_pat.kind == front.AstTypeKind.TypedefRef)
                 && !inner_pat.is_const && tp_names.contains(inner_pat.tag_name)
             {
-                if !deduced.contains_key(inner_pat.tag_name) {
-                    let bound = if arg_is_lval && !arg_is_xval {
-                        self.make_ref(raw_arg, false)
-                    } else {
-                        raw_arg
+                let bound = if arg_is_lval && !arg_is_xval {
+                    self.make_ref(raw_arg, false)
+                } else {
+                    raw_arg
+                }
+                match deduced.get(inner_pat.tag_name) {
+                    None => { deduced.set(inner_pat.tag_name, bound) }
+                    Some(prev_ty) => {
+                        let eq = if self.types_equal_unqual(prev_ty, bound) { 1 } else { 0 }
+                        if spec.cxx_tpl_deduct_conflict_rejects(
+                            1,
+                            eq,
+                            if self.tpl.in_sfinae_probe { 1 } else { 0 }
+                        ) == 1 {
+                            self.tpl.sfinae_failed = true
+                        }
                     }
-                    deduced.set(inner_pat.tag_name, bound)
                 }
                 return
             }
@@ -124,19 +159,29 @@ impl CheckedUnit {
         if (pat.kind == front.AstTypeKind.TemplateParamRef || pat.kind == front.AstTypeKind.TypedefRef)
             && tp_names.contains(pat.tag_name)
         {
-            if !deduced.contains_key(pat.tag_name) {
-                var dty = raw_arg
-                let is_arr_or_fn = arg_t.kind == SemaTypeKind.Array || arg_t.kind == SemaTypeKind.Func
-                if spec.by_value_tpl_deduct_decays(
-                    if allow_by_val_decay { 0 } else { 1 },
-                    if is_arr_or_fn { 1 } else { 0 }
-                ) == 1 {
-                    dty = self.decay_type(raw_arg)
+            var dty = raw_arg
+            let is_arr_or_fn = arg_t.kind == SemaTypeKind.Array || arg_t.kind == SemaTypeKind.Func
+            if spec.by_value_tpl_deduct_decays(
+                if allow_by_val_decay { 0 } else { 1 },
+                if is_arr_or_fn { 1 } else { 0 }
+            ) == 1 {
+                dty = self.decay_type(raw_arg)
+            }
+            if allow_by_val_decay || (pat.is_const && arg_t.is_const) {
+                dty = self.unqual_sema_type(dty)
+            }
+            match deduced.get(pat.tag_name) {
+                None => { deduced.set(pat.tag_name, dty) }
+                Some(prev_ty) => {
+                    let eq = if self.types_equal_unqual(prev_ty, dty) { 1 } else { 0 }
+                    if spec.cxx_tpl_deduct_conflict_rejects(
+                        1,
+                        eq,
+                        if self.tpl.in_sfinae_probe { 1 } else { 0 }
+                    ) == 1 {
+                        self.tpl.sfinae_failed = true
+                    }
                 }
-                if allow_by_val_decay || (pat.is_const && arg_t.is_const) {
-                    dty = self.unqual_sema_type(dty)
-                }
-                deduced.set(pat.tag_name, dty)
             }
             return
         }
@@ -184,42 +229,77 @@ impl CheckedUnit {
             return
         }
         if pat.kind == front.AstTypeKind.TemplateSpec && arg_t.rec_id >= 0 && arg_t.rec_id < self.syms.records.len() {
-            let match_rid = self.find_matching_base_tpl_rec_id(arg_t.rec_id, pat.tag_name, pat.template_args.len(), 0)
-            let is_same = if match_rid == arg_t.rec_id { 1 } else { 0 }
-            let is_base = if match_rid >= 0 && match_rid != arg_t.rec_id { 1 } else { 0 }
-            if spec.derived_to_base_tpl_deduct_ok(is_same, is_base) == 1
-                && match_rid >= 0 && match_rid < self.syms.records.len()
+            self.deduce_tpl_spec_pattern_args(pat, arg_t.rec_id, tp_names, val_tp_names, deduced, deduced_vals)
+        }
+    }
+
+    pure fn deduce_tpl_spec_pattern_args(
+        inout self,
+        pat front.AstType,
+        arg_rec_id Int,
+        tp_names collections.Set[Text],
+        val_tp_names collections.Set[Text],
+        inout deduced collections.Map[Text, Int],
+        inout deduced_vals collections.Map[Text, Int]
+    )
+        ensures self.unit.types.len() >= 0
+    {
+        var min_pat_args = 0
+        var pk = 0
+        while pk < pat.template_args.len()
+            invariant pk >= 0 && min_pat_args >= 0
+        {
+            let pta = pat.template_args[pk]
+            let is_pk = (pta.is_type && pta.type_id >= 0 && pta.type_id < self.unit.types.len()
+                && self.unit.types[pta.type_id].kind == front.AstTypeKind.PackExpansion)
+                || (!pta.is_type && pta.expr_id >= 0 && pta.expr_id < self.unit.exprs.len()
+                && self.unit.exprs[pta.expr_id].kind == front.ExprKind.PackExpand)
+            if !is_pk { min_pat_args += 1 }
+            pk += 1
+        }
+        let match_rid = self.find_matching_base_tpl_rec_id(arg_rec_id, pat.tag_name, min_pat_args, 0)
+        let is_same = if match_rid == arg_rec_id { 1 } else { 0 }
+        let is_base = if match_rid >= 0 && match_rid != arg_rec_id { 1 } else { 0 }
+        if spec.derived_to_base_tpl_deduct_ok(is_same, is_base) == 1
+            && match_rid >= 0 && match_rid < self.syms.records.len()
+        {
+            let arec = self.syms.records[match_rid]
+            var tk = 0
+            while tk >= 0 && tk < pat.template_args.len() && tk < arec.orig_tpl_arg_tys.len()
+                invariant tk >= 0
             {
-                let arec = self.syms.records[match_rid]
-                var tk = 0
-                while tk >= 0 && tk < pat.template_args.len() && tk < arec.orig_tpl_arg_tys.len()
-                    invariant tk >= 0
-                {
-                    if pat.template_args[tk].is_type {
-                        self.deduce_type_param_fwd_inner(
-                            pat.template_args[tk].type_id,
-                            arec.orig_tpl_arg_tys[tk],
-                            false,
-                            false,
-                            false,
-                            tp_names,
-                            val_tp_names,
-                            deduced,
-                            deduced_vals
-                        )
-                    } else if tk < arec.orig_tpl_arg_vals.len() {
-                        let pe_id = pat.template_args[tk].expr_id
-                        if pe_id >= 0 && pe_id < self.unit.exprs.len() {
-                            let pe = self.unit.exprs[pe_id]
-                            if pe.kind == front.ExprKind.Ident && val_tp_names.contains(pe.text_val)
-                                && !deduced_vals.contains_key(pe.text_val)
-                            {
-                                deduced_vals.set(pe.text_val, arec.orig_tpl_arg_vals[tk])
-                            }
+                if pat.template_args[tk].is_type {
+                    let pta_id = pat.template_args[tk].type_id
+                    if self.tpl.in_sfinae_probe
+                        && self.tpl_spec_concrete_arg_mismatches(pta_id, arec.orig_tpl_arg_tys[tk], tp_names)
+                    {
+                        self.tpl.sfinae_failed = true
+                        return
+                    }
+                    self.deduce_type_param_fwd_inner(
+                        pta_id,
+                        arec.orig_tpl_arg_tys[tk],
+                        false,
+                        false,
+                        false,
+                        tp_names,
+                        val_tp_names,
+                        deduced,
+                        deduced_vals
+                    )
+                    if self.tpl.sfinae_failed { return }
+                } else if tk < arec.orig_tpl_arg_vals.len() {
+                    let pe_id = pat.template_args[tk].expr_id
+                    if pe_id >= 0 && pe_id < self.unit.exprs.len() {
+                        let pe = self.unit.exprs[pe_id]
+                        if pe.kind == front.ExprKind.Ident && val_tp_names.contains(pe.text_val)
+                            && !deduced_vals.contains_key(pe.text_val)
+                        {
+                            deduced_vals.set(pe.text_val, arec.orig_tpl_arg_vals[tk])
                         }
                     }
-                    tk += 1
                 }
+                tk += 1
             }
         }
     }
@@ -239,6 +319,7 @@ impl CheckedUnit {
         ensures self.unit.types.len() >= 0
     {
         let empty_c = collections.Map[Text, Int].new()
+        var explicit_tp_names = collections.Set[Text].new()
         var ei = 0
         while ei >= 0 && ei < explicit_targs.len() && ei < prim.template_params.len()
             invariant ei >= 0
@@ -259,7 +340,10 @@ impl CheckedUnit {
             if tp.is_type && explicit_targs[ei].is_type {
                 let st_ty = self.resolve_ast_type(explicit_targs[ei].type_id)
                 st.explicit_ty_pos.set(ei, st_ty)
-                if !tp.name.is_empty() { st.deduced_tys.set(tp.name, st_ty) }
+                if !tp.name.is_empty() {
+                    st.deduced_tys.set(tp.name, st_ty)
+                    explicit_tp_names.insert(tp.name)
+                }
             } else if !tp.is_type && !explicit_targs[ei].is_type {
                 let (kc, _, _) = self.bind_nontype_template_arg(tp, explicit_targs[ei].expr_id, empty_c, sm)
                 st.explicit_nttp_pos.set(ei, kc)
@@ -269,6 +353,19 @@ impl CheckedUnit {
                 break
             }
             ei += 1
+        }
+        // ISO C++ `[temp.deduct.call]/1`: explicitly specified template arguments are non-deduced contexts
+        // (they allow implicit conversions such as `std::min<size_t>(size_t, ptrdiff_t)`!).
+        var deduct_tp_names = collections.Set[Text].new()
+        let all_tpn = st.tp_names.items()
+        var ti = 0
+        while ti < all_tpn.len()
+            invariant 0 <= ti && ti <= all_tpn.len()
+        {
+            if !explicit_tp_names.contains(all_tpn[ti]) {
+                deduct_tp_names.insert(all_tpn[ti])
+            }
+            ti += 1
         }
 
         var pi = 0
@@ -332,7 +429,7 @@ impl CheckedUnit {
                     arg_tys[pi],
                     lv,
                     xv,
-                    st.tp_names,
+                    deduct_tp_names,
                     st.val_tp_names,
                     st.deduced_tys,
                     st.deduced_vals
@@ -390,23 +487,45 @@ impl CheckedUnit {
                 }
                 sm.set_ty_pack(tp.name, pk_asts)
             } else if tp.is_type {
-                var st_ty = self.tys.ty_int
-                if st.explicit_ty_pos.contains_key(tpi) {
-                    st_ty = st.explicit_ty_pos.get(tpi) ?? self.tys.ty_int
-                } else if !tp.name.is_empty() && st.deduced_tys.contains_key(tp.name) {
-                    st_ty = st.deduced_tys.get(tp.name) ?? self.tys.ty_int
-                } else if tp.default_ty >= 0 {
+                var is_ttp_bound = false
+                if tp.is_tpl_tpl && !st.explicit_ty_pos.contains_key(tpi) && tp.default_ty >= 0 {
                     let sub_def = self.subst_ast_type(tp.default_ty, sm)
-                    st_ty = self.resolve_ast_type(sub_def)
-                } else {
-                    self.tpl.sfinae_failed = true
-                    break
+                    if sub_def >= 0 && sub_def < self.unit.types.len() {
+                        let at_cand = self.unit.types[sub_def]
+                        if at_cand.template_args.len() == 0 && !at_cand.tag_name.is_empty()
+                            && at_cand.kind.match(
+                            front.AstTypeKind.TypedefRef | front.AstTypeKind.StructRef | front.AstTypeKind.TemplateSpec
+                        )
+                        {
+                            let tqn = self.resolve_nested_tpl_name(at_cand.scopes, at_cand.tag_name)
+                            if self.tpl.template_records.contains_key(tqn)
+                                || self.tpl.template_aliases.contains_key(tqn) {
+                                is_ttp_bound = true
+                                if !tp.name.is_empty() { sm.ttp_map.set(tp.name, sub_def) }
+                                key_codes.push(f"TT{at_cand.tag_name.len()}{at_cand.tag_name}")
+                            }
+                        }
+                    }
                 }
-                if self.tpl.sfinae_failed { break }
-                if !tp.name.is_empty() {
-                    sm.type_map.set(tp.name, self.sema_type_to_ast_type(st_ty))
+                if !is_ttp_bound {
+                    var st_ty = self.tys.ty_int
+                    if st.explicit_ty_pos.contains_key(tpi) {
+                        st_ty = st.explicit_ty_pos.get(tpi) ?? self.tys.ty_int
+                    } else if !tp.name.is_empty() && st.deduced_tys.contains_key(tp.name) {
+                        st_ty = st.deduced_tys.get(tp.name) ?? self.tys.ty_int
+                    } else if tp.default_ty >= 0 {
+                        let sub_def = self.subst_ast_type(tp.default_ty, sm)
+                        st_ty = self.resolve_ast_type(sub_def)
+                    } else {
+                        self.tpl.sfinae_failed = true
+                        break
+                    }
+                    if self.tpl.sfinae_failed { break }
+                    if !tp.name.is_empty() {
+                        sm.type_map.set(tp.name, self.sema_type_to_ast_type(st_ty))
+                    }
+                    key_codes.push(self.mangle_tpl_type_arg(st_ty))
                 }
-                key_codes.push(self.mangle_tpl_type_arg(st_ty))
             } else {
                 if tp.non_type_ty >= 0 {
                     let sub_nt = self.subst_ast_type(tp.non_type_ty, sm)
@@ -498,7 +617,13 @@ impl CheckedUnit {
 
         var concept_bonus = 0
         if !self.tpl.sfinae_failed {
+            // ISO C++20 `[temp.constr.decl]/3`: explicit template args (e.g. `decltype(__value)`)
+            // were resolved in the caller's lexical scope above, while the candidate's constraints
+            // (`requires`-clause & concept constraints) MUST NOT see caller local variables!
+            let prev_c_ltys = self.state.cur_local_tys
+            self.state.cur_local_tys = FastMap[Text, Int].new()
             let (csat, cspec) = self.check_template_constraints(prim, sm)
+            self.state.cur_local_tys = prev_c_ltys
             if !csat {
                 self.tpl.sfinae_failed = true
             } else {
@@ -524,7 +649,10 @@ impl CheckedUnit {
                 p_tys.push(conc_pt)
                 let lv = if pi < arg_lvals.len() { arg_lvals[pi] } else { false }
                 let xv = if pi < arg_xvals.len() { arg_xvals[pi] } else { false }
-                let r = self.rank_arg_conversion(conc_pt, arg_tys[pi], lv, xv)
+                var r = self.rank_arg_conversion(conc_pt, arg_tys[pi], lv, xv)
+                if r < 0 {
+                    r = self.probe_tpl_converting_ctor_rank(conc_pt, arg_tys[pi], lv, xv)
+                }
                 if r < 0 {
                     self.tpl.sfinae_failed = true
                     break
@@ -551,6 +679,71 @@ impl CheckedUnit {
 
     pure fn find_method_by_mangled(self, sym Text) Int {
         self.syms.fn_by_mangled.get(sym) ?? -1
+    }
+
+    /// SFINAE- and constraint-checked probe for implicit 1-arg templated converting constructors
+    /// (e.g. `template <class _Tp> requires convertible_to<...> consteval basic_format_string(const _Tp&)`).
+    pub pure fn probe_tpl_converting_ctor_rank(
+        inout self,
+        param_ty Int,
+        arg_ty Int,
+        arg_is_lval Bool,
+        arg_is_xval Bool
+    ) Int
+        ensures self.unit.decls.len() >= 0
+    {
+        if self.tpl.ext.raw().template_depth.raw() >= MAX_TEMPLATE_DEPTH - 4 { return -1 }
+        let raw_pt = self.type_of(param_ty)
+        let is_ref_p = raw_pt.kind == SemaTypeKind.Ref || raw_pt.kind == SemaTypeKind.RValueRef
+        if raw_pt.kind == SemaTypeKind.Ref && !self.type_of(raw_pt.inner).is_const { return -1 }
+        let val_ty = if is_ref_p { raw_pt.inner } else { param_ty }
+        let pt = self.type_of(val_ty)
+        if pt.rec_id < 0 || pt.rec_id >= self.syms.records.len() { return -1 }
+        let raw_at = self.type_of(self.strip_ref(arg_ty))
+        if raw_at.rec_id == pt.rec_id { return -1 }
+        if !self.tpl.in_sfinae_probe { self.complete_deferred_class_inst(pt.rec_id) }
+        let tctors List[Int] = self.tpl.template_methods.get(f"{pt.rec_id}:<ctor>") ?? []
+        if tctors.len() == 0 { return -1 }
+        var elig List[Int] = []
+        var ti = 0
+        while ti < tctors.len()
+            invariant ti >= 0
+        {
+            let td_did Int = tctors[ti]
+            if td_did >= 0 && td_did < self.unit.decls.len() {
+                let td = self.unit.decls[td_did]
+                var extra_def = true
+                var pk = 1
+                while pk < td.params.len()
+                    invariant pk >= 1
+                {
+                    if !td.params[pk].is_pack && td.params[pk].default_expr < 0 {
+                        extra_def = false
+                        break
+                    }
+                    pk += 1
+                }
+                let first_ok = if td.params.len() >= 1 && !td.params[0].is_pack { 1 } else { 0 }
+                if spec.cxx_tpl_converting_ctor_eligible(
+                    if td.is_explicit { 1 } else { 0 },
+                    if td.is_deleted { 1 } else { 0 },
+                    first_ok,
+                    if extra_def { 1 } else { 0 }
+                ) == 1 {
+                    elig.push(td_did)
+                }
+            }
+            ti += 1
+        }
+        if elig.len() == 0 { return -1 }
+        let (bdid, _, _) = self.probe_best_func_tpl_candidate(
+            elig, pt.rec_id, [], [arg_ty], [arg_is_lval], [arg_is_xval], false
+        )
+        if bdid >= 0 {
+            if raw_pt.kind == SemaTypeKind.Ref { 22 } else if raw_pt.kind == SemaTypeKind.RValueRef { 21 } else { 20 }
+        } else {
+            -1
+        }
     }
 
     pure fn probe_best_func_tpl_candidate(
@@ -649,5 +842,36 @@ impl CheckedUnit {
             di += 1
         }
         (chosen_id, use_sm)
+    }
+
+    /// Checks whether a concrete fundamental template argument in a `TemplateSpec` pattern
+    /// (`basic_ostream<wchar_t, _Traits>`) conflicts with the actual argument (`char`) under SFINAE.
+    pure fn tpl_spec_concrete_arg_mismatches(
+        inout self,
+        pta_id Int,
+        arg_ty Int,
+        tp_names collections.Set[Text]
+    ) Bool
+        ensures self.unit.types.len() >= 0
+    {
+        if pta_id < 0 || pta_id >= self.unit.types.len() { return false }
+        let pta = self.unit.types[pta_id]
+        let is_concrete_fund = pta.kind.match(
+            front.AstTypeKind.Void | front.AstTypeKind.Bool | front.AstTypeKind.Char
+            | front.AstTypeKind.SChar | front.AstTypeKind.UChar | front.AstTypeKind.Short
+            | front.AstTypeKind.UShort | front.AstTypeKind.Int | front.AstTypeKind.UInt
+            | front.AstTypeKind.Long | front.AstTypeKind.ULong | front.AstTypeKind.LLong
+            | front.AstTypeKind.ULLong | front.AstTypeKind.Float | front.AstTypeKind.Double
+            | front.AstTypeKind.LDouble | front.AstTypeKind.Char8
+        ) || (pta.kind == front.AstTypeKind.TypedefRef
+            && !tp_names.contains(pta.tag_name)
+            && pta.tag_name.match("wchar_t" | "char16_t" | "char32_t" | "char8_t"))
+        if !is_concrete_fund { return false }
+        let p_st = self.resolve_ast_type(pta_id)
+        let eq_i = if self.types_equal_unqual(self.strip_ref(p_st), self.strip_ref(arg_ty)) { 1 } else { 0 }
+        if eq_i >= 0 && eq_i <= 1 {
+            return spec.tpl_spec_concrete_arg_matches(1, eq_i) == 0
+        }
+        false
     }
 }

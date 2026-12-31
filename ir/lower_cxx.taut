@@ -117,7 +117,8 @@ impl LowerCtx {
         ensures self.cur_f.insts.len() >= 0
     {
         let dt = self.cu.type_of(self.cu.strip_ref(dst_ty))
-        if dt.size > 0 {
+        let is_empty_rec = if dt.rec_id >= 0 && self.cu.is_empty_cxx_record(dt.rec_id) { 1 } else { 0 }
+        if dt.size > 0 && spec.empty_cxx_record_init_skips_zero(is_empty_rec) == 0 {
             let z = self.cur_f.const_i64_in(self.cur_bb, 0)
             var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
             ms.a0 = dst_slot; ms.a1 = z; ms.int_val = dt.size
@@ -324,10 +325,56 @@ impl LowerCtx {
         while ei < n_el && ei < il_node.init_elems.len()
             invariant ei >= 0
         {
-            let (ev0, evt0) = self.lower_expr(il_node.init_elems[ei].value)
-            let (ev, evt) = if self.cu.is_ref(evt0) { self.lower_deref_scalar_ref(ev0, evt0) } else { (ev0, evt0) }
+            let el_eid = il_node.init_elems[ei].value
             let el_p = self.cur_f.ptr_add_imm_in(self.cur_bb, arr_slot, wrapping { ei * esz })
-            self.store_ty(IrAddrId.from(el_p), ev, evt, elem_ty)
+            let is_rec_il = et.rec_id >= 0 && el_eid >= 0 && el_eid < self.cu.unit.exprs.len()
+                && self.cu.unit.exprs[el_eid].kind == front.ExprKind.InitList
+            if is_rec_il && el_eid >= 0 && el_eid < self.cu.unit.exprs.len() {
+                let elem_e = self.cu.unit.exprs[el_eid]
+                let sub_ctor = self.cu.cxx.expr_ctor_target.get(el_eid) ?? -1
+                if sub_ctor >= 0 {
+                    var scargs List[Int] = []
+                    if !self.cu.is_initializer_list_ctor(sub_ctor) {
+                        var sk = 0
+                        while sk < elem_e.init_elems.len()
+                            invariant sk >= 0
+                        {
+                            scargs.push(elem_e.init_elems[sk].value)
+                            sk += 1
+                        }
+                    } else {
+                        scargs.push(el_eid)
+                    }
+                    self.lower_call_ctor(IrAddrId.from(el_p), sub_ctor, scargs)
+                } else {
+                    self.lower_local_init_list_record(el_p, et, elem_e)
+                }
+                if et.rec_id >= 0 && et.rec_id < self.cu.syms.records.len() {
+                    let dfid = self.cu.syms.records[et.rec_id].dtor_fn_id
+                    if dfid >= 0 && self.raii_scopes.len() > 0 {
+                        let item = self.win64_attach_raii_guard(RaiiEntry {
+                                addr_val = IrInstId.from(el_p),
+                                rec_id = et.rec_id,
+                                dtor_fid = dfid,
+                                is_virtual = false,
+                                coro_flag_off = NO_CORO_OFF,
+                                guard_slot = -1,
+                                is_ctor_subobj = false,
+                                is_base_subobj = false,
+                        })
+                        let top = self.raii_scopes.len() - 1
+                        if top >= 0 && top < self.raii_scopes.len() {
+                            var cur = self.raii_scopes[top]
+                            cur.push(item)
+                            self.raii_scopes[top] = cur
+                        }
+                    }
+                }
+            } else {
+                let (ev0, evt0) = self.lower_expr(el_eid)
+                let (ev, evt) = if self.cu.is_ref(evt0) { self.lower_deref_scalar_ref(ev0, evt0) } else { (ev0, evt0) }
+                self.store_ty(IrAddrId.from(el_p), ev, evt, elem_ty)
+            }
             ei += 1
         }
         let psz = self.cu.opts.target.ptr_size
@@ -483,14 +530,16 @@ impl LowerCtx {
         }
 
         var adj_av = av
+        var eff_aty = raw_aty
         if pt.kind == sema.SemaTypeKind.Ptr && at.kind == sema.SemaTypeKind.Ptr {
             let p_in = self.cu.type_of(pt.inner)
             let a_in = self.cu.type_of(at.inner)
             if p_in.rec_id >= 0 && a_in.rec_id >= 0 && p_in.rec_id != a_in.rec_id {
                 adj_av = self.lower_adjust_derived_to_base_ptr(IrAddrId.from(av), a_in.rec_id, p_in.rec_id, true)
+                eff_aty = param_ty
             }
         }
-        self.push_abi_transfer_arg(adj_av, raw_aty, param_ty, tr, cargs, catys)
+        self.push_abi_transfer_arg(adj_av, eff_aty, param_ty, tr, cargs, catys)
     }
 
     /// Adjusts a pointer `p` by `off` bytes only if `p != nullptr` (preserves `nullptr` across base casts!).
@@ -944,5 +993,28 @@ impl LowerCtx {
         }
         let args = if rhs_expr >= 0 { [lhs_expr, rhs_expr] } else { [lhs_expr] }
         self.lower_direct_fn_call(fid, NO_IR_ADDR, args)
+    }
+
+    /// Lowers ISO C++ `[over.ref]/1` single or chained `operator->()` (e.g. `flat_map` proxy iterators).
+    pub pure fn lower_cxx_arrow_chain(inout self, arrow_expr_id Int, first_fid Int, base_expr Int) (Int, Int)
+        ensures self.cur_f.insts.len() >= 0
+    {
+        var (cur_v, cur_ty) = self.lower_cxx_operator_expr(arrow_expr_id, first_fid, base_expr, -1)
+        match self.cu.cxx.expr_arrow_chain.get(arrow_expr_id) {
+            Some(chain) if chain.len() >= 2 => {
+                var ci = 1
+                while ci < chain.len()
+                    invariant ci >= 1
+                {
+                    let step_fid = chain[ci]
+                    let (nv, nty) = self.lower_direct_fn_call(step_fid, IrAddrId.from(cur_v), [])
+                    cur_v = nv
+                    cur_ty = nty
+                    ci += 1
+                }
+            }
+            _ => {}
+        }
+        (cur_v, cur_ty)
     }
 }

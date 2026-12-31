@@ -6,8 +6,10 @@
 // `landingpad_sel.i64`, and `resume %exc` — linking natively with host `libc++abi`/`libstdc++`!
 
 import std.collections
+import abi
 import front
 import sema
+import spec
 
 record RaiiEntry {
     addr_val       IrInstId
@@ -29,6 +31,7 @@ record RaiiArrayMeta {
 
 record EhTryFrame {
     raii_depth  Int
+    catch_depth Int
     catch_syms  List[Text]
     catch_tys   List[Int]
     catch_refs  List[Bool]
@@ -111,16 +114,21 @@ impl LowerCtx {
     }
 }
 
-/// Returns the Itanium ABI RTTI symbol (`_ZTI...`) for any concrete `SemaType`.
+/// Returns the Itanium ABI RTTI symbol (`_ZTI...`) for any concrete `SemaType` (stripping ref & top-level CV).
 pub pure fn cxx_typeinfo_sym_for_sema_ty(cu sema.CheckedUnit, ty_id Int) Text
     ensures result.len() >= 0
 {
     let raw = cu.strip_ref(ty_id)
+    let _cv_ok = spec.itanium_rtti_top_cv_stripped(
+        if cu.is_const_type(raw) { 1 } else { 0 },
+        if cu.is_volatile_type(raw) { 1 } else { 0 }
+    )
     let t = cu.type_of(raw)
     if t.rec_id >= 0 && t.rec_id < cu.syms.records.len() {
         return cu.syms.records[t.rec_id].rtti_sym
     }
-    f"_ZTI{cu.mangle_type(raw)}"
+    let enc = abi.compress_itanium_type(cu.mangle_type(raw))
+    f"_ZTI{enc}"
 }
 
 pure fn is_user_defined_rtti_sym(cu sema.CheckedUnit, sym Text) Bool
@@ -670,7 +678,7 @@ impl LowerCtx {
                     invariant ci >= 0
                 {
                     let cs = fr.catch_syms[ci]
-                    if cs != "null" && !is_user_defined_rtti_sym(self.cu, cs) {
+                    if cs != "null" && !is_user_defined_rtti_sym(self.cu, cs) && !self.is_defined_local_sym(cs) {
                         self.ensure_eh_extern(cs, [], [])
                     }
                     all_catches.push(cs)
@@ -713,6 +721,21 @@ impl LowerCtx {
         }
         if self.eh_frames.len() > 0 {
             let top = self.eh_frames[self.eh_frames.len() - 1]
+            let cur_cd = if self.in_catch_depth < 0 { 0 } else if self.in_catch_depth > 256 { 256 } else { self.in_catch_depth }
+            let tgt_cd = if top.catch_depth < 0 { 0 } else if top.catch_depth > 256 { 256 } else { top.catch_depth }
+            let n_end = spec.itanium_eh_unwind_end_catches(cur_cd, tgt_cd)
+            if n_end > 0 {
+                self.ensure_eh_extern("__cxa_end_catch", [], [])
+                var eci = 0
+                while eci < n_end
+                    invariant eci >= 0
+                {
+                    var ec = IrInst.new(0, IrOp.Call, IrTy.Void)
+                    ec.sym_name = "__cxa_end_catch"
+                    discard self.cur_f.emit_in(self.cur_bb, ec)
+                    eci += 1
+                }
+            }
             var st_e = IrInst.new(0, IrOp.Store, IrTy.Void)
             st_e.a0 = top.exc_slot.raw(); st_e.a1 = exc_v; st_e.aux = 8
             discard self.cur_f.emit_in(self.cur_bb, st_e)
@@ -808,12 +831,11 @@ impl LowerCtx {
             self.store_ty(IrAddrId.from(exc_mem), val, raw_ty, thrown_ty)
         }
 
-        if tt.rec_id >= 0 {
-            self.ensure_class_rtti_emitted(tt.rec_id)
-        }
+        self.ensure_type_rtti_emitted(thrown_ty)
         let ti_sym = cxx_typeinfo_sym_for_sema_ty(self.cu, thrown_ty)
-        let ti_ptr = if tt.rec_id >= 0 {
-            self.global_addr(ti_sym)
+        self.sync_defined_syms()
+        let ti_ptr = if self.is_defined_local_sym(ti_sym) {
+            self.sym_addr(ti_sym)
         } else {
             self.load_extern_sym(ti_sym)
         }
@@ -883,8 +905,17 @@ impl LowerCtx {
                     self.emit_cxx_memberwise_copy(vslot, caught_ptr, inner_ty, 0)
                     self.register_local_raii(vslot, inner_ty)
                 } else {
-                    let loaded = self.load_ty(IrAddrId.from(caught_ptr), inner_ty)
-                    self.store_ty(IrAddrId.from(vslot), loaded, inner_ty, inner_ty)
+                    let is_ptr_i = if it.kind == sema.SemaTypeKind.Ptr { 1 } else { 0 }
+                    if spec.itanium_catch_loads_indirect(0, 0, is_ptr_i) == 1 {
+                        let loaded = self.load_ty(IrAddrId.from(caught_ptr), inner_ty)
+                        self.store_ty(IrAddrId.from(vslot), loaded, inner_ty, inner_ty)
+                    } else {
+                        // Itanium C++ ABI §2.5.3: for pointer catch-by-value, `__cxa_begin_catch`
+                        // returns the adjusted pointer value directly (NEVER dereference it!).
+                        var ps = IrInst.new(0, IrOp.Store, IrTy.Void)
+                        ps.a0 = vslot; ps.a1 = caught_ptr; ps.aux = 8
+                        discard self.cur_f.emit_in(self.cur_bb, ps)
+                    }
                 }
                 self.define_local(c_var, LocalSlot {
                         addr_val = IrAddrId.from(vslot),
@@ -918,6 +949,18 @@ impl LowerCtx {
         if self.eh_frames.len() > 0 {
             let outer = self.eh_frames[self.eh_frames.len() - 1]
             self.emit_raii_dtors_down_to(outer.raii_depth)
+            let cur_cd = if self.in_catch_depth < 0 { 0 } else if self.in_catch_depth > 256 { 256 } else { self.in_catch_depth }
+            let tgt_cd = if outer.catch_depth < 0 { 0 } else if outer.catch_depth > 256 { 256 } else { outer.catch_depth }
+            let n_end = spec.itanium_eh_unwind_end_catches(cur_cd, tgt_cd)
+            var eci = 0
+            while eci < n_end
+                invariant eci >= 0
+            {
+                var ec = IrInst.new(0, IrOp.Call, IrTy.Void)
+                ec.sym_name = "__cxa_end_catch"
+                discard self.cur_f.emit_in(self.cur_bb, ec)
+                eci += 1
+            }
             var st_oe = IrInst.new(0, IrOp.Store, IrTy.Void)
             st_oe.a0 = outer.exc_slot.raw(); st_oe.a1 = exc_v; st_oe.aux = 8
             discard self.cur_f.emit_in(self.cur_bb, st_oe)
@@ -976,10 +1019,7 @@ impl LowerCtx {
                 c_refs.push(false)
             } else {
                 let cty = self.cu.resolve_ast_type(cc.type_id)
-                let ct_rec = self.cu.type_of(self.cu.strip_ref(cty)).rec_id
-                if ct_rec >= 0 {
-                    self.ensure_class_rtti_emitted(ct_rec)
-                }
+                self.ensure_type_rtti_emitted(cty)
                 c_syms.push(cxx_typeinfo_sym_for_sema_ty(self.cu, cty))
                 c_tys.push(cty)
                 c_refs.push(cc.is_ref || self.cu.is_ref(cty))
@@ -991,6 +1031,7 @@ impl LowerCtx {
 
         let frame = EhTryFrame {
             raii_depth = self.raii_scopes.len(),
+            catch_depth = self.in_catch_depth,
             catch_syms = c_syms,
             catch_tys = c_tys,
             catch_refs = c_refs,

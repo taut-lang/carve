@@ -46,7 +46,8 @@ impl CheckedUnit {
                 let et = self.type_of(t.inner)
                 if et.kind.match(
                     SemaTypeKind.Char | SemaTypeKind.SChar | SemaTypeKind.UChar
-                    | SemaTypeKind.Int | SemaTypeKind.UShort
+                    | SemaTypeKind.Char8 | SemaTypeKind.WChar | SemaTypeKind.Char16
+                    | SemaTypeKind.Char32 | SemaTypeKind.Int | SemaTypeKind.UShort
                 ) {
                     return 1
                 }
@@ -121,6 +122,19 @@ impl CheckedUnit {
                 let base = self.strip_ref(init_ty)
                 let is_rv = rat.kind == front.AstTypeKind.RValueRef && !self.is_lvalue_expr(init_expr)
                 return self.make_ref(base, is_rv)
+            }
+            if rat.kind == front.AstTypeKind.Ptr
+                && rat.inner >= 0 && rat.inner < self.unit.types.len()
+                && self.unit.types[rat.inner].kind == front.AstTypeKind.Auto
+            {
+                let ain = self.unit.types[rat.inner]
+                let dec_p = self.decay_type(self.strip_ref(init_ty))
+                let dp_t = self.type_of(dec_p)
+                if dp_t.kind == SemaTypeKind.Ptr && dp_t.inner >= 0 {
+                    let elem_q = self.qualify_sema_type_cv(dp_t.inner, ain.is_const, ain.is_volatile)
+                    let ptr_ty = self.make_ptr(elem_q)
+                    return self.qualify_sema_type_cv(ptr_ty, rat.is_const, rat.is_volatile)
+                }
             }
         }
         let rt = self.type_of(resolved_ty)
@@ -203,9 +217,12 @@ impl CheckedUnit {
                 if s.expr_a >= 0 {
                     discard self.check_expr(ctx, s.expr_a)
                 }
-                let taken = match self.eval_const_int(s.expr_a, ctx.local_consts()) {
-                    Some(v) => if v != 0 { 1 } else { 0 }
-                    None => 0
+                let taken = match self.cxx.expr_const_bool.get(s.expr_a) {
+                    Some(bv) => if bv != 0 { 1 } else { 0 }
+                    None => match self.eval_const_int(s.expr_a, ctx.local_consts()) {
+                        Some(v) => if v != 0 { 1 } else { 0 }
+                        None => 0
+                    }
                 }
                 self.cxx.if_constexpr_taken.set(stmt_id, taken)
                 if taken != 0 {
@@ -475,6 +492,7 @@ impl CheckedUnit {
                     if il_cfid >= 0 {
                         self.cxx.stmt_var_ctor.set(f"{stmt_id}:{di}", il_cfid)
                         self.mark_func_odr_used(il_cfid)
+                        self.resolve_initializer_list_elem_ctors(il_cfid, d.init_expr, s.file, s.line, s.col, 0)
                         try_ctor = false
                     } else {
                         // Brace aggregate init `{1, 2}`: only use ctor if one matches exact arg list
@@ -727,15 +745,82 @@ impl CheckedUnit {
             }
         } else if it.rec_id >= 0 && it.rec_id < self.syms.records.len() {
             let rec = self.syms.records[it.rec_id]
-            var fi = 0
-            while fi < rec.fields.len()
-                invariant fi >= 0
-            {
-                let fl = rec.fields[fi]
-                if fl.name != "__vptr" && !fl.name.is_empty() {
-                    all_elems.push((fl.type_id, fl.byte_offset))
+            var expanded_tuple_proto = false
+            if rec.orig_tpl_name == "tuple" && rec.fields.len() >= 1 {
+                let bf = rec.fields[0]
+                let bft = self.type_of(self.strip_ref(bf.type_id))
+                if bft.rec_id >= 0 && bft.rec_id < self.syms.records.len() {
+                    let impl_rec = self.syms.records[bft.rec_id]
+                    if impl_rec.orig_tpl_name == "__tuple_impl" && impl_rec.bases.len() > 0 {
+                        var t_idx = 0
+                        while t_idx < impl_rec.bases.len()
+                            invariant t_idx >= 0
+                        {
+                            var found_leaf = false
+                            var bi = 0
+                            while bi < impl_rec.bases.len()
+                                invariant bi >= 0
+                            {
+                                let lb = impl_rec.bases[bi]
+                                if lb.base_rec_id >= 0 && lb.base_rec_id < self.syms.records.len() {
+                                    let lrec = self.syms.records[lb.base_rec_id]
+                                    if lrec.orig_tpl_name == "__tuple_leaf"
+                                        && lrec.orig_tpl_arg_vals.len() >= 1
+                                        && lrec.orig_tpl_arg_vals[0] == t_idx
+                                        && lrec.orig_tpl_arg_tys.len() >= 2
+                                    {
+                                        var l_off = wrapping { bf.byte_offset + lb.byte_offset }
+                                        var l_ty = lrec.orig_tpl_arg_tys[1]
+                                        var lfi = 0
+                                        while lfi < lrec.fields.len()
+                                            invariant lfi >= 0
+                                        {
+                                            if lrec.fields[lfi].name == "__value_" {
+                                                l_off = wrapping { l_off + lrec.fields[lfi].byte_offset }
+                                                l_ty = lrec.fields[lfi].type_id
+                                                break
+                                            }
+                                            lfi += 1
+                                        }
+                                        all_elems.push((l_ty, l_off))
+                                        found_leaf = true
+                                        break
+                                    }
+                                }
+                                bi += 1
+                            }
+                            if !found_leaf { break }
+                            t_idx += 1
+                        }
+                        if all_elems.len() > 0 { expanded_tuple_proto = true }
+                    }
                 }
-                fi += 1
+            } else if rec.orig_tpl_name == "array" && rec.fields.len() == 1 {
+                let af = rec.fields[0]
+                let aft = self.type_of(af.type_id)
+                if aft.kind == SemaTypeKind.Array && aft.inner >= 0 && aft.array_len > 0 {
+                    let esz = self.type_of(aft.inner).size
+                    var ai = 0
+                    while ai < aft.array_len
+                        invariant ai >= 0
+                    {
+                        all_elems.push((aft.inner, wrapping { af.byte_offset + ai * esz }))
+                        ai += 1
+                    }
+                    expanded_tuple_proto = true
+                }
+            }
+            if !expanded_tuple_proto {
+                var fi = 0
+                while fi < rec.fields.len()
+                    invariant fi >= 0
+                {
+                    let fl = rec.fields[fi]
+                    if fl.name != "__vptr" && !fl.name.is_empty() {
+                        all_elems.push((fl.type_id, fl.byte_offset))
+                    }
+                    fi += 1
+                }
             }
         }
         while all_elems.len() < s.bind_names.len()

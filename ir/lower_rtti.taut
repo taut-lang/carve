@@ -30,6 +30,11 @@ impl LowerCtx {
         ensures self.cu.syms.funcs.len() >= 0
     {
         if !r.is_polymorphic { return false }
+        // Itanium C++ ABI §5.2.3: class template specializations have vague (`weak`) linkage and
+        // emit their vtable/RTTI in the TU unless explicitly suppressed (`extern template`).
+        if !r.orig_tpl_name.is_empty() && !self.cu.has_extern_tpl_class_decl(r.orig_tpl_name) {
+            return false
+        }
         var si = 0
         while si < r.vtable_plan.primary_slots.len()
             invariant si >= 0
@@ -59,6 +64,10 @@ pure fn should_emit_class_rtti(cu sema.CheckedUnit, r sema.SemaRecord) Bool {
         && (r.is_polymorphic || cu.cxx.flags.raw().uses_rtti || cu.cxx.flags.raw().uses_exceptions)
 }
 
+pure fn record_can_emit_rtti(cu sema.CheckedUnit, r sema.SemaRecord) Bool {
+    cu.opts.is_cxx && r.is_complete && !r.is_union && !r.rtti_sym.is_empty()
+}
+
 impl LowerCtx {
     /// Idempotently emits `.rodata` `_ZTS` and `.data` `_ZTI` globals for record `rid` (and its bases).
     pure fn emit_single_class_rtti_globals(inout self, rid Int, depth Int)
@@ -66,7 +75,7 @@ impl LowerCtx {
     {
         if depth > 16 || rid < 0 || rid >= self.cu.syms.records.len() { return }
         let r = self.cu.syms.records[rid]
-        if !should_emit_class_rtti(self.cu, r) || self.has_external_key_virtual_fn(r) { return }
+        if !record_can_emit_rtti(self.cu, r) || self.has_external_key_virtual_fn(r) { return }
         self.sync_defined_syms()
         if self.is_defined_local_sym(r.rtti_sym) { return }
 
@@ -74,7 +83,7 @@ impl LowerCtx {
         if name_str.is_empty() {
             var qp = r.scopes
             qp.push(r.name)
-            name_str = abi.mangle_record_type(qp)
+            name_str = abi.mangle_rtti_name(qp)
         }
         var raw = name_str.to_bytes()
         raw.push(0u8)
@@ -96,8 +105,7 @@ impl LowerCtx {
 
         let psz = self.cu.opts.target.ptr_size
         let psz_v = if psz == 4 { 4 } else { 8 }
-        let nb = if r.bases.len() <= 64 { r.bases.len() } else { 64 }
-        let ti_sz = abi.itanium_rtti_bytes(nb, psz_v)
+        let (_, ti_sz, _) = compute_record_rtti_kind_and_bytes(self.cu, r, psz_v)
         self.mod.globals.push(IrGlobal {
                 name = r.rtti_sym,
                 kind = IrGlobalKind.Data,
@@ -120,6 +128,13 @@ impl LowerCtx {
         {
             self.emit_single_class_rtti_globals(r.bases[bi].base_rec_id, depth + 1)
             bi += 1
+        }
+        var vi = 0
+        while vi < r.vbases.len()
+            invariant vi >= 0
+        {
+            self.emit_single_class_rtti_globals(r.vbases[vi].base_rec_id, depth + 1)
+            vi += 1
         }
     }
 
@@ -219,12 +234,19 @@ impl LowerCtx {
                     invariant dst_rid >= 0
                 {
                     let drec = self.cu.syms.records[dst_rid]
-                    if drec.is_polymorphic && !drec.rtti_sym.is_empty() && self.is_defined_local_sym(drec.rtti_sym) {
-                        let (ok, boff) = self.cu.is_derived_from(src_rid, dst_rid)
+                    if drec.is_polymorphic && !drec.rtti_sym.is_empty() {
+                        let (ok, boff) = self.cu.is_public_unambiguous_derived_from(src_rid, dst_rid)
                         if ok {
-                            var da = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
-                            da.sym_name = drec.rtti_sym
-                            let d_ti = f.emit_in(inner_bb, da)
+                            let d_ti = if self.is_defined_local_sym(drec.rtti_sym) {
+                                var da = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
+                                da.sym_name = drec.rtti_sym
+                                f.emit_in(inner_bb, da)
+                            } else {
+                                self.ensure_ext_data_sym(drec.rtti_sym)
+                                var dle = IrInst.new(0, IrOp.LoadExternSym, IrTy.I64)
+                                dle.sym_name = drec.rtti_sym
+                                f.emit_in(inner_bb, dle)
+                            }
                             var deq = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
                             deq.a0 = dst_ti; deq.a1 = d_ti
                             let is_dst = f.emit_in(inner_bb, deq)
@@ -380,6 +402,9 @@ impl LowerCtx {
                 mark_sym_reachable(self.cu.syms.globals[dgid_i].mangled_name, reach, work)
             }
         }
+        for _, prt in self.aux.raw().ptr_rtti_list {
+            mark_sym_reachable(prt.pointee_sym, reach, work)
+        }
 
         var wi = 0
         while wi < work.len()
@@ -455,6 +480,15 @@ impl LowerCtx {
                         rwork.push(brid)
                     }
                 }
+                for _, vb in r.vbases {
+                    let vbrid = vb.base_rec_id
+                    if vbrid >= 0 && vbrid < self.cu.syms.records.len() && !needed.contains(vbrid)
+                        && !self.has_external_key_virtual_fn(self.cu.syms.records[vbrid])
+                    {
+                        needed.insert(vbrid)
+                        rwork.push(vbrid)
+                    }
+                }
             }
         }
         needed
@@ -463,7 +497,7 @@ impl LowerCtx {
 
 impl LowerCtx {
     pure fn emit_rtti_load_sym_or_extern(inout self, inout f IrFunc, sym Text) Int {
-        if self.is_defined_local_sym(sym) {
+        if self.is_emitted_mod_sym(sym) {
             var bsa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
             bsa.sym_name = sym
             f.emit_in(0, bsa)
@@ -491,13 +525,16 @@ impl LowerCtx {
         var ti_addr = -1
         var any = false
 
+        let psz_v = if psz == 4 { 4 } else { 8 }
+        let (rtti_kind, _, dbases) = compute_record_rtti_kind_and_bytes(self.cu, r, psz_v)
+
         if use_unix_abi_rtti {
             any = true
             let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
             self.mod.set_uses_rtti_abi(true)
-            let abi_vt = if r.bases.len() == 0 {
+            let abi_vt = if rtti_kind == 0 {
                 "_ZTVN10__cxxabiv117__class_type_infoE"
-            } else if r.bases.len() == 1 {
+            } else if rtti_kind == 1 {
                 "_ZTVN10__cxxabiv120__si_class_type_infoE"
             } else {
                 "_ZTVN10__cxxabiv121__vmi_class_type_infoE"
@@ -531,58 +568,85 @@ impl LowerCtx {
             f.init_fn_store_word(IrAddrId.from(ta), 1, ts_addr, psz)
         }
 
-        if r.bases.len() == 1 {
-            let brid = r.bases[0].base_rec_id
-            if brid >= 0 && brid < self.cu.syms.records.len() && !self.cu.syms.records[brid].rtti_sym.is_empty() {
-                let b_sym = self.cu.syms.records[brid].rtti_sym
-                let boff_2 = wrapping { 2 * psz }
-                if boff_2 >= 0 && reloc_is_static_elidable(psz, 0, b_sym, static_targets) {
-                    ti_g.relocs.push(IrGlobalReloc {
-                            byte_off = IrRelocOffset.from(boff_2),
-                            sym_name = b_sym,
-                            addend = 0,
-                    })
-                } else {
-                    any = true
-                    let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
-                    let b_ti = self.emit_rtti_load_sym_or_extern(f, b_sym)
-                    f.init_fn_store_word(IrAddrId.from(ta), 2, b_ti, psz)
+        if rtti_kind == 1 && dbases.len() == 1 {
+            let brid = dbases[0].base_rec_id
+            match self.cu.record_opt(brid) {
+                Some(brec) => {
+                    let b_sym = brec.rtti_sym
+                    if !b_sym.is_empty() {
+                        let boff_2 = wrapping { 2 * psz }
+                        if boff_2 >= 0 && reloc_is_static_elidable(psz, 0, b_sym, static_targets) {
+                            ti_g.relocs.push(IrGlobalReloc {
+                                    byte_off = IrRelocOffset.from(boff_2),
+                                    sym_name = b_sym,
+                                    addend = 0,
+                            })
+                        } else {
+                            any = true
+                            let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
+                            let b_ti = self.emit_rtti_load_sym_or_extern(f, b_sym)
+                            f.init_fn_store_word(IrAddrId.from(ta), 2, b_ti, psz)
+                        }
+                    }
                 }
+                None => {}
             }
-        } else if r.bases.len() >= 2 {
-            write_le_bytes(ti_g.data, wrapping { 2 * psz }, r.bases.len() << 32, psz)
+        } else if rtti_kind == 2 && dbases.len() >= 1 {
+            let vmi_fl = compute_record_vmi_flags(self.cu, r)
+            let hdr_word = wrapping { (dbases.len() << 32) | vmi_fl }
+            write_le_bytes(ti_g.data, wrapping { 2 * psz }, hdr_word, psz)
             var bi = 0
-            while bi < r.bases.len()
+            while bi < dbases.len()
                 invariant bi >= 0
             {
-                let b = r.bases[bi]
+                let b = dbases[bi]
                 let brid = b.base_rec_id
                 let sym_word = wrapping { 3 + bi * 2 }
                 let flg_word = wrapping { 4 + bi * 2 }
-                if brid >= 0 && brid < self.cu.syms.records.len() && !self.cu.syms.records[brid].rtti_sym.is_empty() {
-                    let b_sym = self.cu.syms.records[brid].rtti_sym
-                    let sym_off = wrapping { sym_word * psz }
-                    if sym_off >= 0 && reloc_is_static_elidable(psz, 0, b_sym, static_targets) {
-                        ti_g.relocs.push(IrGlobalReloc {
-                                byte_off = IrRelocOffset.from(sym_off),
-                                sym_name = b_sym,
-                                addend = 0,
-                        })
-                    } else {
-                        any = true
-                        let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
-                        let b_ti = self.emit_rtti_load_sym_or_extern(f, b_sym)
-                        f.init_fn_store_word(IrAddrId.from(ta), sym_word, b_ti, psz)
+                match self.cu.record_opt(brid) {
+                    Some(brec) => {
+                        let b_sym = brec.rtti_sym
+                        if !b_sym.is_empty() {
+                            let sym_off = wrapping { sym_word * psz }
+                            if sym_off >= 0 && reloc_is_static_elidable(psz, 0, b_sym, static_targets) {
+                                ti_g.relocs.push(IrGlobalReloc {
+                                        byte_off = IrRelocOffset.from(sym_off),
+                                        sym_name = b_sym,
+                                        addend = 0,
+                                })
+                            } else {
+                                any = true
+                                let ta = ensure_init_sym_addr(f, r.rtti_sym, ti_addr)
+                                let b_ti = self.emit_rtti_load_sym_or_extern(f, b_sym)
+                                f.init_fn_store_word(IrAddrId.from(ta), sym_word, b_ti, psz)
+                            }
+                        }
                     }
+                    None => {}
                 }
-                let boff_clamped = if b.byte_offset >= 0 && b.byte_offset <= 1048576 { b.byte_offset } else { 0 }
-                let is_pub = if b.access == front.AccessSpec.Public { 1 } else { 0 }
-                let flags_w = abi.vmi_base_offset_flags(boff_clamped, is_pub)
+                let off_c = if b.signed_off < -1048576 {
+                    -1048576
+                } else if b.signed_off > 1048576 {
+                    1048576
+                } else {
+                    b.signed_off
+                }
+                let flags_w = if b.is_virtual {
+                    if off_c >= -1048576 && off_c <= 1048576 {
+                        abi.itanium_vmi_base_offset_flags(off_c, true, b.is_public)
+                    } else {
+                        0
+                    }
+                } else {
+                    let nv_off = if off_c >= 0 && off_c <= 1048576 { off_c } else { 0 }
+                    let pub_i = if b.is_public { 1 } else { 0 }
+                    abi.vmi_base_offset_flags(nv_off, pub_i)
+                }
                 write_le_bytes(ti_g.data, wrapping { flg_word * psz }, flags_w, psz)
                 bi += 1
             }
         }
-        if ti_gi < self.mod.globals.len() {
+        if ti_gi >= 0 && ti_gi < self.mod.globals.len() {
             self.mod.globals[ti_gi] = ti_g
         }
         any
@@ -763,7 +827,8 @@ impl LowerCtx {
     {
         if !self.cu.opts.is_cxx { return false }
         let needed_recs = self.collect_needed_rtti_recs()
-        if needed_recs.is_empty() { return false }
+        let has_ptr_rtti = self.aux.raw().ptr_rtti_list.len() > 0
+        if needed_recs.is_empty() && !has_ptr_rtti { return false }
         let psz = self.cu.opts.target.ptr_size
         let use_unix_abi_rtti = !self.cu.opts.target.is_windows
             && (self.cu.cxx.flags.raw().uses_exceptions || self.mod.flags.raw().uses_cxx_eh)
@@ -776,6 +841,12 @@ impl LowerCtx {
         {
             glob_idx.set(self.mod.globals[gi0].name, gi0)
             gi0 += 1
+        }
+
+        if has_ptr_rtti {
+            if self.emit_ptr_rtti_inits_into(f, glob_idx, psz, use_unix_abi_rtti, static_targets) {
+                any = true
+            }
         }
 
         var rid = 0
@@ -791,7 +862,7 @@ impl LowerCtx {
                 rid += 1
                 continue
             }
-            let ti_gi Int = if should_emit_class_rtti(self.cu, r) {
+            let ti_gi Int = if record_can_emit_rtti(self.cu, r) {
                 glob_idx.get(r.rtti_sym) ?? -1
             } else {
                 -1
@@ -815,10 +886,16 @@ impl LowerCtx {
 
 impl LowerCtx {
     /// Emits a static `type_info` descriptor for a primitive/non-class type (for portable `typeid(int)`).
+    /// Strips top-level `const`/`volatile` per ISO C++ `[expr.typeid]/5` so `typeid(const int) == typeid(int)`.
     pure fn ensure_prim_type_info_global(inout self, ty_id Int) Text
         ensures self.mod.globals.len() >= 0
     {
-        let code = self.cu.mangle_type(self.cu.strip_ref(ty_id))
+        let raw_t = self.cu.strip_ref(ty_id)
+        let _strip_ok = spec.itanium_rtti_top_cv_stripped(
+            if self.cu.is_const_type(raw_t) { 1 } else { 0 },
+            if self.cu.is_volatile_type(raw_t) { 1 } else { 0 }
+        )
+        let code = abi.compress_itanium_type(self.cu.mangle_type(raw_t))
         let ti_sym = f"__carve_ti_prim_{code}"
         var i = 0
         while i < self.mod.globals.len()
@@ -879,7 +956,8 @@ impl LowerCtx {
             return (self.cur_f.emit_in(self.cur_bb, ldti), res_ty)
         }
 
-        let t = self.cu.type_of(self.cu.strip_ref(tgt))
+        let unq_tgt = self.cu.unqual_sema_type(self.cu.strip_ref(tgt))
+        let t = self.cu.type_of(unq_tgt)
         if t.rec_id >= 0 && t.rec_id < self.cu.syms.records.len()
             && !self.cu.syms.records[t.rec_id].rtti_sym.is_empty()
         {
@@ -889,7 +967,14 @@ impl LowerCtx {
             let addr = if self.is_defined_local_sym(rsym) { self.sym_addr(rsym) } else { self.load_extern_sym(rsym) }
             return (addr, res_ty)
         }
-        let p_sym = self.ensure_prim_type_info_global(tgt)
+        if t.kind == sema.SemaTypeKind.Ptr {
+            self.ensure_type_rtti_emitted(unq_tgt)
+            let psym = cxx_typeinfo_sym_for_sema_ty(self.cu, unq_tgt)
+            self.sync_defined_syms()
+            let addr = if self.is_defined_local_sym(psym) { self.sym_addr(psym) } else { self.load_extern_sym(psym) }
+            return (addr, res_ty)
+        }
+        let p_sym = self.ensure_prim_type_info_global(unq_tgt)
         (self.sym_addr(p_sym), res_ty)
     }
 

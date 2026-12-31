@@ -377,6 +377,9 @@ impl EncCtx {
         ensures self.decls.len() >= 0
     {
         // 1. Contracted pointer-slice indexing `p[i]` or `(p + k)[i]` (and pointer-decayed local arrays!)
+        let direct_unaliased_arr = e.a >= 0 && e.a < u.exprs.len() && u.exprs[e.a].kind == front.ExprKind.Ident
+            && self.arr_envs.contains_key(u.exprs[e.a].text_val)
+            && !self.arr_ptr_alias.contains_key(u.exprs[e.a].text_val)
         if e.a >= 0 && e.a < u.exprs.len() && u.exprs[e.a].kind == front.ExprKind.Ident
             && self.arr_ptr_alias.contains_key(u.exprs[e.a].text_val)
         {
@@ -397,12 +400,23 @@ impl EncCtx {
                 None => {}
             }
         }
-        match self.try_encode_ptr_expr(u, e.a, path_cond, is_contract) {
-            Some(ps) => {
-                let idx_v = self.encode_expr_u(u, e.b, path_cond, is_contract)
-                return self.encode_ptr_slice_read(ps, Some(idx_v), "[]", path_cond, is_contract, e.file, e.line, e.col)
+        if !direct_unaliased_arr {
+            match self.try_encode_ptr_expr(u, e.a, path_cond, is_contract) {
+                Some(ps) => {
+                    let idx_v = self.encode_expr_u(u, e.b, path_cond, is_contract)
+                    return self.encode_ptr_slice_read(
+                        ps,
+                        Some(idx_v),
+                        "[]",
+                        path_cond,
+                        is_contract,
+                        e.file,
+                        e.line,
+                        e.col
+                    )
+                }
+                None => {}
             }
-            None => {}
         }
         // 2. Fixed-size 1D/2D/N-D local array or struct array field `a[i]`, `mat[r][c]`, `s.arr[i]`
         let (root_eid, idx_eids) = self.collect_index_chain(u, eid)
@@ -594,6 +608,10 @@ impl EncCtx {
         }
         let lhs_e = u.exprs[e.a]
         // 1. Contracted pointer-slice write `p[i] = v` (and pointer-decayed local arrays!)
+        let direct_unaliased_arr = lhs_e.a >= 0 && lhs_e.a < u.exprs.len()
+            && u.exprs[lhs_e.a].kind == front.ExprKind.Ident
+            && self.arr_envs.contains_key(u.exprs[lhs_e.a].text_val)
+            && !self.arr_ptr_alias.contains_key(u.exprs[lhs_e.a].text_val)
         if lhs_e.a >= 0 && lhs_e.a < u.exprs.len() && u.exprs[lhs_e.a].kind == front.ExprKind.Ident
             && self.arr_ptr_alias.contains_key(u.exprs[lhs_e.a].text_val)
         {
@@ -605,12 +623,14 @@ impl EncCtx {
                 None => {}
             }
         }
-        match self.try_encode_ptr_expr(u, lhs_e.a, path_cond, false) {
-            Some(ps) => {
-                let idx_v = self.encode_expr_u(u, lhs_e.b, path_cond, false)
-                return self.encode_ptr_slice_assign(u, ps, Some(idx_v), e, path_cond)
+        if !direct_unaliased_arr {
+            match self.try_encode_ptr_expr(u, lhs_e.a, path_cond, false) {
+                Some(ps) => {
+                    let idx_v = self.encode_expr_u(u, lhs_e.b, path_cond, false)
+                    return self.encode_ptr_slice_assign(u, ps, Some(idx_v), e, path_cond)
+                }
+                None => {}
             }
-            None => {}
         }
         // 2. Fixed-size 1D/2D/N-D local array or struct array field write
         let (root_eid, idx_eids) = self.collect_index_chain(u, e.a)
@@ -1003,5 +1023,120 @@ impl EncCtx {
 
         self.in_loop_or_switch = prev_in_ls
         self.brk_flag = prev_brk
+    }
+
+    /// Sound fail-closed bounded unroller for `do { body } while (cond);` (`MAX_LOOP_UNROLL = 16`).
+    /// Iteration 0 executes unconditionally; iterations `1..MAX_LOOP_UNROLL-1` execute guarded by `cond`,
+    /// followed by a fail-closed `bound_obligations` exhaustion check (`spec.svcomp_dowhile_unroll_verdict`).
+    pure fn encode_dowhile_loop(inout self, s front.StmtNode, path_cond Text)
+        ensures self.decls.len() >= 0
+    {
+        let u = self.cu.unit
+        let prev_in_ls = self.in_loop_or_switch
+        let prev_brk = self.brk_flag
+        let prev_cont = self.cont_flag
+        self.in_loop_or_switch = true
+        self.brk_flag = "false"
+        self.cont_flag = "false"
+
+        if self.unrolled_loops >= 0 && self.unrolled_loops < 1073741824 {
+            self.unrolled_loops += 1
+        }
+        let entry_rf = self.ret_flag
+        var loop_active = "true"
+        var iter = 0
+        while iter < MAX_LOOP_UNROLL && self.supported
+            invariant 0 <= iter && iter <= MAX_LOOP_UNROLL
+        {
+            let pre_env = clone_env(self.env)
+            let pre_arrs = clone_arr_envs(self.arr_envs)
+            let pre_ptrs = clone_ptr_envs(self.ptr_envs)
+            let pre_mems = clone_ptr_mems(self.ptr_mems)
+            let pre_freed = clone_bool_map(self.freed_mems)
+            let pre_rf = self.ret_flag
+            let pre_rv = self.ret_val
+            let pre_bf = self.brk_flag
+
+            let in_loop_live = if self.ret_flag == entry_rf {
+                self.not_branch_exited_cond()
+            } else {
+                self.not_exited_cond()
+            }
+            let state_active = self.fresh_bool("dla", and_cond(loop_active, in_loop_live))
+            if state_active == "false" {
+                loop_active = "false"
+                break
+            }
+            let iter_path = and_cond(
+                path_cond,
+                and_cond(state_active, if entry_rf == "false" { "true" } else { f"(not {entry_rf})" })
+            )
+
+            self.cont_flag = "false"
+            self.encode_stmt(s.stmt_a, iter_path)
+            if !self.supported { break }
+            self.cont_flag = "false"
+
+            let cond_guard = and_cond(iter_path, self.not_exited_cond())
+            let cb = if s.expr_a >= 0 {
+                let cv = self.encode_expr_u(u, s.expr_a, cond_guard, false)
+                self.fresh_bool("dlc", cv.to_bool())
+            } else {
+                "false"
+            }
+
+            let post_env = clone_env(self.env)
+            let post_arrs = clone_arr_envs(self.arr_envs)
+            let post_ptrs = clone_ptr_envs(self.ptr_envs)
+            let post_mems = clone_ptr_mems(self.ptr_mems)
+            let post_freed = clone_bool_map(self.freed_mems)
+            let post_rf = self.ret_flag
+            let post_rv = self.ret_val
+            let post_bf = self.brk_flag
+
+            self.merge_states(
+                state_active,
+                pre_env,
+                post_env,
+                pre_env,
+                pre_arrs,
+                post_arrs,
+                pre_arrs,
+                post_rf,
+                pre_rf,
+                post_rv,
+                pre_rv,
+                post_bf,
+                pre_bf,
+                "false",
+                "false"
+            )
+            self.merge_ptr_states(state_active, pre_ptrs, post_ptrs, pre_ptrs, pre_mems, post_mems, pre_mems)
+            self.merge_freed_mems(state_active, pre_freed, post_freed, pre_freed)
+            loop_active = self.fresh_bool("dln", and_cond(state_active, and_cond(cb, self.not_exited_cond())))
+            if loop_active == "false" {
+                break
+            }
+            iter += 1
+        }
+
+        if self.supported && loop_active != "false" && spec.svcomp_dowhile_unroll_verdict(0, 1) == 2 {
+            let still_running = and_cond(path_cond, and_cond(loop_active, self.not_exited_cond()))
+            self.bound_obligations.push(UbObligation {
+                    kind = "loop_bound_exceeded",
+                    op = "do-while",
+                    path_cond = "true",
+                    ub_cond = still_running,
+                    file = s.file,
+                    line = s.line,
+                    col = s.col,
+                    desc = f"do-while loop may exceed bounded unroll limit ({MAX_LOOP_UNROLL}); fail closed as unknown",
+            })
+            self.trunc_flag = self.fresh_bool("trf", or_cond(self.trunc_flag, still_running))
+        }
+
+        self.in_loop_or_switch = prev_in_ls
+        self.brk_flag = prev_brk
+        self.cont_flag = prev_cont
     }
 }

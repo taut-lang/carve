@@ -290,6 +290,156 @@ impl CheckedUnit {
         ans
     }
 
+    pure fn check_type_default_ctor_trait_mut(
+        inout self,
+        tid Int,
+        req_nothrow Bool,
+        req_trivial Bool,
+        depth Int,
+        inout memo collections.Map[Int, Bool]
+    ) Bool
+        ensures self.syms.records.len() >= 0
+    {
+        if depth > 64 { return false }
+        let t = self.type_of(self.unwrap_array_elem_type(tid))
+        if t.kind.match(SemaTypeKind.Void | SemaTypeKind.Func | SemaTypeKind.Ref | SemaTypeKind.RValueRef) {
+            return false
+        }
+        if t.rec_id < 0 || t.rec_id >= self.syms.records.len() { return true }
+        self.check_record_default_ctor_trait_mut(t.rec_id, req_nothrow, req_trivial, false, depth, memo)
+    }
+
+    pure fn check_record_implicit_default_ctor_subobjs_mut(
+        inout self,
+        rec_id Int,
+        req_nothrow Bool,
+        req_trivial Bool,
+        depth Int,
+        inout memo collections.Map[Int, Bool]
+    ) Bool
+        ensures self.syms.records.len() >= 0
+    {
+        if rec_id < 0 || rec_id >= self.syms.records.len() { return false }
+        let rec = self.syms.records[rec_id]
+        if req_trivial && (rec.is_polymorphic || rec.vbases.len() > 0) { return false }
+        if !rec.is_abstract {
+            var vi = 0
+            while vi < rec.vbases.len()
+                invariant vi >= 0
+            {
+                if !self.check_record_default_ctor_trait_mut(rec.vbases[vi].base_rec_id, req_nothrow, req_trivial, true, depth + 1, memo) {
+                    return false
+                }
+                vi += 1
+            }
+        }
+        var bi = 0
+        while bi < rec.bases.len()
+            invariant bi >= 0
+        {
+            let b = rec.bases[bi]
+            if !b.is_virtual {
+                if !self.check_record_default_ctor_trait_mut(b.base_rec_id, req_nothrow, req_trivial, true, depth + 1, memo) {
+                    return false
+                }
+            }
+            bi += 1
+        }
+        var fi = 0
+        while fi < rec.fields.len()
+            invariant fi >= 0
+        {
+            let fl = rec.fields[fi]
+            if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
+                if fl.init_expr >= 0 {
+                    if req_trivial { return false }
+                    if req_nothrow && !self.expr_is_nothrow(fl.init_expr, 0) { return false }
+                } else {
+                    if !self.check_type_default_ctor_trait_mut(fl.type_id, req_nothrow, req_trivial, depth + 1, memo) {
+                        return false
+                    }
+                }
+            }
+            fi += 1
+        }
+        true
+    }
+
+    /// Mutable variant of `check_record_default_ctor_trait` used by `__is_constructible(T)` so
+    /// records with templated 0-arg constructors (e.g. `std::tuple`'s `template<...> constexpr tuple()`)
+    /// probe their template constructors cleanly during default-constructibility checks.
+    pub pure fn check_record_default_ctor_trait_mut(
+        inout self,
+        rec_id Int,
+        req_nothrow Bool,
+        req_trivial Bool,
+        allow_protected Bool,
+        depth Int,
+        inout memo collections.Map[Int, Bool]
+    ) Bool
+        ensures self.syms.records.len() >= 0
+    {
+        if depth > 64 || rec_id < 0 || rec_id >= self.syms.records.len() { return false }
+        let mkey = rec_id * 8
+        + (if allow_protected { 4 } else { 0 })
+        + (if req_nothrow { 2 } else { 0 })
+        + (if req_trivial { 1 } else { 0 })
+        match memo.get(mkey) {
+            Some(v) => { return v }
+            None => {}
+        }
+        let rec = self.syms.records[rec_id]
+        if !allow_protected && rec.is_abstract {
+            memo.set(mkey, false)
+            return false
+        }
+        var viable_cnt = 0
+        var found_fid = -1
+        var k = 0
+        while k < rec.ctor_ids.len()
+            invariant k >= 0
+        {
+            let fid = rec.ctor_ids[k]
+            if fid >= 0 && fid < self.syms.funcs.len() {
+                let cf = self.syms.funcs[fid]
+                let n_user = cf.param_types.len() - 1
+                let is_zero_arg = n_user <= 0 || (cf.param_defaults.len() > 0 && cf.param_defaults[0] >= 0)
+                if is_zero_arg {
+                    viable_cnt += 1
+                    found_fid = fid
+                }
+            }
+            k += 1
+        }
+        var ans = false
+        if viable_cnt == 1 && found_fid >= 0 && found_fid < self.syms.funcs.len() {
+            let cf = self.syms.funcs[found_fid]
+            if !cf.is_deleted && cf.ctor_is_accessible(allow_protected) {
+                if !cf.is_defaulted && !cf.is_synthesized {
+                    ans = !req_trivial && (!req_nothrow || self.callee_and_default_args_nothrow(found_fid, 0, 0))
+                } else {
+                    let sub_nothrow = req_nothrow && !cf.is_noexcept
+                    ans = self.check_record_implicit_default_ctor_subobjs_mut(
+                        rec_id,
+                        sub_nothrow,
+                        req_trivial,
+                        depth,
+                        memo
+                    )
+                }
+            }
+        } else if viable_cnt == 0 && !req_trivial
+            && (self.tpl.template_methods.contains_key(f"{rec_id}:<ctor>") || rec.has_inherited_ctors)
+        {
+            let rty = self.make_record_sema_type(rec_id)
+            ans = self.check_record_args_constructible(rec_id, [rty], req_nothrow, false)
+        } else if viable_cnt == 0 && rec.ctor_ids.len() == 0 {
+            ans = self.check_record_implicit_default_ctor_subobjs_mut(rec_id, req_nothrow, req_trivial, depth, memo)
+        }
+        memo.set(mkey, ans)
+        ans
+    }
+
     pure fn check_type_copy_move_trait(
         self,
         tid Int,

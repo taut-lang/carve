@@ -337,6 +337,23 @@ impl CheckedUnit {
             }
             bi += 1
         }
+        var vbi = 0
+        while vbi < rec.vbases.len()
+            invariant vbi >= 0
+        {
+            let vbrid = rec.vbases[vbi].base_rec_id
+            if vbrid >= 0 && vbrid < self.syms.records.len() {
+                let vbrec = self.syms.records[vbrid]
+                let exp_in = if mentioned.contains(vbrec.name) { 1 } else { 0 }
+                if spec.cxx_vbase_implicit_ctor_odr_used(1, exp_in) == 1 {
+                    discard self.resolve_ctor_overload(vbrid, [], [], [], false, fnm, 1, 1)
+                }
+                if vbrec.dtor_fn_id >= 0 {
+                    self.mark_func_odr_used(vbrec.dtor_fn_id)
+                }
+            }
+            vbi += 1
+        }
         var fi = 0
         while fi < rec.fields.len()
             invariant fi >= 0
@@ -350,6 +367,170 @@ impl CheckedUnit {
             }
             fi += 1
         }
+        self.check_record_field_default_inits(owner_rec_id)
+    }
+
+    /// Deduces `static constexpr auto` member variable types (including lambda initializers like `__set_locked_bit`).
+    pub pure fn deduce_static_member_auto_ty(
+        inout self,
+        rid Int,
+        sm_scopes List[Text],
+        raw_ast_ty Int,
+        fallback_ty Int,
+        init_expr Int
+    ) Int
+        ensures self.tys.types.len() >= 0
+    {
+        let prev_sc = self.state.cur_eval_scopes
+        let prev_or = self.state.cur_owner_rec_id
+        self.state.cur_eval_scopes = sm_scopes
+        self.state.cur_owner_rec_id = RecordId.from(rid)
+        let init_q = if init_expr >= 0 && init_expr < self.unit.exprs.len()
+            && self.unit.exprs[init_expr].kind == front.ExprKind.LambdaExpr
+        {
+            var lam_ctx = CheckCtx.new(self.tys.ty_void, rid, sm_scopes, self.syms.using_namespaces)
+            self.check_cxx_lambda(lam_ctx, init_expr)
+        } else {
+            self.infer_expr_type_quick(init_expr)
+        }
+        let out_ty = self.deduce_array_or_auto_type(raw_ast_ty, fallback_ty, init_expr, init_q)
+        self.state.cur_eval_scopes = prev_sc
+        self.state.cur_owner_rec_id = prev_or
+        out_ty
+    }
+
+    /// Resolves a constructor member-initializer overload and propagates ODR-use (`spec.cxx_member_init_ctor_marks_odr`).
+    pub pure fn resolve_member_init_ctor_odr(
+        inout self,
+        rec_id Int,
+        catys List[Int],
+        calvs List[Bool],
+        caxvs List[Bool],
+        fnm Text
+    )
+        ensures self.syms.funcs.len() >= 0
+    {
+        let cfid = self.resolve_ctor_overload(rec_id, catys, calvs, caxvs, false, fnm, 1, 1)
+        let safe_fid = if cfid >= 0 && cfid <= 1048576 { cfid } else { -1 }
+        if spec.cxx_member_init_ctor_marks_odr(safe_fid) == 1 {
+            self.mark_func_odr_used(cfid)
+        }
+    }
+
+    /// Type-checks any non-static default member initializers (`fl.init_expr >= 0`, e.g.
+    /// `__format_spec::__parser<_CharT> __parser_{.__alignment_ = __alignment::__left}`)
+    /// for `rec_id` and its direct/virtual bases so enum/global/call metadata is populated
+    /// before synthesized or defaulted constructors are lowered to IR.
+    pub pure fn check_record_field_default_inits(inout self, rec_id Int)
+        ensures self.syms.records.len() >= 0
+    {
+        self.check_record_field_default_inits_rec(rec_id, 0)
+    }
+
+    pure fn check_record_field_default_inits_rec(inout self, rec_id Int, depth Int)
+        ensures self.syms.records.len() >= 0
+    {
+        if depth > 16 || rec_id < 0 || rec_id >= self.syms.records.len() { return }
+        if self.tpl.in_sfinae_probe || self.tpl.ext.raw().in_unevaluated_expr > 0 { return }
+        let rec = self.syms.records[rec_id]
+        var bi = 0
+        while bi < rec.bases.len()
+            invariant bi >= 0
+        {
+            let brid = rec.bases[bi].base_rec_id
+            if brid >= 0 && brid != rec_id {
+                self.check_record_field_default_inits_rec(brid, depth + 1)
+            }
+            bi += 1
+        }
+        var vbi = 0
+        while vbi < rec.vbases.len()
+            invariant vbi >= 0
+        {
+            let vrid = rec.vbases[vbi].base_rec_id
+            if vrid >= 0 && vrid != rec_id {
+                self.check_record_field_default_inits_rec(vrid, depth + 1)
+            }
+            vbi += 1
+        }
+        var any_unchecked = false
+        var fi = 0
+        while fi < rec.fields.len()
+            invariant fi >= 0
+        {
+            let fl = rec.fields[fi]
+            if fl.owner_rec_id == rec_id {
+                let f_rid = self.type_of(fl.type_id).rec_id
+                if f_rid >= 0 && f_rid != rec_id {
+                    self.check_record_field_default_inits_rec(f_rid, depth + 1)
+                }
+                let is_unchk = fl.init_expr >= 0
+                    && (fl.init_expr >= self.cxx.expr_types.len() || self.cxx.expr_types[fl.init_expr] < 0)
+                if is_unchk {
+                    any_unchecked = true
+                }
+            }
+            fi += 1
+        }
+        if !any_unchecked { return }
+        let prev_ev = self.state.cur_eval_scopes
+        let prev_or = self.state.cur_owner_rec_id
+        self.state.cur_eval_scopes = rec.scopes
+        self.state.cur_owner_rec_id = RecordId.from(rec_id)
+        var ctx = CheckCtx.new(self.tys.ty_void, rec_id, rec.scopes, self.syms.using_namespaces)
+        fi = 0
+        while fi < rec.fields.len()
+            invariant fi >= 0
+        {
+            let fl = rec.fields[fi]
+            let is_unchk = fl.init_expr >= 0
+                && (fl.init_expr >= self.cxx.expr_types.len() || self.cxx.expr_types[fl.init_expr] < 0)
+            if fl.owner_rec_id == rec_id && is_unchk {
+                self.set_expr_type(fl.init_expr, fl.type_id)
+                let init_ty = self.check_expr(ctx, fl.init_expr)
+                let f_t = self.type_of(fl.type_id)
+                if (f_t.kind == SemaTypeKind.Struct || f_t.kind == SemaTypeKind.Union) && f_t.rec_id >= 0 {
+                    let it = self.type_of(self.strip_ref(init_ty))
+                    if it.rec_id != f_t.rec_id {
+                        var atys List[Int] = []
+                        var alvs List[Bool] = []
+                        var axvs List[Bool] = []
+                        match self.ast_expr_opt(fl.init_expr) {
+                            Some(ie) if ie.kind == front.ExprKind.InitList => {
+                                var ai = 0
+                                while ai < ie.args.len()
+                                    invariant ai >= 0
+                                {
+                                    let ae = ie.args[ai]
+                                    let aty = if ae >= 0 && ae < self.cxx.expr_types.len() {
+                                        self.cxx.expr_types[ae]
+                                    } else {
+                                        self.tys.ty_int
+                                    }
+                                    atys.push(aty)
+                                    alvs.push(self.is_lvalue_expr(ae))
+                                    axvs.push(self.is_xvalue_expr(ae))
+                                    ai += 1
+                                }
+                            }
+                            _ => {
+                                atys.push(init_ty)
+                                alvs.push(self.is_lvalue_expr(fl.init_expr))
+                                axvs.push(self.is_xvalue_expr(fl.init_expr))
+                            }
+                        }
+                        let cfid = self.resolve_ctor_overload(f_t.rec_id, atys, alvs, axvs, false, "", 0, 0)
+                        let safe_cfid = if cfid >= 0 && cfid <= 1048576 { cfid } else { -1 }
+                        if spec.cxx_member_init_ctor_marks_odr(safe_cfid) == 1 {
+                            self.mark_func_odr_used(cfid)
+                        }
+                    }
+                }
+            }
+            fi += 1
+        }
+        self.state.cur_eval_scopes = prev_ev
+        self.state.cur_owner_rec_id = prev_or
     }
 
     /// Expands a single-segment scope prefix `Alias::member` from `cur_local_typedefs` when `Alias`
@@ -357,13 +538,32 @@ impl CheckedUnit {
     pub pure fn expand_local_typedef_scope_prefix(self, scopes List[Text]) Option[List[Text]]
         ensures self.syms.records.len() >= 0
     {
-        let has_lt = if scopes.len() == 1 && self.state.cur_local_typedefs.contains_key(scopes[0]) { 1 } else { 0 }
-        if scopes.len() > 0 && spec.scoped_prefix_checks_local_typedef(scopes.len(), has_lt) == 1 {
+        let ns = scopes.len()
+        if ns == 0 || ns > 64 { return None }
+        let first_is_lt = if self.state.cur_local_typedefs.contains_key(scopes[0]) { 1 } else { 0 }
+        if spec.cxx_local_typedef_chain_eligible(ns, first_is_lt) == 1 {
             let lty = self.state.cur_local_typedefs.get(scopes[0]) ?? -1
             let trid = self.type_of(self.strip_ref(lty)).rec_id
             if trid >= 0 && trid < self.syms.records.len() {
-                let r = self.syms.records[trid]
-                return Some(append_text(r.scopes, r.name))
+                if ns == 1 {
+                    let r = self.syms.records[trid]
+                    return Some(append_text(r.scopes, r.name))
+                }
+                match self.expand_member_typedef_scope_chain(trid, scopes, 1) {
+                    Some(ch_sc) => { return Some(ch_sc) }
+                    None => {
+                        let r = self.syms.records[trid]
+                        var out = append_text(r.scopes, r.name)
+                        var si = 1
+                        while si < ns
+                            invariant 1 <= si && si <= ns
+                        {
+                            out.push(scopes[si])
+                            si += 1
+                        }
+                        return Some(out)
+                    }
+                }
             }
         }
         None

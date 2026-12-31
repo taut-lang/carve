@@ -9,6 +9,7 @@
 //     `__is_base_of`, `__is_trivially_copyable`, `__is_convertible`, `__is_constructible`, etc.)
 
 import std.collections
+import spec
 import options
 import front
 
@@ -440,9 +441,13 @@ impl CheckedUnit {
             }
             "__is_base_of" => {
                 if n >= 2 {
-                    let tb = self.type_of(self.strip_ref(t0_id))
-                    let td = self.type_of(self.strip_ref(r_tys[1]))
-                    if tb.rec_id >= 0 && td.rec_id >= 0 {
+                    // ISO C++ `[meta.rel]/2`: `is_base_of<Base, Derived>` is true ONLY for non-union
+                    // class types (NEVER reference types like `basic_ostringstream<char>&`!).
+                    let tb = self.type_of(t0_id)
+                    let td = self.type_of(r_tys[1])
+                    if tb.kind == SemaTypeKind.Struct && td.kind == SemaTypeKind.Struct
+                        && tb.rec_id >= 0 && td.rec_id >= 0
+                    {
                         if tb.rec_id == td.rec_id {
                             true
                         } else {
@@ -477,13 +482,22 @@ impl CheckedUnit {
                 let req_trivial = e.op == "__is_trivially_constructible"
                 if t0.kind == SemaTypeKind.Void {
                     false
-                } else if t0.rec_id >= 0 && t0.rec_id < self.syms.records.len() {
+                } else if (t0.kind == SemaTypeKind.Struct || t0.kind == SemaTypeKind.Union)
+                    && t0.rec_id >= 0 && t0.rec_id < self.syms.records.len()
+                {
                     let rec = self.syms.records[t0.rec_id]
                     if rec.is_abstract {
                         false
                     } else if n == 1 {
                         var def_memo = collections.Map[Int, Bool].new()
-                        self.check_record_default_ctor_trait(t0.rec_id, req_nothrow, req_trivial, false, 0, def_memo)
+                        self.check_record_default_ctor_trait_mut(
+                            t0.rec_id,
+                            req_nothrow,
+                            req_trivial,
+                            false,
+                            0,
+                            def_memo
+                        )
                     } else if n == 2 && self.types_equal_unqual(t0_id, self.strip_ref(r_tys[1])) {
                         let arg1_t = self.type_of(r_tys[1])
                         let is_rval = arg1_t.kind != SemaTypeKind.Ref
@@ -511,8 +525,12 @@ impl CheckedUnit {
                 } else if n == 1 {
                     true
                 } else if n == 2 {
-                    self.types_equal_unqual(t0_id, self.strip_ref(r_tys[1]))
-                        || self.rank_arg_conversion(t0_id, r_tys[1], false, false) >= 0
+                    let a1_k = self.type_of(r_tys[1]).kind
+                    let a1_lv = a1_k == SemaTypeKind.Ref
+                    let a1_xv = a1_k == SemaTypeKind.RValueRef
+                    self.types_equal_exact(t0_id, r_tys[1])
+                        || self.types_equal_unqual(t0_id, self.strip_ref(r_tys[1]))
+                        || self.rank_arg_conversion(t0_id, r_tys[1], a1_lv, a1_xv) >= 0
                 } else {
                     false
                 }
@@ -536,15 +554,19 @@ impl CheckedUnit {
             "__is_enum" => t0.kind == SemaTypeKind.Enum
             "__is_class" => t0.kind == SemaTypeKind.Struct
             "__is_union" => t0.kind == SemaTypeKind.Union
-            "__is_abstract" => t0.rec_id >= 0 && t0.rec_id < self.syms.records.len()
+            "__is_abstract" => t0.kind == SemaTypeKind.Struct && t0.rec_id >= 0 && t0.rec_id < self.syms.records.len()
                 && self.syms.records[t0.rec_id].is_abstract
-            "__is_polymorphic" => t0.rec_id >= 0 && t0.rec_id < self.syms.records.len()
+            "__is_polymorphic" => t0.kind == SemaTypeKind.Struct && t0.rec_id >= 0
+                && t0.rec_id < self.syms.records.len()
                 && self.syms.records[t0.rec_id].is_polymorphic
             "__is_empty" => t0.kind == SemaTypeKind.Struct && self.is_empty_cxx_record(t0.rec_id)
-            "__is_final" => t0.rec_id >= 0 && t0.rec_id < self.syms.records.len()
+            "__is_final" => (t0.kind == SemaTypeKind.Struct || t0.kind == SemaTypeKind.Union)
+                && t0.rec_id >= 0 && t0.rec_id < self.syms.records.len()
                 && self.syms.records[t0.rec_id].is_final
             "__is_standard_layout" => {
-                if t0.rec_id >= 0 && t0.rec_id < self.syms.records.len() {
+                if (t0.kind == SemaTypeKind.Struct || t0.kind == SemaTypeKind.Union)
+                    && t0.rec_id >= 0 && t0.rec_id < self.syms.records.len()
+                {
                     !self.syms.records[t0.rec_id].is_polymorphic && self.syms.records[t0.rec_id].vbases.len() == 0
                 } else {
                     true
@@ -553,7 +575,8 @@ impl CheckedUnit {
             "__has_virtual_destructor" => self.has_virtual_destructor_type(t0_id)
             "__is_aggregate" => {
                 t0.kind == SemaTypeKind.Array
-                    || (t0.rec_id >= 0 && t0.rec_id < self.syms.records.len()
+                    || ((t0.kind == SemaTypeKind.Struct || t0.kind == SemaTypeKind.Union)
+                    && t0.rec_id >= 0 && t0.rec_id < self.syms.records.len()
                     && self.syms.records[t0.rec_id].ctor_ids.len() == 0 && !self.syms.records[t0.rec_id].is_polymorphic)
             }
             "__is_void" => t0.kind == SemaTypeKind.Void
@@ -666,6 +689,26 @@ impl CheckedUnit {
             }
         } else {
             let tid = self.resolve_ast_type(d.type_id)
+            // ISO C++ `[dcl.typedef]/9` & Itanium ABI §5.1.5: first typedef naming an anonymous
+            // struct/union (`typedef union { ... } __mbstate_t;`) assigns its canonical linkage name!
+            let tt = self.type_of(tid)
+            if (tt.kind == SemaTypeKind.Struct || tt.kind == SemaTypeKind.Union)
+                && tt.rec_id >= 0 && tt.rec_id < self.syms.records.len()
+            {
+                let old_rec = self.syms.records[tt.rec_id]
+                let is_anon = if old_rec.name.starts_with("__anon_rec_") { 1 } else { 0 }
+                let has_tdn = if !d.name.is_empty() { 1 } else { 0 }
+                if spec.cxx_anon_typedef_linkage_assign(is_anon, 0, has_tdn) == 1 {
+                    var renamed = old_rec
+                    renamed.name = d.name
+                    renamed.scopes = d.scopes
+                    self.syms.records[tt.rec_id] = renamed
+                    self.syms.rec_by_name.set(qn, tt.rec_id)
+                    if d.scopes.len() == 0 || !self.syms.rec_by_name.contains_key(d.name) {
+                        self.syms.rec_by_name.set(d.name, tt.rec_id)
+                    }
+                }
+            }
             self.syms.typedef_map.set(qn, tid)
             if d.scopes.len() == 0 || !self.syms.typedef_map.contains_key(d.name) {
                 self.syms.typedef_map.set(d.name, tid)
@@ -842,6 +885,12 @@ impl CheckedUnit {
                 None => {}
             }
             vi += 1
+        }
+        if r.enclosing_rec_id >= 0 && r.enclosing_rec_id != rec_id {
+            match self.lookup_member_tpl_alias_with_bases(r.enclosing_rec_id, name, depth + 1) {
+                Some(ak) => { return Some(ak) }
+                None => {}
+            }
         }
         None
     }
@@ -1052,19 +1101,32 @@ impl CheckedUnit {
             let d = self.unit.decls[di]
             match d.kind {
                 front.DeclKind.Record => {
-                    let is_tpl_rec = d.template_params.len() > 0 || d.is_template_spec
-                    var mki = 0
-                    while mki < d.method_decls.len()
-                        invariant mki >= 0
-                    {
-                        in_class_mids.insert(d.method_decls[mki])
-                        if is_tpl_rec { self.state.tpl_record_mids.insert(d.method_decls[mki]) }
-                        mki += 1
-                    }
-                    if is_tpl_rec {
-                        self.register_template_record_decl(d, di)
-                    } else if self.opts.is_cxx && !d.name.is_empty() {
-                        discard self.ensure_scoped_record_slot(d.scopes, d.name, d.is_union)
+                    if d.is_extern && d.is_template_spec && !d.has_body && d.spec_targs.len() > 0
+                        && !d.name.is_empty() {
+                        let eqn = join_scopes(d.scopes, d.name)
+                        var elst = self.tpl.extern_tpl_class_decls.get(eqn) ?? []
+                        elst.push(di)
+                        self.tpl.extern_tpl_class_decls.set(eqn, elst)
+                        if eqn != d.name {
+                            var elst2 = self.tpl.extern_tpl_class_decls.get(d.name) ?? []
+                            elst2.push(di)
+                            self.tpl.extern_tpl_class_decls.set(d.name, elst2)
+                        }
+                    } else {
+                        let is_tpl_rec = d.template_params.len() > 0 || d.is_template_spec
+                        var mki = 0
+                        while mki < d.method_decls.len()
+                            invariant mki >= 0
+                        {
+                            in_class_mids.insert(d.method_decls[mki])
+                            if is_tpl_rec { self.state.tpl_record_mids.insert(d.method_decls[mki]) }
+                            mki += 1
+                        }
+                        if is_tpl_rec {
+                            self.register_template_record_decl(d, di)
+                        } else if self.opts.is_cxx && !d.name.is_empty() {
+                            discard self.ensure_scoped_record_slot(d.scopes, d.name, d.is_union)
+                        }
                     }
                 }
                 front.DeclKind.UsingDir => {
@@ -1176,7 +1238,7 @@ impl CheckedUnit {
             let d = self.unit.decls[di]
             match d.kind {
                 front.DeclKind.Record => {
-                    if d.template_params.len() == 0 && !d.is_template_spec {
+                    if d.has_body && d.template_params.len() == 0 && !d.is_template_spec {
                         let prev_sc = self.state.cur_eval_scopes
                         self.state.cur_eval_scopes = d.scopes
                         self.finalize_record_decl(d, di)
@@ -1225,92 +1287,5 @@ impl CheckedUnit {
             }
             di += 1
         }
-    }
-
-    /// Applies a namespace-scope `using [::] [ns::]* sym;` declaration (e.g. `using ::printf;` in `<cstdio>`).
-    pub pure fn apply_using_symbol_decl(inout self, d front.DeclNode)
-        ensures self.syms.funcs.len() >= 0
-    {
-        let src_qn = join_scopes(d.using_ns, d.name)
-        let dst_qn = join_scopes(d.scopes, d.name)
-        if src_qn == dst_qn { return }
-        self.ensure_lazy_free_fns(d.name)
-        match self.syms.fn_overloads.get(src_qn) {
-            Some(fids) => {
-                var i = 0
-                while i < fids.len()
-                    invariant i >= 0
-                {
-                    self.register_fn_overload(dst_qn, fids[i])
-                    i += 1
-                }
-            }
-            None => {
-                match self.syms.fn_by_name.get(src_qn) {
-                    Some(fid) => self.register_fn_overload(dst_qn, fid)
-                    None => {}
-                }
-            }
-        }
-        match self.syms.global_by_name.get(src_qn) {
-            Some(gid) => {
-                if !self.syms.global_by_name.contains_key(dst_qn) {
-                    self.syms.global_by_name.set(dst_qn, gid)
-                }
-            }
-            None => {}
-        }
-        match self.syms.enumerator_vals.get(src_qn) {
-            Some(ev) => {
-                if !self.syms.enumerator_vals.contains_key(dst_qn) {
-                    self.syms.enumerator_vals.set(dst_qn, ev)
-                }
-            }
-            None => {}
-        }
-    }
-
-    pure fn global_init_has_call_expr(self, expr_id Int, depth Int) Bool
-        ensures self.unit.exprs.len() >= 0
-    {
-        if depth < 0 || depth > 12 || expr_id < 0 || expr_id >= self.unit.exprs.len() { return false }
-        let e = self.unit.exprs[expr_id]
-        if e.kind == front.ExprKind.Call { return true }
-        if e.kind == front.ExprKind.InitList {
-            var i = 0
-            while i < e.init_elems.len()
-                invariant i >= 0
-            {
-                if self.global_init_has_call_expr(e.init_elems[i].value, depth + 1) { return true }
-                i += 1
-            }
-            return false
-        }
-        if e.a >= 0 && self.global_init_has_call_expr(e.a, depth + 1) { return true }
-        if e.b >= 0 && self.global_init_has_call_expr(e.b, depth + 1) { return true }
-        false
-    }
-
-    /// ISO C++ `[temp.inst]/3`: when a class-template static data member global (`gid`) is ODR-used
-    /// inside a checked function body, type-check its dynamic-call initializer in its owning class scope
-    /// so `constexpr` factory calls (e.g. `__static_partial_sums::__result{__static_partial_sums_impl()}`)
-    /// get resolved and marked ODR-used.
-    pub pure fn mark_global_odr_used(inout self, gid Int)
-        ensures self.syms.globals.len() >= 0
-    {
-        if !self.opts.is_cxx || gid < 0 || gid >= self.syms.globals.len() { return }
-        if self.syms.checked_dyn_globals.contains(gid) { return }
-        let g = self.syms.globals[gid]
-        if g.owner_rec_id < 0 || g.init_expr < 0 || g.has_const_val { return }
-        if !self.global_init_has_call_expr(g.init_expr, 0) { return }
-        self.syms.checked_dyn_globals.insert(gid)
-        let prev_own = self.state.cur_owner_rec_id
-        let prev_sc = self.state.cur_eval_scopes
-        self.state.cur_owner_rec_id = RecordId.from(g.owner_rec_id)
-        self.state.cur_eval_scopes = g.scopes
-        var gctx = CheckCtx.new(self.tys.ty_void, g.owner_rec_id, g.scopes, self.syms.using_namespaces)
-        discard self.check_expr(gctx, g.init_expr)
-        self.state.cur_owner_rec_id = prev_own
-        self.state.cur_eval_scopes = prev_sc
     }
 }

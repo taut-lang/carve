@@ -4,6 +4,7 @@
 
 import std.collections
 import std.text
+import spec
 import abi
 import front
 
@@ -272,8 +273,12 @@ impl CheckedUnit {
     }
 
     pure fn infer_quick_builtin_call_ty(self, name Text) Int {
-        if name == "__builtin_source_location" { return self.tys.ext.raw().ty_void_ptr }
-        if name == "__atomic_always_lock_free" || name == "__atomic_is_lock_free" { return self.tys.ty_bool }
+        if name.match("__builtin_source_location" | "__builtin_coro_promise" | "__builtin_coro_noop") {
+            return self.tys.ext.raw().ty_void_ptr
+        }
+        if name.match("__atomic_always_lock_free" | "__atomic_is_lock_free" | "__builtin_coro_done") {
+            return self.tys.ty_bool
+        }
         -1
     }
 
@@ -358,6 +363,33 @@ impl CheckedUnit {
                 if !mf.is_deleted && mf.param_types.len() == 1 {
                     let rty = self.type_of(self.strip_ref(mf.ret_type))
                     if rty.rec_id == param_rec_id { return 20 }
+                }
+            }
+            ci += 1
+        }
+        -1
+    }
+
+    /// Checks if source record `arg_rec_id` has a conversion operator (`operator T()`) convertible to
+    /// non-record target type `param_ty` (e.g. `std::fpos::operator streamoff()` -> `long long`).
+    pub pure fn rank_conv_op_to_scalar(self, arg_rec_id Int, param_ty Int) Int
+        ensures self.syms.funcs.len() >= 0
+    {
+        if arg_rec_id < 0 { return -1 }
+        let conv_list List[Int] = self.syms.conv_op_methods.get(arg_rec_id) ?? []
+        var ci = 0
+        while ci < conv_list.len()
+            invariant ci >= 0
+        {
+            let mfid Int = conv_list[ci]
+            if mfid >= 0 && mfid < self.syms.funcs.len() {
+                let mf = self.syms.funcs[mfid]
+                if !mf.is_deleted && mf.param_types.len() == 1 {
+                    let r_raw = self.strip_ref(mf.ret_type)
+                    if self.type_of(r_raw).rec_id < 0 {
+                        let r = self.rank_arg_conversion_d(param_ty, r_raw, false, true, 1)
+                        if r >= 0 && r <= 15 { return 20 }
+                    }
                 }
             }
             ci += 1
@@ -487,6 +519,79 @@ impl CheckedUnit {
             self.tpl.var_tpl_f64_cache.set(cache_k, bits)
             self.state.set_last_var_tpl_f64(Some(bits))
         }
+    }
+
+    /// Instantiates a record-typed variable template specialization (e.g. C++23
+    /// `template<size_t _Np> inline constexpr auto adjacent = __adjacent::__fn<_Np>{};`)
+    /// into a cached `SemaGlobal` so downstream pipe/call expressions see its real record type.
+    pub pure fn record_var_tpl_record_if_agg(
+        inout self,
+        cache_k Text,
+        cd front.DeclNode,
+        chosen_scopes List[Text],
+        use_sm SubstMap,
+        sub_e Int
+    ) Bool
+        ensures self.syms.globals.len() >= 0
+    {
+        self.state.set_last_var_tpl_gid(None)
+        if cd.type_id < 0 || cd.type_id >= self.unit.types.len() { return false }
+        let dt = self.unit.types[cd.type_id]
+        let prev_ev = self.state.cur_eval_scopes
+        if chosen_scopes.len() > 0 { self.state.cur_eval_scopes = chosen_scopes }
+        var rec_sty = -1
+        if dt.kind == front.AstTypeKind.Auto {
+            if sub_e >= 0 {
+                let qt0 = self.infer_expr_type_quick(sub_e)
+                let qt = self.strip_ref(qt0)
+                if self.type_of(qt).rec_id >= 0 { rec_sty = qt }
+            }
+        } else {
+            let sub_tid = self.subst_ast_type(cd.type_id, use_sm)
+            let rt0 = self.resolve_ast_type(sub_tid)
+            let rt = self.strip_ref(rt0)
+            if self.type_of(rt).rec_id >= 0 { rec_sty = rt }
+        }
+        self.state.cur_eval_scopes = prev_ev
+        if rec_sty < 0 { return false }
+        let vt_rid = self.type_of(rec_sty).rec_id
+        if vt_rid >= 0 { self.complete_deferred_class_inst(vt_rid) }
+        match self.tpl.var_tpl_global_cache.get(cache_k) {
+            Some(egid) if egid >= 0 && egid < self.syms.globals.len() => {
+                self.state.set_last_var_tpl_gid(Some(egid))
+                return true
+            }
+            _ => {}
+        }
+        let gid = self.syms.globals.len()
+        let vname = f"{cd.name}__vt_{gid}"
+        let mangled = abi.mangle_itanium_var(chosen_scopes, vname, false)
+        var g = SemaGlobal {
+            decl_id = -1,
+            name = vname,
+            mangled_name = mangled,
+            scopes = chosen_scopes,
+            type_id = rec_sty,
+            is_static = false,
+            is_extern = false,
+            is_thread_local = false,
+            is_weak = true,
+            is_hidden = true,
+            is_tentative = false,
+            section_name = "",
+            is_const = true,
+            is_constexpr = true,
+            init_expr = -1,
+            has_const_val = false,
+            const_val = 0,
+            align_override = 0,
+            owner_rec_id = -1,
+        }
+        self.syms.globals.push(g)
+        self.syms.global_by_name.set(join_scopes(chosen_scopes, vname), gid)
+        self.tpl.var_tpl_global_cache.set(cache_k, gid)
+        self.state.set_last_var_tpl_gid(Some(gid))
+        true
     }
 
     /// Collects all visible non-template function overload candidates for unqualified `name`
@@ -708,8 +813,8 @@ impl CheckedUnit {
         (fid, is_mem)
     }
 
-    /// Resolves the base record type for `.` / `->` member access (handling smart-pointer `operator->`
-    /// and completing any Pass-2 deferred class template on demand).
+    /// Resolves the base record type for `.` / `->` member access (handling ISO C++ `[over.ref]/1`
+    /// chained smart-pointer / proxy `operator->()` and completing deferred class templates on demand).
     pub pure fn resolve_member_base_record(
         inout self,
         arrow_expr_id Int,
@@ -720,13 +825,40 @@ impl CheckedUnit {
         ensures self.tys.types.len() >= 0
     {
         self.ensure_record_complete(bt)
-        var base_t = self.type_of(bt)
+        var cur_ty = self.strip_ref(bt)
+        var base_t = self.type_of(cur_ty)
         if self.opts.is_cxx && op == "->" && base_t.rec_id >= 0 {
-            let (op_fid, _) = self.resolve_operator_overload("operator->", bt, self.tys.ty_int, true, false, false, true)
-            if op_fid >= 0 && op_fid < self.syms.funcs.len() {
-                self.set_call_target(arrow_expr_id, op_fid)
-                self.cxx.expr_is_member_op.set(arrow_expr_id, true)
-                base_t = self.type_of(self.syms.funcs[op_fid].ret_type)
+            var chain List[Int] = []
+            var depth = 0
+            while depth < 16
+                invariant 0 <= depth && depth <= 16
+            {
+                let (op_fid, _) = self.resolve_operator_overload(
+                    "operator->", cur_ty, self.tys.ty_int, true, false, false, true
+                )
+                let has_op = if op_fid >= 0 && op_fid < self.syms.funcs.len() { 1 } else { 0 }
+                let is_rec = if base_t.rec_id >= 0 { 1 } else { 0 }
+                if spec.cxx_arrow_chain_step_ok(is_rec, has_op, depth, 16) == 0 {
+                    break
+                }
+                if chain.len() == 0 {
+                    self.set_call_target(arrow_expr_id, op_fid)
+                    self.cxx.expr_is_member_op.set(arrow_expr_id, true)
+                }
+                self.mark_func_odr_used(op_fid)
+                chain.push(op_fid)
+                if op_fid >= 0 && op_fid < self.syms.funcs.len() {
+                    cur_ty = self.strip_ref(self.syms.funcs[op_fid].ret_type)
+                } else {
+                    break
+                }
+                self.ensure_record_complete(cur_ty)
+                base_t = self.type_of(cur_ty)
+                depth += 1
+                if base_t.rec_id < 0 { break }
+            }
+            if chain.len() >= 2 {
+                self.cxx.expr_arrow_chain.set(arrow_expr_id, chain)
             }
         }
         if op == "->" && (base_t.kind == SemaTypeKind.Ptr || (allow_array_arrow && base_t.kind == SemaTypeKind.Array)) {

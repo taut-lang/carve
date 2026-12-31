@@ -55,17 +55,34 @@ impl CheckedUnit {
     {
         match suf {
             front.IntSuffix.StrWide => {
-                if self.opts.target.wchar_size == 2 {
-                    self.make_array(self.tys.ext.raw().ty_ushort, wrapping { count_utf16_code_units(text_val) + 1 })
+                let elem_t = if self.opts.is_cxx {
+                    self.tys.ext.raw().ty_wchar
+                } else if self.opts.target.wchar_size == 2 {
+                    self.tys.ext.raw().ty_ushort
                 } else {
-                    self.make_array(self.tys.ty_int, wrapping { count_utf8_codepoints(text_val) + 1 })
+                    self.tys.ty_int
+                }
+                if self.opts.target.wchar_size == 2 {
+                    self.make_array(elem_t, wrapping { count_utf16_code_units(text_val) + 1 })
+                } else {
+                    self.make_array(elem_t, wrapping { count_utf8_codepoints(text_val) + 1 })
                 }
             }
             front.IntSuffix.StrUtf16 => self.make_array(
-                self.tys.ext.raw().ty_ushort, wrapping { count_utf16_code_units(text_val) + 1 }
+                if self.opts.is_cxx && self.opts.std_year >= 2011 {
+                    self.tys.ext.raw().ty_char16
+                } else {
+                    self.tys.ext.raw().ty_ushort
+                },
+                wrapping { count_utf16_code_units(text_val) + 1 }
             )
             front.IntSuffix.StrUtf32 => self.make_array(
-                self.tys.ext.raw().ty_uint, wrapping { count_utf8_codepoints(text_val) + 1 }
+                if self.opts.is_cxx && self.opts.std_year >= 2011 {
+                    self.tys.ext.raw().ty_char32
+                } else {
+                    self.tys.ext.raw().ty_uint
+                },
+                wrapping { count_utf8_codepoints(text_val) + 1 }
             )
             front.IntSuffix.CharU8 => {
                 let elem_t = if self.opts.flags.raw().cxx_char8_t { self.tys.ext.raw().ty_char8 } else { self.tys.ext.raw().ty_char }
@@ -239,15 +256,35 @@ impl CheckedUnit {
         if eid < 0 || eid >= self.unit.exprs.len() { return false }
         let e = self.unit.exprs[eid]
         match e.kind {
-            front.ExprKind.Ident => !self.syms.enumerator_vals.contains_key(e.text_val)
-                || self.syms.global_by_name.contains_key(e.text_val)
+            front.ExprKind.Ident => spec.cxx_ident_lvalue_local_shadows_enum(
+                if self.cxx.ident_is_local_var.contains(eid)
+                || self.state.cur_local_tys.contains_key(e.text_val) { 1 } else { 0 },
+                if self.syms.global_by_name.contains_key(e.text_val) { 1 } else { 0 },
+                if self.syms.enumerator_vals.contains_key(e.text_val) { 1 } else { 0 }
+            ) == 1
             front.ExprKind.ScopedIdent => !self.syms.enumerator_vals.contains_key(join_scopes(e.scopes, e.text_val))
-            front.ExprKind.Member | front.ExprKind.Index | front.ExprKind.SpliceExpr | front.ExprKind.PackIndexExpr => true
-            front.ExprKind.Binary => (e.op == ".*" || e.op == "->*")
-                && eid < self.cxx.expr_types.len()
-                && self.type_of(self.cxx.expr_types[eid]).kind != SemaTypeKind.Func
-            front.ExprKind.Unary => e.op.match("*" | "++pre" | "--pre")
-                || (e.op.match("__real__" | "__imag__") && self.is_lvalue_expr(e.a))
+            front.ExprKind.Member | front.ExprKind.SpliceExpr | front.ExprKind.PackIndexExpr => true
+            front.ExprKind.Index => if self.cxx.call_target_fn.contains_key(eid) {
+                eid < self.cxx.expr_types.len()
+                    && self.type_of(self.cxx.expr_types[eid]).kind == SemaTypeKind.Ref
+            } else {
+                true
+            }
+            front.ExprKind.Binary => if self.cxx.call_target_fn.contains_key(eid) {
+                eid < self.cxx.expr_types.len()
+                    && self.type_of(self.cxx.expr_types[eid]).kind == SemaTypeKind.Ref
+            } else {
+                (e.op == ".*" || e.op == "->*")
+                    && eid < self.cxx.expr_types.len()
+                    && self.type_of(self.cxx.expr_types[eid]).kind != SemaTypeKind.Func
+            }
+            front.ExprKind.Unary => if self.cxx.call_target_fn.contains_key(eid) {
+                eid < self.cxx.expr_types.len()
+                    && self.type_of(self.cxx.expr_types[eid]).kind == SemaTypeKind.Ref
+            } else {
+                e.op.match("*" | "++pre" | "--pre")
+                    || (e.op.match("__real__" | "__imag__") && self.is_lvalue_expr(e.a))
+            }
             front.ExprKind.Call => eid < self.cxx.expr_types.len()
                 && self.type_of(self.cxx.expr_types[eid]).kind == SemaTypeKind.Ref
             front.ExprKind.Cast | front.ExprKind.DynamicCast => eid < self.cxx.expr_types.len()
@@ -639,6 +676,10 @@ impl CheckedUnit {
         ensures self.tys.types.len() >= 0
     {
         let fname = self.unit.filename
+        if at.is_ctad && at.template_args.len() == 0 {
+            let local_td = self.resolve_local_typedef_or_member(at)
+            if local_td >= 0 { return local_td }
+        }
         if at.is_ctad && at.scopes.len() > 0 && at.template_args.len() == 0 {
             match self.resolve_scoped_record_exact(at.scopes, at.tag_name) {
                 Some(srid) => { return self.make_record_sema_type(srid) }
@@ -719,6 +760,43 @@ impl CheckedUnit {
             ci += 1
         }
         if spec.conv_op_cast_resolves(if best_fid >= 0 { 1 } else { 0 }, is_ref_t) == 1 { best_fid } else { -1 }
+    }
+
+    /// Finds a scalar conversion operator on class `src_ty`, preferring exact match to `prefer_ty`
+    /// and falling back to any scalar `operator T()` (e.g. `__bit_reference::operator bool()`, `fpos::operator streamoff()`).
+    pub pure fn find_scalar_conv_op(self, src_ty Int, prefer_ty Int) Int
+        ensures self.syms.funcs.len() >= 0
+    {
+        if !self.opts.is_cxx { return -1 }
+        let st = self.type_of(self.strip_ref(src_ty))
+        if st.rec_id < 0 || st.rec_id >= self.syms.records.len() { return -1 }
+        let conv_list List[Int] = self.syms.conv_op_methods.get(st.rec_id) ?? []
+        if conv_list.len() == 0 { return -1 }
+        var best_fid = -1
+        var best_score = 99
+        var ci = 0
+        while ci < conv_list.len()
+            invariant ci >= 0
+        {
+            let fi Int = conv_list[ci]
+            if fi >= 0 && fi < self.syms.funcs.len() {
+                let mf = self.syms.funcs[fi]
+                if mf.param_types.len() == 1 {
+                    let rty = self.strip_ref(mf.ret_type)
+                    if !self.is_aggregate(rty) {
+                        let exact_ty = self.types_equal_unqual(rty, prefer_ty)
+                        let exact_c = mf.is_const_method == st.is_const
+                        let sc = (if exact_ty { 0 } else { 2 }) + (if exact_c { 0 } else { 1 })
+                        if best_fid < 0 || sc < best_score {
+                            best_fid = fi
+                            best_score = sc
+                        }
+                    }
+                }
+            }
+            ci += 1
+        }
+        best_fid
     }
 
     /// Resolves a user-defined conversion operator (`operator T()`) for `static_cast<Target>(src_obj)`

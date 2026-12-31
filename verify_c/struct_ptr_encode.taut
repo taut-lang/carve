@@ -774,6 +774,12 @@ impl EncCtx {
             let lp_opt = self.try_encode_ptr_expr(u, e.a, path_cond, is_contract)
             match lp_opt {
                 Some(p) => {
+                    if e.op == "-" {
+                        // `ptr - ptr` produces scalar `ptrdiff_t` (handled by `try_encode_ptr_diff`), NOT a pointer!
+                        if self.try_encode_ptr_expr(u, e.b, path_cond, is_contract).is_some() {
+                            return None
+                        }
+                    }
                     let off_v = self.encode_expr_u(u, e.b, path_cond, is_contract)
                     return Some(self.advance_ptr_slice(p, off_v, e.op == "-", path_cond, is_contract, e.file, e.line, e.col))
                 }
@@ -869,7 +875,7 @@ impl EncCtx {
         ensures self.decls.len() >= 0
     {
         if is_contract { return }
-        if spec.verify_c_ptr_deref_ub_kind(0, 0, 1) == 1 {
+        if spec.verify_c_ptr_deref_ub_kind(0, 0, 1) == 1 && spec.svcomp_heap_deref_ub_kind(0, 0, 0, 1) == 1 {
             self.add_ub(
                 "ub_null_deref",
                 op,
@@ -881,7 +887,7 @@ impl EncCtx {
                 f"pre-optimization null-pointer dereference on `{p.base_name}`"
             )
         }
-        if spec.verify_c_ptr_deref_ub_kind(1, -1, 1) == 2 {
+        if spec.verify_c_ptr_deref_ub_kind(1, -1, 1) == 2 && spec.svcomp_heap_deref_ub_kind(1, 0, -1, 1) == 3 {
             let oob = f"(and {p.nonnull} (or (bvslt {eff_off} (_ bv0 64)) (bvsle {p.len_term} (_ bv0 64)) (bvsge {eff_off} {p.len_term})))"
             self.add_ub(
                 "ub_array_oob",
@@ -894,20 +900,22 @@ impl EncCtx {
                 f"pre-optimization out-of-bounds pointer/slice access on `{p.base_name}` (requires 0 <= offset < len)"
             )
         }
-        match self.freed_mems.get(p.base_name) {
-            Some(freed_pred) if freed_pred != "false" => {
-                self.add_ub(
-                    "ub_use_after_free",
-                    op,
-                    path_cond,
-                    f"(and {p.nonnull} {freed_pred})",
-                    file,
-                    line,
-                    col,
-                    f"pre-optimization use-after-free dereference on `{p.base_name}`"
-                )
+        if spec.svcomp_heap_deref_ub_kind(1, 1, 0, 1) == 2 {
+            match self.freed_mems.get(p.base_name) {
+                Some(freed_pred) if freed_pred != "false" => {
+                    self.add_ub(
+                        "ub_use_after_free",
+                        op,
+                        path_cond,
+                        f"(and {p.nonnull} {freed_pred})",
+                        file,
+                        line,
+                        col,
+                        f"pre-optimization use-after-free dereference on `{p.base_name}`"
+                    )
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -933,6 +941,9 @@ impl EncCtx {
             None => p.off
         }
         self.check_ptr_slice_deref(p, eff_off, op, path_cond, is_contract, file, line, col)
+        if p.base_name.is_empty() {
+            return BvVal { term = bv_const(0, p.elem_width), width = p.elem_width, is_signed = p.elem_signed }
+        }
         let mem = self.ptr_mems.get(p.base_name) ?? f"p_mem_{p.base_name}"
         let rd = self.fresh("prd", p.elem_width, f"(select {mem} {eff_off})")
         BvVal { term = rd, width = p.elem_width, is_signed = p.elem_signed }
@@ -958,6 +969,9 @@ impl EncCtx {
         }
         self.check_ptr_slice_deref(p, eff_off, e.op, path_cond, false, e.file, e.line, e.col)
         let rhs_v = self.encode_expr_u(u, e.b, path_cond, false)
+        if p.base_name.is_empty() {
+            return self.bv_cast(rhs_v, p.elem_width, p.elem_signed)
+        }
         let mem = self.ptr_mems.get(p.base_name) ?? f"p_mem_{p.base_name}"
         let new_val = if e.op == "=" {
             self.bv_cast(rhs_v, p.elem_width, p.elem_signed)
@@ -976,7 +990,8 @@ impl EncCtx {
         new_val
     }
 
-    /// Encodes a boolean equality/inequality comparison involving a pointer slice (`p == nullptr`, `p != 0`, `p == q`).
+    /// Encodes pointer equality/inequality (`==`, `!=`) AND same-base relational comparisons (`<`, `<=`, `>`, `>=`).
+    /// Distinct-base relational comparisons fail closed via `spec.svcomp_ptr_rel_cmp_allowed(...)`.
     pure fn try_encode_ptr_cmp(
         inout self,
         u front.AstUnit,
@@ -986,9 +1001,43 @@ impl EncCtx {
     ) Option[BvVal]
         ensures self.decls.len() >= 0
     {
-        if e.op != "==" && e.op != "!=" { return None }
+        let is_eq = e.op == "==" || e.op == "!="
+        let is_rel = e.op.match("<" | "<=" | ">" | ">=")
+        if !is_eq && !is_rel { return None }
         let lp = self.try_encode_ptr_expr(u, e.a, path_cond, is_contract)
         let rp = self.try_encode_ptr_expr(u, e.b, path_cond, is_contract)
+        if is_rel {
+            match (lp, rp) {
+                (Some(p1), Some(p2)) => {
+                    let same_b = if !p1.base_name.is_empty() && p1.base_name == p2.base_name { 1 } else { 0 }
+                    let same_t = if p1.elem_width == p2.elem_width && p1.elem_signed == p2.elem_signed { 1 } else { 0 }
+                    if spec.svcomp_ptr_rel_cmp_allowed(same_b, same_t) == 0 {
+                        self.fail(f"unsupported relational pointer comparison `{e.op}` across distinct bases")
+                        return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
+                    }
+                    if !is_contract {
+                        self.add_ub(
+                            "ub_null_deref",
+                            e.op,
+                            path_cond,
+                            f"(not (and {p1.nonnull} {p2.nonnull}))",
+                            e.file,
+                            e.line,
+                            e.col,
+                            f"pre-optimization relational pointer comparison `{e.op}` on possibly-null pointer `{p1.base_name}`"
+                        )
+                    }
+                    let cmp = match e.op {
+                        "<" => f"(bvslt {p1.off} {p2.off})"
+                        "<=" => f"(bvsle {p1.off} {p2.off})"
+                        ">" => f"(bvsgt {p1.off} {p2.off})"
+                        _ => f"(bvsge {p1.off} {p2.off})"
+                    }
+                    return Some(self.bool_to_bv32(cmp))
+                }
+                _ => { return None }
+            }
+        }
         let l_is_zero = e.a >= 0 && e.a < u.exprs.len()
             && (u.exprs[e.a].kind == front.ExprKind.NullPtr
             || (u.exprs[e.a].kind == front.ExprKind.IntLit && u.exprs[e.a].int_val == 0))
@@ -1046,51 +1095,132 @@ impl EncCtx {
                 Some(bp) => {
                     let tp = then_ptrs.get(k) ?? bp
                     let ep = else_ptrs.get(k) ?? bp
-                    let merge_ok = spec.verify_c_ptr_merge_ok(
-                        if tp.base_name == ep.base_name { 1 } else { 0 },
-                        if tp.elem_width == ep.elem_width && tp.elem_signed == ep.elem_signed { 1 } else { 0 }
-                    )
-                    if merge_ok == 0 {
-                        self.fail(f"unsupported branch-join pointer provenance mismatch on `{k}`")
-                    } else {
-                        let m_nn = if tp.nonnull == ep.nonnull {
-                            tp.nonnull
-                        } else {
-                            self.fresh_bool(f"mpn_{k}", f"(ite {cb} {tp.nonnull} {ep.nonnull})")
-                        }
-                        let m_off = if tp.off == ep.off {
-                            tp.off
-                        } else {
-                            self.fresh(f"mpo_{k}", BW_64, f"(ite {cb} {tp.off} {ep.off})")
-                        }
-                        let m_len = if tp.len_term == ep.len_term {
-                            tp.len_term
-                        } else {
-                            self.fresh(f"mpl_{k}", BW_64, f"(ite {cb} {tp.len_term} {ep.len_term})")
-                        }
+                    if ep.base_name.is_empty() && ep.nonnull == "false" && !tp.base_name.is_empty() {
                         merged_ptrs.set(
                             k,
                             BvPtrSlice {
                                 base_name = tp.base_name,
                                 elem_width = tp.elem_width,
                                 elem_signed = tp.elem_signed,
-                                nonnull = m_nn,
-                                off = m_off,
-                                len_term = m_len,
+                                nonnull = self.fresh_bool(f"mpn_{k}", and_cond(cb, tp.nonnull)),
+                                off = tp.off,
+                                len_term = tp.len_term,
                             }
                         )
+                    } else if tp.base_name.is_empty() && tp.nonnull == "false" && !ep.base_name.is_empty() {
+                        merged_ptrs.set(
+                            k,
+                            BvPtrSlice {
+                                base_name = ep.base_name,
+                                elem_width = ep.elem_width,
+                                elem_signed = ep.elem_signed,
+                                nonnull = self.fresh_bool(f"mpn_{k}", and_cond(f"(not {cb})", ep.nonnull)),
+                                off = ep.off,
+                                len_term = ep.len_term,
+                            }
+                        )
+                    } else {
+                        let merge_ok = spec.verify_c_ptr_merge_ok(
+                            if tp.base_name == ep.base_name { 1 } else { 0 },
+                            if tp.elem_width == ep.elem_width && tp.elem_signed == ep.elem_signed { 1 } else { 0 }
+                        )
+                        if merge_ok == 0 {
+                            self.fail(f"unsupported branch-join pointer provenance mismatch on `{k}`")
+                        } else {
+                            let m_nn = if tp.nonnull == ep.nonnull {
+                                tp.nonnull
+                            } else {
+                                self.fresh_bool(f"mpn_{k}", f"(ite {cb} {tp.nonnull} {ep.nonnull})")
+                            }
+                            let m_off = if tp.off == ep.off {
+                                tp.off
+                            } else {
+                                self.fresh(f"mpo_{k}", BW_64, f"(ite {cb} {tp.off} {ep.off})")
+                            }
+                            let m_len = if tp.len_term == ep.len_term {
+                                tp.len_term
+                            } else {
+                                self.fresh(f"mpl_{k}", BW_64, f"(ite {cb} {tp.len_term} {ep.len_term})")
+                            }
+                            merged_ptrs.set(
+                                k,
+                                BvPtrSlice {
+                                    base_name = tp.base_name,
+                                    elem_width = tp.elem_width,
+                                    elem_signed = tp.elem_signed,
+                                    nonnull = m_nn,
+                                    off = m_off,
+                                    len_term = m_len,
+                                }
+                            )
+                        }
                     }
                 }
                 None => {}
             }
             pi += 1
         }
+        // Preserve any local-array slice aliases (`__arr_base_*`) created inside a branch/loop iteration.
+        let t_pkeys = then_ptrs.keys()
+        pi = 0
+        while pi < t_pkeys.len()
+            invariant 0 <= pi && pi <= t_pkeys.len()
+        {
+            let tk = t_pkeys[pi]
+            if tk.starts_with("__arr_base_") && !merged_ptrs.contains_key(tk) {
+                match then_ptrs.get(tk) {
+                    Some(tps) => { merged_ptrs.set(tk, tps) }
+                    None => {}
+                }
+            }
+            pi += 1
+        }
+        let e_pkeys = else_ptrs.keys()
+        pi = 0
+        while pi < e_pkeys.len()
+            invariant 0 <= pi && pi <= e_pkeys.len()
+        {
+            let ek = e_pkeys[pi]
+            if ek.starts_with("__arr_base_") && !merged_ptrs.contains_key(ek) {
+                match else_ptrs.get(ek) {
+                    Some(eps) => { merged_ptrs.set(ek, eps) }
+                    None => {}
+                }
+            }
+            pi += 1
+        }
         self.ptr_envs = merged_ptrs
 
-        var merged_mems = collections.Map[Text, Text].new()
-        let mkeys = base_mems.keys()
-        let nmk = mkeys.len()
+        var all_mkeys = collections.Set[Text].new()
+        let bm_ks = base_mems.keys()
         var mi = 0
+        while mi < bm_ks.len()
+            invariant 0 <= mi && mi <= bm_ks.len()
+        {
+            all_mkeys.insert(bm_ks[mi])
+            mi += 1
+        }
+        let tm_ks = then_mems.keys()
+        mi = 0
+        while mi < tm_ks.len()
+            invariant 0 <= mi && mi <= tm_ks.len()
+        {
+            all_mkeys.insert(tm_ks[mi])
+            mi += 1
+        }
+        let em_ks = else_mems.keys()
+        mi = 0
+        while mi < em_ks.len()
+            invariant 0 <= mi && mi <= em_ks.len()
+        {
+            all_mkeys.insert(em_ks[mi])
+            mi += 1
+        }
+        var merged_mems = collections.Map[Text, Text].new()
+        let mkeys = all_mkeys.items()
+        let nmk = mkeys.len()
+        let env_ks = self.ptr_envs.keys()
+        mi = 0
         while mi < nmk
             invariant 0 <= mi && mi <= nmk
         {
@@ -1100,10 +1230,29 @@ impl EncCtx {
             let em = else_mems.get(mk) ?? bm
             if tm == em {
                 merged_mems.set(mk, tm)
+            } else if em.is_empty() {
+                merged_mems.set(mk, tm)
+            } else if tm.is_empty() {
+                merged_mems.set(mk, em)
             } else {
-                let ew = match self.ptr_envs.get(mk) {
-                    Some(ps) => ps.elem_width
-                    None => BW_32
+                var ew = BW_32
+                match self.ptr_envs.get(mk) {
+                    Some(ps) => { ew = ps.elem_width }
+                    None => {
+                        var eki = 0
+                        while eki < env_ks.len()
+                            invariant 0 <= eki && eki <= env_ks.len()
+                        {
+                            match self.ptr_envs.get(env_ks[eki]) {
+                                Some(ps) if ps.base_name == mk => {
+                                    ew = ps.elem_width
+                                    break
+                                }
+                                _ => {}
+                            }
+                            eki += 1
+                        }
+                    }
                 }
                 let sc = self.next_sym()
                 let nm = f"mm_{mk}_{sc}"

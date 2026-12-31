@@ -19,8 +19,18 @@
 //          concrete bounded unrolling -> fail-closed `UNKNOWN` (or real concrete counterexample)!
 
 import std.collections
+import spec
 import front
 import sema
+
+/// Tracks every dynamic heap allocation site for exit `valid-memtrack` leak obligations.
+pub record HeapAllocInfo {
+    pub base_name Text
+    pub nonnull   Text
+    pub file      Text
+    pub line      Int
+    pub col       Int
+}
 
 /// Sound inductive loop verification package evaluated by Z3 in `runner.taut`.
 /// If ALL checks are UNSAT (`spec.svcomp_loop_inv_verdict(1, 1, 1) == 1`), the loop is proved for ALL iterations;
@@ -152,11 +162,13 @@ impl EncCtx {
             None => {}
         }
 
-        // 6. `free(ptr)` for bounded heap allocations
+        // 6. `free(ptr)` for bounded heap allocations (checked by `spec.svcomp_heap_free_ub_kind`)
         if cname == "free" && e.args.len() == 1 {
             match self.try_encode_ptr_expr(u, e.args[0], path_cond, false) {
                 Some(ps) => {
-                    if ps.base_name.is_empty() && ps.nonnull == "false" {
+                    if ps.base_name.is_empty() && ps.nonnull == "false"
+                        && spec.svcomp_heap_free_ub_kind(0, 0, 0, 0) == 0
+                    {
                         // `free(NULL)` is a well-defined no-op in ISO C!
                         return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
                     }
@@ -164,35 +176,39 @@ impl EncCtx {
                         Some(old_freed) => {
                             if !is_contract {
                                 // Check double-free AND freeing a non-base offset!
-                                self.add_ub(
-                                    "ub_valid_free",
-                                    "free",
-                                    path_cond,
-                                    f"(and {ps.nonnull} {old_freed})",
-                                    e.file,
-                                    e.line,
-                                    e.col,
-                                    f"pre-optimization double-free on heap allocation `{ps.base_name}`"
-                                )
-                                self.add_ub(
-                                    "ub_valid_free",
-                                    "free",
-                                    path_cond,
-                                    f"(and {ps.nonnull} (not (= {ps.off} (_ bv0 64))))",
-                                    e.file,
-                                    e.line,
-                                    e.col,
-                                    f"pre-optimization `free()` on non-base pointer offset of `{ps.base_name}`"
-                                )
+                                if spec.svcomp_heap_free_ub_kind(1, 1, 1, 0) == 1 {
+                                    self.add_ub(
+                                        "ub_valid_free",
+                                        "free",
+                                        path_cond,
+                                        f"(and {ps.nonnull} {old_freed})",
+                                        e.file,
+                                        e.line,
+                                        e.col,
+                                        f"pre-optimization double-free on heap allocation `{ps.base_name}`"
+                                    )
+                                }
+                                if spec.svcomp_heap_free_ub_kind(1, 1, 0, 1) == 2 {
+                                    self.add_ub(
+                                        "ub_valid_free",
+                                        "free",
+                                        path_cond,
+                                        f"(and {ps.nonnull} (not (= {ps.off} (_ bv0 64))))",
+                                        e.file,
+                                        e.line,
+                                        e.col,
+                                        f"pre-optimization `free()` on non-base pointer offset of `{ps.base_name}`"
+                                    )
+                                }
                             }
-                            let live_free = and_cond(self.not_exited_cond(), ps.nonnull)
+                            let live_free = and_cond(path_cond, and_cond(self.not_exited_cond(), ps.nonnull))
                             let next_f = self.fresh_bool("frd", or_cond(old_freed, live_free))
                             self.freed_mems.set(ps.base_name, next_f)
                             return Some(BvVal { term = bv_const(0, BW_32), width = BW_32, is_signed = true })
                         }
                         None => {
                             // Attempting to free a stack array or parameter pointer!
-                            if !is_contract {
+                            if !is_contract && spec.svcomp_heap_free_ub_kind(1, 0, 0, 0) == 3 {
                                 self.add_ub(
                                     "ub_valid_free",
                                     "free",
@@ -263,14 +279,16 @@ impl EncCtx {
         Some(ps)
     }
 
-    /// Encodes bounded constant-size `malloc(const_bytes)` / `calloc(n, sz)` returning a typed `BvPtrSlice`
-    /// with symbolic nullability (`malloc` may return NULL!) and heap `freed` tracking.
+    /// Encodes constant-size AND bounded symbolic `malloc(bytes)` / `calloc(n, sz)` returning a typed
+    /// `BvPtrSlice` with symbolic nullability (`malloc` may return NULL!), heap `freed` tracking, and
+    /// exit `valid-memtrack` leak registration (`heap_allocs`).
     pure fn try_encode_heap_alloc_ptr(
         inout self,
         u front.AstUnit,
         eid Int,
         elem_w BitWidth,
-        elem_s Bool
+        elem_s Bool,
+        path_cond Text
     ) Option[BvPtrSlice]
         ensures self.decls.len() >= 0
     {
@@ -290,33 +308,89 @@ impl EncCtx {
         let ce = u.exprs[e.a]
         if ce.kind != front.ExprKind.Ident { return None }
         let ew_raw = elem_w.raw()
-        if ew_raw < 8 || ew_raw > 4096 { return None }
+        if ew_raw < 8 || ew_raw > 1024 { return None }
         let elem_bytes = ew_raw / 8
-        if elem_bytes <= 0 { return None }
+        if elem_bytes <= 0 || elem_bytes > 128 { return None }
         let empty_c = collections.Map[Text, Int].new()
-        var count = -1
         var is_calloc = false
+        var len_term = ""
+        let alloc_active = and_cond(path_cond, self.not_exited_cond())
         let nargs = e.args.len()
+
         if ce.text_val == "malloc" && nargs == 1 {
             match self.cu.eval_const_int(e.args[0], empty_c) {
-                Some(total_bytes) if total_bytes > 0 && total_bytes <= 1048576 && (total_bytes % elem_bytes) == 0 => {
-                    count = total_bytes / elem_bytes
+                Some(total_bytes) if total_bytes > 0 && total_bytes <= 1048576
+                    && spec.svcomp_sym_malloc_count_valid(
+                    total_bytes / elem_bytes,
+                    total_bytes % elem_bytes,
+                    MAX_VERIFY_ARRAY_LEN
+                ) == 1 => {
+                    len_term = bv_const(total_bytes / elem_bytes, BW_64)
                 }
-                _ => { return None }
+                Some(_) => { return None }
+                None => {
+                    // Symbolic bounded `malloc(expr)` (fails closed via `bound_obligations` if oversized/unaligned!)
+                    if spec.svcomp_sym_malloc_count_valid(1, 0, MAX_VERIFY_ARRAY_LEN) != 1 {
+                        return None
+                    }
+                    let sz_v = self.encode_expr_u(u, e.args[0], path_cond, false)
+                    let bytes64 = self.bv_cast(sz_v, BW_64, sz_v.is_signed)
+                    let max_b = MAX_VERIFY_ARRAY_LEN * elem_bytes
+                    let eb64 = bv_const(elem_bytes, BW_64)
+                    let bad_sz = f"(or (bvugt {bytes64.term} {bv_const(max_b, BW_64)}) (not (= (bvurem {bytes64.term} {eb64}) (_ bv0 64))))"
+                    self.bound_obligations.push(UbObligation {
+                            kind = "heap_bound_exceeded",
+                            op = "malloc",
+                            path_cond = alloc_active,
+                            ub_cond = bad_sz,
+                            file = e.file,
+                            line = e.line,
+                            col = e.col,
+                            desc = "symbolic `malloc()` size may exceed bounded heap capacity or element alignment; fail closed as unknown",
+                    })
+                    len_term = self.fresh("hlen", BW_64, f"(bvudiv {bytes64.term} {eb64})")
+                }
             }
         } else if ce.text_val == "calloc" && nargs == 2 {
+            is_calloc = true
             match (self.cu.eval_const_int(e.args[0], empty_c), self.cu.eval_const_int(e.args[1], empty_c)) {
-                (Some(cn), Some(csz)) if cn > 0 && cn <= 1048576 && csz > 0 && csz <= 1048576
-                    && ((cn * csz) % elem_bytes) == 0 => {
-                    count = (cn * csz) / elem_bytes
-                    is_calloc = true
+                (Some(cn), Some(csz)) if cn > 0 && cn <= 1024 && csz > 0 && csz <= 1024
+                    && spec.svcomp_sym_malloc_count_valid(
+                    (cn * csz) / elem_bytes,
+                    (cn * csz) % elem_bytes,
+                    MAX_VERIFY_ARRAY_LEN
+                ) == 1 => {
+                    len_term = bv_const((cn * csz) / elem_bytes, BW_64)
                 }
-                _ => { return None }
+                (Some(_), Some(_)) => { return None }
+                _ => {
+                    if spec.svcomp_sym_malloc_count_valid(1, 0, MAX_VERIFY_ARRAY_LEN) != 1 {
+                        return None
+                    }
+                    let nv = self.encode_expr_u(u, e.args[0], path_cond, false)
+                    let sv = self.encode_expr_u(u, e.args[1], path_cond, false)
+                    let n64 = self.bv_cast(nv, BW_64, nv.is_signed)
+                    let s64 = self.bv_cast(sv, BW_64, sv.is_signed)
+                    let bytes64 = self.fresh("cby", BW_64, f"(bvmul {n64.term} {s64.term})")
+                    let max_b = MAX_VERIFY_ARRAY_LEN * elem_bytes
+                    let eb64 = bv_const(elem_bytes, BW_64)
+                    let bad_sz = f"(or (bvugt {n64.term} {bv_const(MAX_VERIFY_ARRAY_LEN, BW_64)}) (bvugt {s64.term} (_ bv128 64)) (bvugt {bytes64} {bv_const(max_b, BW_64)}) (not (= (bvurem {bytes64} {eb64}) (_ bv0 64))))"
+                    self.bound_obligations.push(UbObligation {
+                            kind = "heap_bound_exceeded",
+                            op = "calloc",
+                            path_cond = alloc_active,
+                            ub_cond = bad_sz,
+                            file = e.file,
+                            line = e.line,
+                            col = e.col,
+                            desc = "symbolic `calloc()` size may exceed bounded heap capacity or element alignment; fail closed as unknown",
+                    })
+                    len_term = self.fresh("hlen", BW_64, f"(bvudiv {bytes64} {eb64})")
+                }
             }
         } else {
             return None
         }
-        if count < 1 || count > MAX_VERIFY_ARRAY_LEN { return None }
 
         self.use_abv = true
         let sc = self.next_sym()
@@ -331,19 +405,95 @@ impl EncCtx {
         } else {
             self.decls.push(f"(declare-const {mem_sym} (Array (_ BitVec 64) (_ BitVec {elem_w.raw()})))")
         }
+        let eff_nn = self.fresh_bool(f"hnn_{sc}", and_cond(alloc_active, nn_sym))
         self.ptr_mems.set(base, mem_sym)
         self.freed_mems.set(base, "false")
+        self.heap_allocs.push(HeapAllocInfo {
+                base_name = base,
+                nonnull = eff_nn,
+                file = e.file,
+                line = e.line,
+                col = e.col,
+        })
         Some(BvPtrSlice {
                 base_name = base,
                 elem_width = elem_w,
                 elem_signed = elem_s,
-                nonnull = nn_sym,
+                nonnull = eff_nn,
                 off = bv_const(0, BW_64),
-                len_term = bv_const(count, BW_64),
+                len_term,
         })
     }
 
-    /// Merges `freed_mems` across a conditional split `(cb ? then : else)`.
+    /// Encodes same-base pointer subtraction (`p - q -> ptrdiff_t`) guarded by `spec.svcomp_ptr_rel_cmp_allowed`.
+    /// Distinct-base pointer subtraction fails closed (`UNKNOWN`).
+    pure fn try_encode_ptr_diff(
+        inout self,
+        u front.AstUnit,
+        e front.ExprNode,
+        path_cond Text,
+        is_contract Bool
+    ) Option[BvVal]
+        ensures self.decls.len() >= 0
+    {
+        if e.op != "-" { return None }
+        let lp = self.try_encode_ptr_expr(u, e.a, path_cond, is_contract)
+        let rp = self.try_encode_ptr_expr(u, e.b, path_cond, is_contract)
+        match (lp, rp) {
+            (Some(p1), Some(p2)) => {
+                let same_b = if !p1.base_name.is_empty() && p1.base_name == p2.base_name { 1 } else { 0 }
+                let same_t = if p1.elem_width == p2.elem_width && p1.elem_signed == p2.elem_signed { 1 } else { 0 }
+                if spec.svcomp_ptr_rel_cmp_allowed(same_b, same_t) == 0 {
+                    self.fail("unsupported pointer subtraction across distinct bases")
+                    return Some(BvVal { term = bv_const(0, BW_64), width = BW_64, is_signed = true })
+                }
+                if !is_contract {
+                    self.add_ub(
+                        "ub_null_deref",
+                        "-",
+                        path_cond,
+                        f"(not (and {p1.nonnull} {p2.nonnull}))",
+                        e.file,
+                        e.line,
+                        e.col,
+                        f"pre-optimization pointer subtraction on possibly-null pointer `{p1.base_name}`"
+                    )
+                }
+                let diff = self.fresh("pdiff", BW_64, f"(bvsub {p1.off} {p2.off})")
+                Some(BvVal { term = diff, width = BW_64, is_signed = true })
+            }
+            _ => None
+        }
+    }
+
+    /// Emits `ub_memleak` (`valid-memtrack`) obligations at function exit for every tracked heap allocation.
+    pure fn encode_memleak_obligations(inout self)
+        ensures self.ub_obligations.len() >= 0
+    {
+        if spec.svcomp_heap_memleak_ub(1, 0) != 1 { return }
+        let exit_path = if self.trunc_flag == "false" { "true" } else { f"(not {self.trunc_flag})" }
+        let nh = self.heap_allocs.len()
+        var i = 0
+        while i < nh
+            invariant 0 <= i && i <= nh
+        {
+            let ha = self.heap_allocs[i]
+            let freed_pred = self.freed_mems.get(ha.base_name) ?? "false"
+            self.ub_obligations.push(UbObligation {
+                    kind = "ub_memleak",
+                    op = "malloc",
+                    path_cond = exit_path,
+                    ub_cond = f"(and {ha.nonnull} (not {freed_pred}))",
+                    file = ha.file,
+                    line = ha.line,
+                    col = ha.col,
+                    desc = f"pre-optimization memory leak on heap allocation `{ha.base_name}` (not freed before exit)",
+            })
+            i += 1
+        }
+    }
+
+    /// Merges `freed_mems` across a conditional split `(cb ? then : else)` over the union of all tracked heap bases.
     pure fn merge_freed_mems(
         inout self,
         cb Text,
@@ -353,10 +503,35 @@ impl EncCtx {
     )
         ensures self.decls.len() >= 0
     {
-        var out = collections.Map[Text, Text].new()
-        let ks = base_f.keys()
-        let nk = ks.len()
+        var all_keys = collections.Set[Text].new()
+        let bks = base_f.keys()
         var i = 0
+        while i < bks.len()
+            invariant 0 <= i && i <= bks.len()
+        {
+            all_keys.insert(bks[i])
+            i += 1
+        }
+        let tks = then_f.keys()
+        i = 0
+        while i < tks.len()
+            invariant 0 <= i && i <= tks.len()
+        {
+            all_keys.insert(tks[i])
+            i += 1
+        }
+        let eks = else_f.keys()
+        i = 0
+        while i < eks.len()
+            invariant 0 <= i && i <= eks.len()
+        {
+            all_keys.insert(eks[i])
+            i += 1
+        }
+        var out = collections.Map[Text, Text].new()
+        let ks = all_keys.items()
+        let nk = ks.len()
+        i = 0
         while i < nk
             invariant 0 <= i && i <= nk
         {
